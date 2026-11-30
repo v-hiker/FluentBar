@@ -1,0 +1,3819 @@
+use std::collections::{HashMap, HashSet};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, FILETIME, HMODULE, HWND, LPARAM, RECT, SYSTEMTIME};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE,
+};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::UI::Shell::{
+    FOLDERID_AppsFolder, IShellItem, KF_FLAG_DEFAULT, SHCreateItemInKnownFolder, SIGDN_NORMALDISPLAY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+};
+
+use crate::i18n::{strings, Lang};
+use crate::native::to_wide;
+use crate::services::{NotificationItem, SystemState};
+
+const SQLITE_OK: c_int = 0;
+const SQLITE_ROW: c_int = 100;
+const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
+
+type FnSqliteOpenV2 = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
+type FnSqliteCloseV2 = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnSqlitePrepareV2 = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
+type FnSqliteStep = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnSqliteFinalize = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnSqliteColInt64 = unsafe extern "C" fn(*mut c_void, c_int) -> i64;
+type FnSqliteColText = unsafe extern "C" fn(*mut c_void, c_int) -> *const u8;
+type FnSqliteColBlob = unsafe extern "C" fn(*mut c_void, c_int) -> *const u8;
+type FnSqliteColBytes = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+
+struct WinSqlite {
+    open_v2: FnSqliteOpenV2,
+    close_v2: FnSqliteCloseV2,
+    prepare_v2: FnSqlitePrepareV2,
+    step: FnSqliteStep,
+    finalize: FnSqliteFinalize,
+    col_int64: FnSqliteColInt64,
+    col_text: FnSqliteColText,
+    col_blob: FnSqliteColBlob,
+    col_bytes: FnSqliteColBytes,
+}
+
+fn winsqlite() -> Option<&'static WinSqlite> {
+    static API: OnceLock<Option<WinSqlite>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let name = to_wide("winsqlite3.dll");
+        let hmod: HMODULE = LoadLibraryW(PCWSTR(name.as_ptr())).ok()?;
+        macro_rules! load {
+            ($sym:expr, $ty:ty) => {{
+                let p = GetProcAddress(hmod, windows::core::PCSTR(concat!($sym, "\0").as_ptr()));
+                p.map(|f| std::mem::transmute::<_, $ty>(f))
+            }};
+        }
+        Some(WinSqlite {
+            open_v2: load!("sqlite3_open_v2", FnSqliteOpenV2)?,
+            close_v2: load!("sqlite3_close_v2", FnSqliteCloseV2)?,
+            prepare_v2: load!("sqlite3_prepare_v2", FnSqlitePrepareV2)?,
+            step: load!("sqlite3_step", FnSqliteStep)?,
+            finalize: load!("sqlite3_finalize", FnSqliteFinalize)?,
+            col_int64: load!("sqlite3_column_int64", FnSqliteColInt64)?,
+            col_text: load!("sqlite3_column_text", FnSqliteColText)?,
+            col_blob: load!("sqlite3_column_blob", FnSqliteColBlob)?,
+            col_bytes: load!("sqlite3_column_bytes", FnSqliteColBytes)?,
+        })
+    })
+    .as_ref()
+}
+
+static DISMISSED_IDS: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+static HISTORY_STORE: OnceLock<Mutex<Vec<NotificationItem>>> = OnceLock::new();
+const MAX_HISTORY_ITEMS: usize = 300;
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct NotificationHistoryFile {
+    #[serde(default)]
+    items: Vec<NotificationItem>,
+}
+
+fn history_store_path() -> PathBuf {
+    crate::config::Config::config_dir().join("notification_history.toml")
+}
+
+fn history_fingerprint(items: &[NotificationItem]) -> Vec<(i64, bool, bool)> {
+    items.iter().map(|n| (n.id, n.read, n.pinned)).collect()
+}
+
+pub fn sort_notification_history(items: &mut [NotificationItem]) {
+    items.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.arrival_time.cmp(&a.arrival_time))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+}
+
+pub fn merge_notification_history(
+    existing: &[NotificationItem],
+    live: &[NotificationItem],
+    dismissed: &HashSet<i64>,
+    max_items: usize,
+) -> Vec<NotificationItem> {
+    let mut out = existing.to_vec();
+    let mut live_ids = HashSet::with_capacity(live.len());
+    for item in live {
+        live_ids.insert(item.id);
+        let is_read = dismissed.contains(&item.id);
+        let found = out.iter_mut().find(|cur| {
+            if item.id != 0 && cur.id != 0 {
+                cur.id == item.id
+            } else {
+                cur.raw_app_id == item.raw_app_id
+                    && cur.arrival_time == item.arrival_time
+                    && cur.title == item.title
+                    && cur.body == item.body
+            }
+        });
+        if let Some(cur) = found {
+            cur.app_name = item.app_name.clone();
+            cur.title = item.title.clone();
+            cur.body = item.body.clone();
+            cur.launch = item.launch.clone();
+            cur.activation_type = item.activation_type.clone();
+            cur.action_uri = item.action_uri.clone();
+            cur.handler_type = item.handler_type.clone();
+            cur.tag = item.tag.clone();
+            cur.group = item.group.clone();
+            cur.logo_image = item.logo_image.clone();
+            cur.logo_circle = item.logo_circle;
+            cur.hero_image = item.hero_image.clone();
+            cur.inline_image = item.inline_image.clone();
+            cur.read = is_read || cur.read;
+        } else {
+            let mut inserted = item.clone();
+            inserted.read = is_read;
+            inserted.pinned = false;
+            out.push(inserted);
+        }
+    }
+    for cur in &mut out {
+        if !live_ids.contains(&cur.id) {
+            cur.read = true;
+        }
+    }
+    sort_notification_history(&mut out);
+    if max_items > 0 && out.len() > max_items {
+        let mut pinned_count = 0usize;
+        let mut trimmed = Vec::with_capacity(max_items);
+        for item in &out {
+            if item.pinned {
+                if pinned_count < max_items {
+                    trimmed.push(item.clone());
+                    pinned_count += 1;
+                }
+            }
+        }
+        for item in out {
+            if trimmed.len() >= max_items {
+                break;
+            }
+            if !item.pinned {
+                trimmed.push(item);
+            }
+        }
+        sort_notification_history(&mut trimmed);
+        out = trimmed;
+    }
+    out
+}
+
+pub fn notification_matches_query(item: &NotificationItem, query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    item.app_name.to_ascii_lowercase().contains(&q)
+        || item.title.to_ascii_lowercase().contains(&q)
+        || item.body.to_ascii_lowercase().contains(&q)
+}
+
+fn save_notification_history(items: &[NotificationItem]) {
+    let path = history_store_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let payload = NotificationHistoryFile {
+        items: items.to_vec(),
+    };
+    let Ok(body) = toml::to_string_pretty(&payload) else {
+        return;
+    };
+    let tmp = path.with_extension("toml.tmp");
+    if fs::write(&tmp, body.as_bytes()).is_ok() {
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&path);
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::write(&path, body.as_bytes());
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    } else {
+        let _ = fs::write(&path, body.as_bytes());
+    }
+}
+
+fn history_store() -> &'static Mutex<Vec<NotificationItem>> {
+    HISTORY_STORE.get_or_init(|| {
+        let mut items = fs::read_to_string(history_store_path())
+            .ok()
+            .and_then(|s| toml::from_str::<NotificationHistoryFile>(&s).ok())
+            .map(|f| f.items)
+            .unwrap_or_default();
+        sort_notification_history(&mut items);
+        Mutex::new(items)
+    })
+}
+
+fn dismissed_store_path() -> PathBuf {
+    crate::config::Config::config_dir().join("dismissed_notifications.txt")
+}
+
+pub fn parse_dismissed_ids(text: &str) -> HashSet<i64> {
+    text.lines()
+        .filter_map(|line| line.trim().parse::<i64>().ok())
+        .collect()
+}
+
+pub fn format_dismissed_ids(ids: &HashSet<i64>) -> String {
+    let mut sorted: Vec<i64> = ids.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut out = String::new();
+    for id in sorted {
+        out.push_str(&format!("{id}\n"));
+    }
+    out
+}
+
+pub fn prune_dismissed_ids(dismissed: &mut HashSet<i64>, live_ids: &HashSet<i64>) -> bool {
+    if dismissed.is_empty() {
+        return false;
+    }
+    let before = dismissed.len();
+    if live_ids.is_empty() {
+        if dismissed.len() > 256 {
+            let mut sorted: Vec<i64> = dismissed.iter().copied().collect();
+            sorted.sort_unstable();
+            let keep_from = sorted.len() - 256;
+            *dismissed = sorted[keep_from..].iter().copied().collect();
+        }
+        return dismissed.len() != before;
+    }
+    let min_live = live_ids.iter().copied().min().unwrap_or(i64::MIN);
+    dismissed.retain(|id| live_ids.contains(id) || *id > min_live);
+    if dismissed.len() > 512 {
+        let mut sorted: Vec<i64> = dismissed.iter().copied().collect();
+        sorted.sort_unstable();
+        let keep_from = sorted.len() - 512;
+        *dismissed = sorted[keep_from..].iter().copied().collect();
+    }
+    dismissed.len() != before
+}
+
+fn save_dismissed_ids(ids: &HashSet<i64>) {
+    let path = dismissed_store_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let body = format_dismissed_ids(ids);
+    let tmp = path.with_extension("txt.tmp");
+    if fs::write(&tmp, body.as_bytes()).is_ok() {
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&path);
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::write(&path, body.as_bytes());
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    } else {
+        let _ = fs::write(&path, body.as_bytes());
+    }
+}
+
+fn dismissed_set() -> &'static Mutex<HashSet<i64>> {
+    DISMISSED_IDS.get_or_init(|| {
+        let loaded = fs::read_to_string(dismissed_store_path())
+            .map(|s| parse_dismissed_ids(&s))
+            .unwrap_or_default();
+        Mutex::new(loaded)
+    })
+}
+
+fn wpn_db_path() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    let p = local
+        .join("Microsoft")
+        .join("Windows")
+        .join("Notifications")
+        .join("wpndatabase.db");
+    if p.exists() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WpnDbMetaKey {
+    db_len: u64,
+    db_mtime: Option<std::time::SystemTime>,
+    wal_len: u64,
+    wal_mtime: Option<std::time::SystemTime>,
+}
+
+fn build_wpn_meta_key(
+    db_len: u64,
+    db_mtime: Option<std::time::SystemTime>,
+    wal_len: u64,
+    wal_mtime: Option<std::time::SystemTime>,
+) -> WpnDbMetaKey {
+    WpnDbMetaKey {
+        db_len,
+        db_mtime,
+        wal_len,
+        wal_mtime,
+    }
+}
+
+fn read_wpn_meta_key(db_src: &Path) -> Option<WpnDbMetaKey> {
+    let db_meta = fs::metadata(db_src).ok()?;
+    let wal_path = PathBuf::from(format!("{}-wal", db_src.display()));
+    let wal_meta = fs::metadata(&wal_path).ok();
+    Some(build_wpn_meta_key(
+        db_meta.len(),
+        db_meta.modified().ok(),
+        wal_meta.as_ref().map(|m| m.len()).unwrap_or(0),
+        wal_meta.as_ref().and_then(|m| m.modified().ok()),
+    ))
+}
+
+pub fn read_windows_notifications() -> Vec<NotificationItem> {
+    let Some(db_src) = wpn_db_path() else {
+        return Vec::new();
+    };
+    static WPN_DB_CACHE: OnceLock<Mutex<Option<(WpnDbMetaKey, Vec<NotificationItem>)>>> =
+        OnceLock::new();
+    let meta_now = read_wpn_meta_key(&db_src);
+    if let Some(ref k) = meta_now {
+        let cache = WPN_DB_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some((ref prev_k, ref cached_items)) = *guard {
+                if prev_k == k {
+                    return cached_items.clone();
+                }
+            }
+        }
+    }
+    let Some(sql) = winsqlite() else {
+        return Vec::new();
+    };
+
+    let snap_dir = std::env::temp_dir().join("FluentBar");
+    let _ = fs::create_dir_all(&snap_dir);
+    let snap_db = snap_dir.join("wpn_snap.db");
+    if fs::copy(&db_src, &snap_db).is_err() {
+        return Vec::new();
+    }
+    for ext in ["-wal", "-shm"] {
+        let src_aux = PathBuf::from(format!("{}{}", db_src.display(), ext));
+        let dst_aux = PathBuf::from(format!("{}{}", snap_db.display(), ext));
+        if src_aux.exists() {
+            let _ = fs::copy(&src_aux, &dst_aux);
+        } else if dst_aux.exists() {
+            let _ = fs::remove_file(&dst_aux);
+        }
+    }
+
+    let Ok(c_path) = CString::new(snap_db.to_string_lossy().as_bytes()) else {
+        return Vec::new();
+    };
+
+    let mut items = Vec::new();
+    unsafe {
+        let mut db: *mut c_void = std::ptr::null_mut();
+        if (sql.open_v2)(c_path.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null()) != SQLITE_OK
+            || db.is_null()
+        {
+            return Vec::new();
+        }
+
+        const TOAST_QUERY: &CStr = c"SELECT n.Id, COALESCE(h.PrimaryId, 'Windows'), n.Payload, n.ArrivalTime, COALESCE(h.HandlerType, ''), COALESCE(n.Tag, ''), COALESCE(n.\"Group\", '') \
+             FROM Notification n \
+             LEFT JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
+             WHERE n.Type = 'toast' \
+             ORDER BY n.ArrivalTime DESC LIMIT 48";
+
+        let mut stmt: *mut c_void = std::ptr::null_mut();
+        if (sql.prepare_v2)(db, TOAST_QUERY.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == SQLITE_OK
+            && !stmt.is_null()
+        {
+            let col_str = |stmt: *mut c_void, col: c_int, default: &str| -> String {
+                let p = (sql.col_text)(stmt, col);
+                if !p.is_null() {
+                    CStr::from_ptr(p as *const c_char)
+                        .to_string_lossy()
+                        .to_string()
+                } else {
+                    default.to_string()
+                }
+            };
+            while (sql.step)(stmt) == SQLITE_ROW {
+                let id = (sql.col_int64)(stmt, 0);
+                let app_raw = col_str(stmt, 1, "Windows");
+                let blob_ptr = (sql.col_blob)(stmt, 2);
+                let blob_len = (sql.col_bytes)(stmt, 2).max(0) as usize;
+                let arrival = (sql.col_int64)(stmt, 3);
+                let handler_type = col_str(stmt, 4, "");
+                let tag = col_str(stmt, 5, "");
+                let group = col_str(stmt, 6, "");
+
+                if !blob_ptr.is_null() && blob_len > 0 {
+                    let bytes = std::slice::from_raw_parts(blob_ptr, blob_len);
+                    let xml = String::from_utf8_lossy(bytes);
+                    let parsed = parse_toast_payload(&xml);
+                    if !parsed.title.is_empty() || !parsed.body.is_empty() {
+                        items.push(NotificationItem {
+                            id,
+                            raw_app_id: app_raw.clone(),
+                            app_name: resolve_app_display_name(&app_raw),
+                            title: parsed.title,
+                            body: parsed.body,
+                            arrival_time: arrival,
+                            launch: parsed.launch,
+                            activation_type: parsed.activation_type,
+                            action_uri: parsed.action_uri,
+                            handler_type,
+                            tag,
+                            group,
+                            read: false,
+                            pinned: false,
+                            logo_image: parsed.logo_image,
+                            logo_circle: parsed.logo_circle,
+                            hero_image: parsed.hero_image,
+                            inline_image: parsed.inline_image,
+                        });
+                    }
+                }
+            }
+            (sql.finalize)(stmt);
+        }
+        (sql.close_v2)(db);
+    }
+    if let Some(k) = meta_now {
+        let cache = WPN_DB_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((k, items.clone()));
+        }
+    }
+    items
+}
+
+pub fn refresh(state: &Arc<Mutex<SystemState>>) {
+    let raw = read_windows_notifications();
+    let live_ids: HashSet<i64> = raw.iter().map(|n| n.id).collect();
+    let dismissed = if let Ok(mut set) = dismissed_set().lock() {
+        if !live_ids.is_empty() && prune_dismissed_ids(&mut set, &live_ids) {
+            save_dismissed_ids(&set);
+        }
+        set.clone()
+    } else {
+        HashSet::new()
+    };
+    let (hist_snapshot, pinned_ids) = if let Ok(mut hist) = history_store().lock() {
+        let before_fp = history_fingerprint(&hist);
+        let merged = merge_notification_history(&hist, &raw, &dismissed, MAX_HISTORY_ITEMS);
+        let changed = history_fingerprint(&merged) != before_fp || merged.len() != hist.len();
+        *hist = merged;
+        if changed {
+            save_notification_history(&hist);
+        }
+        let pins: HashSet<i64> = hist.iter().filter(|n| n.pinned).map(|n| n.id).collect();
+        (hist.clone(), pins)
+    } else {
+        (Vec::new(), HashSet::new())
+    };
+    let filtered: Vec<NotificationItem> = raw
+        .into_iter()
+        .filter(|n| !dismissed.contains(&n.id))
+        .map(|mut n| {
+            n.read = false;
+            n.pinned = pinned_ids.contains(&n.id);
+            n
+        })
+        .collect();
+    if let Ok(mut g) = state.lock() {
+        g.unread_notifications = filtered.len();
+        g.notifications = filtered;
+        g.notification_history = hist_snapshot;
+    }
+}
+
+fn mark_history_read(mut predicate: impl FnMut(&NotificationItem) -> bool) -> Option<Vec<NotificationItem>> {
+    if let Ok(mut hist) = history_store().lock() {
+        let mut changed = false;
+        for n in hist.iter_mut() {
+            if predicate(n) && !n.read {
+                n.read = true;
+                changed = true;
+            }
+        }
+        if changed {
+            return Some(hist.clone());
+        }
+    }
+    None
+}
+
+pub fn dismiss_in_memory(state: &Arc<Mutex<SystemState>>, id: i64) {
+    if let Ok(mut set) = dismissed_set().lock() {
+        set.insert(id);
+    }
+    let _ = mark_history_read(|n| n.id == id);
+    if let Ok(mut g) = state.lock() {
+        g.notifications.retain(|n| n.id != id);
+        g.unread_notifications = g.notifications.len();
+        for n in &mut g.notification_history {
+            if n.id == id {
+                n.read = true;
+            }
+        }
+    }
+}
+
+pub fn dismiss(state: &Arc<Mutex<SystemState>>, id: i64) {
+    let snapshot = if let Ok(mut set) = dismissed_set().lock() {
+        set.insert(id);
+        Some(set.clone())
+    } else {
+        None
+    };
+    if let Some(set) = snapshot {
+        save_dismissed_ids(&set);
+    }
+    if let Some(hist) = mark_history_read(|n| n.id == id) {
+        save_notification_history(&hist);
+    }
+    if let Ok(mut g) = state.lock() {
+        g.notifications.retain(|n| n.id != id);
+        g.unread_notifications = g.notifications.len();
+        for n in &mut g.notification_history {
+            if n.id == id {
+                n.read = true;
+            }
+        }
+    }
+}
+
+pub fn dismiss_app(state: &Arc<Mutex<SystemState>>, raw_app_id: &str) {
+    let mut snapshot = None;
+    if let Ok(mut g) = state.lock() {
+        if let Ok(mut set) = dismissed_set().lock() {
+            for n in g.notifications.iter().filter(|n| n.raw_app_id == raw_app_id) {
+                set.insert(n.id);
+            }
+            snapshot = Some(set.clone());
+        }
+        g.notifications.retain(|n| n.raw_app_id != raw_app_id);
+        g.unread_notifications = g.notifications.len();
+        for n in &mut g.notification_history {
+            if n.raw_app_id == raw_app_id {
+                n.read = true;
+            }
+        }
+    }
+    if let Some(set) = snapshot {
+        save_dismissed_ids(&set);
+    }
+    if let Some(hist) = mark_history_read(|n| n.raw_app_id == raw_app_id) {
+        save_notification_history(&hist);
+    }
+}
+
+pub fn clear_all(state: &Arc<Mutex<SystemState>>) {
+    let mut snapshot = None;
+    if let Ok(mut g) = state.lock() {
+        if let Ok(mut set) = dismissed_set().lock() {
+            for n in &g.notifications {
+                set.insert(n.id);
+            }
+            snapshot = Some(set.clone());
+        }
+        g.notifications.clear();
+        g.unread_notifications = 0;
+        for n in &mut g.notification_history {
+            n.read = true;
+        }
+    }
+    if let Some(set) = snapshot {
+        save_dismissed_ids(&set);
+    }
+    if let Some(hist) = mark_history_read(|_| true) {
+        save_notification_history(&hist);
+    }
+}
+
+pub fn delete_history_in_memory(state: &Arc<Mutex<SystemState>>, id: i64) {
+    if let Ok(mut hist) = history_store().lock() {
+        hist.retain(|n| n.id != id);
+    }
+    if let Ok(mut g) = state.lock() {
+        g.notification_history.retain(|n| n.id != id);
+    }
+}
+
+pub fn delete_history_item(state: &Arc<Mutex<SystemState>>, id: i64) {
+    let snap = if let Ok(mut hist) = history_store().lock() {
+        let before = hist.len();
+        hist.retain(|n| n.id != id);
+        if hist.len() != before {
+            Some(hist.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(items) = snap {
+        save_notification_history(&items);
+    }
+    if let Ok(mut g) = state.lock() {
+        g.notification_history.retain(|n| n.id != id);
+    }
+}
+
+pub fn clear_history_in_memory(state: &Arc<Mutex<SystemState>>) {
+    if let Ok(mut hist) = history_store().lock() {
+        hist.retain(|n| n.pinned);
+    }
+    if let Ok(mut g) = state.lock() {
+        g.notification_history.retain(|n| n.pinned);
+    }
+}
+
+pub fn clear_history(state: &Arc<Mutex<SystemState>>) {
+    let snap = if let Ok(mut hist) = history_store().lock() {
+        let before = hist.len();
+        hist.retain(|n| n.pinned);
+        if hist.len() != before {
+            Some(hist.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(items) = snap {
+        save_notification_history(&items);
+    }
+    if let Ok(mut g) = state.lock() {
+        g.notification_history.retain(|n| n.pinned);
+    }
+}
+
+pub fn toggle_pin_in_memory(state: &Arc<Mutex<SystemState>>, id: i64) {
+    let mut new_pin = None;
+    let snap = if let Ok(mut hist) = history_store().lock() {
+        if let Some(item) = hist.iter_mut().find(|n| n.id == id) {
+            item.pinned = !item.pinned;
+            new_pin = Some(item.pinned);
+        }
+        sort_notification_history(&mut hist);
+        hist.clone()
+    } else {
+        Vec::new()
+    };
+    if let Ok(mut g) = state.lock() {
+        if !snap.is_empty() {
+            g.notification_history = snap;
+        }
+        if let Some(p) = new_pin {
+            for n in &mut g.notifications {
+                if n.id == id {
+                    n.pinned = p;
+                }
+            }
+        }
+    }
+}
+
+pub fn toggle_pin(state: &Arc<Mutex<SystemState>>, id: i64) {
+    let mut new_pin = None;
+    let snap = if let Ok(mut hist) = history_store().lock() {
+        let mut changed = false;
+        if let Some(item) = hist.iter_mut().find(|n| n.id == id) {
+            item.pinned = !item.pinned;
+            new_pin = Some(item.pinned);
+            changed = true;
+        }
+        sort_notification_history(&mut hist);
+        if changed {
+            Some(hist.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(items) = snap {
+        save_notification_history(&items);
+        if let Ok(mut g) = state.lock() {
+            g.notification_history = items;
+            if let Some(p) = new_pin {
+                for n in &mut g.notifications {
+                    if n.id == id {
+                        n.pinned = p;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn disable_app_notifications(raw_app_id: &str) {
+    if raw_app_id.is_empty() {
+        return;
+    }
+    let reg_id = raw_app_id.replace('\\', "/");
+    let sub = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\{reg_id}");
+    let sub_w = to_wide(&sub);
+    unsafe {
+        let mut hkey = Default::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub_w.as_ptr()),
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .is_ok()
+        {
+            let k = to_wide("Enabled");
+            let val: u32 = 0;
+            let _ = RegSetValueExW(
+                hkey,
+                PCWSTR(k.as_ptr()),
+                0,
+                REG_DWORD,
+                Some(&val.to_le_bytes()),
+            );
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+pub fn set_app_high_priority(raw_app_id: &str) {
+    if raw_app_id.is_empty() {
+        return;
+    }
+    let reg_id = raw_app_id.replace('\\', "/");
+    let sub = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\{reg_id}");
+    let sub_w = to_wide(&sub);
+    unsafe {
+        let mut hkey = Default::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub_w.as_ptr()),
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .is_ok()
+        {
+            let k1 = to_wide("Rank");
+            let rank: u32 = 1;
+            let _ = RegSetValueExW(hkey, PCWSTR(k1.as_ptr()), 0, REG_DWORD, Some(&rank.to_le_bytes()));
+            let k2 = to_wide("ShowInActionCenter");
+            let show: u32 = 1;
+            let _ = RegSetValueExW(hkey, PCWSTR(k2.as_ptr()), 0, REG_DWORD, Some(&show.to_le_bytes()));
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+pub fn format_filetime_label(filetime: i64, lang: Lang) -> String {
+    if filetime <= 0 {
+        return String::new();
+    }
+    unsafe {
+        let ft = FILETIME {
+            dwLowDateTime: (filetime as u64 & 0xFFFF_FFFF) as u32,
+            dwHighDateTime: ((filetime as u64 >> 32) & 0xFFFF_FFFF) as u32,
+        };
+        let mut utc_st = SYSTEMTIME::default();
+        let mut st = SYSTEMTIME::default();
+        if FileTimeToSystemTime(&ft, &mut utc_st).is_err()
+            || SystemTimeToTzSpecificLocalTime(None, &utc_st, &mut st).is_err()
+        {
+            return String::new();
+        }
+        let now = GetLocalTime();
+        if st.wYear == now.wYear && st.wMonth == now.wMonth && st.wDay == now.wDay {
+            format!("{:02}:{:02}", st.wHour, st.wMinute)
+        } else {
+            let s = strings(lang);
+            let wd = (st.wDayOfWeek as usize).min(6);
+            s.weekdays_full[wd].to_string()
+        }
+    }
+}
+
+pub fn format_history_timestamp(filetime: i64, lang: Lang) -> String {
+    if filetime <= 0 {
+        return String::new();
+    }
+    unsafe {
+        let ft = FILETIME {
+            dwLowDateTime: (filetime as u64 & 0xFFFF_FFFF) as u32,
+            dwHighDateTime: ((filetime as u64 >> 32) & 0xFFFF_FFFF) as u32,
+        };
+        let mut utc_st = SYSTEMTIME::default();
+        let mut st = SYSTEMTIME::default();
+        if FileTimeToSystemTime(&ft, &mut utc_st).is_err()
+            || SystemTimeToTzSpecificLocalTime(None, &utc_st, &mut st).is_err()
+        {
+            return format_filetime_label(filetime, lang);
+        }
+        let now = GetLocalTime();
+        if st.wYear == now.wYear && st.wMonth == now.wMonth && st.wDay == now.wDay {
+            format!("{:02}:{:02}", st.wHour, st.wMinute)
+        } else if st.wYear == now.wYear {
+            format!("{:02}/{:02} {:02}:{:02}", st.wMonth, st.wDay, st.wHour, st.wMinute)
+        } else {
+            format!(
+                "{:04}/{:02}/{:02} {:02}:{:02}",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute
+            )
+        }
+    }
+}
+
+fn apps_display_cache() -> &'static Mutex<HashMap<String, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn resolve_app_display_name(raw: &str) -> String {
+    if raw.is_empty() {
+        return "Windows".to_string();
+    }
+    if let Ok(g) = apps_display_cache().lock() {
+        if let Some(cached) = g.get(raw) {
+            return cached.clone();
+        }
+    }
+    let mut resolved = None;
+    if !raw.contains('\\') && !raw.contains('/') {
+        unsafe {
+            let wide = to_wide(raw);
+            if let Ok(item) = SHCreateItemInKnownFolder::<_, IShellItem>(
+                &FOLDERID_AppsFolder,
+                KF_FLAG_DEFAULT,
+                PCWSTR(wide.as_ptr()),
+            ) {
+                if let Ok(pw) = item.GetDisplayName(SIGDN_NORMALDISPLAY) {
+                    let s = pw.to_string().unwrap_or_default().trim().to_string();
+                    CoTaskMemFree(Some(pw.0 as *const _));
+                    if !s.is_empty() {
+                        resolved = Some(s);
+                    }
+                }
+            }
+        }
+    }
+    let final_name = resolved.unwrap_or_else(|| clean_app_id(raw));
+    if let Ok(mut g) = apps_display_cache().lock() {
+        if g.len() > 256 {
+            g.clear();
+        }
+        g.insert(raw.to_string(), final_name.clone());
+    }
+    final_name
+}
+
+fn read_system_settings_aumid() -> String {
+    use windows::Win32::System::Registry::{
+        RegOpenKeyExW, RegQueryValueExW, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
+    };
+    const FALLBACK: &str =
+        "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+    unsafe {
+        let sub = to_wide("SOFTWARE\\Microsoft\\SystemSettings");
+        let val = to_wide("SystemSettingsAUMID");
+        let mut hkey = Default::default();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return FALLBACK.to_string();
+        }
+        let mut buf = [0u16; 260];
+        let mut sz = (buf.len() * 2) as u32;
+        let mut ty = REG_SZ;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut sz),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if ok && sz >= 2 {
+            let n = (sz as usize / 2).min(buf.len());
+            let s = String::from_utf16_lossy(&buf[..n])
+                .trim_end_matches('\0')
+                .trim()
+                .to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    FALLBACK.to_string()
+}
+
+fn norm_match_token(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+pub fn open_app_notification_settings(raw_app_id: &str, app_name: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOTIF_NAV_GEN: AtomicU64 = AtomicU64::new(0);
+
+    let gen = NOTIF_NAV_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let raw_id = raw_app_id.trim().to_string();
+    let display_resolved = resolve_app_display_name(&raw_id);
+    let clean_fallback = clean_app_id(&raw_id);
+
+    let mut exact_candidates: Vec<String> = Vec::new();
+    for cand in [app_name.trim(), display_resolved.trim(), clean_fallback.trim()] {
+        let n = norm_match_token(cand);
+        if !n.is_empty() && n != "windows" && !exact_candidates.contains(&n) {
+            exact_candidates.push(n);
+        }
+    }
+
+    if raw_id.is_empty() && exact_candidates.is_empty() {
+        crate::native::shell_open("ms-settings:notifications", None);
+        return;
+    }
+
+    std::thread::Builder::new()
+        .name("fluentbar-uia-notif".into())
+        .spawn(move || unsafe {
+            use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+            use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+            use windows::Win32::System::Com::{
+                CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+                CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED,
+            };
+            use windows::Win32::UI::Accessibility::{
+                CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+                IUIAutomationItemContainerPattern, IUIAutomationScrollItemPattern,
+                IUIAutomationScrollPattern, IUIAutomationVirtualizedItemPattern,
+                ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, TreeScope_Children,
+                TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_CheckBoxControlTypeId,
+                UIA_InvokePatternId, UIA_NamePropertyId, UIA_ScrollItemPatternId,
+                UIA_ScrollPatternId, UIA_TogglePatternId, UIA_VirtualizedItemPatternId,
+            };
+            use windows::Win32::UI::Shell::{
+                ApplicationActivationManager, IApplicationActivationManager, AO_NONE,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                EnumWindows, GetClassNameW, IsWindowVisible,
+            };
+
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+
+            // 1. Try Windows 11 native COM direct activation (verified against NotificationController.dll):
+            //    page=SettingsPageAppsNotifications&target=SystemSettings_Notifications_AppList&selectpath=<app_id>
+            let mut com_activated = false;
+            if !raw_id.is_empty() {
+                let aumid = to_wide(&read_system_settings_aumid());
+                let args = to_wide(&format!(
+                    "page=SettingsPageAppsNotifications&target=SystemSettings_Notifications_AppList&selectpath={}",
+                    raw_id
+                ));
+                if let Ok(aam) = CoCreateInstance::<_, IApplicationActivationManager>(
+                    &ApplicationActivationManager,
+                    None,
+                    CLSCTX_LOCAL_SERVER,
+                ) {
+                    if aam
+                        .ActivateApplication(PCWSTR(aumid.as_ptr()), PCWSTR(args.as_ptr()), AO_NONE)
+                        .is_ok()
+                    {
+                        com_activated = true;
+                    }
+                }
+            }
+            if !com_activated {
+                crate::native::shell_open("ms-settings:notifications", None);
+            }
+
+            let find_settings_hwnd = || -> Option<HWND> {
+                let mut found: Vec<HWND> = Vec::new();
+                unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                    if !IsWindowVisible(hwnd).as_bool() {
+                        return BOOL(1);
+                    }
+                    let mut cloaked = 0u32;
+                    if DwmGetWindowAttribute(
+                        hwnd,
+                        DWMWA_CLOAKED,
+                        &mut cloaked as *mut _ as *mut _,
+                        std::mem::size_of::<u32>() as u32,
+                    )
+                    .is_ok()
+                        && cloaked != 0
+                    {
+                        return BOOL(1);
+                    }
+                    let mut cls = [0u16; 96];
+                    let len = GetClassNameW(hwnd, &mut cls);
+                    let cname = String::from_utf16_lossy(&cls[..len as usize]);
+                    if cname == "ApplicationFrameWindow" || cname.contains("SystemSettings") {
+                        let out = &mut *(lparam.0 as *mut Vec<HWND>);
+                        out.push(hwnd);
+                    }
+                    BOOL(1)
+                }
+                let _ = EnumWindows(Some(cb), LPARAM(&mut found as *mut Vec<HWND> as isize));
+                for h in found {
+                    if let Some(exe) = crate::native::window_exe_name(h) {
+                        if exe.eq_ignore_ascii_case("systemsettings.exe") {
+                            return Some(h);
+                        }
+                        if exe.eq_ignore_ascii_case("applicationframehost.exe") {
+                            let mut tb = [0u16; 128];
+                            let tl = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(h, &mut tb);
+                            let title = String::from_utf16_lossy(&tb[..tl as usize]).to_ascii_lowercase();
+                            if title.contains("设置") || title.contains("settings") {
+                                return Some(h);
+                            }
+                        }
+                    }
+                }
+                None
+            };
+
+            let uia = match CoCreateInstance::<_, IUIAutomation>(
+                &CUIAutomation,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) {
+                Ok(u) => u,
+                Err(_) => {
+                    CoUninitialize();
+                    return;
+                }
+            };
+
+            let mut settings_hwnd = HWND::default();
+            for _ in 0..16 {
+                if NOTIF_NAV_GEN.load(Ordering::SeqCst) != gen {
+                    CoUninitialize();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(160));
+                if let Some(h) = find_settings_hwnd() {
+                    settings_hwnd = h;
+                    break;
+                }
+            }
+            if settings_hwnd.0.is_null() {
+                CoUninitialize();
+                return;
+            }
+
+            let find_by_aid = |root: &IUIAutomationElement, aid: &str| -> Option<IUIAutomationElement> {
+                let v = windows_core::VARIANT::from(aid);
+                let cond = uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &v).ok()?;
+                root.FindFirst(TreeScope_Descendants, &cond).ok()
+            };
+
+            // Give COM navigation a moment to settle into either the detail page or sender list
+            std::thread::sleep(std::time::Duration::from_millis(320));
+            if NOTIF_NAV_GEN.load(Ordering::SeqCst) != gen {
+                CoUninitialize();
+                return;
+            }
+
+            let Ok(root) = uia.ElementFromHandle(settings_hwnd) else {
+                CoUninitialize();
+                return;
+            };
+
+            // Verify whether COM fast-path already landed directly inside the target app's detail page
+            let list_el = find_by_aid(&root, "SystemSettings_Notifications_AppList");
+            if list_el.is_none() && com_activated {
+                // If detail page already shows a matching heading/title and app list is absent, done!
+                let mut already_there = false;
+                if let Ok(tcond) = uia.CreateTrueCondition() {
+                    if let Ok(arr) = root.FindAll(TreeScope_Descendants, &tcond) {
+                        let cnt = arr.Length().unwrap_or(0).min(160);
+                        for i in 0..cnt {
+                            let Ok(el) = arr.GetElement(i) else { continue };
+                            let nm = el
+                                .CurrentName()
+                                .map(|b| norm_match_token(&b.to_string()))
+                                .unwrap_or_default();
+                            if !nm.is_empty() && exact_candidates.iter().any(|c| c == &nm) {
+                                already_there = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if already_there {
+                    CoUninitialize();
+                    return;
+                }
+            }
+
+            // Locate or wait briefly for the sender list container in Notifications settings
+            let mut app_list = list_el;
+            if app_list.is_none() {
+                if com_activated {
+                    crate::native::shell_open("ms-settings:notifications", None);
+                }
+                for _ in 0..10 {
+                    if NOTIF_NAV_GEN.load(Ordering::SeqCst) != gen {
+                        CoUninitialize();
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    if let Some(el) = find_by_aid(&root, "SystemSettings_Notifications_AppList") {
+                        app_list = Some(el);
+                        break;
+                    }
+                }
+            }
+
+            let is_matching_row = |el: &IUIAutomationElement| -> bool {
+                let nm = el
+                    .CurrentName()
+                    .map(|b| norm_match_token(&b.to_string()))
+                    .unwrap_or_default();
+                let aid = el
+                    .CurrentAutomationId()
+                    .map(|b| norm_match_token(&b.to_string()))
+                    .unwrap_or_default();
+                if !raw_id.is_empty() && aid.contains(&norm_match_token(&raw_id)) {
+                    return true;
+                }
+                if !nm.is_empty() && exact_candidates.iter().any(|c| nm == *c) {
+                    return true;
+                }
+                // Check direct text children if row container name is empty/composite
+                if let Ok(cond) = uia.CreateTrueCondition() {
+                    if let Ok(children) = el.FindAll(TreeScope_Children, &cond) {
+                        let cc = children.Length().unwrap_or(0).min(12);
+                        for ci in 0..cc {
+                            if let Ok(ch) = children.GetElement(ci) {
+                                let cnm = ch
+                                    .CurrentName()
+                                    .map(|b| norm_match_token(&b.to_string()))
+                                    .unwrap_or_default();
+                                if !cnm.is_empty() && exact_candidates.iter().any(|c| cnm == *c) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            };
+
+            let invoke_safe_nav_in_row = |row: &IUIAutomationElement| -> bool {
+                // Realize & scroll row into view before inspecting descendants
+                if let Ok(vp) = row
+                    .GetCurrentPattern(UIA_VirtualizedItemPatternId)
+                    .and_then(|u| u.cast::<IUIAutomationVirtualizedItemPattern>())
+                {
+                    let _ = vp.Realize();
+                }
+                if let Ok(sp) = row
+                    .GetCurrentPattern(UIA_ScrollItemPatternId)
+                    .and_then(|u| u.cast::<IUIAutomationScrollItemPattern>())
+                {
+                    let _ = sp.ScrollIntoView();
+                }
+                // Never invoke anything carrying TogglePattern or CheckBox ControlType
+                let is_toggle_or_checkbox = |el: &IUIAutomationElement| -> bool {
+                    if el.GetCurrentPattern(UIA_TogglePatternId).is_ok() {
+                        return true;
+                    }
+                    if let Ok(ct) = el.CurrentControlType() {
+                        if ct == UIA_CheckBoxControlTypeId {
+                            return true;
+                        }
+                    }
+                    let cls = el
+                        .CurrentClassName()
+                        .map(|b| b.to_string().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    cls.contains("toggleswitch")
+                };
+
+                if let Ok(cond) = uia.CreateTrueCondition() {
+                    if let Ok(desc) = row.FindAll(TreeScope_Descendants, &cond) {
+                        let dc = desc.Length().unwrap_or(0).min(32);
+                        for di in 0..dc {
+                            let Ok(el) = desc.GetElement(di) else { continue };
+                            if is_toggle_or_checkbox(&el) {
+                                continue;
+                            }
+                            if let Ok(inv) = el
+                                .GetCurrentPattern(UIA_InvokePatternId)
+                                .and_then(|u| u.cast::<IUIAutomationInvokePattern>())
+                            {
+                                return inv.Invoke().is_ok();
+                            }
+                        }
+                    }
+                }
+                if !is_toggle_or_checkbox(row) {
+                    if let Ok(inv) = row
+                        .GetCurrentPattern(UIA_InvokePatternId)
+                        .and_then(|u| u.cast::<IUIAutomationInvokePattern>())
+                    {
+                        return inv.Invoke().is_ok();
+                    }
+                }
+                false
+            };
+
+            if let Some(list) = app_list {
+                // Fast virtualized lookup via ItemContainerPattern first
+                if let Ok(icp) = list
+                    .GetCurrentPattern(windows::Win32::UI::Accessibility::UIA_ItemContainerPatternId)
+                    .and_then(|u| u.cast::<IUIAutomationItemContainerPattern>())
+                {
+                    for cand in &exact_candidates {
+                        let var = windows_core::VARIANT::from(cand.as_str());
+                        if let Ok(item) = icp.FindItemByProperty(None, UIA_NamePropertyId, &var) {
+                            if invoke_safe_nav_in_row(&item) {
+                                CoUninitialize();
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                // Bounded scroll fallback inside the sender list / enclosing scroll viewer
+                let scroll_pat = list
+                    .GetCurrentPattern(UIA_ScrollPatternId)
+                    .and_then(|u| u.cast::<IUIAutomationScrollPattern>())
+                    .ok()
+                    .or_else(|| {
+                        let walker = uia.ControlViewWalker().ok()?;
+                        let mut cur = list.clone();
+                        for _ in 0..5 {
+                            cur = walker.GetParentElement(&cur).ok()?;
+                            if let Ok(sp) = cur
+                                .GetCurrentPattern(UIA_ScrollPatternId)
+                                .and_then(|u| u.cast::<IUIAutomationScrollPattern>())
+                            {
+                                return Some(sp);
+                            }
+                        }
+                        None
+                    });
+
+                let mut last_pct = -1.0f64;
+                for _step in 0..18 {
+                    if NOTIF_NAV_GEN.load(Ordering::SeqCst) != gen {
+                        break;
+                    }
+                    if let Ok(cond) = uia.CreateTrueCondition() {
+                        if let Ok(items) = list.FindAll(TreeScope_Children, &cond) {
+                            let count = items.Length().unwrap_or(0).min(120);
+                            for idx in 0..count {
+                                if let Ok(row) = items.GetElement(idx) {
+                                    if is_matching_row(&row) && invoke_safe_nav_in_row(&row) {
+                                        CoUninitialize();
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let Some(ref sp) = scroll_pat else { break };
+                    let pct = sp.CurrentVerticalScrollPercent().unwrap_or(100.0);
+                    if pct >= 99.5 || (pct - last_pct).abs() < 0.05 && last_pct >= 0.0 {
+                        break;
+                    }
+                    last_pct = pct;
+                    if sp.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+            }
+
+            CoUninitialize();
+        })
+        .ok();
+}
+
+pub fn clean_app_id(raw: &str) -> String {
+    let s = raw.split('!').next().unwrap_or(raw);
+    let s = s.split('_').next().unwrap_or(s);
+    let last = s.rsplit(['\\', '/']).next().unwrap_or(s);
+    let last = last.strip_suffix(".exe").or_else(|| last.strip_suffix(".EXE")).unwrap_or(last);
+    let last = if last.starts_with("com.") && last.contains('.') {
+        last.rsplit('.').next().unwrap_or(last)
+    } else {
+        last
+    };
+    if last.is_empty() {
+        "Windows".to_string()
+    } else {
+        let mut chars = last.chars();
+        match chars.next() {
+            Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+            None => last.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedToast {
+    pub title: String,
+    pub body: String,
+    pub launch: String,
+    pub activation_type: String,
+    pub action_uri: String,
+    pub logo_image: String,
+    pub logo_circle: bool,
+    pub hero_image: String,
+    pub inline_image: String,
+}
+
+pub fn normalize_toast_image_src(raw: &str) -> String {
+    let trimmed = unescape_xml(raw).trim().to_string();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let no_frag = trimmed
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if no_frag.is_empty() {
+        return String::new();
+    }
+    let lower = no_frag.to_ascii_lowercase();
+    let local = if lower.starts_with("file:///") {
+        percent_decode_uri_value(&no_frag[8..])
+    } else if lower.starts_with("file://localhost/") {
+        percent_decode_uri_value(&no_frag["file://localhost/".len()..])
+    } else if lower.contains("://") && !lower.starts_with("file://") {
+        // Remote URLs / ms-appx / ms-appdata / data URIs are not direct filesystem files.
+        return String::new();
+    } else {
+        no_frag.to_string()
+    };
+    let norm = local.trim().trim_matches('"').replace('/', "\\");
+    let bytes = norm.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        norm
+    } else {
+        String::new()
+    }
+}
+
+fn find_opening_tag_attrs<'a>(xml: &'a str, lower: &str, tag: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let needle = format!("<{tag}");
+    let mut offset = 0usize;
+    while let Some(pos) = lower[offset..].find(&needle) {
+        let abs = offset + pos;
+        let after = abs + needle.len();
+        let next_ch = xml[after..].chars().next();
+        if matches!(next_ch, Some(c) if c == '>' || c == '/' || c.is_ascii_whitespace()) {
+            let Some(gt_rel) = xml[after..].find('>') else {
+                break;
+            };
+            out.push(&xml[after..after + gt_rel]);
+            offset = after + gt_rel + 1;
+        } else {
+            offset = after;
+        }
+    }
+    out
+}
+
+fn find_opening_toast_tag_attrs(xml: &str) -> Option<&str> {
+    let lower = xml.to_ascii_lowercase();
+    find_opening_tag_attrs(xml, &lower, "toast").into_iter().next()
+}
+
+fn is_dismiss_toast_action(content: &str, args: &str) -> bool {
+    let cl = content.trim().to_ascii_lowercase();
+    let al = args.trim().to_ascii_lowercase();
+    [
+        "dismiss", "cancel", "close", "snooze", "ignore", "关闭", "取消", "忽略", "稍后",
+    ]
+    .iter()
+    .any(|kw| cl.contains(kw) || al.contains(kw))
+}
+
+fn extract_toast_primary_action_uri(xml: &str) -> String {
+    let lower = xml.to_ascii_lowercase();
+    let mut proto_hit = None;
+    let mut fallback_hit = None;
+    for attrs in find_opening_tag_attrs(xml, &lower, "action") {
+        let Some(args) = extract_xml_attr(attrs, "arguments") else {
+            continue;
+        };
+        let trimmed = args.trim();
+        if trimmed.is_empty() || !is_safe_protocol_uri(trimmed) {
+            continue;
+        }
+        let content = extract_xml_attr(attrs, "content").unwrap_or_default();
+        if is_dismiss_toast_action(&content, trimmed) {
+            continue;
+        }
+        let act_ty = extract_xml_attr(attrs, "activationType")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if act_ty == "protocol" {
+            proto_hit = Some(trimmed.to_string());
+            break;
+        }
+        if fallback_hit.is_none() && trimmed.contains("://") {
+            fallback_hit = Some(trimmed.to_string());
+        }
+    }
+    proto_hit.or(fallback_hit).unwrap_or_default()
+}
+
+fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'>' {
+            i += 1;
+        }
+        let key = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if quote == b'"' || quote == b'\'' {
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let raw_val = &attrs[val_start..i];
+            if i < bytes.len() {
+                i += 1;
+            }
+            if key.eq_ignore_ascii_case(name) {
+                return Some(unescape_xml(raw_val.trim()));
+            }
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if key.eq_ignore_ascii_case(name) {
+                return Some(unescape_xml(attrs[val_start..i].trim()));
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_toast_payload(xml: &str) -> ParsedToast {
+    let mut launch = String::new();
+    let mut activation_type = String::new();
+    if let Some(attrs) = find_opening_toast_tag_attrs(xml) {
+        if let Some(l) = extract_xml_attr(attrs, "launch") {
+            launch = l;
+        }
+        if let Some(at) = extract_xml_attr(attrs, "activationType") {
+            activation_type = at.trim().to_ascii_lowercase();
+        }
+    }
+
+    let mut texts: Vec<String> = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<text") {
+        let after_tag = &rest[start..];
+        let Some(gt) = after_tag.find('>') else {
+            break;
+        };
+        if after_tag[..gt].ends_with('/') {
+            rest = &after_tag[gt + 1..];
+            continue;
+        }
+        let body_start = &after_tag[gt + 1..];
+        let Some(end) = body_start.find("</text>") else {
+            break;
+        };
+        let raw_text = unescape_xml(body_start[..end].trim());
+        if !raw_text.is_empty() {
+            texts.push(raw_text);
+        }
+        rest = &body_start[end + 7..];
+    }
+
+    let title = texts.first().cloned().unwrap_or_default();
+    let body = if texts.len() > 1 {
+        texts[1..].join(" · ")
+    } else {
+        String::new()
+    };
+    let action_uri = extract_toast_primary_action_uri(xml);
+    let mut logo_image = String::new();
+    let mut logo_circle = false;
+    let mut hero_image = String::new();
+    let mut inline_image = String::new();
+    let xml_lower = xml.to_ascii_lowercase();
+    for attrs in find_opening_tag_attrs(xml, &xml_lower, "image") {
+        let Some(src_raw) = extract_xml_attr(attrs, "src") else {
+            continue;
+        };
+        let path = normalize_toast_image_src(&src_raw);
+        if path.is_empty() {
+            continue;
+        }
+        let placement = extract_xml_attr(attrs, "placement").unwrap_or_default();
+        let hint_crop = extract_xml_attr(attrs, "hint-crop").unwrap_or_default();
+        if placement.eq_ignore_ascii_case("appLogoOverride") {
+            if logo_image.is_empty() {
+                logo_image = path;
+                logo_circle = hint_crop.eq_ignore_ascii_case("circle");
+            }
+        } else if placement.eq_ignore_ascii_case("hero") {
+            if hero_image.is_empty() {
+                hero_image = path;
+            }
+        } else if inline_image.is_empty() {
+            inline_image = path;
+        }
+    }
+    ParsedToast {
+        title,
+        body,
+        launch,
+        activation_type,
+        action_uri,
+        logo_image,
+        logo_circle,
+        hero_image,
+        inline_image,
+    }
+}
+
+pub fn parse_toast_xml(xml: &str) -> (String, String) {
+    let p = parse_toast_payload(xml);
+    (p.title, p.body)
+}
+
+fn percent_decode_uri_value(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+fn decode_base64_str(s: &str) -> Option<String> {
+    let cleaned: Vec<u8> = s
+        .trim()
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.len() < 4 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((cleaned.len() / 4 + 1) * 3);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in &cleaned {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn unescape_json_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('b') => out.push('\u{0008}'),
+            Some('f') => out.push('\u{000C}'),
+            Some('u') => {
+                let mut hex = String::with_capacity(4);
+                for _ in 0..4 {
+                    if let Some(hc) = chars.peek().copied() {
+                        if hc.is_ascii_hexdigit() {
+                            hex.push(hc);
+                            chars.next();
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if hex.len() == 4 {
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let needle = format!("\"{key}\"");
+    let mut search_from = 0usize;
+    while let Some(pos) = json[search_from..].find(&needle) {
+        let abs = search_from + pos;
+        let prev_ok = abs == 0
+            || matches!(bytes[abs - 1], b'{' | b',' | b' ' | b'\t' | b'\r' | b'\n');
+        let mut i = abs + needle.len();
+        search_from = abs + needle.len();
+        if !prev_ok {
+            continue;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                let raw = &json[val_start..i];
+                let unescaped = unescape_json_str(raw).trim().to_string();
+                if !unescaped.is_empty() {
+                    return Some(unescaped);
+                }
+                break;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn is_openable_deep_link_target(uri: &str) -> bool {
+    let t = uri.trim();
+    if !is_safe_protocol_uri(t) {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    t.contains("://") || lower.starts_with("mailto:") || lower.starts_with("ms-settings:")
+}
+
+pub fn extract_embedded_deep_link_uri(launch: &str, action_uri: &str) -> Option<String> {
+    let trimmed_act = action_uri.trim();
+    if !trimmed_act.is_empty() && is_openable_deep_link_target(trimmed_act) {
+        return Some(trimmed_act.to_string());
+    }
+
+    let trimmed = launch.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Query-string / semicolon-delimited launch parameters (with optional URI ?query prefix)
+    let mut query_slices = vec![trimmed];
+    if let Some((_, after_q)) = trimmed.split_once('?') {
+        query_slices.insert(0, after_q);
+    }
+    const QUERY_KEYS: &[&str] = &[
+        "deeplink",
+        "deep_link",
+        "uri",
+        "url",
+        "href",
+        "link",
+        "target_url",
+        "redirect",
+        "open_url",
+    ];
+    for slice in query_slices {
+        for key in QUERY_KEYS {
+            for part in slice.split(['&', ';']) {
+                let Some((k, v)) = part.split_once('=') else {
+                    continue;
+                };
+                if k.trim().eq_ignore_ascii_case(key) {
+                    let decoded = percent_decode_uri_value(v.trim());
+                    let cand = decoded.trim();
+                    if cand != trimmed && is_openable_deep_link_target(cand) {
+                        return Some(cand.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Raw JSON or Base64-JSON payload (e.g., {"action":"...","payload":{"url":"..."}})
+    let json_text = if trimmed.starts_with('{') {
+        Some(trimmed.to_string())
+    } else {
+        decode_base64_str(trimmed).filter(|s| s.trim_start().starts_with('{'))
+    };
+    if let Some(json) = json_text {
+        const JSON_KEYS: &[&str] = &[
+            "deeplink",
+            "deepLink",
+            "deep_link",
+            "uri",
+            "url",
+            "href",
+            "link",
+            "targetUrl",
+            "openUrl",
+        ];
+        for key in JSON_KEYS {
+            if let Some(cand) = extract_json_string_field(&json, key) {
+                if is_openable_deep_link_target(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub fn extract_inline_http_url(title: &str, body: &str) -> Option<String> {
+    for src in [body, title] {
+        let lower = src.to_ascii_lowercase();
+        for pat in ["https://", "http://"] {
+            let mut off = 0usize;
+            while let Some(pos) = lower[off..].find(pat) {
+                let abs = off + pos;
+                let rest = &src[abs..];
+                let end = rest
+                    .char_indices()
+                    .find(|(_, c)| {
+                        !c.is_ascii()
+                            || c.is_ascii_whitespace()
+                            || c.is_ascii_control()
+                            || matches!(c, '<' | '>' | '"' | '\'')
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(rest.len());
+                let raw = &rest[..end];
+                let cleaned = raw.trim_end_matches(|c: char| {
+                    matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '}' | '!' | '?')
+                });
+                if cleaned.len() >= 11 && is_safe_protocol_uri(cleaned) {
+                    return Some(cleaned.to_string());
+                }
+                off = abs + pat.len();
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_notification_openable_url(item: &NotificationItem) -> Option<String> {
+    let launch_t = item.launch.trim();
+    if !launch_t.is_empty()
+        && is_safe_protocol_uri(launch_t)
+        && (item.activation_type == "protocol" || launch_t.contains("://"))
+    {
+        return Some(launch_t.to_string());
+    }
+    extract_embedded_deep_link_uri(&item.launch, &item.action_uri)
+        .or_else(|| extract_inline_http_url(&item.title, &item.body))
+}
+
+fn unescape_xml(s: &str) -> String {
+    let basic = s
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'");
+    if !basic.contains("&#") {
+        return basic;
+    }
+    let mut out = String::with_capacity(basic.len());
+    let mut rest = basic.as_str();
+    while let Some(pos) = rest.find("&#") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        if let Some(semi) = after.find(';') {
+            let num_part = &after[..semi];
+            let decoded = if let Some(hex) = num_part.strip_prefix('x').or_else(|| num_part.strip_prefix('X')) {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else {
+                num_part.parse::<u32>().ok().and_then(char::from_u32)
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push_str("&#");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn is_safe_protocol_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    let Some(colon) = trimmed.find(':') else {
+        return false;
+    };
+    if colon < 2 {
+        return false;
+    }
+    let scheme = &trimmed[..colon];
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return false;
+    }
+    let lower_scheme = scheme.to_ascii_lowercase();
+    !matches!(lower_scheme.as_str(), "file" | "javascript" | "vbscript")
+}
+
+pub fn parse_guid_str(s: &str) -> Option<windows::core::GUID> {
+    let cleaned = s.trim().trim_start_matches('{').trim_end_matches('}');
+    let hex: String = cleaned.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let d1 = u32::from_str_radix(&hex[0..8], 16).ok()?;
+    let d2 = u16::from_str_radix(&hex[8..12], 16).ok()?;
+    let d3 = u16::from_str_radix(&hex[12..16], 16).ok()?;
+    let mut d4 = [0u8; 8];
+    for (idx, slot) in d4.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[16 + idx * 2..18 + idx * 2], 16).ok()?;
+    }
+    Some(windows::core::GUID::from_values(d1, d2, d3, d4))
+}
+
+fn read_reg_sz_for_aumid(
+    root: windows::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value_name: &str,
+) -> Option<String> {
+    use windows::Win32::System::Registry::{RegOpenKeyExW, RegQueryValueExW, KEY_READ, REG_SZ};
+    let sub_w = to_wide(subkey);
+    let val_w = to_wide(value_name);
+    unsafe {
+        let mut hkey = Default::default();
+        if RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let mut buf = [0u16; 520];
+        let mut sz = (buf.len() * 2) as u32;
+        let mut ty = REG_SZ;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut sz),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if ok && sz >= 2 {
+            let n = (sz as usize / 2).min(buf.len());
+            let s = String::from_utf16_lossy(&buf[..n])
+                .trim_end_matches('\0')
+                .trim()
+                .to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn lookup_aumid_reg_value(raw_app_id: &str, value_name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    let trimmed = raw_app_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let slash_fwd = trimmed.replace('\\', "/");
+    let slash_back = trimmed.replace('/', "\\");
+    let mut variants = Vec::with_capacity(3);
+    variants.push(trimmed.to_string());
+    if !variants.contains(&slash_fwd) {
+        variants.push(slash_fwd);
+    }
+    if !variants.contains(&slash_back) {
+        variants.push(slash_back);
+    }
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for cand in &variants {
+            let sub = format!("Software\\Classes\\AppUserModelId\\{cand}");
+            if let Some(v) = read_reg_sz_for_aumid(root, &sub, value_name) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+#[repr(C)]
+struct INotificationActivationCallbackVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut c_void,
+        *const windows::core::GUID,
+        *mut *mut c_void,
+    ) -> windows::core::HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    activate: unsafe extern "system" fn(
+        *mut c_void,
+        PCWSTR,
+        PCWSTR,
+        *const c_void,
+        u32,
+    ) -> windows::core::HRESULT,
+}
+
+#[repr(C)]
+struct INotificationActivationCallbackRaw {
+    vtbl: *const INotificationActivationCallbackVtbl,
+}
+
+const IID_INOTIFICATION_ACTIVATION_CALLBACK: windows::core::GUID =
+    windows::core::GUID::from_u128(0x53e31837_6600_4a81_9395_75cffe746f94);
+
+#[derive(Debug, Clone, Default)]
+struct LnkToastProps {
+    aumid: String,
+    clsid: Option<windows::core::GUID>,
+}
+
+pub fn extract_manifest_toast_activator_clsid(manifest_xml: &str) -> Option<String> {
+    let lower = manifest_xml.to_ascii_lowercase();
+    let key = "toastactivatorclsid";
+    let mut offset = 0usize;
+    while let Some(pos) = lower[offset..].find(key) {
+        let abs = offset + pos + key.len();
+        let rest = &manifest_xml[abs..];
+        let trimmed = rest.trim_start();
+        if let Some(after_eq) = trimmed.strip_prefix('=') {
+            let val_part = after_eq.trim_start();
+            if let Some(quote) = val_part.as_bytes().first().copied().filter(|&b| b == b'"' || b == b'\'') {
+                let inner = &val_part[1..];
+                if let Some(end) = inner.find(quote as char) {
+                    let cand = inner[..end].trim();
+                    if parse_guid_str(cand).is_some() {
+                        return Some(cand.to_string());
+                    }
+                }
+            }
+        }
+        offset = abs;
+    }
+    None
+}
+
+unsafe fn read_lnk_toast_props(lnk_path: &std::path::Path) -> Option<LnkToastProps> {
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
+    use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+    let persist: IPersistFile = link.cast().ok()?;
+    let path_w = to_wide(&lnk_path.to_string_lossy());
+    persist.Load(PCWSTR(path_w.as_ptr()), STGM_READ).ok()?;
+    let store: IPropertyStore = link.cast().ok()?;
+    let fmtid_app = windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3);
+
+    let read_prop_str = |pid: u32| -> Option<String> {
+        let pk = PROPERTYKEY { fmtid: fmtid_app, pid };
+        let mut pv = store.GetValue(&pk).ok()?;
+        let s = PropVariantToStringAlloc(&pv)
+            .ok()
+            .map(|pw| {
+                let txt = pw.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pw.0 as *const _));
+                txt
+            })
+            .unwrap_or_default();
+        let _ = PropVariantClear(&mut pv);
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    };
+
+    let aumid = read_prop_str(5).unwrap_or_default();
+    let clsid = read_prop_str(26).and_then(|s| parse_guid_str(&s));
+    if aumid.is_empty() && clsid.is_none() {
+        None
+    } else {
+        Some(LnkToastProps { aumid, clsid })
+    }
+}
+
+fn collect_start_menu_lnks(index: &crate::services::indexer::IndexStore) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for app in &index.apps {
+        if app
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        {
+            let k = app.path.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(k) {
+                paths.push(app.path.clone());
+            }
+        }
+    }
+    if paths.is_empty() {
+        fn walk_lnks(dir: &std::path::Path, out: &mut Vec<PathBuf>, seen: &mut HashSet<String>, depth: u8) {
+            if depth > 4 {
+                return;
+            }
+            let Ok(rd) = fs::read_dir(dir) else {
+                return;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    walk_lnks(&p, out, seen, depth + 1);
+                } else if p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+                {
+                    let k = p.to_string_lossy().to_ascii_lowercase();
+                    if seen.insert(k) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        for root in [
+            std::env::var_os("APPDATA")
+                .map(|b| PathBuf::from(b).join(r"Microsoft\Windows\Start Menu\Programs")),
+            std::env::var_os("PROGRAMDATA")
+                .map(|b| PathBuf::from(b).join(r"Microsoft\Windows\Start Menu\Programs")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            walk_lnks(&root, &mut paths, &mut seen, 0);
+        }
+    }
+    paths
+}
+
+fn lookup_msix_manifest_toast_clsid(raw_app_id: &str) -> Option<windows::core::GUID> {
+    use windows::Win32::System::Registry::{RegEnumKeyExW, RegOpenKeyExW, KEY_READ};
+    let (family, _) = raw_app_id.split_once('!')?;
+    let (pkg_name, publisher_id) = family.rsplit_once('_')?;
+    let prefix = format!("{pkg_name}_").to_ascii_lowercase();
+    let suffix = format!("__{publisher_id}").to_ascii_lowercase();
+    let repo_sub =
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    let repo_w = to_wide(repo_sub);
+    let mut matched_root = None;
+    unsafe {
+        let mut hkey = Default::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(repo_w.as_ptr()), 0, KEY_READ, &mut hkey).is_ok() {
+            let mut idx = 0u32;
+            loop {
+                let mut name_buf = [0u16; 260];
+                let mut name_len = name_buf.len() as u32;
+                let res = RegEnumKeyExW(
+                    hkey,
+                    idx,
+                    windows::core::PWSTR(name_buf.as_mut_ptr()),
+                    &mut name_len,
+                    None,
+                    windows::core::PWSTR::null(),
+                    None,
+                    None,
+                );
+                if res.is_err() {
+                    break;
+                }
+                idx += 1;
+                let sub = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let sub_l = sub.to_ascii_lowercase();
+                if sub_l.starts_with(&prefix) && sub_l.ends_with(&suffix) {
+                    let full_sub = format!("{repo_sub}\\{sub}");
+                    if let Some(folder) = read_reg_sz_for_aumid(HKEY_CURRENT_USER, &full_sub, "PackageRootFolder") {
+                        matched_root = Some(folder);
+                        break;
+                    }
+                }
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    let root = matched_root?;
+    let manifest = fs::read_to_string(PathBuf::from(root).join("AppxManifest.xml")).ok()?;
+    let guid_str = extract_manifest_toast_activator_clsid(&manifest)?;
+    parse_guid_str(&guid_str)
+}
+
+fn lookup_toast_activator_clsid(
+    raw_app_id: &str,
+    index: &crate::services::indexer::IndexStore,
+) -> Option<windows::core::GUID> {
+    static CLSID_CACHE: OnceLock<Mutex<HashMap<String, Option<windows::core::GUID>>>> =
+        OnceLock::new();
+    let key = raw_app_id.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    let cache = CLSID_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(hit) = g.get(&key) {
+            if hit.is_some() {
+                return *hit;
+            }
+        }
+    }
+
+    let found = lookup_aumid_reg_value(raw_app_id, "CustomActivator")
+        .and_then(|s| parse_guid_str(&s))
+        .or_else(|| {
+            if raw_app_id.contains('!') {
+                lookup_msix_manifest_toast_clsid(raw_app_id)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            let trimmed = raw_app_id.trim();
+            for lnk in collect_start_menu_lnks(index) {
+                if let Some(props) = unsafe { read_lnk_toast_props(&lnk) } {
+                    if props.clsid.is_some() && props.aumid.eq_ignore_ascii_case(trimmed) {
+                        return props.clsid;
+                    }
+                }
+            }
+            None
+        });
+
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= 128 {
+            g.clear();
+        }
+        g.insert(key, found);
+    }
+    found
+}
+
+fn format_guid_braced(g: &windows::core::GUID) -> String {
+    format!(
+        "{{{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}}}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7],
+    )
+}
+
+unsafe fn invoke_custom_toast_activator_direct(
+    clsid: windows::core::GUID,
+    aumid: &str,
+    invoked_args: &str,
+) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+    extern "system" {
+        fn CoCreateInstance(
+            rclsid: *const windows::core::GUID,
+            punkouter: *mut c_void,
+            dwclscontext: u32,
+            riid: *const windows::core::GUID,
+            ppv: *mut *mut c_void,
+        ) -> windows::core::HRESULT;
+    }
+    const CLSCTX_LOCAL_SERVER_U32: u32 = 0x4;
+    const CLSCTX_INPROC_OR_LOCAL: u32 = 0x5;
+    const CLSCTX_ALLOW_LOWER_TRUST_REGISTRATION: u32 = 0x0400_0000;
+    let contexts: &[u32] = if crate::native::is_current_process_elevated() {
+        &[
+            CLSCTX_LOCAL_SERVER_U32 | CLSCTX_ALLOW_LOWER_TRUST_REGISTRATION,
+            CLSCTX_INPROC_OR_LOCAL | CLSCTX_ALLOW_LOWER_TRUST_REGISTRATION,
+            CLSCTX_INPROC_OR_LOCAL,
+        ]
+    } else {
+        &[CLSCTX_LOCAL_SERVER_U32, CLSCTX_INPROC_OR_LOCAL]
+    };
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    for &ctx in contexts {
+        let mut cand: *mut c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &clsid,
+            std::ptr::null_mut(),
+            ctx,
+            &IID_INOTIFICATION_ACTIVATION_CALLBACK,
+            &mut cand,
+        );
+        if hr.is_ok() && !cand.is_null() {
+            raw = cand;
+            break;
+        }
+    }
+    if !raw.is_null() {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let iface = &*(raw as *const INotificationActivationCallbackRaw);
+        let aumid_w = to_wide(aumid);
+        let args_w = to_wide(invoked_args);
+        let empty_w = [0u16; 1];
+        let invoked_ptr = if invoked_args.is_empty() {
+            PCWSTR(empty_w.as_ptr())
+        } else {
+            PCWSTR(args_w.as_ptr())
+        };
+        let act_hr = ((*iface.vtbl).activate)(
+            raw,
+            PCWSTR(aumid_w.as_ptr()),
+            invoked_ptr,
+            std::ptr::null(),
+            0,
+        );
+        let _ = ((*iface.vtbl).release)(raw);
+        return act_hr.is_ok();
+    }
+    false
+}
+
+fn encode_hex_utf8(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.as_bytes() {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_utf8(hex: &str) -> Option<String> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    let raw = hex.as_bytes();
+    for pair in raw.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)? as u8;
+        let lo = (pair[1] as char).to_digit(16)? as u8;
+        bytes.push((hi << 4) | lo);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn toast_status_dir() -> PathBuf {
+    std::env::temp_dir().join("FluentBar")
+}
+
+fn is_safe_toast_status_path(path: &Path) -> bool {
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let expected_dir = toast_status_dir();
+    if path.parent() != Some(expected_dir.as_path()) {
+        return false;
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("toast_act_") && name.ends_with(".res"))
+}
+
+fn parse_toast_activator_cli_args(
+    args: &[String],
+) -> Option<(windows::core::GUID, String, String, PathBuf)> {
+    if args.len() < 6 || args[1] != "--activate-toast-com" {
+        return None;
+    }
+    let clsid_str = decode_hex_utf8(&args[2])?;
+    let clsid = parse_guid_str(&clsid_str)?;
+    let aumid = decode_hex_utf8(&args[3])?;
+    let invoked_args = decode_hex_utf8(&args[4])?;
+    let status_str = decode_hex_utf8(&args[5])?;
+    let status_path = PathBuf::from(status_str);
+    if !is_safe_toast_status_path(&status_path) {
+        return None;
+    }
+    Some((clsid, aumid, invoked_args, status_path))
+}
+
+fn invoke_custom_toast_activator_via_medium_helper(
+    clsid: windows::core::GUID,
+    aumid: &str,
+    invoked_args: &str,
+) -> Option<bool> {
+    static TOAST_HELPER_SEQ: AtomicU64 = AtomicU64::new(1);
+    let exe = std::env::current_exe().ok()?;
+    let dir = toast_status_dir();
+    let _ = fs::create_dir_all(&dir);
+    let seq = TOAST_HELPER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let status_path = dir.join(format!("toast_act_{}_{}.res", std::process::id(), seq));
+    if !is_safe_toast_status_path(&status_path) {
+        return None;
+    }
+    let _ = fs::remove_file(&status_path);
+
+    let cli_args = format!(
+        "--activate-toast-com {} {} {} {}",
+        encode_hex_utf8(&format_guid_braced(&clsid)),
+        encode_hex_utf8(aumid),
+        encode_hex_utf8(invoked_args),
+        encode_hex_utf8(&status_path.to_string_lossy())
+    );
+    let exe_str = exe.to_string_lossy().to_string();
+    if !crate::native::shell_exec_via_explorer_hidden(
+        &exe_str,
+        Some(&cli_args),
+        None,
+        Some("open"),
+    ) {
+        let _ = fs::remove_file(&status_path);
+        return None;
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1400);
+    while std::time::Instant::now() < deadline {
+        if let Ok(raw) = fs::read_to_string(&status_path) {
+            let trimmed = raw.trim();
+            if trimmed == "1" || trimmed == "0" {
+                let _ = fs::remove_file(&status_path);
+                return Some(trimmed == "1");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = fs::remove_file(&status_path);
+    None
+}
+
+pub fn maybe_run_toast_activator_cli(args: &[String]) -> Option<i32> {
+    if args.get(1).map(String::as_str) != Some("--activate-toast-com") {
+        return None;
+    }
+    let _ = std::thread::Builder::new()
+        .name("fluentbar-toast-wd".into())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            std::process::exit(2);
+        });
+
+    let Some((clsid, aumid, invoked_args, status_path)) = parse_toast_activator_cli_args(args) else {
+        return Some(1);
+    };
+
+    let ok = unsafe {
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let res = invoke_custom_toast_activator_direct(clsid, &aumid, &invoked_args);
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+        res
+    };
+
+    if let Some(parent) = status_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let body = if ok { b"1" } else { b"0" };
+    let tmp = status_path.with_extension("res.tmp");
+    if fs::write(&tmp, body).is_ok() {
+        if fs::rename(&tmp, &status_path).is_err() {
+            let _ = fs::remove_file(&status_path);
+            if fs::rename(&tmp, &status_path).is_err() {
+                let _ = fs::write(&status_path, body);
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    } else {
+        let _ = fs::write(&status_path, body);
+    }
+    Some(if ok { 0 } else { 1 })
+}
+
+unsafe fn invoke_custom_toast_activator(
+    clsid: windows::core::GUID,
+    aumid: &str,
+    invoked_args: &str,
+) -> bool {
+    if crate::native::is_current_process_elevated() {
+        if invoke_custom_toast_activator_via_medium_helper(clsid, aumid, invoked_args) == Some(true)
+        {
+            return true;
+        }
+        if invoke_custom_toast_activator_direct(clsid, aumid, invoked_args) {
+            return true;
+        }
+    } else if invoke_custom_toast_activator_direct(clsid, aumid, invoked_args) {
+        return true;
+    }
+
+    // Fallback: explicit toast-aware LocalServer32 registered under HKCU\Software\Classes\CLSID
+    let guid_s = format_guid_braced(&clsid);
+    let sub = format!("Software\\Classes\\CLSID\\{guid_s}\\LocalServer32");
+    if let Some(cmd_line) = read_reg_sz_for_aumid(HKEY_CURRENT_USER, &sub, "") {
+        let lower = cmd_line.to_ascii_lowercase();
+        let is_toast_cli = lower.contains("-toastactivated")
+            || lower.contains("appnotificationactivated")
+            || lower.contains("%1");
+        if is_toast_cli {
+            if let Some((exe, args_opt)) = crate::native::parse_registry_command_line(&cmd_line) {
+                let args_built = args_opt.map(|a| {
+                    if a.contains("%1") && !invoked_args.is_empty() {
+                        a.replace("%1", invoked_args)
+                    } else if a.ends_with(':') && !invoked_args.is_empty() {
+                        format!("{a}{invoked_args}")
+                    } else {
+                        a
+                    }
+                });
+                let dir = std::path::Path::new(&exe)
+                    .parent()
+                    .filter(|p| p.is_dir())
+                    .map(|p| p.to_string_lossy().to_string());
+                if crate::native::shell_exec_via_explorer(
+                    &exe,
+                    args_built.as_deref(),
+                    dir.as_deref(),
+                    None,
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+unsafe fn activate_packaged_aumid(raw_app_id: &str, launch: &str) -> bool {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
+    use windows::Win32::UI::Shell::{
+        ApplicationActivationManager, IApplicationActivationManager, AO_NONE,
+    };
+    let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
+        &ApplicationActivationManager,
+        None,
+        CLSCTX_LOCAL_SERVER,
+    ) else {
+        return false;
+    };
+    let aumid_w = to_wide(raw_app_id);
+    let launch_w = to_wide(launch);
+    let args = if launch.is_empty() {
+        PCWSTR::null()
+    } else {
+        PCWSTR(launch_w.as_ptr())
+    };
+    mgr.ActivateApplication(PCWSTR(aumid_w.as_ptr()), args, AO_NONE)
+        .is_ok()
+}
+
+pub(crate) fn allow_foreground_for_notification_app(
+    item: &NotificationItem,
+    tray_icons: &[crate::taskbar::tray::TrayIconEntry],
+) {
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let explorer_pid = crate::native::explorer_shell_pid();
+        if explorer_pid != 0 {
+            let _ = AllowSetForegroundWindow(explorer_pid);
+        }
+        let tokens = crate::taskbar::collect_app_match_tokens(&item.raw_app_id, &item.app_name);
+        let app_l = item.app_name.to_ascii_lowercase();
+        let raw_l = item.raw_app_id.to_ascii_lowercase();
+        let mut allowed_pids: HashSet<u32> = HashSet::new();
+        for ic in tray_icons {
+            if ic.owner_hwnd == 0 {
+                continue;
+            }
+            let exe_stem = ic.exe_name.strip_suffix(".exe").unwrap_or(&ic.exe_name).to_ascii_lowercase();
+            let tip_l = ic.tooltip.to_ascii_lowercase();
+            if (!exe_stem.is_empty()
+                && (raw_l.contains(&exe_stem)
+                    || app_l.contains(&exe_stem)
+                    || tokens.iter().any(|t| exe_stem == *t)))
+                || (!app_l.is_empty() && tip_l.contains(&app_l))
+            {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(
+                    HWND(ic.owner_hwnd as *mut _),
+                    Some(&mut pid),
+                );
+                if pid != 0 && allowed_pids.insert(pid) {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+            }
+        }
+        for w in crate::taskbar::enumerate_live_windows(&HashSet::new()) {
+            let stem = std::path::Path::new(&w.exe_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches_activation_target_exe(&stem, &tokens, true) && w.pid != 0 && allowed_pids.insert(w.pid) {
+                let _ = AllowSetForegroundWindow(w.pid);
+            }
+        }
+    }
+}
+
+pub(crate) fn build_custom_toast_invoked_args(launch: &str) -> Option<String> {
+    let trimmed_launch = launch.trim();
+    if !trimmed_launch.is_empty() && !trimmed_launch.chars().any(|c| c.is_control()) {
+        Some(trimmed_launch.to_string())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_dead_electron_toast_stub_values(
+    display_name: Option<&str>,
+    local_server_cmd: Option<&str>,
+) -> bool {
+    let is_electron_name = display_name
+        .is_some_and(|s| s.to_ascii_lowercase().contains("electron notification activator"));
+    if !is_electron_name {
+        return false;
+    }
+    let has_toast_cli_flag = local_server_cmd.is_some_and(|cmd| {
+        let lower = cmd.to_ascii_lowercase();
+        lower.contains("-toastactivated")
+            || lower.contains("appnotificationactivated")
+            || lower.contains("--toast")
+            || lower.contains("/toast")
+            || lower.contains("%1")
+    });
+    !has_toast_cli_flag
+}
+
+fn is_dead_electron_toast_stub(clsid: windows::core::GUID) -> bool {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    let guid_s = format_guid_braced(&clsid);
+    let base_sub = format!("Software\\Classes\\CLSID\\{guid_s}");
+    let ls_sub = format!("{base_sub}\\LocalServer32");
+    let display = read_reg_sz_for_aumid(HKEY_CURRENT_USER, &base_sub, "")
+        .or_else(|| read_reg_sz_for_aumid(HKEY_LOCAL_MACHINE, &base_sub, ""));
+    let local_cmd = read_reg_sz_for_aumid(HKEY_CURRENT_USER, &ls_sub, "")
+        .or_else(|| read_reg_sz_for_aumid(HKEY_LOCAL_MACHINE, &ls_sub, ""));
+    is_dead_electron_toast_stub_values(display.as_deref(), local_cmd.as_deref())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CodexThreadCandidate {
+    pub id: String,
+    pub name: String,
+    pub title: String,
+    pub cwd: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub(crate) fn filetime_to_unix_secs(filetime: i64) -> Option<i64> {
+    if filetime <= 0 {
+        return None;
+    }
+    let unix = (filetime / 10_000_000) - 11_644_473_600;
+    (unix > 0).then_some(unix)
+}
+
+fn copy_sqlite_with_aux(src: &Path, dst: &Path) -> bool {
+    if fs::copy(src, dst).is_err() {
+        return false;
+    }
+    for ext in ["-wal", "-shm"] {
+        let src_aux = PathBuf::from(format!("{}{}", src.display(), ext));
+        let dst_aux = PathBuf::from(format!("{}{}", dst.display(), ext));
+        if src_aux.exists() {
+            let _ = fs::copy(&src_aux, &dst_aux);
+        } else if dst_aux.exists() {
+            let _ = fs::remove_file(&dst_aux);
+        }
+    }
+    true
+}
+
+fn is_generic_codex_notif_title(title_lower: &str) -> bool {
+    matches!(
+        title_lower.trim(),
+        "" | "codex" | "command approval" | "approval required" | "turn complete" | "task finished" | "notification"
+    )
+}
+
+fn collect_significant_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_tok = |t: &str| {
+        let tl = t.trim().to_ascii_lowercase();
+        if tl.is_empty()
+            || matches!(
+                tl.as_str(),
+                "command"
+                    | "approval"
+                    | "codex"
+                    | "允许"
+                    | "是否"
+                    | "继续"
+                    | "使用"
+                    | "本机"
+                    | "当前"
+                    | "完成"
+                    | "任务"
+                    | "agent"
+                    | "finished"
+            )
+        {
+            return;
+        }
+        if !out.contains(&tl) {
+            out.push(tl);
+        }
+    };
+    let mut ascii_buf = String::new();
+    let mut cjk_buf = String::new();
+    let flush_ascii = |buf: &mut String, push: &mut dyn FnMut(&str)| {
+        if buf.len() >= 3 {
+            push(buf);
+        }
+        buf.clear();
+    };
+    let flush_cjk = |buf: &mut String, push: &mut dyn FnMut(&str)| {
+        let chars: Vec<char> = buf.chars().collect();
+        if chars.len() >= 2 {
+            if chars.len() <= 6 {
+                push(buf);
+            } else {
+                for w in chars.windows(2).take(10) {
+                    let s: String = w.iter().collect();
+                    push(&s);
+                }
+            }
+        }
+        buf.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            if !cjk_buf.is_empty() {
+                flush_cjk(&mut cjk_buf, &mut push_tok);
+            }
+            ascii_buf.push(ch.to_ascii_lowercase());
+        } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+            if !ascii_buf.is_empty() {
+                flush_ascii(&mut ascii_buf, &mut push_tok);
+            }
+            cjk_buf.push(ch);
+        } else {
+            if !ascii_buf.is_empty() {
+                flush_ascii(&mut ascii_buf, &mut push_tok);
+            }
+            if !cjk_buf.is_empty() {
+                flush_cjk(&mut cjk_buf, &mut push_tok);
+            }
+        }
+    }
+    if !ascii_buf.is_empty() {
+        flush_ascii(&mut ascii_buf, &mut push_tok);
+    }
+    if !cjk_buf.is_empty() {
+        flush_cjk(&mut cjk_buf, &mut push_tok);
+    }
+    out
+}
+
+pub(crate) fn pick_best_codex_thread_id(
+    candidates: &[CodexThreadCandidate],
+    notif_title: &str,
+    notif_body: &str,
+    arrival_unix: Option<i64>,
+) -> Option<String> {
+    let nt_l = notif_title.trim().to_ascii_lowercase();
+    let generic_title = is_generic_codex_notif_title(&nt_l);
+    let combined_notif = format!("{notif_title} {notif_body}");
+    let notif_kws = collect_significant_tokens(&combined_notif);
+
+    let mut best: Option<(i32, &str)> = None;
+    for cand in candidates {
+        let id = cand.id.trim();
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            continue;
+        }
+        let name_l = cand.name.trim().to_ascii_lowercase();
+        let title_l = cand.title.trim().to_ascii_lowercase();
+        let cwd_base = Path::new(cand.cwd.trim_start_matches(r"\\?\"))
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let mut score = 0i32;
+        if !generic_title {
+            if (!name_l.is_empty() && name_l == nt_l) || (!title_l.is_empty() && title_l == nt_l) {
+                score += 1000;
+            } else if nt_l.chars().count() >= 3
+                && ((!name_l.is_empty() && (name_l.contains(&nt_l) || nt_l.contains(&name_l)))
+                    || (!title_l.is_empty() && (title_l.contains(&nt_l) || nt_l.contains(&title_l))))
+            {
+                score += 600;
+            }
+        }
+
+        let cand_text = format!("{name_l} {title_l} {cwd_base}");
+        let mut kw_hits = 0i32;
+        for kw in &notif_kws {
+            if cand_text.contains(kw.as_str()) {
+                kw_hits += 1;
+                if kw_hits >= 5 {
+                    break;
+                }
+            }
+        }
+        score += kw_hits * 80;
+
+        if let Some(arr) = arrival_unix {
+            if cand.created_at > 0 && cand.updated_at >= cand.created_at {
+                if arr >= cand.created_at - 120 && arr <= cand.updated_at + 300 {
+                    score += 220;
+                }
+                let diff = (cand.updated_at - arr).abs();
+                if diff <= 300 {
+                    score += 180;
+                } else if diff <= 3600 {
+                    score += 100;
+                } else if diff <= 21600 {
+                    score += 40;
+                }
+            }
+        }
+
+        if score >= 180 && best.is_none_or(|(bscore, _)| score > bscore) {
+            best = Some((score, id));
+        }
+    }
+    best.map(|(_, id)| id.to_string())
+}
+
+fn find_latest_codex_state_db(codex_dir: &Path) -> Option<PathBuf> {
+    let rd = fs::read_dir(codex_dir).ok()?;
+    let mut best: Option<(u32, PathBuf)> = None;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(mid) = fname
+            .strip_prefix("state_")
+            .and_then(|s| s.strip_suffix(".sqlite"))
+        {
+            if let Ok(ver) = mid.parse::<u32>() {
+                if best.as_ref().is_none_or(|(bver, _)| ver > *bver) {
+                    best = Some((ver, p));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn resolve_codex_thread_deep_link(item: &NotificationItem) -> Option<String> {
+    let raw_l = item.raw_app_id.to_ascii_lowercase();
+    if !raw_l.contains("openai.codex") && !item.app_name.eq_ignore_ascii_case("codex") {
+        return None;
+    }
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
+    let codex_dir = home.join(".codex");
+    if !codex_dir.is_dir() {
+        return None;
+    }
+
+    let mut candidates: Vec<CodexThreadCandidate> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    if let (Some(src_db), Some(sql)) = (find_latest_codex_state_db(&codex_dir), winsqlite()) {
+        let snap_dir = std::env::temp_dir().join("FluentBar");
+        let _ = fs::create_dir_all(&snap_dir);
+        let snap_db = snap_dir.join("codex_state_snap.sqlite");
+        if copy_sqlite_with_aux(&src_db, &snap_db) {
+            if let Ok(c_path) = CString::new(snap_db.to_string_lossy().as_bytes()) {
+                unsafe {
+                    let mut db: *mut c_void = std::ptr::null_mut();
+                    if (sql.open_v2)(c_path.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null())
+                        == SQLITE_OK
+                        && !db.is_null()
+                    {
+                        const THREAD_Q: &CStr = c"SELECT COALESCE(id, ''), COALESCE(name, ''), COALESCE(title, ''), COALESCE(cwd, ''), COALESCE(created_at, 0), COALESCE(updated_at, 0) FROM threads WHERE COALESCE(archived, 0) = 0 AND COALESCE(source, '') NOT LIKE '%subagent%' ORDER BY updated_at DESC LIMIT 80";
+                        let mut stmt: *mut c_void = std::ptr::null_mut();
+                        if (sql.prepare_v2)(db, THREAD_Q.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
+                            == SQLITE_OK
+                            && !stmt.is_null()
+                        {
+                            let col_str = |stmt: *mut c_void, col: c_int| -> String {
+                                let p = (sql.col_text)(stmt, col);
+                                if p.is_null() {
+                                    String::new()
+                                } else {
+                                    CStr::from_ptr(p as *const c_char)
+                                        .to_string_lossy()
+                                        .to_string()
+                                }
+                            };
+                            while (sql.step)(stmt) == SQLITE_ROW {
+                                let id = col_str(stmt, 0);
+                                if id.is_empty() || !seen_ids.insert(id.clone()) {
+                                    continue;
+                                }
+                                candidates.push(CodexThreadCandidate {
+                                    id,
+                                    name: col_str(stmt, 1),
+                                    title: col_str(stmt, 2),
+                                    cwd: col_str(stmt, 3),
+                                    created_at: (sql.col_int64)(stmt, 4),
+                                    updated_at: (sql.col_int64)(stmt, 5),
+                                });
+                            }
+                            (sql.finalize)(stmt);
+                        }
+                        (sql.close_v2)(db);
+                    }
+                }
+            }
+        }
+    }
+
+    let si_path = codex_dir.join("session_index.jsonl");
+    if let Ok(text) = fs::read_to_string(si_path) {
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines.len().saturating_sub(120);
+        for line in lines[start..].iter().rev() {
+            let Some(id) = extract_json_string_field(line, "id") else {
+                continue;
+            };
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            let thread_name = extract_json_string_field(line, "thread_name").unwrap_or_default();
+            candidates.push(CodexThreadCandidate {
+                id,
+                name: thread_name,
+                title: String::new(),
+                cwd: String::new(),
+                created_at: 0,
+                updated_at: 0,
+            });
+        }
+    }
+
+    let arrival_unix = filetime_to_unix_secs(item.arrival_time);
+    let best_id = pick_best_codex_thread_id(&candidates, &item.title, &item.body, arrival_unix)?;
+    let uri = format!("codex://threads/{best_id}");
+    is_safe_protocol_uri(&uri).then_some(uri)
+}
+
+fn strip_ag_notif_prefix(s: &str) -> &str {
+    let trimmed = s.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["agent finished:", "agent needs input:", "agent waiting:"] {
+        if lower.starts_with(prefix) && trimmed.is_char_boundary(prefix.len()) {
+            return trimmed[prefix.len()..].trim();
+        }
+    }
+    trimmed
+}
+
+fn extract_workspace_basenames(workspace_uris: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = workspace_uris;
+    while let Some(pos) = rest.find('"') {
+        let after = &rest[pos + 1..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        let uri = &after[..end];
+        rest = &after[end + 1..];
+        if uri.starts_with("file://") || uri.contains('/') || uri.contains('\\') {
+            let decoded = percent_decode_uri_value(uri);
+            let seg = decoded
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !seg.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(seg)) {
+                out.push(seg.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn resolve_antigravity_window_hints(item: &NotificationItem) -> Vec<String> {
+    let raw_l = item.raw_app_id.to_ascii_lowercase();
+    if !raw_l.contains("antigravity") && !item.app_name.eq_ignore_ascii_case("antigravity") {
+        return Vec::new();
+    }
+    let mut hints: Vec<String> = Vec::new();
+    let mut conv_titles: Vec<String> = Vec::new();
+    for src in [&item.body, &item.title] {
+        let cleaned = strip_ag_notif_prefix(src);
+        if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case(&item.app_name) {
+            if !conv_titles.iter().any(|t| t.eq_ignore_ascii_case(cleaned)) {
+                conv_titles.push(cleaned.to_string());
+            }
+            if !hints.iter().any(|h| h.eq_ignore_ascii_case(cleaned)) {
+                hints.push(cleaned.to_string());
+            }
+        }
+    }
+    if conv_titles.is_empty() {
+        return hints;
+    }
+
+    let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+        return hints;
+    };
+    let db_src = home
+        .join(".gemini")
+        .join("antigravity")
+        .join("conversation_summaries.db");
+    let Some(sql) = winsqlite() else {
+        return hints;
+    };
+    if !db_src.is_file() {
+        return hints;
+    }
+    let snap_dir = std::env::temp_dir().join("FluentBar");
+    let _ = fs::create_dir_all(&snap_dir);
+    let snap_db = snap_dir.join("ag_conv_snap.sqlite");
+    if !copy_sqlite_with_aux(&db_src, &snap_db) {
+        return hints;
+    }
+    let Ok(c_path) = CString::new(snap_db.to_string_lossy().as_bytes()) else {
+        return hints;
+    };
+
+    unsafe {
+        let mut db: *mut c_void = std::ptr::null_mut();
+        if (sql.open_v2)(c_path.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null())
+            == SQLITE_OK
+            && !db.is_null()
+        {
+            const AG_Q: &CStr = c"SELECT COALESCE(title, ''), COALESCE(workspace_uris, '') FROM conversation_summaries WHERE title != '' ORDER BY last_modified_time DESC LIMIT 80";
+            let mut stmt: *mut c_void = std::ptr::null_mut();
+            if (sql.prepare_v2)(db, AG_Q.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == SQLITE_OK
+                && !stmt.is_null()
+            {
+                let col_str = |stmt: *mut c_void, col: c_int| -> String {
+                    let p = (sql.col_text)(stmt, col);
+                    if p.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(p as *const c_char)
+                            .to_string_lossy()
+                            .to_string()
+                    }
+                };
+                while (sql.step)(stmt) == SQLITE_ROW {
+                    let title = col_str(stmt, 0);
+                    let title_l = title.trim().to_ascii_lowercase();
+                    let matched = conv_titles.iter().any(|ct| {
+                        let ctl = ct.to_ascii_lowercase();
+                        title_l == ctl
+                            || (ctl.chars().count() >= 4
+                                && (title_l.contains(&ctl) || ctl.contains(&title_l)))
+                    });
+                    if matched {
+                        let ws_uris = col_str(stmt, 1);
+                        for base in extract_workspace_basenames(&ws_uris) {
+                            if !hints.iter().any(|h| h.eq_ignore_ascii_case(&base)) {
+                                hints.push(base);
+                            }
+                        }
+                        break;
+                    }
+                }
+                (sql.finalize)(stmt);
+            }
+            (sql.close_v2)(db);
+        }
+    }
+    hints
+}
+
+pub(crate) fn matches_activation_target_exe(
+    exe_stem_lower: &str,
+    tokens: &[String],
+    allow_browser: bool,
+) -> bool {
+    if exe_stem_lower.is_empty() {
+        return false;
+    }
+    if tokens.iter().any(|t| {
+        !t.is_empty()
+            && (exe_stem_lower == t.as_str()
+                || exe_stem_lower.contains(t.as_str())
+                || (exe_stem_lower.len() >= 2 && t.contains(exe_stem_lower)))
+    }) {
+        return true;
+    }
+    allow_browser
+        && matches!(
+            exe_stem_lower,
+            "chrome"
+                | "msedge"
+                | "firefox"
+                | "brave"
+                | "opera"
+                | "vivaldi"
+                | "arc"
+                | "waterfox"
+                | "qqbrowser"
+                | "360chrome"
+        )
+}
+
+unsafe fn query_process_exe_stem_lower(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return String::new();
+    };
+    let mut buf = [0u16; 520];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        proc_handle,
+        PROCESS_NAME_WIN32,
+        windows::core::PWSTR(buf.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok();
+    let _ = CloseHandle(proc_handle);
+    if !ok || len == 0 {
+        return String::new();
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    std::path::Path::new(&full)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+unsafe fn snapshot_activation_windows(own_pid: u32) -> HashMap<isize, (u32, String, String)> {
+    struct Ctx {
+        own_pid: u32,
+        pid_stems: HashMap<u32, String>,
+        windows: HashMap<isize, (u32, String, String)>,
+    }
+    unsafe extern "system" fn cb(w: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp.0 as *mut Ctx);
+        if w.0.is_null() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        if pid == 0 || pid == ctx.own_pid {
+            return BOOL(1);
+        }
+        if !IsWindowVisible(w).as_bool()
+            || IsIconic(w).as_bool()
+            || crate::native::is_window_cloaked_native(w)
+        {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongPtrW(w, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_NOACTIVATE.0) != 0
+            || ((ex & WS_EX_TOOLWINDOW.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0)
+        {
+            return BOOL(1);
+        }
+        let mut cls = [0u16; 64];
+        let clen = GetClassNameW(w, &mut cls);
+        let cname = if clen > 0 {
+            String::from_utf16_lossy(&cls[..clen as usize])
+        } else {
+            String::new()
+        };
+        if matches!(
+            cname.as_str(),
+            "#32768"
+                | "tooltips_class32"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Progman"
+                | "WorkerW"
+        ) || cname.starts_with("FluentBar")
+        {
+            return BOOL(1);
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(w, &mut rc).is_err() || (rc.right - rc.left) < 60 || (rc.bottom - rc.top) < 40 {
+            return BOOL(1);
+        }
+        let mut tbuf = [0u16; 256];
+        let tlen = GetWindowTextW(w, &mut tbuf);
+        let title = if tlen > 0 {
+            String::from_utf16_lossy(&tbuf[..tlen as usize])
+        } else {
+            String::new()
+        };
+        let stem = ctx
+            .pid_stems
+            .entry(pid)
+            .or_insert_with(|| query_process_exe_stem_lower(pid))
+            .clone();
+        ctx.windows.insert(w.0 as isize, (pid, stem, title));
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        own_pid,
+        pid_stems: HashMap::new(),
+        windows: HashMap::new(),
+    };
+    let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    ctx.windows
+}
+
+struct ActivationBaseline {
+    own_pid: u32,
+    before_windows: HashMap<isize, (u32, String, String)>,
+    before_fg: isize,
+    tokens: Vec<String>,
+    allow_browser_response: bool,
+}
+
+impl ActivationBaseline {
+    fn capture(item: &NotificationItem, allow_browser_response: bool) -> Self {
+        let own_pid = std::process::id();
+        let before_windows = unsafe { snapshot_activation_windows(own_pid) };
+        let fg = unsafe { GetForegroundWindow() };
+        let before_fg = if fg.0.is_null() {
+            0
+        } else {
+            let mut fg_pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            }
+            if fg_pid != 0 && fg_pid != own_pid {
+                fg.0 as isize
+            } else {
+                0
+            }
+        };
+        let tokens = crate::taskbar::collect_app_match_tokens(&item.raw_app_id, &item.app_name);
+        Self {
+            own_pid,
+            before_windows,
+            before_fg,
+            tokens,
+            allow_browser_response,
+        }
+    }
+}
+
+fn wait_for_activation_response(
+    baseline: &ActivationBaseline,
+    max_wait: std::time::Duration,
+) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        let now_windows = unsafe { snapshot_activation_windows(baseline.own_pid) };
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_raw = fg.0 as isize;
+
+        // 1. Newly appeared or restored target/browser window
+        if let Some((&new_hwnd, _)) = now_windows.iter().find(|(&hwnd, (_, stem, _))| {
+            !baseline.before_windows.contains_key(&hwnd)
+                && matches_activation_target_exe(stem, &baseline.tokens, baseline.allow_browser_response)
+        }) {
+            if fg_raw != new_hwnd {
+                crate::native::force_activate_window(HWND(new_hwnd as *mut _));
+            }
+            return true;
+        }
+
+        // 2. Foreground switched to a matching window
+        if !fg.0.is_null() && fg_raw != baseline.before_fg {
+            if let Some((_, stem, _)) = now_windows.get(&fg_raw) {
+                if matches_activation_target_exe(stem, &baseline.tokens, baseline.allow_browser_response) {
+                    return true;
+                }
+            } else {
+                let mut fg_pid = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                }
+                if fg_pid != 0 && fg_pid != baseline.own_pid {
+                    let stem = unsafe { query_process_exe_stem_lower(fg_pid) };
+                    if matches_activation_target_exe(&stem, &baseline.tokens, baseline.allow_browser_response) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 3. Existing matching window changed title (e.g., new QQ Mail browser tab or QQ chat switch)
+        if let Some((&changed_hwnd, _)) = now_windows.iter().find(|(&hwnd, (_, stem, title))| {
+            matches_activation_target_exe(stem, &baseline.tokens, baseline.allow_browser_response)
+                && baseline
+                    .before_windows
+                    .get(&hwnd)
+                    .is_some_and(|(_, _, old_title)| old_title != title)
+        }) {
+            if fg_raw != changed_hwnd {
+                crate::native::force_activate_window(HWND(changed_hwnd as *mut _));
+            }
+            return true;
+        }
+
+        if start.elapsed() >= max_wait {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+pub fn activate_notification_item(
+    item: &NotificationItem,
+    tray_icons: Vec<crate::taskbar::tray::TrayIconEntry>,
+    index: crate::services::indexer::IndexStore,
+) {
+    allow_foreground_for_notification_app(item, &tray_icons);
+
+    let is_protocol_toast = item.activation_type == "protocol"
+        || (item.activation_type.is_empty() && item.launch.contains("://"));
+    let embedded_uri = extract_embedded_deep_link_uri(&item.launch, &item.action_uri);
+    let allow_browser = is_protocol_toast || embedded_uri.is_some();
+    let baseline = ActivationBaseline::capture(item, allow_browser);
+
+    let item_owned = item.clone();
+    let _ = std::thread::Builder::new()
+        .name("fluentbar-toast-act".into())
+        .spawn(move || unsafe {
+            use windows::Win32::System::Com::{
+                CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+            };
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            allow_foreground_for_notification_app(&item_owned, &tray_icons);
+
+            // Tier 1: Zero-flash direct protocol URI activation (e.g., QQ Mail ntqq-notification://)
+            if is_protocol_toast && is_safe_protocol_uri(&item_owned.launch) {
+                if crate::native::shell_open_uri_deelevated(&item_owned.launch)
+                    && wait_for_activation_response(
+                        &baseline,
+                        std::time::Duration::from_millis(800),
+                    )
+                {
+                    CoUninitialize();
+                    return;
+                }
+            }
+
+            // Tier 2: Structured embedded URI from <actions>, query string, JSON, or Base64-JSON
+            if let Some(ref uri) = embedded_uri {
+                if uri.trim() != item_owned.launch.trim()
+                    && crate::native::shell_open_uri_deelevated(uri)
+                    && wait_for_activation_response(
+                        &baseline,
+                        std::time::Duration::from_millis(750),
+                    )
+                {
+                    CoUninitialize();
+                    return;
+                }
+            }
+
+            // Tier 3: Verified local protocol deep-links (e.g., OpenAI Codex codex://threads/<id>)
+            if let Some(codex_uri) = resolve_codex_thread_deep_link(&item_owned) {
+                if crate::native::shell_open_uri_deelevated(&codex_uri)
+                    && wait_for_activation_response(
+                        &baseline,
+                        std::time::Duration::from_millis(900),
+                    )
+                {
+                    CoUninitialize();
+                    return;
+                }
+            }
+
+            // Tier 4: Real COM INotificationActivationCallback (skipping dead Electron stubs)
+            if let Some(invoked_args) = build_custom_toast_invoked_args(&item_owned.launch) {
+                if let Some(clsid) = lookup_toast_activator_clsid(&item_owned.raw_app_id, &index) {
+                    if !is_dead_electron_toast_stub(clsid)
+                        && invoke_custom_toast_activator(
+                            clsid,
+                            &item_owned.raw_app_id,
+                            &invoked_args,
+                        )
+                        && wait_for_activation_response(
+                            &baseline,
+                            std::time::Duration::from_millis(650),
+                        )
+                    {
+                        CoUninitialize();
+                        return;
+                    }
+                }
+            }
+
+            // Tier 5: MSIX / Packaged ActivateApplication(launch) + AUMID LaunchUri
+            let trimmed_launch = item_owned.launch.trim();
+            let is_immersive = item_owned.handler_type == "app:immersive"
+                || item_owned.raw_app_id.contains('!');
+            if is_immersive
+                && !trimmed_launch.is_empty()
+                && activate_packaged_aumid(&item_owned.raw_app_id, trimmed_launch)
+                && wait_for_activation_response(&baseline, std::time::Duration::from_millis(500))
+            {
+                CoUninitialize();
+                return;
+            }
+
+            if let Some(uri) = lookup_aumid_reg_value(&item_owned.raw_app_id, "LaunchUri") {
+                if is_safe_protocol_uri(&uri)
+                    && crate::native::shell_open_uri_deelevated(&uri)
+                    && wait_for_activation_response(
+                        &baseline,
+                        std::time::Duration::from_millis(600),
+                    )
+                {
+                    CoUninitialize();
+                    return;
+                }
+            }
+
+            // Tier 6: Smart multi-window match (using title + body + Antigravity workspace hints) & app activation
+            let extra_hints = resolve_antigravity_window_hints(&item_owned);
+            if crate::taskbar::activate_notification_app(
+                &item_owned.raw_app_id,
+                &item_owned.app_name,
+                &item_owned.title,
+                &item_owned.body,
+                &extra_hints,
+                &tray_icons,
+                &index,
+            ) {
+                CoUninitialize();
+                return;
+            }
+
+            // Tier 7: Inline HTTP/HTTPS URL fallback & packaged cold launch
+            if let Some(inline_url) = extract_inline_http_url(&item_owned.title, &item_owned.body) {
+                if crate::native::shell_open_uri_deelevated(&inline_url) {
+                    CoUninitialize();
+                    return;
+                }
+            }
+
+            if is_immersive {
+                let _ = activate_packaged_aumid(&item_owned.raw_app_id, "");
+            }
+
+            CoUninitialize();
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toast_xml_parsing_works() {
+        let xml = r#"<toast><visual><binding template="ToastGeneric"><text>WeChat</text><text>Hello &amp; world</text></binding></visual></toast>"#;
+        let (t, b) = parse_toast_xml(xml);
+        assert_eq!(t, "WeChat");
+        assert_eq!(b, "Hello & world");
+    }
+
+    #[test]
+    fn toast_payload_extracts_qq_protocol_actions_and_codex_launch_attrs() {
+        let qq_xml = r#"<toast launch="ntqq-notification://externalCommand?subcmd=openEmail;url=https%3A%2F%2Fwx.mail.qq.com;fuin=123;" activationType="protocol"><visual><binding template="ToastGeneric"><text>新邮件来自 平安人寿</text><text>保单服务通知函</text></binding></visual></toast>"#;
+        let p = parse_toast_payload(qq_xml);
+        assert_eq!(p.activation_type, "protocol");
+        assert_eq!(
+            p.launch,
+            "ntqq-notification://externalCommand?subcmd=openEmail;url=https%3A%2F%2Fwx.mail.qq.com;fuin=123;"
+        );
+        assert!(is_safe_protocol_uri(&p.launch));
+
+        let codex_xml = r#"<toast launch="type=click&amp;tag=6758029216154832970" scenario="reminder"><visual><binding template="ToastGeneric"><text>检查</text><text>内容</text></binding></visual></toast>"#;
+        let p2 = parse_toast_payload(codex_xml);
+        assert_eq!(p2.launch, "type=click&tag=6758029216154832970");
+        assert_eq!(p2.activation_type, "");
+        assert!(!is_safe_protocol_uri(&p2.launch));
+
+        let action_xml = r#"<toast><visual><binding template="ToastGeneric"><text>Update</text><text>Ready</text></binding></visual><actions><action activationType="system" arguments="dismiss" content="Dismiss"/><action activationType="protocol" arguments="ms-settings:windowsupdate" content="Open"/></actions></toast>"#;
+        let p3 = parse_toast_payload(action_xml);
+        assert_eq!(p3.action_uri, "ms-settings:windowsupdate");
+    }
+
+    #[test]
+    fn embedded_and_inline_deep_link_extractors_handle_all_formats() {
+        // Query-string embedded URL (e.g. QQ Mail ntqq-notification://...;url=https%3A%2F%2Fwx.mail.qq.com%2Fread;...)
+        let qq_launch = "ntqq-notification://externalCommand?subcmd=openEmail;url=https%3A%2F%2Fwx.mail.qq.com%2Flogin%3Fmailid%3D123;fuin=1;";
+        assert_eq!(
+            extract_embedded_deep_link_uri(qq_launch, "").as_deref(),
+            Some("https://wx.mail.qq.com/login?mailid=123")
+        );
+
+        // Base64-JSON payload (e.g. Magpie / web toast wrappers)
+        // {"action":"DEFAULT_ACTION","payload":{"deeplink":"vscode://file/d:/demo"}}
+        let b64 = "eyJhY3Rpb24iOiJERUZBVUxUX0FDVElPTiIsInBheWxvYWQiOnsiZGVlcGxpbmsiOiJ2c2NvZGU6Ly9maWxlL2Q6L2RlbW8ifX0=";
+        assert_eq!(
+            extract_embedded_deep_link_uri(b64, "").as_deref(),
+            Some("vscode://file/d:/demo")
+        );
+
+        // Unsafe embedded URI must be rejected
+        let evil_json = r#"{"url":"javascript:alert(1)"}"#;
+        assert_eq!(extract_embedded_deep_link_uri(evil_json, ""), None);
+
+        // Inline HTTP URL in notification body strips CJK/ASCII trailing punctuation
+        assert_eq!(
+            extract_inline_http_url("Alert", "请查看详情 https://example.com/issue/42）。谢谢")
+                .as_deref(),
+            Some("https://example.com/issue/42")
+        );
+    }
+
+    #[test]
+    fn codex_thread_resolver_matches_keyword_or_title_with_timestamp() {
+        let candidates = vec![
+            CodexThreadCandidate {
+                id: "01901234-0000-7000-8000-000000000001".into(),
+                name: "评审日志与角色权限改动".into(),
+                title: "检查日志和权限".into(),
+                cwd: r"C:\Test\PermissionsDemo".into(),
+                created_at: 1_795_870_000,
+                updated_at: 1_795_875_152,
+            },
+            CodexThreadCandidate {
+                id: "01901234-0000-7000-8000-000000000002".into(),
+                name: "检查 FluentBar 任务栏体验".into(),
+                title: "检查 FluentBar 任务栏体验".into(),
+                cwd: r"C:\Test\FluentBar".into(),
+                created_at: 1_795_860_974,
+                updated_at: 1_795_884_923,
+            },
+        ];
+
+        // Command approval notification matched by body keyword + arrival time window
+        assert_eq!(
+            pick_best_codex_thread_id(
+                &candidates,
+                "Command approval",
+                "是否允许运行 FluentBar 回归测试？",
+                Some(1_795_882_798),
+            )
+            .as_deref(),
+            Some("01901234-0000-7000-8000-000000000002")
+        );
+
+        // Exact thread title match
+        assert_eq!(
+            pick_best_codex_thread_id(&candidates, "评审日志与角色权限改动", "已完成", None)
+                .as_deref(),
+            Some("01901234-0000-7000-8000-000000000001")
+        );
+
+        // Unrelated notification returns None
+        assert_eq!(
+            pick_best_codex_thread_id(&candidates, "Command approval", "完全无关的内容", None),
+            None
+        );
+    }
+
+    #[test]
+    fn dead_electron_com_stub_detection_distinguishes_real_activators() {
+        assert!(is_dead_electron_toast_stub_values(
+            Some("Electron Notification Activator"),
+            Some(r#""C:\Users\u\AppData\Local\Programs\antigravity\Antigravity.exe""#),
+        ));
+        assert!(!is_dead_electron_toast_stub_values(
+            Some("Electron Notification Activator"),
+            Some(r#""C:\Apps\MyApp.exe" -ToastActivated"#),
+        ));
+        assert!(!is_dead_electron_toast_stub_values(
+            Some("PowerToys Notification Activator"),
+            Some(r#""C:\Program Files\PowerToys\PowerToys.exe""#),
+        ));
+    }
+
+    #[test]
+    fn protocol_uri_filter_and_guid_parser_reject_unsafe_or_paths() {
+        assert!(is_safe_protocol_uri("ntqq-notification://openEmail"));
+        assert!(is_safe_protocol_uri("codex://threads/01a221a7-ca33-7803-84fd-2a5d97538ad8"));
+        assert!(is_safe_protocol_uri("ms-settings:notifications"));
+        assert!(!is_safe_protocol_uri(r"C:\Program Files\QQ\QQ.exe"));
+        assert!(!is_safe_protocol_uri("file:///C:/test.txt"));
+        assert!(!is_safe_protocol_uri("javascript:alert(1)"));
+
+        let g = parse_guid_str("{53E31837-6600-4A81-9395-75CFFE746F94}").unwrap();
+        assert_eq!(
+            g,
+            windows::core::GUID::from_u128(0x53e31837_6600_4a81_9395_75cffe746f94)
+        );
+        assert!(parse_guid_str("not-a-guid").is_none());
+    }
+
+    #[test]
+    fn manifest_toast_activator_and_dismissed_store_round_trip() {
+        let manifest = r#"
+<desktop:Extension Category="windows.toastNotificationActivation">
+  <desktop:ToastNotificationActivation ToastActivatorCLSID="98f5004b-59f4-4c78-8157-1431eb0bb850" />
+</desktop:Extension>"#;
+        assert_eq!(
+            extract_manifest_toast_activator_clsid(manifest).as_deref(),
+            Some("98f5004b-59f4-4c78-8157-1431eb0bb850")
+        );
+        assert_eq!(extract_manifest_toast_activator_clsid("<Application/>"), None);
+
+        let mut ids: HashSet<i64> = [5132, 5114, 5125].into_iter().collect();
+        let text = format_dismissed_ids(&ids);
+        assert_eq!(text, "5114\n5125\n5132\n");
+        let parsed = parse_dismissed_ids(&format!("\n{text}bad_line\n"));
+        assert_eq!(parsed, ids);
+
+        // Pruning drops expired IDs below live range while keeping live IDs & transient empty protection
+        let empty = HashSet::new();
+        assert!(!prune_dismissed_ids(&mut ids, &empty));
+        let live: HashSet<i64> = [5125, 5170].into_iter().collect();
+        assert!(prune_dismissed_ids(&mut ids, &live));
+        assert!(ids.contains(&5125));
+        assert!(ids.contains(&5132));
+        assert!(!ids.contains(&5114));
+    }
+
+    #[test]
+    fn custom_toast_activator_skips_empty_launch_and_matches_target_or_browser() {
+        assert_eq!(build_custom_toast_invoked_args(""), None);
+        assert_eq!(build_custom_toast_invoked_args("   "), None);
+        assert_eq!(build_custom_toast_invoked_args("bad\ntag"), None);
+        assert_eq!(
+            build_custom_toast_invoked_args("type=click&tag=123").as_deref(),
+            Some("type=click&tag=123")
+        );
+
+        let tokens = vec!["qq".to_string(), "qqnt".to_string()];
+        assert!(matches_activation_target_exe("qq", &tokens, false));
+        assert!(!matches_activation_target_exe("chrome", &tokens, false));
+        assert!(matches_activation_target_exe("chrome", &tokens, true));
+        assert!(matches_activation_target_exe("msedge", &tokens, true));
+        assert!(!matches_activation_target_exe("notepad", &tokens, true));
+
+        let ag_tokens = vec!["antigravity".to_string()];
+        assert!(matches_activation_target_exe("antigravity", &ag_tokens, false));
+    }
+
+    #[test]
+    fn toast_activator_cli_hex_roundtrip_and_status_path_guard() {
+        let sample = "type=click&tag=对话\"测试\"=eecb07fc-a454-444d-b71c-32d3d1c7c721";
+        let hex = encode_hex_utf8(sample);
+        assert_eq!(decode_hex_utf8(&hex).as_deref(), Some(sample));
+        assert!(decode_hex_utf8("xyz").is_none());
+
+        let valid_status = toast_status_dir().join("toast_act_42_7.res");
+        let valid_args = vec![
+            "fluentbar.exe".to_string(),
+            "--activate-toast-com".to_string(),
+            encode_hex_utf8("{e6c6b502-4270-49b1-8c2f-c5ce63c2846e}"),
+            encode_hex_utf8("electron.app.Antigravity"),
+            encode_hex_utf8("type=click&tag=eecb07fc-a454-444d-b71c-32d3d1c7c721"),
+            encode_hex_utf8(&valid_status.to_string_lossy()),
+        ];
+        let parsed = parse_toast_activator_cli_args(&valid_args).expect("valid args");
+        assert_eq!(parsed.1, "electron.app.Antigravity");
+        assert_eq!(
+            parsed.2,
+            "type=click&tag=eecb07fc-a454-444d-b71c-32d3d1c7c721"
+        );
+        assert_eq!(parsed.3, valid_status);
+
+        // Reject path traversal or outside directories
+        let evil_parent = toast_status_dir().join("..").join("toast_act_1_1.res");
+        let mut bad_args = valid_args.clone();
+        bad_args[5] = encode_hex_utf8(&evil_parent.to_string_lossy());
+        assert!(parse_toast_activator_cli_args(&bad_args).is_none());
+
+        bad_args[5] = encode_hex_utf8(r"C:\Windows\System32\toast_act_1_1.res");
+        assert!(parse_toast_activator_cli_args(&bad_args).is_none());
+    }
+
+    #[test]
+    fn notification_history_merge_pin_and_search_preserve_read_and_pinned_items() {
+        let mut live1 = NotificationItem {
+            id: 101,
+            raw_app_id: "electron.app.Antigravity".into(),
+            app_name: "Antigravity".into(),
+            title: "Antigravity".into(),
+            body: "Agent finished: Task Alpha".into(),
+            arrival_time: 1000,
+            ..Default::default()
+        };
+        live1.pinned = false;
+        let live2 = NotificationItem {
+            id: 102,
+            raw_app_id: "OpenAI.Codex_2p2nqsd0c76g0!App".into(),
+            app_name: "Codex".into(),
+            title: "Build done".into(),
+            body: "All checks green".into(),
+            arrival_time: 2000,
+            ..Default::default()
+        };
+        let mut old_pinned = NotificationItem {
+            id: 50,
+            raw_app_id: "QQ".into(),
+            app_name: "QQ".into(),
+            title: "验证码".into(),
+            body: "重要通知".into(),
+            arrival_time: 500,
+            read: true,
+            pinned: true,
+            ..Default::default()
+        };
+        old_pinned.pinned = true;
+
+        let mut dismissed = HashSet::new();
+        dismissed.insert(101);
+
+        let merged = merge_notification_history(&[old_pinned], &[live1, live2], &dismissed, 2);
+        // Cap = 2 keeps pinned item id=50 and newest non-pinned id=102, sorted pinned-first
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, 50);
+        assert!(merged[0].pinned);
+        assert_eq!(merged[1].id, 102);
+        assert!(!merged[1].read);
+
+        assert!(notification_matches_query(&merged[0], "验证码"));
+        assert!(notification_matches_query(&merged[1], "codex"));
+        assert!(!notification_matches_query(&merged[1], "微信"));
+    }
+
+    #[test]
+    fn parse_toast_payload_extracts_logo_hero_and_inline_images() {
+        let xml = r#"<toast launch="foo">
+            <visual>
+                <binding template="ToastGeneric">
+                    <image placement="hero" src="file:///C:/Users/Test%20User/banner.png?v=1"/>
+                    <image placement="appLogoOverride" hint-crop="circle" src="D:\IM\QQ\avatar\s_abc123"/>
+                    <image id="2" src="https://example.com/ignored.png"/>
+                    <image id="3" src="C:\Temp\inline_preview.jpg"/>
+                    <text>osaka</text>
+                    <text>Google 消息内容</text>
+                </binding>
+            </visual>
+        </toast>"#;
+        let parsed = parse_toast_payload(xml);
+        assert_eq!(parsed.title, "osaka");
+        assert_eq!(parsed.body, "Google 消息内容");
+        assert_eq!(parsed.hero_image, r"C:\Users\Test User\banner.png");
+        assert_eq!(parsed.logo_image, r"D:\IM\QQ\avatar\s_abc123");
+        assert!(parsed.logo_circle);
+        assert_eq!(parsed.inline_image, r"C:\Temp\inline_preview.jpg");
+    }
+
+    #[test]
+    fn wpn_meta_key_changes_when_wal_len_or_mtime_changes() {
+        let t0 = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));
+        let t1 = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_005));
+        let k_base = build_wpn_meta_key(1024, t0, 4096, t0);
+        assert_eq!(k_base, build_wpn_meta_key(1024, t0, 4096, t0));
+        assert_ne!(k_base, build_wpn_meta_key(1024, t0, 8192, t0));
+        assert_ne!(k_base, build_wpn_meta_key(1024, t0, 4096, t1));
+        assert_ne!(k_base, build_wpn_meta_key(2048, t0, 4096, t0));
+    }
+}

@@ -1,0 +1,58 @@
+# FluentBar
+
+FluentBar 是面向 Windows 11 的任务栏替代应用，提供应用切换、系统托盘、状态区和配套面板，可按显示器配置任务栏布局与组件。项目用 Rust 开发，界面由 Windows 原生 GPU 渲染。
+
+## 下载和运行
+
+Windows 11 x64 便携版，下载后双击运行。
+
+- [下载最新版 FluentBar.exe](https://github.com/v-hiker/FluentBar/releases/latest/download/FluentBar.exe)
+- [下载 SHA-256 校验文件](https://github.com/v-hiker/FluentBar/releases/latest/download/FluentBar.exe.sha256)
+- [所有版本和更新说明](https://github.com/v-hiker/FluentBar/releases)
+
+首次运行默认接管任务栏。右键点击托盘中的 FluentBar 图标，可以打开「FluentBar 设置」。启动时可能出现 Windows 管理员权限确认，标准权限也可通过命令行启动。
+
+## 主要功能
+
+- **应用区**　显示 Windows 的固定应用和正在运行的窗口。支持在 FluentBar 内拖动排序、实时窗口缩略图，并可设置缩略图的悬停延迟。
+- **托盘与状态区**　显示应用托盘图标、网络、音量、电池、输入法和时钟。可以将图标在任务栏与折叠托盘间拖动。
+- **系统面板**　提供开始菜单、搜索、任务视图、通知中心和日历。快捷设置可操作 Wi-Fi、蓝牙、音量和亮度，也提供兼容媒体会话的播放控制与进度。
+- **布局与显示**　支持多屏、顶部或底部布局、图标对齐、悬浮 Dock、材质和动效。自动隐藏和全屏避让可以分别设置。
+- **系统监控与扩展**　内置 CPU、GPU、内存和网络监控，并可承载兼容的第三方任务栏组件。兼容的 Argus 任务栏监视窗口保留原有读数、配色和交互，挂载受组件权限和 DPI 模式影响。
+
+## 恢复 Windows 任务栏
+
+右键点击托盘中的 FluentBar 图标，选择「退出 FluentBar」，即可退出并恢复 Windows 任务栏。界面不可用时，在可执行文件所在目录用 PowerShell 执行：
+
+```powershell
+.\FluentBar.exe --restore
+```
+
+| 参数 | 用途 |
+| --- | --- |
+| `--keep-native` | 保留 Windows 任务栏，并排预览 FluentBar |
+| `--replace-native` | 以默认的任务栏替代模式启动 |
+| `--standard-user` | 以标准用户权限启动 |
+| `--self-test` | 运行本机兼容性自检 |
+
+配置文件位于 `%APPDATA%\FluentBar\config.toml`。
+
+## 从源码构建
+
+在 Windows x64 上安装 Rust stable 和 MinGW-w64，并让 `windres.exe` 可从 `PATH` 调用。在仓库根目录执行：
+
+```powershell
+rustup target add x86_64-pc-windows-gnu
+cargo build --locked --release --target x86_64-pc-windows-gnu
+cargo test --locked --target x86_64-pc-windows-gnu
+```
+
+可执行文件位于 `target\x86_64-pc-windows-gnu\release\fluentbar.exe`。
+
+## 版本与许可
+
+「设置 → 更新」默认从本仓库的 GitHub Releases 检查稳定版。
+
+首版为 `0.0.1`。下一版先将 `Cargo.toml` 和 `Cargo.lock` 中的项目版本递增到 `0.0.2`，之后依次使用 `0.0.3`、`0.0.4`。把版本与对应改动一起提交，再推送匹配的标签（例如 `v0.0.2`）。GitHub Actions 在 Windows 上测试和构建，将可执行文件及其 SHA-256 校验文件发布到 [GitHub Releases](https://github.com/v-hiker/FluentBar/releases)。
+
+[Actions](https://github.com/v-hiker/FluentBar/actions) · [问题反馈](https://github.com/v-hiker/FluentBar/issues) · [MIT 许可证](LICENSE)

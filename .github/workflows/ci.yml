@@ -1,0 +1,108 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Stable release tag to build, test, and package
+        type: string
+        default: ''
+    outputs:
+      source_commit:
+        description: Commit used to build the release
+        value: ${{ jobs.windows.outputs.source_commit }}
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Build and test Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 25
+    concurrency:
+      group: windows-build-${{ github.ref }}
+      cancel-in-progress: ${{ inputs.release_tag == '' }}
+    outputs:
+      source_commit: ${{ steps.version.outputs.source_commit }}
+    env:
+      RUST_VERSION: '1.100.0'
+      RUST_TARGET: x86_64-pc-windows-gnu
+      RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: C:\mingw64\bin\gcc.exe
+      WINDRES: C:\mingw64\bin\windres.exe
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Prepare Rust and MinGW
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($tool in @($env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER, $env:WINDRES)) {
+            if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) {
+              throw "Windows runner is missing $tool"
+            }
+          }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value 'C:\mingw64\bin' -Encoding utf8
+          rustup toolchain install $env:RUST_VERSION --profile minimal --target $env:RUST_TARGET
+
+      - name: Verify release tag and Cargo version
+        if: inputs.release_tag != ''
+        id: version
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_REF_TYPE -ne 'tag' -or
+              $env:RELEASE_TAG -cne $env:GITHUB_REF_NAME -or
+              $env:RELEASE_TAG -cnotmatch '^v0\.0\.[1-9][0-9]*$') {
+            throw 'A stable v0.0.x tag is required for release.'
+          }
+          $metadata = cargo "+$env:RUST_VERSION" metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $package = @($metadata.packages | Where-Object { $_.name -ceq 'fluentbar' })
+          if ($package.Count -ne 1 -or "v$($package[0].version)" -cne $env:RELEASE_TAG) {
+            throw "Cargo package version does not match tag $env:RELEASE_TAG."
+          }
+          $sourceCommit = git rev-parse HEAD
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "source_commit=$sourceCommit" -Encoding utf8
+
+      - name: Test
+        shell: pwsh
+        run: cargo "+$env:RUST_VERSION" test --locked --target $env:RUST_TARGET -- --test-threads=1
+
+      - name: Build release executable
+        shell: pwsh
+        run: cargo "+$env:RUST_VERSION" build --locked --release --target $env:RUST_TARGET
+
+      - name: Stage release assets
+        if: inputs.release_tag != ''
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $executable = Get-Item -LiteralPath "target/$env:RUST_TARGET/release/fluentbar.exe"
+          if ($executable.Length -eq 0) {
+            throw 'Release executable is empty.'
+          }
+          $imports = objdump -p $executable.FullName
+          if ($imports -match 'DLL Name:\s+(libgcc|libstdc\+\+|libwinpthread|libssp|libatomic|msys-)') {
+            throw 'Release executable requires a MinGW runtime DLL.'
+          }
+          New-Item -ItemType Directory -Path 'release-assets' | Out-Null
+          Copy-Item -LiteralPath $executable.FullName -Destination 'release-assets/FluentBar.exe'
+          $checksum = (Get-FileHash -LiteralPath 'release-assets/FluentBar.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$checksum  FluentBar.exe" | Set-Content -LiteralPath 'release-assets/FluentBar.exe.sha256' -Encoding utf8NoBOM
+
+      - name: Store release assets
+        if: inputs.release_tag != ''
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: fluentbar-windows-x64
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 7

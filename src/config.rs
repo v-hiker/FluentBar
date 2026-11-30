@@ -1,0 +1,1441 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguagePref {
+    Auto,
+    ZhCn,
+    EnUs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarStyle {
+    Windows11,
+    FloatingDock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarEdge {
+    Bottom,
+    Top,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IconAlign {
+    Center,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiMonitorMode {
+    AllMonitors,
+    PrimaryOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowScope {
+    AllBars,
+    MainAllSecondaryOwn,
+    OwnMonitor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentScope {
+    All,
+    PrimaryOnly,
+    SecondaryOnly,
+    Hidden,
+}
+
+impl ComponentScope {
+    pub fn visible_on(self, is_primary: bool) -> bool {
+        match self {
+            ComponentScope::All => true,
+            ComponentScope::PrimaryOnly => is_primary,
+            ComponentScope::SecondaryOnly => !is_primary,
+            ComponentScope::Hidden => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskbarOverflowMode {
+    OverflowMenu,
+    CompactThenOverflow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SysMonitorLayout {
+    TwoRow,
+    SingleLine,
+    Minimal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    System,
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropMaterial {
+    LiquidGlass,
+    Acrylic,
+    Mica,
+    MicaAlt,
+    Solid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockAnimPreset {
+    MacOsWave,
+    SnappySpring,
+    FluentSmooth,
+}
+
+impl DockAnimPreset {
+    pub fn default_params(self) -> (f32, f32) {
+        match self {
+            DockAnimPreset::MacOsWave => (0.21, 0.04),
+            DockAnimPreset::SnappySpring => (0.16, 0.22),
+            DockAnimPreset::FluentSmooth => (0.27, 0.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowAnimStyle {
+    Native,
+    DockScale,
+    FluentFade,
+    MacGenie,
+    MacSuck,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayOverflowLayout {
+    #[default]
+    FixedColumns,
+    FixedRows,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SolidColorPreset {
+    Slate,
+    Charcoal,
+    Midnight,
+    Pearl,
+    Mist,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassTintPreset {
+    #[default]
+    Auto,
+    White,
+    WarmWhite,
+    CoolBlue,
+    Rose,
+    Mint,
+    Graphite,
+}
+
+impl GlassTintPreset {
+    /// Returns Atrium's curated tint RGB when a manual glass tint swatch is selected.
+    pub fn rgb(self) -> Option<(u8, u8, u8)> {
+        match self {
+            GlassTintPreset::Auto => None,
+            GlassTintPreset::White => Some((255, 255, 255)),
+            GlassTintPreset::WarmWhite => Some((255, 230, 200)),
+            GlassTintPreset::CoolBlue => Some((211, 230, 255)),
+            GlassTintPreset::Rose => Some((255, 208, 220)),
+            GlassTintPreset::Mint => Some((204, 244, 224)),
+            GlassTintPreset::Graphite => Some((46, 49, 56)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartShortcut {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickTileKind {
+    Wifi,
+    Bluetooth,
+    Airplane,
+    PowerMode,
+    NightLight,
+    Projection,
+    Accessibility,
+    NearbyShare,
+    MobileHotspot,
+    Dnd,
+    Screenshot,
+    Sleep,
+}
+
+impl QuickTileKind {
+    pub const ALL_NATIVE: &'static [QuickTileKind] = &[
+        QuickTileKind::Wifi,
+        QuickTileKind::Bluetooth,
+        QuickTileKind::Airplane,
+        QuickTileKind::PowerMode,
+        QuickTileKind::NightLight,
+        QuickTileKind::Projection,
+        QuickTileKind::Accessibility,
+        QuickTileKind::NearbyShare,
+        QuickTileKind::MobileHotspot,
+        QuickTileKind::Dnd,
+        QuickTileKind::Screenshot,
+        QuickTileKind::Sleep,
+    ];
+
+    pub fn default_win11() -> Vec<QuickTileKind> {
+        vec![
+            QuickTileKind::Wifi,
+            QuickTileKind::Bluetooth,
+            QuickTileKind::Airplane,
+            QuickTileKind::PowerMode,
+            QuickTileKind::NightLight,
+            QuickTileKind::Projection,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyBinding {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    pub vk: u16,
+}
+
+impl HotkeyBinding {
+    pub fn display(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if self.alt {
+            parts.push("Alt".to_string());
+        }
+        if self.shift {
+            parts.push("Shift".to_string());
+        }
+        if self.win {
+            parts.push("Win".to_string());
+        }
+        let key_name = match self.vk {
+            0x20 => "Space".to_string(),
+            0x09 => "Tab".to_string(),
+            0x0D => "Enter".to_string(),
+            0x30..=0x39 | 0x41..=0x5A => ((self.vk as u8) as char).to_string(),
+            0x70..=0x7B => format!("F{}", self.vk - 0x6F),
+            v => format!("0x{v:02X}"),
+        };
+        parts.push(key_name);
+        parts.join(" + ")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    /// All global hotkeys default to OFF / None so nothing interferes with user shortcuts.
+    pub intercept_win_a: bool,
+    pub intercept_win_n: bool,
+    pub intercept_win_space: bool,
+    pub intercept_win_key: bool,
+    pub intercept_win_s: bool,
+    pub intercept_win_tab: bool,
+    pub emergency_restore_hotkey: bool,
+    pub launcher_hotkey: Option<HotkeyBinding>,
+    pub qs_hotkey: Option<HotkeyBinding>,
+}
+
+impl HotkeyConfig {
+    pub fn any_active(&self) -> bool {
+        self.intercept_win_a
+            || self.intercept_win_n
+            || self.intercept_win_space
+            || self.intercept_win_key
+            || self.intercept_win_s
+            || self.intercept_win_tab
+            || self.emergency_restore_hotkey
+            || self.launcher_hotkey.is_some()
+            || self.qs_hotkey.is_some()
+    }
+
+    pub fn recommended() -> Self {
+        Self {
+            intercept_win_a: true,
+            intercept_win_n: true,
+            intercept_win_space: true,
+            intercept_win_key: true,
+            intercept_win_s: true,
+            intercept_win_tab: true,
+            emergency_restore_hotkey: true,
+            launcher_hotkey: Some(HotkeyBinding {
+                ctrl: false,
+                alt: true,
+                shift: false,
+                win: false,
+                vk: 0x20, // Alt + Space
+            }),
+            qs_hotkey: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarMonthMode {
+    #[default]
+    FullWeek,
+    MonthOnly,
+    AlignDayOne,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateRoute {
+    #[default]
+    Auto,
+    Direct,
+    ProxyOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MiddleClickAction {
+    #[default]
+    LaunchNew,
+    CloseWindow,
+    MinimizeOrRestore,
+    None,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_update_proxy() -> String {
+    "https://gh-proxy.com/".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppOrderMove {
+    pub key: String,
+    pub anchor: String,
+    pub fallback_anchor: Option<String>,
+    pub after_anchor: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub language: LanguagePref,
+    pub bar_style: BarStyle,
+    pub bar_edge: BarEdge,
+    pub icon_align: IconAlign,
+    pub theme_mode: ThemeMode,
+    pub material: BackdropMaterial,
+    pub glass_opacity: f32,
+    pub glass_blur: f32,
+    pub glass_refraction: f32,
+    pub glass_tint: GlassTintPreset,
+    pub liquid_specular: bool,
+    pub mica_tint_strength: f32,
+    pub solid_color_preset: SolidColorPreset,
+    pub bar_height: i32,
+    pub icon_size: f32,
+    pub icon_gap: f32,
+    pub dock_corner_radius: f32,
+    pub dock_margin: f32,
+    pub magnification_enabled: bool,
+    pub dock_anim_preset: DockAnimPreset,
+    pub max_zoom_scale: f32,
+    pub zoom_radius: f32,
+    pub spring_response: f32,
+    pub spring_bounce: f32,
+    pub hover_bounce_enabled: bool,
+    pub hover_bounce_delay_ms: u32,
+    pub hover_bounce_height: f32,
+    pub window_anim_style: WindowAnimStyle,
+    pub launch_bounce: bool,
+    pub animations_enabled: bool,
+    pub show_thumbnails: bool,
+    pub aero_peek_enabled: bool,
+    pub fullscreen_avoidance: bool,
+    pub auto_hide: bool,
+    pub hide_native_taskbar: bool,
+    pub custom_start_menu: bool,
+    pub custom_search: bool,
+    pub custom_task_view: bool,
+    pub start_all_apps_grid: bool,
+    pub start_pinned_cols: usize,
+    pub start_pinned_rows: usize,
+    pub start_pinned_items: Vec<StartShortcut>,
+    pub start_pinned_customized: bool,
+    pub show_clock_seconds: bool,
+    pub clock_time_format: String,
+    pub clock_date_format: String,
+    pub calendar_show_analog_clock: bool,
+    pub calendar_week_start: u8,
+    pub calendar_month_mode: CalendarMonthMode,
+    pub calendar_show_week_numbers: bool,
+    pub calendar_highlight_weekends: bool,
+    pub calendar_show_holidays: bool,
+    pub calendar_show_lunar: bool,
+    pub show_bar_search: bool,
+    pub show_bar_task_view: bool,
+    pub show_bar_wifi: bool,
+    pub show_bar_bluetooth: bool,
+    pub show_bar_volume: bool,
+    pub show_bar_battery: bool,
+    pub show_bar_ime: bool,
+    pub show_bar_notifications: bool,
+    pub host_third_party_plugins: bool,
+    pub show_unsupported_brightness: bool,
+    pub multi_monitor_mode: MultiMonitorMode,
+    pub window_scope: WindowScope,
+    pub overflow_mode: TaskbarOverflowMode,
+    pub search_scope: ComponentScope,
+    pub task_view_scope: ComponentScope,
+    pub tray_scope: ComponentScope,
+    pub ime_scope: ComponentScope,
+    pub qs_scope: ComponentScope,
+    pub clock_scope: ComponentScope,
+    pub notif_scope: ComponentScope,
+    pub show_desktop_scope: ComponentScope,
+    pub thumb_hover_delay_ms: u32,
+    #[serde(default)]
+    pub taskbar_middle_click: MiddleClickAction,
+    #[serde(default = "default_true")]
+    pub middle_click_thumb_close: bool,
+    #[serde(default = "default_true")]
+    pub middle_click_qs_mute: bool,
+    #[serde(default = "default_true")]
+    pub scroll_volume_enabled: bool,
+    pub tray_outer_gap: f32,
+    pub tray_inner_gap: f32,
+    pub tray_overflow_layout: TrayOverflowLayout,
+    pub tray_overflow_fixed_count: u8,
+    pub tray_overflow_scrollable: bool,
+    pub dock_auto_width: bool,
+    pub dock_padding: f32,
+    pub dock_shadow_strength: f32,
+    pub dock_highlight_strength: f32,
+    pub auto_hide_trigger_px: i32,
+    pub auto_hide_show_delay_ms: u32,
+    pub auto_hide_hide_delay_ms: u32,
+    pub auto_hide_wake_on_win_key: bool,
+    pub auto_hide_excluded_apps: Vec<String>,
+    pub show_disabled_imes: bool,
+    #[serde(default)]
+    pub ime_order: Vec<String>,
+    pub run_as_admin: bool,
+    pub show_sys_monitor: bool,
+    pub sys_monitor_scope: ComponentScope,
+    pub sys_monitor_show_cpu: bool,
+    pub sys_monitor_show_gpu: bool,
+    pub sys_monitor_show_mem: bool,
+    pub sys_monitor_show_net: bool,
+    pub sys_monitor_layout: SysMonitorLayout,
+    pub sys_monitor_colored: bool,
+    pub sys_monitor_interval_ms: u32,
+    pub autostart: bool,
+    pub dnd_enabled: bool,
+    pub night_light_enabled: bool,
+    pub hotkeys: HotkeyConfig,
+    pub pinned_tray_apps: Vec<String>,
+    pub hidden_tray_apps: Vec<String>,
+    pub tray_order: Vec<String>,
+    pub quick_tiles: Vec<QuickTileKind>,
+    pub pinned_order: Vec<String>,
+    pub taskbar_order: Vec<String>,
+    pub app_order_moves: Vec<AppOrderMove>,
+    pub update_auto_check: bool,
+    #[serde(default = "default_true")]
+    pub update_notify_new: bool,
+    #[serde(default = "default_true")]
+    pub update_show_notes_after: bool,
+    pub update_channel: UpdateChannel,
+    #[serde(default)]
+    pub update_route: UpdateRoute,
+    #[serde(default = "default_update_proxy")]
+    pub update_proxy: String,
+    pub github_repo: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            language: LanguagePref::Auto,
+            bar_style: BarStyle::Windows11,
+            bar_edge: BarEdge::Bottom,
+            icon_align: IconAlign::Center,
+            theme_mode: ThemeMode::System,
+            material: BackdropMaterial::Mica,
+            glass_opacity: 0.05,
+            glass_blur: 0.45,
+            glass_refraction: 0.68,
+            glass_tint: GlassTintPreset::Auto,
+            liquid_specular: true,
+            mica_tint_strength: 0.35,
+            solid_color_preset: SolidColorPreset::Slate,
+            bar_height: 48,
+            icon_size: 28.0,
+            icon_gap: 10.0,
+            dock_corner_radius: 24.0,
+            dock_margin: 12.0,
+            magnification_enabled: true,
+            dock_anim_preset: DockAnimPreset::MacOsWave,
+            max_zoom_scale: 1.60,
+            zoom_radius: 130.0,
+            spring_response: 0.21,
+            spring_bounce: 0.04,
+            hover_bounce_enabled: true,
+            hover_bounce_delay_ms: 450,
+            hover_bounce_height: 4.5,
+            window_anim_style: WindowAnimStyle::MacGenie,
+            launch_bounce: true,
+            animations_enabled: true,
+            show_thumbnails: true,
+            aero_peek_enabled: true,
+            fullscreen_avoidance: true,
+            auto_hide: false,
+            hide_native_taskbar: true,
+            custom_start_menu: true,
+            custom_search: true,
+            custom_task_view: true,
+            start_all_apps_grid: true,
+            start_pinned_cols: 5,
+            start_pinned_rows: 3,
+            start_pinned_items: Vec::new(),
+            start_pinned_customized: false,
+            show_clock_seconds: true,
+            clock_time_format: "HH:mm:ss".to_string(),
+            clock_date_format: "yyyy/MM/dd".to_string(),
+            calendar_show_analog_clock: false,
+            calendar_week_start: 1,
+            calendar_month_mode: CalendarMonthMode::FullWeek,
+            calendar_show_week_numbers: false,
+            calendar_highlight_weekends: true,
+            calendar_show_holidays: true,
+            calendar_show_lunar: true,
+            show_bar_search: true,
+            show_bar_task_view: true,
+            show_bar_wifi: true,
+            show_bar_bluetooth: true,
+            show_bar_volume: true,
+            show_bar_battery: true,
+            show_bar_ime: true,
+            show_bar_notifications: true,
+            host_third_party_plugins: true,
+            show_unsupported_brightness: false,
+            multi_monitor_mode: MultiMonitorMode::AllMonitors,
+            window_scope: WindowScope::MainAllSecondaryOwn,
+            overflow_mode: TaskbarOverflowMode::OverflowMenu,
+            search_scope: ComponentScope::PrimaryOnly,
+            task_view_scope: ComponentScope::PrimaryOnly,
+            tray_scope: ComponentScope::PrimaryOnly,
+            ime_scope: ComponentScope::PrimaryOnly,
+            qs_scope: ComponentScope::PrimaryOnly,
+            clock_scope: ComponentScope::All,
+            notif_scope: ComponentScope::PrimaryOnly,
+            show_desktop_scope: ComponentScope::PrimaryOnly,
+            thumb_hover_delay_ms: 400,
+            taskbar_middle_click: MiddleClickAction::LaunchNew,
+            middle_click_thumb_close: true,
+            middle_click_qs_mute: true,
+            scroll_volume_enabled: true,
+            tray_outer_gap: 4.0,
+            tray_inner_gap: 6.0,
+            tray_overflow_layout: TrayOverflowLayout::FixedColumns,
+            tray_overflow_fixed_count: 5,
+            tray_overflow_scrollable: false,
+            dock_auto_width: true,
+            dock_padding: 12.0,
+            dock_shadow_strength: 0.42,
+            dock_highlight_strength: 0.78,
+            auto_hide_trigger_px: 3,
+            auto_hide_show_delay_ms: 0,
+            auto_hide_hide_delay_ms: 500,
+            auto_hide_wake_on_win_key: true,
+            auto_hide_excluded_apps: Vec::new(),
+            show_disabled_imes: false,
+            ime_order: Vec::new(),
+            run_as_admin: true,
+            show_sys_monitor: false,
+            sys_monitor_scope: ComponentScope::PrimaryOnly,
+            sys_monitor_show_cpu: true,
+            sys_monitor_show_gpu: true,
+            sys_monitor_show_mem: true,
+            sys_monitor_show_net: true,
+            sys_monitor_layout: SysMonitorLayout::TwoRow,
+            sys_monitor_colored: true,
+            sys_monitor_interval_ms: 1000,
+            autostart: false,
+            dnd_enabled: false,
+            night_light_enabled: false,
+            hotkeys: HotkeyConfig::default(),
+            pinned_tray_apps: Vec::new(),
+            hidden_tray_apps: Vec::new(),
+            tray_order: Vec::new(),
+            quick_tiles: QuickTileKind::default_win11(),
+            pinned_order: Vec::new(),
+            taskbar_order: Vec::new(),
+            app_order_moves: Vec::new(),
+            update_auto_check: true,
+            update_notify_new: true,
+            update_show_notes_after: true,
+            update_channel: UpdateChannel::Stable,
+            update_route: UpdateRoute::Auto,
+            update_proxy: default_update_proxy(),
+            github_repo: String::new(),
+        }
+    }
+}
+
+impl Config {
+    pub fn recommended_sizes_for_logical_width(log_w: i32) -> (i32, f32, f32, f32) {
+        if log_w <= 1440 {
+            (44, 24.0, 8.0, 1.45)
+        } else if log_w <= 1920 {
+            (48, 28.0, 12.0, 1.60)
+        } else if log_w <= 2560 {
+            (52, 32.0, 14.0, 1.70)
+        } else {
+            (56, 34.0, 16.0, 1.80)
+        }
+    }
+
+    pub fn default_for_logical_width(log_w: i32) -> Self {
+        let mut cfg = Self::default();
+        let (h, ic, mar, zoom) = Self::recommended_sizes_for_logical_width(log_w);
+        cfg.bar_height = h;
+        cfg.icon_size = ic;
+        cfg.dock_margin = mar;
+        cfg.max_zoom_scale = zoom;
+        cfg
+    }
+
+    pub fn default_for_current_system() -> Self {
+        let mons = crate::native::enumerate_monitors();
+        let primary = mons.iter().find(|m| m.is_primary).or_else(|| mons.first());
+        let log_w = primary
+            .map(|m| (m.width_px() as f32 / m.scale()).round() as i32)
+            .unwrap_or(1920);
+        Self::default_for_logical_width(log_w)
+    }
+
+    pub fn config_dir() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("FluentBar")
+    }
+
+    pub fn config_path() -> PathBuf {
+        Self::config_dir().join("config.toml")
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&Self::config_path())
+    }
+
+    pub fn load_from(path: &PathBuf) -> Self {
+        let try_recover_bak = || -> Option<Self> {
+            let bak_path = path.with_extension("toml.bak");
+            let bytes = fs::read(&bak_path).ok()?;
+            let text = std::str::from_utf8(&bytes).ok()?;
+            let parsed = toml::from_str::<Config>(text).ok()?;
+            Some(parsed.sanitized())
+        };
+
+        match fs::read(path) {
+            Ok(bytes) => {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    if let Ok(parsed) = toml::from_str::<Config>(text) {
+                        return parsed.sanitized();
+                    }
+                }
+                let corrupt_path = path.with_extension("toml.corrupt");
+                let _ = fs::write(&corrupt_path, &bytes);
+                try_recover_bak().unwrap_or_else(Self::default_for_current_system)
+            }
+            Err(_) => try_recover_bak().unwrap_or_else(Self::default_for_current_system),
+        }
+    }
+
+    pub fn effective_show_search(&self, is_primary: bool) -> bool {
+        self.show_bar_search && self.search_scope.visible_on(is_primary)
+    }
+
+    pub fn effective_show_task_view(&self, is_primary: bool) -> bool {
+        self.show_bar_task_view && self.task_view_scope.visible_on(is_primary)
+    }
+
+    pub fn effective_calendar_show_lunar(&self, lang: crate::i18n::Lang) -> bool {
+        lang == crate::i18n::Lang::ZhCn && self.calendar_show_lunar
+    }
+
+    pub fn effective_show_ime(&self, is_primary: bool) -> bool {
+        self.show_bar_ime && self.ime_scope.visible_on(is_primary)
+    }
+
+    pub fn effective_show_notifications(&self, is_primary: bool) -> bool {
+        self.show_bar_notifications && self.notif_scope.visible_on(is_primary)
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        self.save_to(&Self::config_path())
+    }
+
+    pub fn save_to(&self, path: &PathBuf) -> std::io::Result<()> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, ReplaceFileW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            REPLACEFILE_IGNORE_MERGE_ERRORS,
+        };
+
+        struct TmpGuard(Option<PathBuf>);
+        impl Drop for TmpGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let clean = self.clone().sanitized();
+        let body = toml::to_string_pretty(&clean)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("config.toml");
+        let tmp = path.with_file_name(format!("{file_name}.{pid}.{seq}.tmp"));
+
+        {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            let mut guard = TmpGuard(Some(tmp.clone()));
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+
+            let to_wide_os = |p: &PathBuf| -> Vec<u16> {
+                use std::os::windows::ffi::OsStrExt;
+                p.as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect()
+            };
+
+            let w_dst = to_wide_os(path);
+            let w_tmp = to_wide_os(&tmp);
+            let existing_valid = match fs::read(path) {
+                Ok(bytes) => {
+                    let valid = std::str::from_utf8(&bytes)
+                        .ok()
+                        .and_then(|t| toml::from_str::<Config>(t).ok())
+                        .is_some();
+                    if !valid {
+                        let corrupt_path = path.with_extension("toml.corrupt");
+                        let ctmp = path.with_file_name(format!("{file_name}.{pid}.{seq}.corrupt.tmp"));
+                        let mut cf = fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&ctmp)?;
+                        let mut cguard = TmpGuard(Some(ctmp.clone()));
+                        cf.write_all(&bytes)?;
+                        cf.sync_all()?;
+                        drop(cf);
+                        let w_ctmp = to_wide_os(&ctmp);
+                        let w_corrupt = to_wide_os(&corrupt_path);
+                        unsafe {
+                            MoveFileExW(
+                                PCWSTR(w_ctmp.as_ptr()),
+                                PCWSTR(w_corrupt.as_ptr()),
+                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                            )
+                            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+                        }
+                        cguard.0 = None;
+                    }
+                    Some(valid)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+
+            let bak = path.with_extension("toml.bak");
+            let w_bak = to_wide_os(&bak);
+            let res = match existing_valid {
+                Some(true) => unsafe {
+                    ReplaceFileW(
+                        PCWSTR(w_dst.as_ptr()),
+                        PCWSTR(w_tmp.as_ptr()),
+                        PCWSTR(w_bak.as_ptr()),
+                        REPLACEFILE_IGNORE_MERGE_ERRORS,
+                        None,
+                        None,
+                    )
+                },
+                Some(false) => unsafe {
+                    // Existing main file is corrupt: replace it atomically without rotating it over `.bak`.
+                    MoveFileExW(
+                        PCWSTR(w_tmp.as_ptr()),
+                        PCWSTR(w_dst.as_ptr()),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    )
+                },
+                None => unsafe {
+                    MoveFileExW(
+                        PCWSTR(w_tmp.as_ptr()),
+                        PCWSTR(w_dst.as_ptr()),
+                        MOVEFILE_WRITE_THROUGH,
+                    )
+                },
+            };
+
+            if let Err(err) = res {
+                // Recover main config by copying verified `.bak` through a sibling temp file so `.bak` itself stays intact.
+                if existing_valid == Some(true) && !path.exists() && bak.exists() {
+                    if let Ok(bak_bytes) = fs::read(&bak) {
+                        let bak_ok = std::str::from_utf8(&bak_bytes)
+                            .ok()
+                            .and_then(|t| toml::from_str::<Config>(t).ok())
+                            .is_some();
+                        if bak_ok {
+                            let rtmp = path.with_file_name(format!("{file_name}.{pid}.{seq}.recover.tmp"));
+                            if let Ok(mut rf) = fs::OpenOptions::new().write(true).create_new(true).open(&rtmp) {
+                                let mut rguard = TmpGuard(Some(rtmp.clone()));
+                                if rf.write_all(&bak_bytes).is_ok() && rf.sync_all().is_ok() {
+                                    drop(rf);
+                                    let w_rtmp = to_wide_os(&rtmp);
+                                    let mv_ok = unsafe {
+                                        MoveFileExW(
+                                            PCWSTR(w_rtmp.as_ptr()),
+                                            PCWSTR(w_dst.as_ptr()),
+                                            MOVEFILE_WRITE_THROUGH,
+                                        )
+                                        .is_ok()
+                                    };
+                                    if mv_ok {
+                                        rguard.0 = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return Err(std::io::Error::from_raw_os_error(err.code().0));
+            }
+            guard.0 = None;
+        }
+        Ok(())
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        let def = Self::default();
+        let cf = |v: f32, d: f32, lo: f32, hi: f32| -> f32 {
+            if v.is_finite() { v.clamp(lo, hi) } else { d }
+        };
+        self.glass_opacity = cf(self.glass_opacity, def.glass_opacity, 0.0, 1.0);
+        self.glass_blur = cf(self.glass_blur, def.glass_blur, 0.0, 1.0);
+        self.glass_refraction = cf(self.glass_refraction, def.glass_refraction, 0.0, 1.0);
+        self.mica_tint_strength = cf(self.mica_tint_strength, def.mica_tint_strength, 0.05, 0.85);
+        self.bar_height = self.bar_height.clamp(40, 72);
+        self.icon_size = cf(self.icon_size, def.icon_size, 20.0, 44.0);
+        self.icon_gap = cf(self.icon_gap, def.icon_gap, 2.0, 20.0);
+        self.dock_corner_radius = cf(self.dock_corner_radius, def.dock_corner_radius, 6.0, 36.0);
+        self.dock_margin = cf(self.dock_margin, def.dock_margin, 4.0, 40.0);
+        self.thumb_hover_delay_ms = self.thumb_hover_delay_ms.clamp(50, 1500);
+        self.tray_outer_gap = cf(self.tray_outer_gap, def.tray_outer_gap, 0.0, 16.0);
+        self.tray_inner_gap = cf(self.tray_inner_gap, def.tray_inner_gap, 2.0, 16.0);
+        self.tray_overflow_fixed_count = self.tray_overflow_fixed_count.clamp(2, 10);
+        self.dock_padding = cf(self.dock_padding, def.dock_padding, 6.0, 28.0);
+        self.dock_shadow_strength = cf(self.dock_shadow_strength, def.dock_shadow_strength, 0.0, 1.0);
+        self.dock_highlight_strength = cf(self.dock_highlight_strength, def.dock_highlight_strength, 0.0, 1.0);
+        self.auto_hide_trigger_px = self.auto_hide_trigger_px.clamp(1, 12);
+        self.auto_hide_show_delay_ms = self.auto_hide_show_delay_ms.clamp(0, 500);
+        self.auto_hide_hide_delay_ms = self.auto_hide_hide_delay_ms.clamp(150, 1500);
+        self.sys_monitor_interval_ms = self.sys_monitor_interval_ms.clamp(500, 5000);
+        let mut seen_excl = std::collections::HashSet::new();
+        self.auto_hide_excluded_apps = self
+            .auto_hide_excluded_apps
+            .drain(..)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && seen_excl.insert(s.clone()))
+            .collect();
+        self.max_zoom_scale = cf(self.max_zoom_scale, def.max_zoom_scale, 1.05, 2.20);
+        self.zoom_radius = cf(self.zoom_radius, def.zoom_radius, 60.0, 240.0);
+        self.spring_response = cf(self.spring_response, def.spring_response, 0.10, 0.45);
+        self.spring_bounce = cf(self.spring_bounce, def.spring_bounce, 0.0, 0.45);
+        self.hover_bounce_delay_ms = self.hover_bounce_delay_ms.clamp(100, 1500);
+        self.hover_bounce_height = cf(self.hover_bounce_height, def.hover_bounce_height, 1.0, 10.0);
+        self.start_pinned_cols = self.start_pinned_cols.clamp(4, 6);
+        self.start_pinned_rows = self.start_pinned_rows.clamp(2, 4);
+        self.calendar_week_start %= 7;
+        self.host_third_party_plugins = true;
+        if self.clock_time_format.trim().is_empty() {
+            self.clock_time_format = if self.show_clock_seconds {
+                "HH:mm:ss".to_string()
+            } else {
+                "HH:mm".to_string()
+            };
+        }
+        if self.quick_tiles.is_empty() {
+            self.quick_tiles = Config::default().quick_tiles;
+        }
+        if self.update_proxy.trim().is_empty() {
+            self.update_proxy = default_update_proxy();
+        }
+        self
+    }
+
+    /// Switches material and applies Atrium's paired optical preset defaults for Liquid/Frosted Glass.
+    pub fn apply_material_preset(&mut self, mat: BackdropMaterial) {
+        self.material = mat;
+        match mat {
+            BackdropMaterial::LiquidGlass => {
+                self.glass_opacity = 0.05;
+                self.glass_blur = 0.45;
+                self.glass_refraction = 0.68;
+                self.dock_highlight_strength = 0.80;
+                self.dock_shadow_strength = 0.36;
+                self.liquid_specular = true;
+            }
+            BackdropMaterial::Acrylic => {
+                self.glass_opacity = 0.20;
+                self.glass_blur = 0.90;
+                self.glass_refraction = 0.22;
+                self.dock_highlight_strength = 0.45;
+                self.dock_shadow_strength = 0.36;
+                self.liquid_specular = true;
+            }
+            BackdropMaterial::Mica | BackdropMaterial::MicaAlt | BackdropMaterial::Solid => {}
+        }
+    }
+
+    pub fn is_dark(&self) -> bool {
+        match self.theme_mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => crate::native::detect_system_dark_mode(),
+        }
+    }
+
+    pub fn approx_eq(&self, other: &Self) -> bool {
+        let eqf = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        self.language == other.language
+            && self.bar_style == other.bar_style
+            && self.bar_edge == other.bar_edge
+            && self.icon_align == other.icon_align
+            && self.theme_mode == other.theme_mode
+            && self.material == other.material
+            && eqf(self.glass_opacity, other.glass_opacity)
+            && eqf(self.glass_blur, other.glass_blur)
+            && eqf(self.glass_refraction, other.glass_refraction)
+            && self.glass_tint == other.glass_tint
+            && self.liquid_specular == other.liquid_specular
+            && eqf(self.mica_tint_strength, other.mica_tint_strength)
+            && self.solid_color_preset == other.solid_color_preset
+            && self.bar_height == other.bar_height
+            && eqf(self.icon_size, other.icon_size)
+            && eqf(self.icon_gap, other.icon_gap)
+            && eqf(self.dock_corner_radius, other.dock_corner_radius)
+            && eqf(self.dock_margin, other.dock_margin)
+            && self.magnification_enabled == other.magnification_enabled
+            && self.dock_anim_preset == other.dock_anim_preset
+            && eqf(self.max_zoom_scale, other.max_zoom_scale)
+            && eqf(self.zoom_radius, other.zoom_radius)
+            && eqf(self.spring_response, other.spring_response)
+            && eqf(self.spring_bounce, other.spring_bounce)
+            && self.hover_bounce_enabled == other.hover_bounce_enabled
+            && self.hover_bounce_delay_ms == other.hover_bounce_delay_ms
+            && eqf(self.hover_bounce_height, other.hover_bounce_height)
+            && self.window_anim_style == other.window_anim_style
+            && self.launch_bounce == other.launch_bounce
+            && self.animations_enabled == other.animations_enabled
+            && self.show_thumbnails == other.show_thumbnails
+            && self.aero_peek_enabled == other.aero_peek_enabled
+            && self.taskbar_middle_click == other.taskbar_middle_click
+            && self.middle_click_thumb_close == other.middle_click_thumb_close
+            && self.middle_click_qs_mute == other.middle_click_qs_mute
+            && self.scroll_volume_enabled == other.scroll_volume_enabled
+            && self.fullscreen_avoidance == other.fullscreen_avoidance
+            && self.auto_hide == other.auto_hide
+            && self.hide_native_taskbar == other.hide_native_taskbar
+            && self.custom_start_menu == other.custom_start_menu
+            && self.custom_search == other.custom_search
+            && self.custom_task_view == other.custom_task_view
+            && self.start_all_apps_grid == other.start_all_apps_grid
+            && self.start_pinned_cols == other.start_pinned_cols
+            && self.start_pinned_rows == other.start_pinned_rows
+            && self.start_pinned_items == other.start_pinned_items
+            && self.start_pinned_customized == other.start_pinned_customized
+            && self.show_clock_seconds == other.show_clock_seconds
+            && self.clock_time_format == other.clock_time_format
+            && self.clock_date_format == other.clock_date_format
+            && self.calendar_show_analog_clock == other.calendar_show_analog_clock
+            && self.calendar_week_start == other.calendar_week_start
+            && self.calendar_month_mode == other.calendar_month_mode
+            && self.calendar_show_week_numbers == other.calendar_show_week_numbers
+            && self.calendar_highlight_weekends == other.calendar_highlight_weekends
+            && self.calendar_show_holidays == other.calendar_show_holidays
+            && self.calendar_show_lunar == other.calendar_show_lunar
+            && self.show_bar_search == other.show_bar_search
+            && self.show_bar_task_view == other.show_bar_task_view
+            && self.show_bar_wifi == other.show_bar_wifi
+            && self.show_bar_bluetooth == other.show_bar_bluetooth
+            && self.show_bar_volume == other.show_bar_volume
+            && self.show_bar_battery == other.show_bar_battery
+            && self.show_bar_ime == other.show_bar_ime
+            && self.show_bar_notifications == other.show_bar_notifications
+            && self.host_third_party_plugins == other.host_third_party_plugins
+            && self.show_unsupported_brightness == other.show_unsupported_brightness
+            && self.multi_monitor_mode == other.multi_monitor_mode
+            && self.window_scope == other.window_scope
+            && self.overflow_mode == other.overflow_mode
+            && self.search_scope == other.search_scope
+            && self.task_view_scope == other.task_view_scope
+            && self.tray_scope == other.tray_scope
+            && self.ime_scope == other.ime_scope
+            && self.qs_scope == other.qs_scope
+            && self.clock_scope == other.clock_scope
+            && self.notif_scope == other.notif_scope
+            && self.show_desktop_scope == other.show_desktop_scope
+            && self.thumb_hover_delay_ms == other.thumb_hover_delay_ms
+            && eqf(self.tray_outer_gap, other.tray_outer_gap)
+            && eqf(self.tray_inner_gap, other.tray_inner_gap)
+            && self.tray_overflow_layout == other.tray_overflow_layout
+            && self.tray_overflow_fixed_count == other.tray_overflow_fixed_count
+            && self.tray_overflow_scrollable == other.tray_overflow_scrollable
+            && self.dock_auto_width == other.dock_auto_width
+            && eqf(self.dock_padding, other.dock_padding)
+            && eqf(self.dock_shadow_strength, other.dock_shadow_strength)
+            && eqf(self.dock_highlight_strength, other.dock_highlight_strength)
+            && self.auto_hide_trigger_px == other.auto_hide_trigger_px
+            && self.auto_hide_show_delay_ms == other.auto_hide_show_delay_ms
+            && self.auto_hide_hide_delay_ms == other.auto_hide_hide_delay_ms
+            && self.auto_hide_wake_on_win_key == other.auto_hide_wake_on_win_key
+            && self.auto_hide_excluded_apps == other.auto_hide_excluded_apps
+            && self.show_disabled_imes == other.show_disabled_imes
+            && self.ime_order == other.ime_order
+            && self.run_as_admin == other.run_as_admin
+            && self.show_sys_monitor == other.show_sys_monitor
+            && self.sys_monitor_scope == other.sys_monitor_scope
+            && self.sys_monitor_show_cpu == other.sys_monitor_show_cpu
+            && self.sys_monitor_show_gpu == other.sys_monitor_show_gpu
+            && self.sys_monitor_show_mem == other.sys_monitor_show_mem
+            && self.sys_monitor_show_net == other.sys_monitor_show_net
+            && self.sys_monitor_layout == other.sys_monitor_layout
+            && self.sys_monitor_colored == other.sys_monitor_colored
+            && self.sys_monitor_interval_ms == other.sys_monitor_interval_ms
+            && self.autostart == other.autostart
+            && self.dnd_enabled == other.dnd_enabled
+            && self.night_light_enabled == other.night_light_enabled
+            && self.hotkeys == other.hotkeys
+            && self.pinned_tray_apps == other.pinned_tray_apps
+            && self.hidden_tray_apps == other.hidden_tray_apps
+            && self.tray_order == other.tray_order
+            && self.quick_tiles == other.quick_tiles
+            && self.pinned_order == other.pinned_order
+            && self.taskbar_order == other.taskbar_order
+            && self.app_order_moves == other.app_order_moves
+            && self.update_auto_check == other.update_auto_check
+            && self.update_notify_new == other.update_notify_new
+            && self.update_show_notes_after == other.update_show_notes_after
+            && self.update_channel == other.update_channel
+            && self.update_route == other.update_route
+            && self.update_proxy == other.update_proxy
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_round_trip_and_zero_default_hotkeys() {
+        let mut cfg = Config::default();
+        assert!(!cfg.hotkeys.any_active(), "hotkeys must default to OFF/unbound");
+        assert_eq!(cfg.theme_mode, ThemeMode::System);
+        assert_eq!(cfg.material, BackdropMaterial::Mica);
+        assert_eq!(cfg.window_anim_style, WindowAnimStyle::MacGenie);
+        assert!(!cfg.tray_overflow_scrollable);
+        assert_eq!(cfg.tray_overflow_fixed_count, 5);
+        assert_eq!(cfg.tray_overflow_layout, TrayOverflowLayout::FixedColumns);
+        assert!(cfg.show_bar_task_view && cfg.custom_search && cfg.custom_task_view);
+        assert_eq!(cfg.icon_size, 28.0);
+        assert_eq!(cfg.start_pinned_cols, 5);
+        assert_eq!(cfg.start_pinned_rows, 3);
+
+        cfg.language = LanguagePref::ZhCn;
+        cfg.bar_style = BarStyle::FloatingDock;
+        cfg.max_zoom_scale = 9.0;
+        cfg.glass_opacity = -1.0;
+        cfg.icon_size = 99.0;
+        cfg.spring_response = 0.01;
+        cfg.spring_bounce = 2.0;
+
+        let dir = std::env::temp_dir().join("fluentbar_test_cfg_v3");
+        let path = dir.join("config.toml");
+        cfg.save_to(&path).expect("save config");
+        let loaded = Config::load_from(&path);
+        assert_eq!(loaded.language, LanguagePref::ZhCn);
+        assert_eq!(loaded.bar_style, BarStyle::FloatingDock);
+        assert!((loaded.max_zoom_scale - 2.20).abs() < 0.001);
+        assert!((loaded.glass_opacity - 0.0).abs() < 0.001);
+        assert!((loaded.icon_size - 44.0).abs() < 0.001);
+        assert!((loaded.spring_response - 0.10).abs() < 0.001);
+        assert!((loaded.spring_bounce - 0.45).abs() < 0.001);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn component_scope_matches_win11_defaults_and_visibility() {
+        let def = Config::default();
+        assert_eq!(def.overflow_mode, TaskbarOverflowMode::OverflowMenu);
+        assert!(def.tray_scope.visible_on(true) && !def.tray_scope.visible_on(false));
+        assert!(def.ime_scope.visible_on(true) && !def.ime_scope.visible_on(false));
+        assert!(def.qs_scope.visible_on(true) && !def.qs_scope.visible_on(false));
+        assert!(def.notif_scope.visible_on(true) && !def.notif_scope.visible_on(false));
+        assert!(def.search_scope.visible_on(true) && !def.search_scope.visible_on(false));
+        assert!(def.show_desktop_scope.visible_on(true) && !def.show_desktop_scope.visible_on(false));
+        assert!(def.clock_scope.visible_on(true) && def.clock_scope.visible_on(false));
+
+        assert!(!ComponentScope::SecondaryOnly.visible_on(true));
+        assert!(ComponentScope::SecondaryOnly.visible_on(false));
+        assert!(!ComponentScope::Hidden.visible_on(true) && !ComponentScope::Hidden.visible_on(false));
+    }
+
+    #[test]
+    fn new_spacing_dock_autohide_and_approx_eq_work() {
+        let mut a = Config::default();
+        assert!(a.aero_peek_enabled);
+        assert!(a.run_as_admin);
+        let mut b = a.clone();
+        assert!(a.approx_eq(&b));
+        b.glass_opacity += 0.0001;
+        assert!(a.approx_eq(&b));
+        b.dock_auto_width = false;
+        assert!(!a.approx_eq(&b));
+
+        a.thumb_hover_delay_ms = 5;
+        a.tray_outer_gap = 99.0;
+        a.tray_inner_gap = 0.0;
+        a.dock_padding = 100.0;
+        a.dock_corner_radius = 30.0;
+        a.auto_hide_excluded_apps = vec![" Code.EXE ".into(), "code.exe".into(), " ".into()];
+        let s = a.sanitized();
+        assert_eq!(s.thumb_hover_delay_ms, 50);
+        assert!((s.tray_outer_gap - 16.0).abs() < 0.01);
+        assert!((s.tray_inner_gap - 2.0).abs() < 0.01);
+        assert!((s.dock_padding - 28.0).abs() < 0.01);
+        assert!((s.dock_corner_radius - 30.0).abs() < 0.01);
+        assert_eq!(s.auto_hide_excluded_apps, vec!["code.exe".to_string()]);
+    }
+
+    #[test]
+    fn adaptive_defaults_and_sys_monitor_config_round_trip() {
+        let mut cfg = Config::default_for_logical_width(2560);
+        assert_eq!(cfg.bar_height, 52);
+        assert!((cfg.icon_size - 32.0).abs() < 0.01);
+        assert!((cfg.max_zoom_scale - 1.70).abs() < 0.01);
+        assert!(cfg.sys_monitor_show_cpu && cfg.sys_monitor_show_mem && cfg.sys_monitor_show_net);
+        cfg.sys_monitor_layout = SysMonitorLayout::Minimal;
+        cfg.sys_monitor_colored = false;
+        cfg.sys_monitor_interval_ms = 120;
+        let clean = cfg.sanitized();
+        assert_eq!(clean.sys_monitor_interval_ms, 500);
+        assert_eq!(clean.sys_monitor_layout, SysMonitorLayout::Minimal);
+    }
+
+    #[test]
+    fn atomic_save_creates_backup_and_recovers_corrupt_toml() {
+        let dir = std::env::temp_dir().join(format!("fluentbar_atomic_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        let mut cfg1 = Config::default();
+        cfg1.bar_height = 54;
+        cfg1.save_to(&path).expect("first atomic save");
+
+        let mut cfg2 = cfg1.clone();
+        cfg2.bar_height = 60;
+        cfg2.save_to(&path).expect("overwrite with ReplaceFileW");
+        assert!(path.with_extension("toml.bak").exists(), "backup file must exist after replace");
+
+        // Corrupt main config and ensure load_from preserves .corrupt and recovers from .bak
+        fs::write(&path, "invalid = [toml").unwrap();
+        let recovered = Config::load_from(&path);
+        assert!(path.with_extension("toml.corrupt").exists(), ".corrupt snapshot must be preserved");
+        assert_eq!(recovered.bar_height, 54, "must recover valid backup");
+
+        // Writing to a directory target must fail without clobbering existing contents
+        assert!(cfg2.save_to(&dir).is_err());
+
+        // Invalid UTF-8 recovers from .bak, preserves .corrupt raw bytes, and subsequent save preserves .bak
+        fs::write(&path, &[0xFF, 0xFE, 0x00, 0x61]).unwrap();
+        let rec_utf8 = Config::load_from(&path);
+        assert_eq!(rec_utf8.bar_height, 54);
+        assert_eq!(
+            fs::read(path.with_extension("toml.corrupt")).unwrap(),
+            vec![0xFF, 0xFE, 0x00, 0x61]
+        );
+        let mut cfg3 = rec_utf8.clone();
+        cfg3.bar_height = 58;
+        cfg3.save_to(&path).expect("save over corrupt main succeeds");
+        let bak_after = fs::read_to_string(path.with_extension("toml.bak")).unwrap();
+        let parsed_bak: Config = toml::from_str(&bak_after).unwrap();
+        assert_eq!(parsed_bak.bar_height, 54, "saving over corrupt main must not overwrite valid .bak");
+
+        // Subsequent save over a newly corrupted main file must overwrite stale `.corrupt` with latest raw bytes and keep `.bak`.
+        let corrupt2 = b"broken_v2 = [";
+        fs::write(&path, corrupt2).unwrap();
+        let mut cfg4 = cfg3.clone();
+        cfg4.bar_height = 56;
+        cfg4.save_to(&path).expect("save over second corrupt main succeeds");
+        assert_eq!(fs::read(path.with_extension("toml.corrupt")).unwrap(), corrupt2);
+        let bak_after2: Config =
+            toml::from_str(&fs::read_to_string(path.with_extension("toml.bak")).unwrap()).unwrap();
+        assert_eq!(bak_after2.bar_height, 54);
+
+        // Missing main file recovers from .bak while keeping .bak intact
+        fs::remove_file(&path).unwrap();
+        let rec_missing = Config::load_from(&path);
+        assert_eq!(rec_missing.bar_height, 54);
+        assert!(path.with_extension("toml.bak").exists());
+
+        // Non-finite floats in TOML reset cleanly to defaults
+        let nan_toml = "max_zoom_scale = nan\nspring_response = inf\n";
+        fs::write(&path, nan_toml).unwrap();
+        let rec_nan = Config::load_from(&path);
+        assert!(rec_nan.max_zoom_scale.is_finite());
+        assert!(rec_nan.spring_response.is_finite());
+        assert!((rec_nan.max_zoom_scale - Config::default().max_zoom_scale).abs() < 1e-4);
+
+        // Legacy TOML missing newer fields loads cleanly with Mica & MacGenie defaults
+        let legacy_toml = "bar_height = 50\nshow_bar_search = false\n";
+        fs::write(&path, legacy_toml).unwrap();
+        let rec_legacy = Config::load_from(&path);
+        assert_eq!(rec_legacy.bar_height, 50);
+        assert!(!rec_legacy.show_bar_search);
+        assert_eq!(rec_legacy.material, BackdropMaterial::Mica);
+        assert_eq!(rec_legacy.window_anim_style, WindowAnimStyle::MacGenie);
+        assert_eq!(rec_legacy.tray_overflow_layout, TrayOverflowLayout::FixedColumns);
+        assert_eq!(rec_legacy.tray_overflow_fixed_count, 5);
+        assert!(!rec_legacy.tray_overflow_scrollable);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glass_presets_and_new_glass_fields_sanitize_and_roundtrip() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.glass_tint, GlassTintPreset::Auto);
+
+        cfg.apply_material_preset(BackdropMaterial::LiquidGlass);
+        assert_eq!(cfg.material, BackdropMaterial::LiquidGlass);
+        assert!((cfg.glass_opacity - 0.05).abs() < 1e-4);
+        assert!((cfg.glass_blur - 0.45).abs() < 1e-4);
+        assert!((cfg.glass_refraction - 0.68).abs() < 1e-4);
+        assert!((cfg.dock_highlight_strength - 0.80).abs() < 1e-4);
+
+        let mut frosted = cfg.clone();
+        frosted.apply_material_preset(BackdropMaterial::Acrylic);
+        assert_eq!(frosted.material, BackdropMaterial::Acrylic);
+        assert!((frosted.glass_opacity - 0.20).abs() < 1e-4);
+        assert!(frosted.glass_opacity > cfg.glass_opacity);
+        assert!(frosted.glass_blur > cfg.glass_blur);
+        assert!(frosted.glass_refraction < cfg.glass_refraction);
+        assert!(frosted.dock_highlight_strength < cfg.dock_highlight_strength);
+        assert!(!cfg.approx_eq(&frosted));
+
+        let mut changed = cfg.clone();
+        changed.glass_blur = 0.90;
+        assert!(!cfg.approx_eq(&changed));
+        changed = cfg.clone();
+        changed.glass_refraction = 0.15;
+        assert!(!cfg.approx_eq(&changed));
+        changed = cfg.clone();
+        changed.glass_tint = GlassTintPreset::CoolBlue;
+        assert!(!cfg.approx_eq(&changed));
+
+        cfg.glass_opacity = 0.0;
+        cfg.glass_blur = f32::NAN;
+        cfg.glass_refraction = 3.5;
+        cfg.bar_height = 68;
+        cfg.dock_corner_radius = 34.0;
+        let clean = cfg.sanitized();
+        assert!((clean.glass_opacity - 0.0).abs() < 1e-5);
+        assert!((clean.glass_blur - Config::default().glass_blur).abs() < 1e-4);
+        assert!((clean.glass_refraction - 1.0).abs() < 1e-4);
+        assert_eq!(clean.bar_height, 68);
+        assert!((clean.dock_corner_radius - 34.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hotkey_config_win_n_and_win_space_defaults_recommended_and_roundtrip() {
+        let def = HotkeyConfig::default();
+        assert!(!def.intercept_win_n);
+        assert!(!def.intercept_win_space);
+        assert!(!def.any_active());
+
+        let rec = HotkeyConfig::recommended();
+        assert!(rec.intercept_win_n);
+        assert!(rec.intercept_win_space);
+        assert!(rec.any_active());
+
+        let mut only_n = HotkeyConfig::default();
+        only_n.intercept_win_n = true;
+        assert!(only_n.any_active());
+
+        let mut only_space = HotkeyConfig::default();
+        only_space.intercept_win_space = true;
+        assert!(only_space.any_active());
+
+        let mut cfg = Config::default();
+        cfg.hotkeys = rec;
+        let toml_str = toml::to_string_pretty(&cfg).expect("serialize config");
+        let parsed: Config = toml::from_str(&toml_str).expect("deserialize config");
+        assert!(parsed.hotkeys.intercept_win_n);
+        assert!(parsed.hotkeys.intercept_win_space);
+    }
+
+    #[test]
+    fn update_route_and_preferences_roundtrip_and_default_safely() {
+        let def = Config::default();
+        assert!(def.update_auto_check);
+        assert!(def.update_notify_new);
+        assert!(def.update_show_notes_after);
+        assert_eq!(def.update_channel, UpdateChannel::Stable);
+        assert_eq!(def.update_route, UpdateRoute::Auto);
+        assert_eq!(def.update_proxy, "https://gh-proxy.com/");
+
+        let mut mod_cfg = def.clone();
+        mod_cfg.update_notify_new = false;
+        mod_cfg.update_show_notes_after = false;
+        mod_cfg.update_route = UpdateRoute::ProxyOnly;
+        mod_cfg.update_proxy = "https://ghfast.top/".to_string();
+        assert!(!def.approx_eq(&mod_cfg));
+
+        let toml_str = toml::to_string_pretty(&mod_cfg).expect("serialize update cfg");
+        let parsed: Config = toml::from_str(&toml_str).expect("deserialize update cfg");
+        assert!(!parsed.update_notify_new);
+        assert!(!parsed.update_show_notes_after);
+        assert_eq!(parsed.update_route, UpdateRoute::ProxyOnly);
+        assert_eq!(parsed.update_proxy, "https://ghfast.top/");
+
+        let mut blank_proxy = parsed;
+        blank_proxy.update_proxy = "   ".to_string();
+        let cleaned = blank_proxy.sanitized();
+        assert_eq!(cleaned.update_proxy, "https://gh-proxy.com/");
+    }
+
+    #[test]
+    fn middle_click_settings_roundtrip_and_default_safely() {
+        let def = Config::default();
+        assert_eq!(def.taskbar_middle_click, MiddleClickAction::LaunchNew);
+        assert!(def.middle_click_thumb_close);
+        assert!(def.middle_click_qs_mute);
+
+        let mut custom = def.clone();
+        custom.taskbar_middle_click = MiddleClickAction::MinimizeOrRestore;
+        custom.middle_click_thumb_close = false;
+        custom.middle_click_qs_mute = false;
+        assert!(!def.approx_eq(&custom));
+
+        let toml_str = toml::to_string_pretty(&custom).expect("serialize middle-click cfg");
+        let parsed: Config = toml::from_str(&toml_str).expect("deserialize middle-click cfg");
+        assert_eq!(parsed.taskbar_middle_click, MiddleClickAction::MinimizeOrRestore);
+        assert!(!parsed.middle_click_thumb_close);
+        assert!(!parsed.middle_click_qs_mute);
+    }
+
+    #[test]
+    fn scroll_volume_setting_defaults_true_and_roundtrips() {
+        let def = Config::default();
+        assert!(def.scroll_volume_enabled);
+
+        let mut custom = def.clone();
+        custom.scroll_volume_enabled = false;
+        assert!(!def.approx_eq(&custom));
+
+        let toml_str = toml::to_string_pretty(&custom).expect("serialize scroll volume cfg");
+        let parsed: Config = toml::from_str(&toml_str).expect("deserialize scroll volume cfg");
+        assert!(!parsed.scroll_volume_enabled);
+
+        let omitted: Config = toml::from_str("").expect("deserialize empty config");
+        assert!(omitted.scroll_volume_enabled);
+    }
+
+    #[test]
+    fn ime_order_defaults_empty_and_roundtrips() {
+        let def = Config::default();
+        assert!(def.ime_order.is_empty());
+
+        let mut custom = def.clone();
+        custom.ime_order = vec![
+            "kbd:0409:04090409".to_string(),
+            "tip:0804:{4FDCA82D-E923-49BF-9E75-BB906B93B8BB}{8119F8E0-CF81-423B-9189-C0D7374324B3}"
+                .to_string(),
+        ];
+        assert!(!def.approx_eq(&custom));
+
+        let toml_str = toml::to_string_pretty(&custom).expect("serialize ime_order cfg");
+        let parsed: Config = toml::from_str(&toml_str).expect("deserialize ime_order cfg");
+        assert_eq!(parsed.ime_order, custom.ime_order);
+    }
+}

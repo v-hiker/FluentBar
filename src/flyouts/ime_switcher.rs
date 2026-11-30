@@ -1,0 +1,456 @@
+use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+
+use crate::config::{BarEdge, Config};
+use crate::flyouts::{PopupCursor, PopupEvent, PopupHost};
+use crate::i18n::Lang;
+use crate::native::MonitorDesc;
+use crate::render::motion::Spring;
+use crate::render::{
+    draw_bitmap, draw_flyout_surface, draw_text, fill_rect, fill_round_rect, stroke_round_rect,
+    HitRect, RenderEngine, ThemePalette,
+};
+use crate::taskbar::ime::{
+    enumerate_all_installed_ime_profiles_ordered, enumerate_enabled_ime_profiles_ordered,
+    ime_lang_badge, ime_lang_label, ImeIconCache, ImeProfileInfo,
+};
+
+pub fn step_ime_switcher_index(current: usize, len: usize, backward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let cur = current % len;
+    if backward {
+        (cur + len - 1) % len
+    } else {
+        (cur + 1) % len
+    }
+}
+
+pub struct ImeSwitcherFlyout {
+    pub host: PopupHost,
+    profiles: Vec<ImeProfileInfo>,
+    selected_idx: usize,
+    hovered_idx: Option<usize>,
+    sel_spring: Spring,
+    ime_icons: ImeIconCache,
+    row_rects: Vec<HitRect>,
+    scroll_y: f32,
+    max_scroll: f32,
+    surface_gen: u64,
+    last_mon: Option<MonitorDesc>,
+}
+
+impl ImeSwitcherFlyout {
+    pub fn new(
+        engine: &RenderEngine,
+        tag: usize,
+        cb: unsafe fn(usize, PopupEvent),
+    ) -> windows::core::Result<Self> {
+        let host = PopupHost::new(engine, "FluentBarImeSwitcher", 304, 240, tag, cb)?;
+        let mut sel_spring = Spring::new(0.0, 0.16, 0.08);
+        sel_spring.snap(0.0);
+        Ok(Self {
+            host,
+            profiles: Vec::new(),
+            selected_idx: 0,
+            hovered_idx: None,
+            sel_spring,
+            ime_icons: ImeIconCache::new(),
+            row_rects: Vec::new(),
+            scroll_y: 0.0,
+            max_scroll: 0.0,
+            surface_gen: 0,
+            last_mon: None,
+        })
+    }
+
+    fn compute_dims(count: usize, mon: &MonitorDesc) -> (i32, i32) {
+        let rows = count.clamp(1, 7) as i32;
+        let pref_w = 304;
+        let pref_h = 40 + rows * 54 + 28 + 12;
+        PopupHost::compute_clamped_viewport(pref_w, pref_h, mon)
+    }
+
+    fn anchor_for_monitor(cfg: &Config, mon: &MonitorDesc) -> POINT {
+        let wa = mon.work_area();
+        let sc = mon.scale().max(1.0);
+        let pad_x = (12.0 * sc).round() as i32;
+        let y = match cfg.bar_edge {
+            BarEdge::Top => wa.top + (6.0 * sc).round() as i32,
+            BarEdge::Bottom => wa.bottom - (6.0 * sc).round() as i32,
+        };
+        POINT {
+            x: wa.right - pad_x,
+            y,
+        }
+    }
+
+    fn ensure_selected_visible(&mut self, list_h: f32) {
+        let row_h = 54.0f32;
+        let top = self.selected_idx as f32 * row_h;
+        let bot = top + row_h;
+        if top < self.scroll_y {
+            self.scroll_y = top;
+        } else if bot > self.scroll_y + list_h {
+            self.scroll_y = (bot - list_h).max(0.0);
+        }
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
+    }
+
+    pub fn open_or_step(
+        &mut self,
+        engine: &RenderEngine,
+        cfg: &Config,
+        mon: &MonitorDesc,
+        backward: bool,
+    ) {
+        self.last_mon = Some(mon.clone());
+        if !self.host.visible {
+            self.host.begin_show_round();
+            let mut list = enumerate_enabled_ime_profiles_ordered(&cfg.ime_order);
+            if list.is_empty() {
+                list = enumerate_all_installed_ime_profiles_ordered(&cfg.ime_order);
+                if list.len() > 1 {
+                    list.truncate(1);
+                }
+            }
+            self.profiles = list;
+            let active_idx = self
+                .profiles
+                .iter()
+                .position(|p| p.is_active)
+                .unwrap_or(0);
+            self.selected_idx = step_ime_switcher_index(active_idx, self.profiles.len(), backward);
+            self.hovered_idx = None;
+            self.scroll_y = 0.0;
+            self.sel_spring.snap(active_idx as f32);
+            self.sel_spring.set_target(self.selected_idx as f32);
+
+            let (w_log, h_log) = Self::compute_dims(self.profiles.len(), mon);
+            let anchor = Self::anchor_for_monitor(cfg, mon);
+            self.host
+                .set_size_and_place(w_log, h_log, anchor, mon, false, cfg);
+            self.render(engine, cfg);
+            if !self.host.try_present_and_show(false, cfg.animations_enabled) {
+                self.render(engine, cfg);
+                if !self.host.try_present_and_show(false, cfg.animations_enabled) {
+                    self.host.schedule_recover_retry();
+                }
+            }
+            if (self.sel_spring.value - self.sel_spring.target).abs() > 0.001 {
+                self.host.ensure_anim_timer();
+            }
+        } else {
+            self.selected_idx =
+                step_ime_switcher_index(self.selected_idx, self.profiles.len(), backward);
+            self.sel_spring.set_target(self.selected_idx as f32);
+            self.render(engine, cfg);
+            let _ = self.host.try_present_and_show(false, false);
+            self.host.ensure_anim_timer();
+        }
+    }
+
+    pub fn commit_and_hide(&mut self) -> Option<ImeProfileInfo> {
+        crate::native::clear_win_space_session();
+        if !self.host.visible {
+            return None;
+        }
+        let chosen = self.profiles.get(self.selected_idx).cloned();
+        self.host.hide();
+        chosen
+    }
+
+    pub fn cancel_and_hide(&mut self) {
+        crate::native::clear_win_space_session();
+        self.hovered_idx = None;
+        self.host.hide();
+    }
+
+    pub fn handle_event(
+        &mut self,
+        ev: PopupEvent,
+        engine: &RenderEngine,
+        cfg: &Config,
+    ) -> Option<ImeProfileInfo> {
+        match ev {
+            PopupEvent::Move(lx, ly) => {
+                let next_hov = self.row_rects.iter().position(|r| r.contains(lx, ly));
+                self.host.set_cursor(if next_hov.is_some() {
+                    PopupCursor::Hand
+                } else {
+                    PopupCursor::Arrow
+                });
+                if next_hov != self.hovered_idx {
+                    self.hovered_idx = next_hov;
+                    self.render(engine, cfg);
+                    let _ = self.host.surface.end_and_present();
+                }
+            }
+            PopupEvent::Leave => {
+                self.host.set_cursor(PopupCursor::Arrow);
+                if self.hovered_idx.take().is_some() {
+                    self.render(engine, cfg);
+                    let _ = self.host.surface.end_and_present();
+                }
+            }
+            PopupEvent::Up(lx, ly) => {
+                if let Some(idx) = self.row_rects.iter().position(|r| r.contains(lx, ly)) {
+                    self.selected_idx = idx;
+                    return self.commit_and_hide();
+                }
+            }
+            PopupEvent::Wheel(delta) => {
+                if self.max_scroll > 0.5 {
+                    self.scroll_y = (self.scroll_y - (delta as f32 / 120.0) * 42.0)
+                        .clamp(0.0, self.max_scroll);
+                    self.render(engine, cfg);
+                    let _ = self.host.surface.end_and_present();
+                }
+            }
+            PopupEvent::Cancel | PopupEvent::Deactivate => {
+                self.cancel_and_hide();
+            }
+            PopupEvent::AnimTick => {
+                let host_moving = self.host.tick_anim();
+                let dt = 1.0 / (self.host.refresh_hz.max(30) as f32);
+                let sel_moving = self.sel_spring.step(dt);
+                if sel_moving && !host_moving {
+                    self.host.ensure_anim_timer();
+                }
+                if self.host.visible {
+                    self.render(engine, cfg);
+                    let _ = self.host.surface.end_and_present();
+                }
+            }
+            PopupEvent::RecoverRedraw => {
+                if self.host.visible {
+                    self.render(engine, cfg);
+                    let _ = self.host.try_present_and_show(false, false);
+                }
+            }
+            PopupEvent::Down(_, _)
+            | PopupEvent::RightUp(_, _)
+            | PopupEvent::Char(_)
+            | PopupEvent::KeyDown(_)
+            | PopupEvent::CaretTick
+            | PopupEvent::RefreshTick => {}
+        }
+        None
+    }
+
+    pub fn self_test_render(&mut self, engine: &RenderEngine, cfg: &Config, mon: &MonitorDesc) -> bool {
+        self.profiles = enumerate_all_installed_ime_profiles_ordered(&cfg.ime_order);
+        if self.profiles.is_empty() {
+            self.profiles.push(ImeProfileInfo {
+                description: "中文输入法".to_string(),
+                icon_file: String::new(),
+                icon_index: 0,
+                dw_profile_type: 1,
+                lang_id: 0x0804,
+                clsid: Default::default(),
+                guid_profile: Default::default(),
+                hkl: 0,
+                is_active: true,
+                enabled: true,
+                is_default: false,
+            });
+        }
+        self.selected_idx = 0;
+        self.sel_spring.snap(0.0);
+        let (w_log, h_log) = Self::compute_dims(self.profiles.len(), mon);
+        let anchor = Self::anchor_for_monitor(cfg, mon);
+        self.host
+            .set_size_and_place(w_log, h_log, anchor, mon, false, cfg);
+        self.render(engine, cfg);
+        let ok = self.host.surface.present_clean();
+        self.host.hide();
+        ok
+    }
+
+    pub fn render(&mut self, engine: &RenderEngine, cfg: &Config) {
+        let gen = self.host.surface.device_generation;
+        if gen != self.surface_gen {
+            self.surface_gen = gen;
+            self.ime_icons.clear();
+        }
+        let wf = (self.host.width as f32 / self.host.scale.max(1.0)).max(200.0);
+        let hf = (self.host.height as f32 / self.host.scale.max(1.0)).max(120.0);
+        let pal = ThemePalette::from_config(cfg);
+        let lang = Lang::resolve(cfg.language);
+        let zh_ui = lang == Lang::ZhCn;
+
+        let list_top = 40.0f32;
+        let foot_h = 28.0f32;
+        let list_h = (hf - list_top - foot_h - 6.0).max(54.0);
+        let total_rows_h = self.profiles.len() as f32 * 54.0;
+        self.max_scroll = (total_rows_h - list_h).max(0.0);
+        self.ensure_selected_visible(list_h);
+
+        self.host.begin_draw();
+        let dc = &self.host.surface.dc;
+        draw_flyout_surface(dc, wf, hf, pal.flyout_tint, &pal, cfg.material);
+
+        // Header
+        draw_text(
+            dc,
+            if zh_ui { "切换输入法" } else { "Input Method" },
+            &engine.fonts.body_bold_left,
+            14.0,
+            10.0,
+            wf - 108.0,
+            22.0,
+            pal.text_primary,
+        );
+        let pill_w = 78.0f32;
+        let pill_x = wf - pill_w - 12.0;
+        fill_round_rect(dc, pill_x, 11.0, pill_w, 20.0, 5.0, pal.card_bg);
+        stroke_round_rect(dc, pill_x + 0.5, 11.5, pill_w - 1.0, 19.0, 5.0, 1.0, pal.border);
+        draw_text(
+            dc,
+            "Win+Space",
+            &engine.fonts.clock_date,
+            pill_x,
+            11.0,
+            pill_w,
+            20.0,
+            pal.text_secondary,
+        );
+        fill_rect(dc, 12.0, 36.0, wf - 24.0, 1.0, pal.border.with_alpha(0.65));
+
+        self.row_rects.clear();
+        unsafe {
+            dc.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: 6.0,
+                    top: list_top,
+                    right: wf - 6.0,
+                    bottom: list_top + list_h,
+                },
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+
+        // Animated selection highlight
+        if !self.profiles.is_empty() {
+            let hl_y = list_top + self.sel_spring.value * 54.0 + 3.0 - self.scroll_y;
+            let hl_r = HitRect::new(10.0, hl_y, wf - 20.0, 48.0);
+            fill_round_rect(dc, hl_r.x, hl_r.y, hl_r.w, hl_r.h, 8.0, pal.card_active);
+            stroke_round_rect(
+                dc,
+                hl_r.x + 0.5,
+                hl_r.y + 0.5,
+                hl_r.w - 1.0,
+                hl_r.h - 1.0,
+                8.0,
+                1.0,
+                pal.accent.with_alpha(0.55),
+            );
+            fill_round_rect(dc, hl_r.x + 4.0, hl_r.y + 12.0, 3.0, 24.0, 1.5, pal.accent);
+        }
+
+        for (i, prof) in self.profiles.iter().enumerate() {
+            let ry = list_top + i as f32 * 54.0 + 3.0 - self.scroll_y;
+            let rr = HitRect::new(10.0, ry, wf - 20.0, 48.0);
+            self.row_rects.push(rr);
+            if ry + 48.0 < list_top || ry > list_top + list_h {
+                continue;
+            }
+            if self.hovered_idx == Some(i) && i != self.selected_idx {
+                fill_round_rect(dc, rr.x, rr.y, rr.w, rr.h, 8.0, pal.card_hover);
+            }
+
+            // Icon plate
+            let ix = rr.x + 12.0;
+            let iy = rr.y + 7.0;
+            fill_round_rect(dc, ix, iy, 34.0, 34.0, 7.0, pal.pill_bg);
+            if let Some(bmp) = self.ime_icons.get(dc, &prof.icon_file, prof.icon_index) {
+                draw_bitmap(
+                    dc,
+                    &bmp,
+                    D2D_RECT_F {
+                        left: ix + 6.0,
+                        top: iy + 6.0,
+                        right: ix + 28.0,
+                        bottom: iy + 28.0,
+                    },
+                );
+            } else {
+                draw_text(
+                    dc,
+                    ime_lang_badge(prof.lang_id),
+                    &engine.fonts.body_bold_center,
+                    ix,
+                    iy,
+                    34.0,
+                    34.0,
+                    if i == self.selected_idx { pal.accent } else { pal.text_primary },
+                );
+            }
+
+            let tx = ix + 44.0;
+            let tw = (rr.w - 64.0).max(60.0);
+            draw_text(
+                dc,
+                &prof.description,
+                &engine.fonts.body_bold_left,
+                tx,
+                rr.y + 6.0,
+                tw,
+                20.0,
+                pal.text_primary,
+            );
+            let mut sub = ime_lang_label(prof.lang_id, zh_ui);
+            if prof.is_active {
+                sub.push_str(if zh_ui { " · 当前使用" } else { " · Active" });
+            }
+            draw_text(
+                dc,
+                &sub,
+                &engine.fonts.caption_left,
+                tx,
+                rr.y + 25.0,
+                tw,
+                16.0,
+                pal.text_secondary,
+            );
+        }
+
+        unsafe {
+            dc.PopAxisAlignedClip();
+        }
+
+        fill_rect(dc, 12.0, hf - foot_h - 2.0, wf - 24.0, 1.0, pal.border.with_alpha(0.65));
+        draw_text(
+            dc,
+            if zh_ui {
+                "松开 Win 确认 · Shift+Space 反向 · Esc 取消"
+            } else {
+                "Release Win to switch · Shift+Space prev · Esc cancel"
+            },
+            &engine.fonts.caption_center,
+            10.0,
+            hf - foot_h,
+            wf - 20.0,
+            24.0,
+            pal.text_secondary,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::step_ime_switcher_index;
+
+    #[test]
+    fn step_ime_switcher_wraps_forward_and_backward() {
+        assert_eq!(step_ime_switcher_index(0, 0, false), 0);
+        assert_eq!(step_ime_switcher_index(0, 1, false), 0);
+        assert_eq!(step_ime_switcher_index(0, 1, true), 0);
+        assert_eq!(step_ime_switcher_index(0, 3, false), 1);
+        assert_eq!(step_ime_switcher_index(2, 3, false), 0);
+        assert_eq!(step_ime_switcher_index(0, 3, true), 2);
+        assert_eq!(step_ime_switcher_index(1, 3, true), 0);
+    }
+}
