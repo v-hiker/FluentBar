@@ -12,6 +12,18 @@ Windows 11 x64 便携版，下载后双击运行。
 
 首次运行默认接管任务栏。右键点击托盘中的 FluentBar 图标，可以打开「FluentBar 设置」。启动时可能出现 Windows 管理员权限确认，标准权限也可通过命令行启动。
 
+## 界面截图
+
+**任务栏预览与外观设置**
+
+![FluentBar 外观设置，包含任务栏应用区与状态区预览](docs/screenshots/taskbar-settings.png)
+
+**快捷设置**
+
+<img src="docs/screenshots/quick-settings.png" alt="FluentBar 快捷设置，包含媒体播放、网络、蓝牙、投影和音量" width="400">
+
+截图由 GitHub Actions 的 Windows 运行器使用演示数据渲染。
+
 ## 主要功能
 
 - **应用区**　显示 Windows 的固定应用和正在运行的窗口。支持在 FluentBar 内拖动排序、实时窗口缩略图，并可设置缩略图的悬停延迟。
