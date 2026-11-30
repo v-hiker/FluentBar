@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use windows::core::{PCSTR, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::config::{Config, UpdateChannel, UpdateRoute};
@@ -199,22 +200,20 @@ pub fn current_version_changelog(lang: Lang) -> (&'static str, &'static [&'stati
         (
             concat!("FluentBar v", env!("CARGO_PKG_VERSION"), " · 稳定版"),
             &[
-                "• 全自绘 Direct2D + DirectComposition 原生任务栏：支持贴底全宽与悬浮胶囊 Dock 形态、液态玻璃 / 磨砂玻璃 / Mica / 纯色实时材质调节",
-                "• 完整任务栏交互：窗口缩略图悬停预览与 Aero Peek、鼠标中键/右键系统菜单、固定与拖拽排序、全屏与自动隐藏热区",
-                "• 原生系统托盘接管：托盘区与溢出面板双向拖拽排序、实时热重载、监控插件无缝承载",
-                "• 自研现代 Fluent 浮层：开始菜单（拼音首字母索引）、极速启动搜索、快捷控制中心（音量/蓝牙/WLAN/亮度/电池）、日历与黄历、独立通知中心与任务视图",
-                "• 输入法与全局热键：跨进程语言栏右键原生设置菜单、系统已安装输入法快速启停、Win + Space 现代输入法切换浮层及统一快捷键接管页",
+                "• 修复开始菜单确认重启或关机后无响应的问题。Windows 拒绝请求时会显示具体错误。",
+                "• 补齐开始按钮右键菜单的系统管理、终端、搜索和运行入口，并按用途分组。",
+                "• 在“关机或注销”子菜单中提供重启、关机、注销和锁屏，并按系统可用性显示睡眠与休眠。",
+                "• 双击下载的新版 EXE 时会比较正在运行的版本，并在需要时接替旧实例。",
             ],
         )
     } else {
         (
             concat!("FluentBar v", env!("CARGO_PKG_VERSION"), " · Stable"),
             &[
-                "• Native Direct2D + DirectComposition taskbar with Windows 11 Bar & Floating Dock modes and live Liquid Glass / Frosted Glass / Mica / Solid materials",
-                "• Full taskbar workflow: window thumbnail previews & Aero Peek, system jump lists, pinned apps, drag reordering, fullscreen avoidance & auto-hide edge trigger",
-                "• Seamless system tray hosting: bidirectional drag between bar and overflow grid plus third-party taskbar monitor support",
-                "• Modern Fluent flyouts: Start menu with Pinyin initials, Quick Search launcher, Quick Settings, Calendar & Almanac, Notifications Center, and Task View",
-                "• IME & Hotkeys: native cross-process LangBar right-click menu, installed IME manager, modern Win+Space switcher, and unified Shortcuts & Takeover page",
+                "• Fixed unresponsive Restart and Shut down confirmations in Start. Windows errors are shown when a request fails.",
+                "• Added system management, Terminal, Search, and Run to the Start context menu and grouped related tools.",
+                "• Added a Shut down or sign out submenu, with sleep and hibernate shown when available.",
+                "• Opening a downloaded EXE compares it with the running version and replaces the older instance when needed.",
             ],
         )
     }
@@ -1936,17 +1935,28 @@ impl SwappedExecutable {
         }
         let res = std::fs::rename(&self.backup_path, &self.target_exe)
             .map_err(|e| format!("Failed to restore backup executable: {e}"));
-        let _ = std::fs::remove_file(&temp_bad);
+        if res.is_ok() {
+            let _ = std::fs::remove_file(&temp_bad);
+        }
         res
     }
 }
 
+struct UpdateHandle(HANDLE);
+
+impl Drop for UpdateHandle {
+    fn drop(&mut self) {
+        unsafe { let _ = CloseHandle(self.0); }
+    }
+}
+
 pub struct ApplyGuard {
-    _priv: (),
+    lock: UpdateHandle,
 }
 
 impl Drop for ApplyGuard {
     fn drop(&mut self) {
+        unsafe { let _ = ReleaseMutex(self.lock.0); }
         APPLY_IN_PROGRESS.store(false, AtomicOrdering::SeqCst);
     }
 }
@@ -1954,18 +1964,349 @@ impl Drop for ApplyGuard {
 pub fn try_begin_apply_update() -> Option<ApplyGuard> {
     if APPLY_IN_PROGRESS
         .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::Acquire)
-        .is_ok()
+        .is_err()
     {
-        Some(ApplyGuard { _priv: () })
-    } else {
-        None
+        return None;
     }
+    let name = to_wide("Local\\FluentBar_ApplyUpdate");
+    let lock = unsafe {
+        CreateMutexW(None, true, PCWSTR(name.as_ptr())).ok().and_then(|handle| {
+            let already_exists = GetLastError() == ERROR_ALREADY_EXISTS;
+            let handle = UpdateHandle(handle);
+            (!already_exists).then_some(handle)
+        })
+    };
+    if let Some(lock) = lock {
+        return Some(ApplyGuard { lock });
+    }
+    APPLY_IN_PROGRESS.store(false, AtomicOrdering::SeqCst);
+    None
 }
 
 fn normalize_path_cmp(p: &Path) -> String {
     let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let s = resolved.to_string_lossy().to_ascii_lowercase();
     s.strip_prefix("\\\\?\\").unwrap_or(&s).to_string()
+}
+
+pub(crate) const DOWNLOADED_UPDATE_RETRY: &str = "--apply-downloaded-update";
+pub(crate) const DOWNLOADED_UPDATE_CHILD: &str = "--downloaded-update-child";
+
+fn strict_release_version(version: &str) -> Option<(u16, u16, u16)> {
+    let mut components = version.split('.');
+    let number = |part: &str| {
+        if part.is_empty() || (part.starts_with('0') && part.len() != 1)
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
+            None
+        } else {
+            part.parse().ok()
+        }
+    };
+    let version = (
+        number(components.next()?)?,
+        number(components.next()?)?,
+        number(components.next()?)?,
+    );
+    components.next().is_none().then_some(version)
+}
+
+fn downloaded_version_can_replace(source_version: &str, installed_version: &str, running_source_version: &str) -> bool {
+    match (
+        strict_release_version(source_version),
+        strict_release_version(installed_version),
+        strict_release_version(running_source_version),
+    ) {
+        (Some(source), Some(installed), Some(running_source)) => {
+            source == running_source && source > installed
+        }
+        _ => false,
+    }
+}
+
+fn fluentbar_product_version(path: &Path) -> Option<String> {
+    let exe = path.to_str()?;
+    let name = crate::taskbar::read_pe_version_string(exe, "ProductName")?;
+    if !name.eq_ignore_ascii_case("FluentBar") {
+        return None;
+    }
+    crate::taskbar::read_pe_version_string(exe, "ProductVersion")
+}
+
+fn process_image_path(process: HANDLE) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::core::PWSTR;
+    use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+    let mut buffer = vec![0u16; 32_768];
+    let mut len = buffer.len() as u32;
+    unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len) }.ok()?;
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len as usize])))
+}
+
+fn open_process_query_token(process: HANDLE) -> Option<UpdateHandle> {
+    use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::System::Threading::OpenProcessToken;
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
+    Some(UpdateHandle(token))
+}
+
+fn tokens_belong_to_same_user(current: &UpdateHandle, previous: &UpdateHandle) -> bool {
+    use std::mem::{size_of, size_of_val};
+    use windows::Win32::Security::{EqualSid, GetTokenInformation, TokenUser, SECURITY_MAX_SID_SIZE, TOKEN_USER};
+    const WORDS: usize = (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize)
+        .div_ceil(size_of::<usize>());
+    let mut users = [[0usize; WORDS]; 2];
+    for (token, buffer) in [current, previous].into_iter().zip(users.iter_mut()) {
+        let mut returned = 0;
+        let read = unsafe {
+            GetTokenInformation(token.0, TokenUser, Some(buffer.as_mut_ptr().cast()),
+                size_of_val(buffer) as u32, &mut returned)
+        };
+        if read.is_err() || returned < size_of::<TOKEN_USER>() as u32 {
+            return false;
+        }
+    }
+    let [current_sid, previous_sid] = users.each_ref().map(|buffer| unsafe {
+        (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid
+    });
+    unsafe { EqualSid(current_sid, previous_sid) }.is_ok()
+}
+
+fn process_token_elevated(token: &UpdateHandle) -> Option<bool> {
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION};
+    unsafe {
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned = 0;
+        GetTokenInformation(
+            token.0, TokenElevation, Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut returned,
+        ).ok()?;
+        Some(elevation.TokenIsElevated != 0)
+    }
+}
+
+fn request_downloaded_update_elevation(source: &Path, old_pid: u32) -> Result<bool, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
+    let args = to_wide(&format!("{DOWNLOADED_UPDATE_RETRY} {old_pid}"));
+    let result = unsafe {
+        ShellExecuteW(HWND::default(), windows::core::w!("runas"), PCWSTR(source.as_ptr()),
+            PCWSTR(args.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL)
+    };
+    if result.0 as isize > 32 {
+        Ok(true)
+    } else {
+        Err("Windows did not authorize the downloaded update".to_string())
+    }
+}
+
+fn duplicate_standard_process_token(process: HANDLE) -> Result<UpdateHandle, String> {
+    use windows::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ASSIGN_PRIMARY,
+        TOKEN_DUPLICATE, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::OpenProcessToken;
+    unsafe {
+        let mut source_token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_QUERY, &mut source_token)
+            .map_err(|e| format!("Could not read the existing standard-user token: {e}"))?;
+        let source_token = UpdateHandle(source_token);
+        let mut primary = HANDLE::default();
+        DuplicateTokenEx(
+            source_token.0, TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
+            None, SecurityImpersonation, TokenPrimary, &mut primary,
+        ).map_err(|e| format!("Could not preserve the existing standard-user token: {e}"))?;
+        Ok(UpdateHandle(primary))
+    }
+}
+
+fn spawn_downloaded_update_process(
+    executable: &Path,
+    args: &[String],
+    standard_token: Option<&UpdateHandle>,
+) -> Result<(u32, UpdateHandle), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::IntoRawHandle;
+    let Some(primary) = standard_token else {
+        let child = std::process::Command::new(executable).args(args).spawn()
+            .map_err(|error| format!("Could not launch {}: {error}", executable.display()))?;
+        let pid = child.id();
+        return Ok((pid, UpdateHandle(HANDLE(child.into_raw_handle()))));
+    };
+    use windows::core::PWSTR;
+    use windows::Win32::System::Threading::{
+        CreateProcessWithTokenW, LOGON_WITH_PROFILE, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    unsafe {
+        // Arguments here are generated internally: flags and decimal HWND/PID values.
+        let mut exe: Vec<u16> = executable.as_os_str().encode_wide().collect();
+        let mut command_line = vec![b'"' as u16];
+        command_line.extend_from_slice(&exe);
+        command_line.extend_from_slice(&to_wide(&format!("\" {}", args.join(" "))));
+        exe.push(0);
+        let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+        let mut pi = PROCESS_INFORMATION::default();
+        CreateProcessWithTokenW(
+            primary.0, LOGON_WITH_PROFILE, PCWSTR(exe.as_ptr()), PWSTR(command_line.as_mut_ptr()),
+            Default::default(), None, PCWSTR::null(), &si, &mut pi,
+        ).map_err(|e| format!("Could not launch FluentBar as the existing standard user: {e}"))?;
+        let _ = CloseHandle(pi.hThread);
+        Ok((pi.dwProcessId, UpdateHandle(pi.hProcess)))
+    }
+}
+
+fn update_window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+const TASKBAR_SESSION_PROPERTY: PCWSTR = windows::core::w!("FluentBarTaskbarSession");
+
+pub(crate) fn publish_taskbar_session(hwnd: HWND, preview: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::SetPropW;
+    let mode = if preview { 1 } else { 2 };
+    let _ = unsafe { SetPropW(hwnd, TASKBAR_SESSION_PROPERTY, HANDLE(mode as *mut c_void)) };
+}
+
+fn previous_taskbar_session_is_preview(old_hwnd: HWND, old_pid: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetPropW, IsWindowVisible};
+    match unsafe { GetPropW(old_hwnd, TASKBAR_SESSION_PROPERTY) }.0 as usize {
+        1 => true,
+        2 => false,
+        // Older releases only expose their bars. Preview is visible alongside Explorer.
+        _ => unsafe { FindWindowW(windows::core::w!("FluentBarOverlay"), PCWSTR::null()) }
+            .is_ok_and(|hwnd| update_window_pid(hwnd) == old_pid && unsafe { IsWindowVisible(hwnd) }.as_bool())
+            && crate::native::find_native_taskbars().into_iter()
+                .any(|hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool()),
+    }
+}
+
+fn wait_for_downloaded_update(
+    previous: HANDLE,
+    replacement: HANDLE,
+    replacement_pid: u32,
+) -> bool {
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_NULL};
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if unsafe { WaitForSingleObject(replacement, 50) } == WAIT_OBJECT_0 {
+            return false;
+        }
+        if unsafe { WaitForSingleObject(previous, 0) } != WAIT_OBJECT_0 {
+            continue;
+        }
+        if let Ok(hwnd) = unsafe { FindWindowW(windows::core::w!("FluentBarController"), PCWSTR::null()) } {
+            if update_window_pid(hwnd) == replacement_pid
+                && unsafe {
+                    SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 100, None)
+                }.0 != 0
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True means this launch was handled as an update. False preserves duplicate-launch behavior.
+pub(crate) fn try_install_downloaded_update(old_hwnd: HWND, expected_pid: Option<u32>) -> Result<bool, String> {
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE,
+    };
+    let old_pid = update_window_pid(old_hwnd);
+    if old_pid == 0 || old_pid == std::process::id() || expected_pid.is_some_and(|pid| pid != old_pid) {
+        return Ok(false);
+    }
+    let Ok(previous) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, old_pid) }) else {
+        return Ok(false);
+    };
+    let previous = UpdateHandle(previous);
+    let source = std::env::current_exe().map_err(|error| error.to_string())?;
+    let Some(target) = process_image_path(previous.0) else { return Ok(false) };
+    if normalize_path_cmp(&source) == normalize_path_cmp(&target) {
+        return Ok(false);
+    }
+    let (Some(new_version), Some(old_version)) = (
+        fluentbar_product_version(&source), fluentbar_product_version(&target),
+    ) else { return Ok(false) };
+    if !downloaded_version_can_replace(&new_version, &old_version, CURRENT_VERSION) {
+        return Ok(false);
+    }
+
+    let identity_error = "Could not verify that both FluentBar instances belong to the same Windows account";
+    let current_token = open_process_query_token(unsafe { GetCurrentProcess() }).ok_or(identity_error)?;
+    let previous_token = open_process_query_token(previous.0).ok_or(identity_error)?;
+    if !tokens_belong_to_same_user(&current_token, &previous_token) {
+        return Err(identity_error.into());
+    }
+    let old_elevated = process_token_elevated(&previous_token).ok_or("Could not identify the previous FluentBar privilege mode")?;
+    let elevated = process_token_elevated(&current_token).ok_or("Could not identify the downloaded FluentBar privilege mode")?;
+    if old_elevated && !elevated {
+        return request_downloaded_update_elevation(&source, old_pid);
+    }
+    let Some(guard) = try_begin_apply_update() else { return Ok(true) };
+    if update_window_pid(old_hwnd) != old_pid
+        || fluentbar_product_version(&target).as_deref() != Some(old_version.as_str())
+    {
+        return Ok(false);
+    }
+    let preview = previous_taskbar_session_is_preview(old_hwnd, old_pid);
+    let standard_token = if elevated && !old_elevated {
+        Some(duplicate_standard_process_token(previous.0)?)
+    } else {
+        None
+    };
+    let lang = Lang::resolve(crate::config::LanguagePref::Auto);
+    let bytes = read_checked_executable(&source, None, lang)?;
+    let swapped = match swap_executable_bytes(&bytes, &target, lang, true) {
+        Ok(swapped) => swapped,
+        Err(error) if error.needs_directory_access && !elevated => {
+            drop(guard);
+            return request_downloaded_update_elevation(&source, old_pid);
+        }
+        Err(error) => return Err(error.message),
+    };
+
+    let mode = if preview { "--keep-native" } else { "--replace-native" };
+    let launch_args = [
+        "--replace-existing".into(), "--handoff-hwnd".into(), (old_hwnd.0 as isize).to_string(),
+        "--wait-pid".into(), old_pid.to_string(), "--background".into(),
+        "--no-elevate-sync".into(), mode.into(), DOWNLOADED_UPDATE_CHILD.into(),
+    ];
+    let launch_error = match spawn_downloaded_update_process(&target, &launch_args, standard_token.as_ref()) {
+        Ok((pid, replacement)) => {
+            if wait_for_downloaded_update(previous.0, replacement.0, pid) {
+                let _ = std::fs::remove_file(&swapped.backup_path);
+                return Ok(true);
+            }
+            if unsafe { WaitForSingleObject(replacement.0, 0) } != WAIT_OBJECT_0 {
+                unsafe {
+                    let _ = TerminateProcess(replacement.0, 1);
+                    if WaitForSingleObject(replacement.0, 3000) != WAIT_OBJECT_0 {
+                        return Err(format!("New FluentBar did not finish starting; backup retained at {}", swapped.backup_path.display()));
+                    }
+                }
+            }
+            "New FluentBar did not finish starting".to_string()
+        }
+        Err(error) => error,
+    };
+    swapped.rollback()?;
+    if unsafe { WaitForSingleObject(previous.0, 1000) } == WAIT_OBJECT_0 {
+        let fallback_args = ["--background".into(), "--no-elevate-sync".into(), mode.into()];
+        let _ = spawn_downloaded_update_process(&target, &fallback_args, standard_token.as_ref())?;
+    }
+    Err(launch_error)
 }
 
 pub fn prepare_and_swap_executable(
@@ -1980,6 +2321,21 @@ pub fn prepare_and_swap_executable(
         } else {
             "Selected file is identical to the currently running executable".to_string()
         });
+    }
+    let bytes = read_checked_executable(source_path, expected_sha256, lang)?;
+    swap_executable_bytes(&bytes, target_exe, lang, false).map_err(|error| error.message)
+}
+
+fn read_checked_executable(
+    source_path: &Path,
+    expected_sha256: Option<&str>,
+    lang: Lang,
+) -> Result<Vec<u8>, String> {
+    let file_size = std::fs::metadata(source_path)
+        .map_err(|error| error.to_string())?
+        .len();
+    if file_size > MAX_UPDATE_EXE_BYTES as u64 {
+        return Err(format!("Update package exceeds maximum size ({file_size} bytes)"));
     }
     let bytes = std::fs::read(source_path).map_err(|e| {
         if lang == Lang::ZhCn {
@@ -2004,40 +2360,66 @@ pub fn prepare_and_swap_executable(
             });
         }
     }
+    Ok(bytes)
+}
 
-    let target_dir = target_exe.parent().ok_or_else(|| {
-        if lang == Lang::ZhCn {
+struct SwapFailure {
+    message: String,
+    needs_directory_access: bool,
+}
+
+fn swap_executable_bytes(
+    bytes: &[u8],
+    target_exe: &Path,
+    lang: Lang,
+    downloaded: bool,
+) -> Result<SwappedExecutable, SwapFailure> {
+    let target_dir = target_exe.parent().ok_or_else(|| SwapFailure {
+        message: if lang == Lang::ZhCn {
             "无法确定当前程序所在目录".to_string()
         } else {
             "Could not determine application directory".to_string()
-        }
+        },
+        needs_directory_access: false,
     })?;
     let pid = std::process::id();
-    let new_tmp = target_dir.join(format!("fluentbar.new.{pid}.tmp"));
+    let new_tmp = target_dir.join(if downloaded {
+        format!("fluentbar.downloaded.{pid}.tmp")
+    } else {
+        format!("fluentbar.new.{pid}.tmp")
+    });
     let _ = std::fs::remove_file(&new_tmp);
     {
         let mut f = OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&new_tmp)
-            .map_err(|e| {
-                if lang == Lang::ZhCn {
+            .map_err(|e| SwapFailure {
+                message: if lang == Lang::ZhCn {
                     format!("无法在目标目录写入更新文件（可能需要写入权限或目录受保护）：{e}")
                 } else {
                     format!("Cannot write into target folder: {e}")
-                }
+                },
+                needs_directory_access: e.kind() == std::io::ErrorKind::PermissionDenied,
             })?;
-        f.write_all(&bytes)
+        f.write_all(bytes)
             .and_then(|_| f.sync_all())
             .map_err(|e| {
                 let _ = std::fs::remove_file(&new_tmp);
-                format!("Failed to write staged binary: {e}")
+                SwapFailure {
+                    message: format!("Failed to write staged binary: {e}"),
+                    needs_directory_access: false,
+                }
             })?;
     }
 
     let default_old = target_dir.join("fluentbar.old.exe");
-    let _ = std::fs::remove_file(&default_old);
-    let backup_path = if !default_old.exists() {
+    if !downloaded {
+        let _ = std::fs::remove_file(&default_old);
+    }
+    let backup_path = if downloaded {
+        target_dir.join(format!("fluentbar.downloaded-backup.{pid}.exe"))
+    } else if !default_old.exists() {
         default_old
     } else {
         target_dir.join(format!("fluentbar.old.{pid}.exe"))
@@ -2046,19 +2428,28 @@ pub fn prepare_and_swap_executable(
 
     if let Err(e) = std::fs::rename(target_exe, &backup_path) {
         let _ = std::fs::remove_file(&new_tmp);
-        return Err(if lang == Lang::ZhCn {
-            format!("无法替换当前程序文件：{e}")
-        } else {
-            format!("Could not move current executable out of the way: {e}")
+        return Err(SwapFailure {
+            message: if lang == Lang::ZhCn {
+                format!("无法替换当前程序文件：{e}")
+            } else {
+                format!("Could not move current executable out of the way: {e}")
+            },
+            needs_directory_access: e.kind() == std::io::ErrorKind::PermissionDenied,
         });
     }
     if let Err(e) = std::fs::rename(&new_tmp, target_exe) {
-        let _ = std::fs::rename(&backup_path, target_exe);
+        let restored = std::fs::rename(&backup_path, target_exe);
         let _ = std::fs::remove_file(&new_tmp);
-        return Err(if lang == Lang::ZhCn {
+        let message = if let Err(restore_error) = &restored {
+            format!("Could not install executable ({e}) or restore backup {}: {restore_error}", backup_path.display())
+        } else if lang == Lang::ZhCn {
             format!("无法重命名新版本程序，已回滚原文件：{e}")
         } else {
             format!("Could not install new executable (rolled back): {e}")
+        };
+        return Err(SwapFailure {
+            message,
+            needs_directory_access: restored.is_ok() && e.kind() == std::io::ErrorKind::PermissionDenied,
         });
     }
     Ok(SwappedExecutable {
@@ -2254,6 +2645,19 @@ pub fn start_github_update_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloaded_update_requires_a_newer_release_matching_the_executed_version() {
+        assert!(downloaded_version_can_replace("0.0.2", "0.0.1", "0.0.2"));
+        assert!(downloaded_version_can_replace("0.0.10", "0.0.9", "0.0.10"));
+        assert!(!downloaded_version_can_replace("0.0.2", "0.0.2", "0.0.2"));
+        assert!(!downloaded_version_can_replace("0.0.1", "0.0.2", "0.0.1"));
+        assert!(!downloaded_version_can_replace("0.0.3", "0.0.1", "0.0.2"));
+        for invalid in ["", "0.1", "0.0.01", "0.0.2.0", "0.0.2-dev", "0.0.65536"] {
+            assert!(!downloaded_version_can_replace(invalid, "0.0.1", "0.0.2"));
+            assert!(!downloaded_version_can_replace("0.0.2", invalid, "0.0.2"));
+        }
+    }
 
     #[test]
     fn normalize_github_repo_accepts_valid_and_rejects_bad_inputs() {
@@ -2534,6 +2938,13 @@ mod tests {
         cleanup_old_update_artifacts_in(&root, &cache);
         assert!(!root.join("fluentbar.old.exe").exists());
         assert!(!root.join("fluentbar.new.999.tmp").exists());
+
+        let downloaded = swap_executable_bytes(&new_bytes, &target, Lang::EnUs, true)
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
+        cleanup_old_update_artifacts_in(&root, &cache);
+        assert_eq!(std::fs::read(&downloaded.backup_path).unwrap(), old_bytes);
+        downloaded.rollback().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), old_bytes);
 
         let _ = std::fs::remove_dir_all(&root);
     }

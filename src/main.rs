@@ -2700,6 +2700,12 @@ fn main() {
     }
 
     let replace_existing = args.iter().any(|a| a == "--replace-existing");
+    let downloaded_update_retry = args.get(1).is_some_and(|arg| {
+        arg == services::updates::DOWNLOADED_UPDATE_RETRY
+    });
+    let downloaded_update_pid = args.get(2).and_then(|arg| arg.parse::<u32>().ok());
+    let downloaded_update_launch = args.len() == 1
+        || (downloaded_update_retry && args.len() == 3 && downloaded_update_pid.is_some());
     let mut handoff_hwnd = args
         .windows(2)
         .find(|w| w[0] == "--handoff-hwnd")
@@ -2726,6 +2732,10 @@ fn main() {
             }
         }
     }
+    let downloaded_update_child = replace_existing
+        && handoff_hwnd.is_some()
+        && wait_pid.is_some()
+        && args.iter().any(|arg| arg == services::updates::DOWNLOADED_UPDATE_CHILD);
 
     let acquire_single_instance_mutex = |wait_pid_opt: Option<u32>, max_attempts: usize| -> Option<SingleInstanceMutex> {
         if let Some(pid) = wait_pid_opt {
@@ -2797,8 +2807,31 @@ fn main() {
             let ctrl_cls = to_wide("FluentBarController");
             let ov_cls = to_wide("FluentBarOverlay");
             let settings_cls = to_wide("FluentBarSettingsV3");
+            let controller = unsafe {
+                FindWindowW(PCWSTR(ctrl_cls.as_ptr()), PCWSTR::null()).unwrap_or_default()
+            };
+            if downloaded_update_launch && !controller.0.is_null() {
+                match services::updates::try_install_downloaded_update(controller, downloaded_update_pid) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        unsafe { CoUninitialize() };
+                        return;
+                    }
+                    Err(error) => {
+                        let dir = Config::config_dir();
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = std::fs::write(dir.join("downloaded-update.log"), error);
+                        unsafe { CoUninitialize() };
+                        return;
+                    }
+                }
+            }
+            if downloaded_update_retry {
+                unsafe { CoUninitialize() };
+                return;
+            }
             unsafe {
-                let mut target = FindWindowW(PCWSTR(ctrl_cls.as_ptr()), PCWSTR::null()).unwrap_or_default();
+                let mut target = controller;
                 if target.0.is_null() {
                     target = FindWindowW(PCWSTR(ov_cls.as_ptr()), PCWSTR::null()).unwrap_or_default();
                 }
@@ -2832,6 +2865,10 @@ fn main() {
         unsafe { CoUninitialize() };
         return;
     };
+    if downloaded_update_retry {
+        unsafe { CoUninitialize() };
+        return;
+    }
 
     if native::is_emergency_restore_signaled(restore_ev.0) {
         restore_native_taskbar_now();
@@ -2840,7 +2877,11 @@ fn main() {
         return;
     }
 
-    fn fatal_startup_error(detail: &str) -> ! {
+    let fatal_startup_error = |detail: &str| -> ! {
+        if downloaded_update_child {
+            unsafe { CoUninitialize() };
+            std::process::exit(1);
+        }
         restore_native_taskbar_now();
         let title_w = to_wide("FluentBar Startup Error");
         let msg_w = to_wide(&format!(
@@ -2856,10 +2897,14 @@ fn main() {
             CoUninitialize();
         }
         std::process::exit(1);
-    }
+    };
 
-    install_panic_restore_hook();
     let mut _guard = NativeTaskbarGuard::new();
+    if downloaded_update_child {
+        _guard.disarm();
+    } else {
+        install_panic_restore_hook();
+    }
 
     native::refresh_system_dark_mode();
     let no_elevate_sync = args.iter().any(|a| a == "--no-elevate-sync");
@@ -2869,7 +2914,7 @@ fn main() {
     if let Ok(actual) = try_is_autostart_enabled() {
         cfg.autostart = actual;
     }
-    if native::is_current_process_elevated() {
+    if native::is_current_process_elevated() && !downloaded_update_child {
         if !cfg.run_as_admin {
             cfg.run_as_admin = true;
             let _ = cfg.save();
@@ -2999,11 +3044,18 @@ fn main() {
             RUNTIME.with(|cell| {
                 *cell.borrow_mut() = None;
             });
-            restore_native_taskbar_now();
+            if !downloaded_update_child {
+                restore_native_taskbar_now();
+            }
             unsafe { CoUninitialize() };
             return;
         }
     }
+    if downloaded_update_child {
+        _guard = NativeTaskbarGuard::new();
+        install_panic_restore_hook();
+    }
+    services::updates::publish_taskbar_session(main_hwnd, session == TaskbarSession::Preview);
     services::updates::spawn_post_update_cleanup();
     let init_hk = RUNTIME.with(|cell| {
         let mut guard = cell.borrow_mut();

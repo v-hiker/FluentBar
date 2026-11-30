@@ -80,6 +80,11 @@ jobs:
         shell: pwsh
         run: cargo "+$env:RUST_VERSION" build --locked --release --target $env:RUST_TARGET
 
+      - name: Verify double-click upgrade from v0.0.1
+        if: inputs.release_tag != '' && inputs.release_tag != 'v0.0.1' && github.repository == 'v-hiker/FluentBar'
+        shell: pwsh
+        run: ./scripts/smoke-portable-update.ps1 -CandidatePath "target/$env:RUST_TARGET/release/fluentbar.exe"
+
       - name: Stage release assets
         if: inputs.release_tag != ''
         shell: pwsh

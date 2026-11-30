@@ -719,7 +719,7 @@ pub fn clean_host_app_name(exe_stem: &str, window_title: &str) -> Option<String>
     }
 }
 
-fn read_pe_version_string(exe_path: &str, field: &str) -> Option<String> {
+pub(crate) fn read_pe_version_string(exe_path: &str, field: &str) -> Option<String> {
     if exe_path.is_empty() || !Path::new(exe_path).exists() {
         return None;
     }
