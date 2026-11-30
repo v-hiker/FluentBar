@@ -489,6 +489,12 @@ pub struct QuickSettingsFlyout {
 }
 
 impl QuickSettingsFlyout {
+    #[cfg(test)]
+    pub(crate) fn set_readme_viewport(&mut self, anchor: POINT, monitor: MonitorDesc) {
+        self.last_anchor = anchor;
+        self.last_mon = Some(monitor);
+    }
+
     pub fn new(
         engine: &RenderEngine,
         tag: usize,

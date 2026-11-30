@@ -1335,6 +1335,30 @@ impl SettingsWindow {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn render_readme_preview(
+        &mut self,
+        engine: &RenderEngine,
+        cfg: &Config,
+    ) -> windows::core::Result<&DCompSurface> {
+        self.surface.resize(self.w_px, self.h_px)?;
+        self.surface_gen = self.surface.device_generation;
+        self.tab = SettingsTab::Material;
+        self.saved_baseline = Some(cfg.clone());
+        self.wallpaper_cache = Some(WallpaperSnapshot {
+            bmp: None,
+            bmp_blur_light: None,
+            bmp_blur_heavy: None,
+            fallback_color: Rgba::new(137, 172, 215, 1.0),
+            fit: crate::render::WallpaperFit::Fill,
+            key: "readme-preview".into(),
+        });
+        self.wallpaper_dirty = false;
+        self.wallpaper_retry_at = None;
+        self.render(engine, cfg);
+        Ok(&self.surface)
+    }
+
     pub fn self_test_render_all_tabs(&mut self, engine: &RenderEngine, cfg: &Config) -> bool {
         self.saved_baseline = Some(cfg.clone());
         self.monitors_cache = enumerate_monitors();

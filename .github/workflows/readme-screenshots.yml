@@ -1,0 +1,96 @@
+name: README screenshots
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/readme-screenshots.yml'
+      - 'src/readme_screenshots.rs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: readme-screenshots-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  render:
+    name: Render FluentBar on Windows
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      RUST_VERSION: '1.100.0'
+      RUST_TARGET: x86_64-pc-windows-gnu
+      RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: C:\mingw64\bin\gcc.exe
+      WINDRES: C:\mingw64\bin\windres.exe
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Prepare Rust and MinGW
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value 'C:\mingw64\bin' -Encoding utf8
+          rustup toolchain install $env:RUST_VERSION --profile minimal --target $env:RUST_TARGET
+
+      - name: Render screenshots off screen
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:FLUENTBAR_README_SCREENSHOTS_DIR = Join-Path $env:RUNNER_TEMP 'fluentbar-readme-screenshots'
+          cargo "+$env:RUST_VERSION" test --locked --target $env:RUST_TARGET quick_settings_and_settings_readme_screenshots -- --ignored --nocapture
+          foreach ($name in 'taskbar-settings.png', 'quick-settings.png') {
+            $image = Get-Item -LiteralPath (Join-Path $env:FLUENTBAR_README_SCREENSHOTS_DIR $name)
+            if ($image.Length -lt 1024) {
+              throw "Missing or empty screenshot: $name"
+            }
+          }
+
+      - name: Upload screenshots
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: fluentbar-readme-screenshots
+          path: |
+            ${{ runner.temp }}/fluentbar-readme-screenshots/taskbar-settings.png
+            ${{ runner.temp }}/fluentbar-readme-screenshots/quick-settings.png
+          if-no-files-found: error
+
+  publish:
+    name: Publish README images
+    if: github.repository == 'v-hiker/FluentBar' && github.ref == 'refs/heads/main'
+    needs: render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fluentbar-readme-screenshots
+          path: docs/screenshots
+
+      - name: Commit the screenshots
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($name in 'taskbar-settings.png', 'quick-settings.png') {
+            $path = Join-Path 'docs/screenshots' $name
+            if ((file --brief --mime-type $path) -ne 'image/png') {
+              throw "Invalid screenshot: $name"
+            }
+            git add -- $path
+          }
+          if (@(git diff --cached --name-only).Count -eq 0) {
+            return
+          }
+          git -c 'user.name=github-actions[bot]' -c 'user.email=41898282+github-actions[bot]@users.noreply.github.com' commit -m 'docs: refresh README screenshots'
+          git push origin HEAD:refs/heads/main

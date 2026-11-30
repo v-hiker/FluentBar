@@ -4,6 +4,8 @@ mod config;
 mod flyouts;
 mod i18n;
 mod native;
+#[cfg(test)]
+mod readme_screenshots;
 mod render;
 mod services;
 mod settings_ui;
