@@ -7609,62 +7609,13 @@ impl TaskbarManager {
         // 2. Start Button Menu (Win+X System Power User Menu)
         if bar.start_rect.contains(lx, ly) {
             let anchor_x = bar.ov_x + (bar.start_rect.x * bar.scale) as i32;
-            self.pending_cmds.push(BarCommand::ShowContextMenu(ContextMenuRequest {
-                anchor: POINT { x: anchor_x, y: menu_y },
-                align_bottom: !is_top,
-                items: vec![
-                    ContextMenuEntry::Item {
-                        label: s.ctx_apps_features.to_string(),
-                        icon: MenuIcon::Glyph("\u{E71D}"),
-                        danger: false,
-                        checked: false,
-                        action: ContextMenuAction::OpenUri("ms-settings:appsfeatures"),
-                    },
-                    ContextMenuEntry::Item {
-                        label: s.ctx_terminal.to_string(),
-                        icon: MenuIcon::Glyph("\u{E756}"),
-                        danger: false,
-                        checked: false,
-                        action: ContextMenuAction::OpenCmd("wt.exe"),
-                    },
-                    ContextMenuEntry::Item {
-                        label: s.ctx_task_manager.to_string(),
-                        icon: MenuIcon::Glyph("\u{E9D9}"),
-                        danger: false,
-                        checked: false,
-                        action: ContextMenuAction::OpenCmd("taskmgr.exe"),
-                    },
-                    ContextMenuEntry::Item {
-                        label: s.ctx_system_settings.to_string(),
-                        icon: MenuIcon::Glyph("\u{E713}"),
-                        danger: false,
-                        checked: false,
-                        action: ContextMenuAction::OpenUri("ms-settings:"),
-                    },
-                    ContextMenuEntry::Item {
-                        label: s.ctx_file_explorer.to_string(),
-                        icon: MenuIcon::Glyph("\u{E8B7}"),
-                        danger: false,
-                        checked: false,
-                        action: ContextMenuAction::OpenCmd("explorer.exe"),
-                    },
-                    ContextMenuEntry::Separator,
-                    ContextMenuEntry::Item {
-                        label: s.lock_screen.to_string(),
-                        icon: MenuIcon::Glyph("\u{E72E}"),
-                        danger: false,
-                        checked: false,
-                        action: ContextMenuAction::LockScreen,
-                    },
-                    ContextMenuEntry::Item {
-                        label: s.ctx_show_desktop.to_string(),
-                        icon: MenuIcon::Glyph("\u{E7F4}"),
-                        danger: false,
-                        checked: false,
-                        action: ContextMenuAction::ShowDesktop,
-                    },
-                ],
-            }));
+            let menu = crate::flyouts::win_x::build_start_context_menu(
+                POINT { x: anchor_x, y: menu_y },
+                !is_top,
+                lang,
+                self.last_sys_state.battery.present,
+            );
+            self.pending_cmds.push(BarCommand::ShowContextMenu(menu));
             return;
         }
 

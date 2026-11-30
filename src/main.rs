@@ -811,6 +811,9 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
                     app.start_menu.present_after_render(&app.engine, &app.cfg, &idx, &app.taskbar.pinned, false, false);
                 }
                 StartSideEffect::ShowContextMenu(req) => app.show_context_menu(req),
+                StartSideEffect::Power(action) => {
+                    native::power::request(action, Lang::resolve(app.cfg.language));
+                }
             }
         }
         TAG_LAUNCH => {
@@ -1382,12 +1385,15 @@ impl AppRuntime {
                 self.hide_all_flyouts_except(0);
                 trigger_show_desktop();
             }
-            ContextMenuAction::LockScreen => {
+            ContextMenuAction::OpenSystemTool(tool) => {
                 self.hide_all_flyouts_except(0);
-                unsafe {
-                    let _ = windows::Win32::System::Shutdown::LockWorkStation();
-                }
+                let _ = flyouts::win_x::launch_system_tool(tool);
             }
+            ContextMenuAction::Power(action) => {
+                self.hide_all_flyouts_except(0);
+                native::power::request(action, Lang::resolve(self.cfg.language));
+            }
+            ContextMenuAction::OpenSubmenu(_) | ContextMenuAction::SubmenuBack => {}
             ContextMenuAction::OpenFluentSettings(tab) => {
                 self.open_settings_window(tab);
             }

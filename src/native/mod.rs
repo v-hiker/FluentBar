@@ -1,4 +1,5 @@
 pub mod compat;
+pub mod power;
 pub use compat::{
     allow_uipi_window_message, current_session_id, enter_wndproc_lock, is_dwm_composition_enabled,
     os_capabilities, register_wts_session_notification, try_enter_wndproc_lock,

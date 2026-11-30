@@ -6,7 +6,9 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+};
 
 use crate::config::Config;
 use crate::flyouts::{PopupCursor, PopupEvent, PopupHost};
@@ -57,8 +59,11 @@ pub enum ContextMenuAction {
     LaunchJumpListItem(crate::taskbar::jumplist::JumpListLaunch),
     OpenUri(&'static str),
     OpenCmd(&'static str),
+    OpenSystemTool(crate::flyouts::win_x::SystemTool),
+    OpenSubmenu(Vec<ContextMenuEntry>),
+    SubmenuBack,
+    Power(crate::native::power::PowerAction),
     ShowDesktop,
-    LockScreen,
     OpenFluentSettings(SettingsTab),
     OpenFluentPanel(FluentPanel, POINT),
     ToggleNativeTakeover,
@@ -163,7 +168,7 @@ impl ContextMenuEntry {
             Self::Item { label, icon, checked, action, .. } => {
                 let bold = *checked && !matches!(action, ContextMenuAction::Noop);
                 let trailing_check = *checked && !matches!(icon, MenuIcon::None);
-                let right = if trailing_check {
+                let right = if trailing_check || matches!(action, ContextMenuAction::OpenSubmenu(_)) {
                     MENU_CHECK_WIDTH + MENU_CHECK_INSET + MENU_LABEL_CONTROL_GAP
                 } else {
                     12.0
@@ -272,6 +277,7 @@ fn checked_row_colors(accent: Rgba, dark: bool, is_pressed: bool, is_hot: bool) 
 pub struct ModernContextMenu {
     pub host: PopupHost,
     req: Option<ContextMenuRequest>,
+    parent_menu: Option<(ContextMenuRequest, f32)>,
     icons: IconCache,
     surface_gen: u64,
     hits: Vec<(HitRect, usize, bool)>, // (hit rect, index in req.items, is_toggle_switch)
@@ -297,6 +303,7 @@ impl ModernContextMenu {
         Ok(Self {
             host,
             req: None,
+            parent_menu: None,
             icons: IconCache::new(),
             surface_gen: 0,
             hits: Vec::new(),
@@ -322,6 +329,7 @@ impl ModernContextMenu {
     ) {
         self.host.begin_show_round();
         self.req = Some(req);
+        self.parent_menu = None;
         self.hovered = None;
         self.pressed = None;
         self.selected_idx = None;
@@ -344,6 +352,7 @@ impl ModernContextMenu {
         let prev_hov = self.hovered;
         let prev_sel = self.selected_idx;
         self.req = Some(req);
+        self.parent_menu = None;
         self.scroll_y = prev_scroll;
         self.hovered = prev_hov;
         self.selected_idx = prev_sel;
@@ -412,6 +421,7 @@ impl ModernContextMenu {
 
     pub fn self_test_finish_hidden(&mut self) {
         self.req = None;
+        self.parent_menu = None;
         self.self_test_hidden = false;
     }
 
@@ -810,16 +820,17 @@ impl ModernContextMenu {
                         let show_right_check = *checked && !matches!(icon, MenuIcon::None);
                         draw_menu_label(entry, engine, dc, r.y, wf, right_sb_pad, fg);
 
-                        if show_right_check {
+                        let opens_submenu = matches!(action, ContextMenuAction::OpenSubmenu(_));
+                        if show_right_check || opens_submenu {
                             draw_text(
                                 dc,
-                                "\u{E73E}",
+                                if opens_submenu { "\u{E76C}" } else { "\u{E73E}" },
                                 &engine.fonts.icon_sm,
                                 r.x + r.w - MENU_CHECK_WIDTH - MENU_CHECK_INSET,
                                 r.y,
                                 MENU_CHECK_WIDTH,
                                 r.h,
-                                pal.accent,
+                                if opens_submenu { fg } else { pal.accent },
                             );
                         }
 
@@ -867,44 +878,36 @@ impl ModernContextMenu {
                 ContextMenuSideEffect::None
             }
             PopupEvent::Deactivate => {
-                self.pressed = None;
-                self.req = None;
-                self.host.hide();
+                self.close_menu();
                 ContextMenuSideEffect::Dismissed
             }
             PopupEvent::KeyDown(vk) if vk == VK_ESCAPE.0 => {
-                self.pressed = None;
-                self.req = None;
-                self.host.hide();
+                self.close_menu();
                 ContextMenuSideEffect::Dismissed
             }
+            PopupEvent::KeyDown(vk) if vk == VK_LEFT.0 => {
+                self.return_to_parent(engine, cfg);
+                ContextMenuSideEffect::None
+            }
             PopupEvent::KeyDown(vk) if vk == VK_DOWN.0 => {
-                if !self.hits.is_empty() {
-                    let next = match self.selected_idx {
-                        Some(i) => (i + 1) % self.hits.len(),
-                        None => 0,
-                    };
-                    self.selected_idx = Some(next);
-                    self.redraw(engine, cfg);
-                    self.present_after_redraw(engine, cfg);
-                }
+                self.step_selection(engine, cfg, true);
                 ContextMenuSideEffect::None
             }
             PopupEvent::KeyDown(vk) if vk == VK_UP.0 => {
-                if !self.hits.is_empty() {
-                    let next = match self.selected_idx {
-                        Some(0) | None => self.hits.len() - 1,
-                        Some(i) => i - 1,
-                    };
-                    self.selected_idx = Some(next);
-                    self.redraw(engine, cfg);
-                    self.present_after_redraw(engine, cfg);
-                }
+                self.step_selection(engine, cfg, false);
                 ContextMenuSideEffect::None
             }
             PopupEvent::KeyDown(vk) if vk == VK_RETURN.0 => {
                 if let Some(hi) = self.selected_idx {
-                    return self.activate_hit(hi);
+                    return self.activate_hit(hi, engine, cfg);
+                }
+                ContextMenuSideEffect::None
+            }
+            PopupEvent::KeyDown(vk) if vk == VK_RIGHT.0 => {
+                if let Some(hi) = self.selected_idx.or(self.hovered) {
+                    if matches!(self.entry_at_hit(hi), Some(ContextMenuEntry::Item { action: ContextMenuAction::OpenSubmenu(_), .. })) {
+                        return self.activate_hit(hi, engine, cfg);
+                    }
                 }
                 ContextMenuSideEffect::None
             }
@@ -915,6 +918,7 @@ impl ModernContextMenu {
                     if (next - self.scroll_y).abs() > 0.1 {
                         self.scroll_y = next;
                         self.hovered = None;
+                        self.selected_idx = None;
                         self.redraw(engine, cfg);
                         self.present_after_redraw(engine, cfg);
                     }
@@ -963,9 +967,17 @@ impl ModernContextMenu {
                 ContextMenuSideEffect::None
             }
             PopupEvent::Up(x, y) => {
-                self.pressed = None;
+                let pressed = self.pressed.take();
                 if let Some(hi) = self.hits.iter().position(|(r, _, _)| r.contains(x, y)) {
-                    return self.activate_hit(hi);
+                    if pressed != Some(hi) && matches!(
+                        self.entry_at_hit(hi),
+                        Some(ContextMenuEntry::Item { action: ContextMenuAction::Power(_), .. })
+                    ) {
+                        self.redraw(engine, cfg);
+                        self.present_after_redraw(engine, cfg);
+                        return ContextMenuSideEffect::None;
+                    }
+                    return self.activate_hit(hi, engine, cfg);
                 }
                 ContextMenuSideEffect::None
             }
@@ -973,7 +985,89 @@ impl ModernContextMenu {
         }
     }
 
-    pub fn activate_hit(&mut self, hit_idx: usize) -> ContextMenuSideEffect {
+    fn entry_at_hit(&self, hit: usize) -> Option<&ContextMenuEntry> {
+        let (_, item, _) = self.hits.get(hit)?;
+        self.req.as_ref()?.items.get(*item)
+    }
+
+    fn step_selection(&mut self, engine: &RenderEngine, cfg: &Config, forward: bool) {
+        let Some(req) = &self.req else { return };
+        let mut targets = Vec::new();
+        let mut top = 6.0;
+        for (item, entry) in req.items.iter().enumerate() {
+            let bottom = top + entry.height() as f32;
+            match entry {
+                ContextMenuEntry::Item { action, .. } if !matches!(action, ContextMenuAction::Noop) => {
+                    targets.push((item, false, top, bottom));
+                }
+                ContextMenuEntry::ToggleItem { .. } => {
+                    targets.push((item, false, top, bottom));
+                    targets.push((item, true, top, bottom));
+                }
+                _ => {}
+            }
+            top = bottom;
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let current = self.selected_idx
+            .and_then(|hit| self.hits.get(hit))
+            .and_then(|&(_, item, toggle)| {
+                targets.iter().position(|&(row, switch, _, _)| row == item && switch == toggle)
+            });
+        let next = match (current, forward) {
+            (Some(i), true) => (i + 1) % targets.len(),
+            (Some(i), false) if i > 0 => i - 1,
+            (_, true) => 0,
+            (_, false) => targets.len() - 1,
+        };
+        let (item, toggle, top, bottom) = targets[next];
+        let viewport_bottom = self.viewport_h as f32 - 4.0;
+        let visible_scroll = if top < self.scroll_y + 4.0 {
+            top - 4.0
+        } else if bottom > self.scroll_y + viewport_bottom {
+            bottom - viewport_bottom
+        } else {
+            self.scroll_y
+        }.clamp(0.0, self.max_scroll);
+        if visible_scroll != self.scroll_y {
+            self.scroll_y = visible_scroll;
+            self.hovered = None;
+            self.selected_idx = None;
+            self.redraw(engine, cfg);
+        }
+        self.selected_idx = self.hits.iter().position(|&(_, row, switch)| row == item && switch == toggle);
+        self.redraw(engine, cfg);
+        self.present_after_redraw(engine, cfg);
+    }
+
+    fn close_menu(&mut self) {
+        self.pressed = None;
+        self.req = None;
+        self.parent_menu = None;
+        self.host.hide();
+    }
+
+    fn render_menu_page(&mut self, engine: &RenderEngine, cfg: &Config, scroll_y: f32) {
+        self.hovered = None;
+        self.pressed = None;
+        self.selected_idx = None;
+        self.scroll_y = scroll_y;
+        if let Some(mon) = self.last_mon.clone() {
+            self.render(engine, cfg, &mon);
+            self.present_after_redraw(engine, cfg);
+        }
+    }
+
+    fn return_to_parent(&mut self, engine: &RenderEngine, cfg: &Config) {
+        if let Some((parent, scroll_y)) = self.parent_menu.take() {
+            self.req = Some(parent);
+            self.render_menu_page(engine, cfg, scroll_y);
+        }
+    }
+
+    fn activate_hit(&mut self, hit_idx: usize, engine: &RenderEngine, cfg: &Config) -> ContextMenuSideEffect {
         let Some((_, item_idx, is_toggle)) = self.hits.get(hit_idx).copied() else {
             return ContextMenuSideEffect::None;
         };
@@ -984,17 +1078,32 @@ impl ModernContextMenu {
             }
             _ => None,
         });
-        if let Some(act) = action {
-            if matches!(act, ContextMenuAction::ToggleImeProfile { .. }) {
-                return ContextMenuSideEffect::Execute(act);
+        match action {
+            Some(ContextMenuAction::OpenSubmenu(items)) => {
+                if let Some(parent) = self.req.take() {
+                    self.req = Some(ContextMenuRequest {
+                        anchor: parent.anchor,
+                        align_bottom: parent.align_bottom,
+                        items,
+                    });
+                    self.parent_menu = Some((parent, self.scroll_y));
+                    self.render_menu_page(engine, cfg, 0.0);
+                }
+                ContextMenuSideEffect::None
             }
-            self.req = None;
-            self.host.hide();
-            ContextMenuSideEffect::Execute(act)
-        } else {
-            self.req = None;
-            self.host.hide();
-            ContextMenuSideEffect::Dismissed
+            Some(ContextMenuAction::SubmenuBack) => {
+                self.return_to_parent(engine, cfg);
+                ContextMenuSideEffect::None
+            }
+            Some(act @ ContextMenuAction::ToggleImeProfile { .. }) => ContextMenuSideEffect::Execute(act),
+            Some(act) => {
+                self.close_menu();
+                ContextMenuSideEffect::Execute(act)
+            }
+            None => {
+                self.close_menu();
+                ContextMenuSideEffect::Dismissed
+            }
         }
     }
 }
@@ -1102,7 +1211,7 @@ mod tests {
         });
         menu.hits.push((HitRect::new(6.0, 6.0, 200.0, 36.0), 0, false));
 
-        let eff = menu.activate_hit(0);
+        let eff = menu.activate_hit(0, &engine, &Config::default());
         assert!(matches!(
             eff,
             ContextMenuSideEffect::Execute(ContextMenuAction::OpenFluentSettings(SettingsTab::Material))
@@ -1112,6 +1221,65 @@ mod tests {
         let deact = menu.handle_event(PopupEvent::Deactivate, &engine, &Config::default());
         assert!(matches!(deact, ContextMenuSideEffect::Dismissed));
         assert!(menu.req.is_none());
+    }
+
+    #[test]
+    fn win_x_power_submenu_is_reachable_on_a_short_display_and_requires_intent() {
+        let engine = RenderEngine::new().expect("Win+X test renderer");
+        let cfg = Config::default();
+        unsafe fn noop(_: usize, _: PopupEvent) {}
+        let mut menu = ModernContextMenu::new(&engine, 997, noop).expect("menu init");
+        let mon = MonitorDesc {
+            handle: 0,
+            bounds: RECT { left: 0, top: 0, right: 550, bottom: 300 },
+            dpi: 96,
+            is_primary: true,
+            device_name: "TEST".into(),
+            refresh_hz: 60,
+        };
+        let req = crate::flyouts::win_x::build_start_context_menu(
+            POINT { x: 16, y: 280 },
+            true,
+            crate::i18n::Lang::EnUs,
+            false,
+        );
+        menu.self_test_hidden = true;
+        menu.last_mon = Some(mon.clone());
+        menu.req = Some(req);
+        menu.render(&engine, &cfg, &mon);
+
+        for _ in 0..2 {
+            menu.handle_event(PopupEvent::KeyDown(VK_UP.0), &engine, &cfg);
+        }
+        let parent_scroll = menu.scroll_y;
+        assert!(parent_scroll > 0.0);
+        assert!(matches!(
+            menu.handle_event(PopupEvent::KeyDown(VK_RIGHT.0), &engine, &cfg),
+            ContextMenuSideEffect::None
+        ));
+        assert!(menu.parent_menu.is_some());
+        menu.handle_event(PopupEvent::KeyDown(VK_LEFT.0), &engine, &cfg);
+        assert!(menu.parent_menu.is_none());
+        assert_eq!(menu.scroll_y, parent_scroll);
+
+        for vk in [VK_UP.0, VK_UP.0, VK_RIGHT.0, VK_UP.0, VK_UP.0] {
+            menu.handle_event(PopupEvent::KeyDown(vk), &engine, &cfg);
+        }
+        let restart = menu.selected_idx.expect("restart is selected");
+        let (rect, _, _) = menu.hits[restart];
+        assert!(matches!(
+            menu.handle_event(
+                PopupEvent::Up(rect.x + 1.0, rect.y + 1.0), &engine, &cfg,
+            ),
+            ContextMenuSideEffect::None
+        ));
+        assert!(matches!(
+            menu.handle_event(PopupEvent::KeyDown(VK_RETURN.0), &engine, &cfg),
+            ContextMenuSideEffect::Execute(ContextMenuAction::Power(
+                crate::native::power::PowerAction::Restart
+            ))
+        ));
+        assert!(menu.req.is_none() && menu.parent_menu.is_none());
     }
 
     #[test]
@@ -1177,7 +1345,7 @@ mod tests {
             .iter()
             .position(|(_, item_idx, is_toggle)| *item_idx == 5 && *is_toggle)
             .expect("toggle hit");
-        let eff = menu.activate_hit(toggle_hit);
+        let eff = menu.activate_hit(toggle_hit, &engine, &Config::default());
         assert!(matches!(
             eff,
             ContextMenuSideEffect::Execute(ContextMenuAction::ToggleImeProfile { enable: true, .. })

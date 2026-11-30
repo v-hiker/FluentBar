@@ -9,10 +9,6 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1DeviceContext, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
     D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
-use windows::Win32::System::Power::SetSuspendState;
-use windows::Win32::System::Shutdown::{
-    ExitWindowsEx, LockWorkStation, EWX_REBOOT, EWX_SHUTDOWN, SHTDN_REASON_MAJOR_OTHER,
-};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
@@ -25,6 +21,7 @@ use crate::flyouts::context_menu::{
 };
 use crate::flyouts::{PopupCursor, PopupEvent, PopupHost};
 use crate::i18n::{strings, Lang};
+use crate::native::power::PowerAction;
 use crate::native::{
     detect_file_manager_override, is_file_explorer_shortcut_path, shell_open_deelevated,
     shell_open_folder, to_wide, MonitorDesc,
@@ -51,10 +48,7 @@ enum StartAction {
     TogglePowerMenu,
     ConfirmRestart,
     ConfirmShutdown,
-    ExecLock,
-    ExecSleep,
-    ExecRestart,
-    ExecShutdown,
+    ExecPower(PowerAction),
     CancelPowerConfirm,
 }
 
@@ -76,6 +70,7 @@ pub enum StartSideEffect {
     ToggleGridList,
     PinnedItemsChanged(Vec<StartShortcut>),
     ShowContextMenu(ContextMenuRequest),
+    Power(PowerAction),
 }
 
 pub struct StartMenuFlyout {
@@ -967,14 +962,15 @@ impl StartMenuFlyout {
 
                 fill_round_rect(dc, r_yes.x, r_yes.y, r_yes.w, r_yes.h, 6.0, pal.danger);
                 draw_text(dc, s.confirm_btn, &engine.fonts.body_center, r_yes.x, r_yes.y, r_yes.w, r_yes.h, pal.accent_text);
-                self.hits.push((
-                    r_yes,
-                    if conf == PowerConfirmKind::Restart { StartAction::ExecRestart } else { StartAction::ExecShutdown },
-                ));
+                let action = match conf {
+                    PowerConfirmKind::Restart => PowerAction::Restart,
+                    PowerConfirmKind::Shutdown => PowerAction::Shutdown,
+                };
+                self.hits.push((r_yes, StartAction::ExecPower(action)));
             } else {
                 let items = [
-                    ("\u{E72E}", s.lock_screen, StartAction::ExecLock),
-                    ("\u{E708}", s.sleep_pc, StartAction::ExecSleep),
+                    ("\u{E72E}", s.lock_screen, StartAction::ExecPower(PowerAction::Lock)),
+                    ("\u{E708}", s.sleep_pc, StartAction::ExecPower(PowerAction::Sleep)),
                     ("\u{E777}", s.restart_pc, StartAction::ConfirmRestart),
                     ("\u{E7E8}", s.shutdown_pc, StartAction::ConfirmShutdown),
                 ];
@@ -1390,21 +1386,11 @@ impl StartMenuFlyout {
                             self.render(engine, cfg, index, pinned);
                             self.present_after_render(engine, cfg, index, pinned, false, false);
                         }
-                        StartAction::ExecLock => {
+                        StartAction::ExecPower(action) => {
+                            self.power_confirm = None;
+                            self.power_menu_open = false;
                             self.host.hide();
-                            unsafe { let _ = LockWorkStation(); }
-                        }
-                        StartAction::ExecSleep => {
-                            self.host.hide();
-                            unsafe { let _ = SetSuspendState(false, false, false); }
-                        }
-                        StartAction::ExecRestart => {
-                            self.host.hide();
-                            unsafe { let _ = ExitWindowsEx(EWX_REBOOT, SHTDN_REASON_MAJOR_OTHER); }
-                        }
-                        StartAction::ExecShutdown => {
-                            self.host.hide();
-                            unsafe { let _ = ExitWindowsEx(EWX_SHUTDOWN, SHTDN_REASON_MAJOR_OTHER); }
+                            return StartSideEffect::Power(action);
                         }
                     }
                 } else if self.search_rect.contains(x, y) {

@@ -7,6 +7,7 @@ pub mod notifications;
 pub mod quick_settings;
 pub mod start_menu;
 pub mod task_view;
+pub(crate) mod win_x;
 
 use std::time::Instant;
 use windows::core::PCWSTR;
