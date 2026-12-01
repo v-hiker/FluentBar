@@ -88,7 +88,7 @@ pub struct NotificationFlyout {
 
 impl NotificationFlyout {
     pub fn new(engine: &RenderEngine, tag: usize, cb: unsafe fn(usize, PopupEvent)) -> windows::core::Result<Self> {
-        let host = PopupHost::new(engine, "FluentBarNotif", 396, 520, tag, cb)?;
+        let host = PopupHost::new(engine, "BattenNotif", 396, 520, tag, cb)?;
         Ok(Self {
             host,
             icons: IconCache::new(),
@@ -185,7 +185,7 @@ impl NotificationFlyout {
         let has_sim = self
             .card_rects
             .iter()
-            .any(|(_, item, _)| item.id == 9001 && item.raw_app_id == "FluentBar.SelfTest");
+            .any(|(_, item, _)| item.id == 9001 && item.raw_app_id == "Batten.SelfTest");
         let ok = has_sim && self.host.surface.present_clean();
         self.host.hide();
         ok
@@ -1469,7 +1469,7 @@ fn resolve_notif_icon_path(item: &NotificationItem, index: &IndexStore) -> Optio
         return Some(format!("appsfolder:{}", item.raw_app_id));
     }
     let key = item.app_name.to_ascii_lowercase();
-    for app in &index.apps {
+    for app in index.apps.iter() {
         if app.name.to_ascii_lowercase().contains(&key) {
             return Some(app.path.to_string_lossy().to_string());
         }

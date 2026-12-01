@@ -1,5 +1,7 @@
 pub mod compat;
+pub mod displays;
 pub mod power;
+pub(crate) mod text_input;
 pub use compat::{
     allow_uipi_window_message, current_session_id, enter_wndproc_lock, is_dwm_composition_enabled,
     os_capabilities, register_wts_session_notification, try_enter_wndproc_lock,
@@ -36,7 +38,7 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, CreateEventW, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
@@ -53,7 +55,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_D, VK_DOWN, VK_ESCAPE, VK_KANA,
     VK_KANJI, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_R, VK_RCONTROL,
-    VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_T, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     IShellDispatch2, IShellFolderViewDual, IShellWindows, SHAppBarMessage, ShellExecuteW,
@@ -109,6 +111,7 @@ pub const WM_APP_IME_SWITCH_STEP: u32 = WM_APP + 44;
 pub const WM_APP_IME_SWITCH_COMMIT: u32 = WM_APP + 45;
 pub const WM_APP_IME_SWITCH_CANCEL: u32 = WM_APP + 46;
 pub const WM_APP_IME_UPDATED: u32 = WM_APP + 47;
+pub const WM_APP_FOCUS_TASKBAR: u32 = WM_APP + 0x628;
 
 static WIN_WAKE_ON_KEY: AtomicBool = AtomicBool::new(false);
 
@@ -128,6 +131,7 @@ static HOTKEY_RESYNC_NEEDED: AtomicBool = AtomicBool::new(false);
 static EMERGENCY_RESTORE_SIGNALED: AtomicBool = AtomicBool::new(false);
 
 pub fn init_emergency_restore_event() -> Option<HANDLE> {
+    // Existing releases signal this same event during a taskbar handoff.
     let name = to_wide("Local\\FluentBar_EmergencyRestore");
     unsafe {
         let h = CreateEventW(None, true, false, PCWSTR(name.as_ptr())).ok()?;
@@ -545,29 +549,6 @@ pub fn detect_system_dark_mode() -> bool {
     }
 }
 
-static NATIVE_TASK_VIEW_VISIBLE: AtomicBool = AtomicBool::new(true);
-
-pub fn refresh_native_task_view_visibility() {
-    let mut visible = 1u32;
-    let mut size = std::mem::size_of_val(&visible) as u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
-            windows::core::w!("ShowTaskViewButton"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&mut visible as *mut u32).cast()),
-            Some(&mut size),
-        )
-    };
-    NATIVE_TASK_VIEW_VISIBLE.store(status.is_err() || visible != 0, Ordering::Relaxed);
-}
-
-pub fn native_task_view_visible() -> bool {
-    NATIVE_TASK_VIEW_VISIBLE.load(Ordering::Relaxed)
-}
-
 pub fn enumerate_monitors() -> Vec<MonitorDesc> {
     let mut list: Vec<MonitorDesc> = Vec::new();
     unsafe extern "system" fn cb(hmon: HMONITOR, _hdc: HDC, _rc: *mut RECT, data: LPARAM) -> BOOL {
@@ -964,7 +945,7 @@ unsafe fn sh_appbar_msg_bounded(msg: u32, tray: HWND, lparam: isize, timeout_ms:
     let raw = tray.0 as isize;
     let (tx, rx) = std::sync::mpsc::sync_channel::<usize>(1);
     let _ = std::thread::Builder::new()
-        .name("fluentbar-appbar-msg".into())
+        .name("batten-appbar-msg".into())
         .spawn(move || {
             let mut abd = APPBARDATA {
                 cbSize: std::mem::size_of::<APPBARDATA>() as u32,
@@ -1896,7 +1877,7 @@ pub fn list_running_app_exes() -> Vec<String> {
         if let Some(exe) = window_exe_name(hwnd) {
             if !matches!(
                 exe.as_str(),
-                "fluentbar.exe"
+                "batten.exe"
                     | "explorer.exe"
                     | "applicationframehost.exe"
                     | "textinputhost.exe"
@@ -2049,7 +2030,7 @@ unsafe fn unregister_appbar_inner() -> bool {
     }
     let (tx, rx) = std::sync::mpsc::sync_channel::<usize>(1);
     let _ = std::thread::Builder::new()
-        .name("fluentbar-appbar-remove".into())
+        .name("batten-appbar-remove".into())
         .spawn(move || {
             let mut abd = APPBARDATA {
                 cbSize: std::mem::size_of::<APPBARDATA>() as u32,
@@ -2277,7 +2258,7 @@ fn is_protected_topmost_candidate(hwnd: HWND) -> bool {
     let cname = unsafe { win_class_str(hwnd) };
     if matches!(
         cname.as_str(),
-        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "FluentBarOverlay" | "FluentBarBackdrop" | "FluentBarEdgePreview"
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "FluentBarOverlay" | "BattenBackdrop" | "BattenEdgePreview"
     ) {
         return false;
     }
@@ -2374,10 +2355,10 @@ pub(crate) fn find_lowest_protected_topmost_above_except(
                 }
                 if is_our_window(cur) {
                     let cname = win_class_str(cur);
-                    if cname.starts_with("FluentBar")
+                    if (cname.starts_with("Batten") || cname.starts_with("FluentBar"))
                         && cname != "FluentBarOverlay"
-                        && cname != "FluentBarBackdrop"
-                        && cname != "FluentBarEdgePreview"
+                        && cname != "BattenBackdrop"
+                        && cname != "BattenEdgePreview"
                     {
                         lowest = Some(cur);
                     }
@@ -2450,7 +2431,7 @@ pub fn is_excluded_fullscreen_window(exe_lower: Option<&str>, class_name: &str, 
     if is_screenshot_tool_window(exe_lower, class_name) {
         return true;
     }
-    if exe_lower == Some("fluentbar.exe") {
+    if exe_lower == Some("batten.exe") {
         return true;
     }
     false
@@ -2914,14 +2895,14 @@ pub fn pick_update_exe_file(owner: HWND, zh: bool) -> Option<PathBuf> {
     };
     let mut file_buf = [0u16; 520];
     let filter = to_wide(if zh {
-        "FluentBar 可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0"
+        "Batten 可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0"
     } else {
-        "FluentBar Executable (*.exe)\0*.exe\0All Files (*.*)\0*.*\0\0"
+        "Batten Executable (*.exe)\0*.exe\0All Files (*.*)\0*.*\0\0"
     });
     let title = to_wide(if zh {
-        "选择 FluentBar 更新安装包 (.exe)"
+        "选择 Batten 更新安装包 (.exe)"
     } else {
-        "Select FluentBar Update Executable (.exe)"
+        "Select Batten Update Executable (.exe)"
     });
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -3773,6 +3754,10 @@ pub fn shell_open_folder(folder: &Path) {
 }
 
 pub fn shell_reveal_in_file_manager(path: &Path) {
+    if path.to_string_lossy().starts_with("appsfolder:") {
+        shell_open_deelevated("explorer.exe", Some("shell:AppsFolder"));
+        return;
+    }
     if path.is_dir() {
         shell_open_folder(path);
         return;
@@ -3993,7 +3978,7 @@ fn send_key_combo(keys: &[VIRTUAL_KEY]) {
                     wScan: 0,
                     dwFlags: KEYBD_EVENT_FLAGS(0),
                     time: 0,
-                    dwExtraInfo: FLUENTBAR_INJECT_EXTRA,
+                    dwExtraInfo: BATTEN_INJECT_EXTRA,
                 },
             },
         });
@@ -4007,7 +3992,7 @@ fn send_key_combo(keys: &[VIRTUAL_KEY]) {
                     wScan: 0,
                     dwFlags: KEYEVENTF_KEYUP,
                     time: 0,
-                    dwExtraInfo: FLUENTBAR_INJECT_EXTRA,
+                    dwExtraInfo: BATTEN_INJECT_EXTRA,
                 },
             },
         });
@@ -4306,7 +4291,9 @@ pub fn close_current_virtual_desktop() {
     send_key_combo(&[VK_CONTROL, VK_LWIN, VIRTUAL_KEY(0x73)]); // VK_F4
 }
 
+// Stable startup identities let portable and installed upgrades update the existing entry.
 const AUTOSTART_TASK_NAME: &str = "FluentBar_Autostart";
+const AUTOSTART_RUN_VALUE: &str = "FluentBar";
 const AUTOSTART_RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 
@@ -4331,7 +4318,7 @@ pub fn autostart_supports_elevated_task() -> bool {
 
 fn write_autostart_run_key(exe: &Path, force_standard_user: bool) -> Result<(), String> {
     let sub = to_wide(AUTOSTART_RUN_SUBKEY);
-    let val = to_wide("FluentBar");
+    let val = to_wide(AUTOSTART_RUN_VALUE);
     unsafe {
         let mut hkey = Default::default();
         RegOpenKeyExW(
@@ -4359,31 +4346,50 @@ fn write_autostart_run_key(exe: &Path, force_standard_user: bool) -> Result<(), 
 }
 
 fn delete_autostart_run_key() -> Result<(), String> {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     let sub = to_wide(AUTOSTART_RUN_SUBKEY);
-    let val = to_wide("FluentBar");
+    let val = to_wide(AUTOSTART_RUN_VALUE);
     unsafe {
         let mut hkey = Default::default();
-        if RegOpenKeyExW(
+        if let Err(e) = RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(sub.as_ptr()),
             0,
             KEY_WRITE | KEY_READ,
             &mut hkey,
         )
-        .is_err()
+        .ok()
         {
-            return Ok(());
+            return if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() {
+                Ok(())
+            } else {
+                Err(format!("RegOpenKeyExW: {e}"))
+            };
         }
-        let _ = RegDeleteValueW(hkey, PCWSTR(val.as_ptr()));
+        let result = RegDeleteValueW(hkey, PCWSTR(val.as_ptr())).ok();
         let _ = RegCloseKey(hkey);
-        Ok(())
+        match result {
+            Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(()),
+            other => other.map_err(|e| format!("RegDeleteValueW: {e}")),
+        }
     }
+}
+
+fn delete_autostart_task_if_registered() -> Result<(), String> {
+    if is_autostart_task_registered() {
+        let result = run_schtasks(&["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
+            .map_err(|err| err.to_string())?;
+        if !result.status.success() && is_autostart_task_registered() {
+            return Err(format!("schtasks /Delete: {}", result.status));
+        }
+    }
+    Ok(())
 }
 
 fn has_legacy_run_autostart() -> Result<bool, String> {
     use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     let sub = to_wide(AUTOSTART_RUN_SUBKEY);
-    let val = to_wide("FluentBar");
+    let val = to_wide(AUTOSTART_RUN_VALUE);
     unsafe {
         let mut hkey = Default::default();
         if let Err(e) = RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut hkey).ok() {
@@ -4406,7 +4412,8 @@ pub fn set_autostart_registry(enabled: bool) -> Result<(), String> {
     if enabled {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let protected_dir = autostart_supports_elevated_task();
-        if is_current_process_elevated() && protected_dir {
+        let prefer_elevated = protected_dir && crate::config::Config::load().run_as_admin;
+        if is_current_process_elevated() && prefer_elevated {
             let cmd = format!("\"{}\" --autostart", exe.display());
             if let Ok(out) = run_schtasks(&[
                 "/Create",
@@ -4421,20 +4428,15 @@ pub fn set_autostart_registry(enabled: bool) -> Result<(), String> {
                 "/F",
             ]) {
                 if out.status.success() {
-                    let _ = delete_autostart_run_key();
-                    return Ok(());
+                    return delete_autostart_run_key();
                 }
             }
         }
         // Never leave a HIGHEST scheduled task pointing to a user-writable folder.
-        if is_autostart_task_registered() {
-            let _ = run_schtasks(&["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"]);
-        }
-        write_autostart_run_key(&exe, !protected_dir)
+        delete_autostart_task_if_registered()?;
+        write_autostart_run_key(&exe, !prefer_elevated)
     } else {
-        if is_autostart_task_registered() {
-            let _ = run_schtasks(&["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"]);
-        }
+        delete_autostart_task_if_registered()?;
         delete_autostart_run_key()
     }
 }
@@ -4453,7 +4455,7 @@ pub fn migrate_autostart_to_scheduled_task_if_needed() {
 
 /// Refreshes the autostart target to the current executable when autostart is already enabled.
 pub fn refresh_autostart_target_if_enabled() -> Result<bool, String> {
-    if try_is_autostart_enabled().unwrap_or(false) {
+    if try_is_autostart_enabled()? {
         set_autostart_registry(true)?;
         Ok(true)
     } else {
@@ -4481,7 +4483,7 @@ pub fn sync_global_hotkey_hook(main_hwnd: HWND, cfg: &HotkeyConfig) {
         *g = cfg.clone();
     }
 
-    if !cfg.any_active() && !WIN_WAKE_ON_KEY.load(Ordering::Acquire) {
+    if !cfg.any_active() && !WIN_WAKE_ON_KEY.load(Ordering::Acquire) && !NATIVE_HIDDEN.load(Ordering::Acquire) {
         HOTKEY_RESYNC_NEEDED.store(false, Ordering::SeqCst);
         reset_win_tap_state();
         stop_global_hotkey_hook();
@@ -4532,7 +4534,7 @@ pub fn sync_global_hotkey_hook(main_hwnd: HWND, cfg: &HotkeyConfig) {
     let tid_slot = std::sync::Arc::new(AtomicU32::new(0));
     let tid_t = std::sync::Arc::clone(&tid_slot);
     if let Ok(handle) = std::thread::Builder::new()
-        .name("fluentbar-hotkey-hook".into())
+        .name("batten-hotkey-hook".into())
         .spawn(move || unsafe {
             struct ActiveReset(std::sync::Arc<AtomicBool>);
             impl Drop for ActiveReset {
@@ -4697,6 +4699,21 @@ fn matches_binding(b: HotkeyBinding, vk: u16, ctrl: bool, alt: bool, shift: bool
     b.vk == vk && b.ctrl == ctrl && b.alt == alt && b.shift == shift && b.win == win
 }
 
+fn route_taskbar_shortcut(
+    chord: HotkeyBinding,
+    native_hidden: bool,
+    custom: [Option<HotkeyBinding>; 2],
+    post_focus: impl FnOnce(bool) -> bool,
+) -> bool {
+    native_hidden
+        && chord.vk == VK_T.0
+        && chord.win
+        && !chord.ctrl
+        && !chord.alt
+        && !custom.contains(&Some(chord))
+        && post_focus(chord.shift)
+}
+
 static WIN_L_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_R_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_L_CLEAN: AtomicBool = AtomicBool::new(false);
@@ -4704,6 +4721,7 @@ static WIN_R_CLEAN: AtomicBool = AtomicBool::new(false);
 static WIN_A_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_N_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_S_DOWN: AtomicBool = AtomicBool::new(false);
+static WIN_T_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_TAB_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_SPACE_SESSION: AtomicBool = AtomicBool::new(false);
 static SHIFT_DOWN_TRACKED: AtomicBool = AtomicBool::new(false);
@@ -4723,6 +4741,7 @@ fn reset_win_tap_state() {
     WIN_A_DOWN.store(false, Ordering::SeqCst);
     WIN_N_DOWN.store(false, Ordering::SeqCst);
     WIN_S_DOWN.store(false, Ordering::SeqCst);
+    WIN_T_DOWN.store(false, Ordering::SeqCst);
     WIN_TAB_DOWN.store(false, Ordering::SeqCst);
     WIN_SPACE_SESSION.store(false, Ordering::SeqCst);
     SHIFT_DOWN_TRACKED.store(false, Ordering::SeqCst);
@@ -4731,8 +4750,8 @@ fn reset_win_tap_state() {
     CTRL_SHIFT_SWITCH.store(false, Ordering::SeqCst);
 }
 
-const FLUENTBAR_INJECT_EXTRA: usize = 0x4642_494E;
-pub const FLUENTBAR_INJECT_EXTRA_INFO: usize = FLUENTBAR_INJECT_EXTRA;
+const BATTEN_INJECT_EXTRA: usize = 0x4642_494E;
+pub const BATTEN_INJECT_EXTRA_INFO: usize = BATTEN_INJECT_EXTRA;
 const DUMMY_MASK_VK: u16 = 0xE8;
 
 pub(crate) fn is_ordinary_typing_vk(vk: u16, custom_qs_vk: u16, custom_launcher_vk: u16) -> bool {
@@ -4775,7 +4794,7 @@ unsafe fn send_dummy_mask_key() {
                     wScan: 0,
                     dwFlags: KEYBD_EVENT_FLAGS(0),
                     time: 0,
-                    dwExtraInfo: FLUENTBAR_INJECT_EXTRA,
+                    dwExtraInfo: BATTEN_INJECT_EXTRA,
                 },
             },
         },
@@ -4787,7 +4806,7 @@ unsafe fn send_dummy_mask_key() {
                     wScan: 0,
                     dwFlags: KEYEVENTF_KEYUP,
                     time: 0,
-                    dwExtraInfo: FLUENTBAR_INJECT_EXTRA,
+                    dwExtraInfo: BATTEN_INJECT_EXTRA,
                 },
             },
         },
@@ -4799,13 +4818,22 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
     if code >= 0 {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let is_injected = (kb.flags.0 & 0x10) != 0;
-        if kb.dwExtraInfo == FLUENTBAR_INJECT_EXTRA || is_injected {
+        if kb.dwExtraInfo == BATTEN_INJECT_EXTRA || is_injected {
             return CallNextHookEx(None, code, wparam, lparam);
         }
         let msg = wparam.0 as u32;
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
         let vk = kb.vkCode as u16;
+        if vk == VK_T.0 {
+            // Keep repeats and release paired with the original accepted keydown even
+            // if the user releases Win first or changes the taskbar mode while holding T.
+            if (is_up && WIN_T_DOWN.swap(false, Ordering::Relaxed))
+                || (is_down && WIN_T_DOWN.load(Ordering::Relaxed))
+            {
+                return LRESULT(1);
+            }
+        }
 
         let flags = HOOK_FLAGS.load(Ordering::Relaxed);
         let qs_hotkey = unpack_hotkey_binding(QS_HOTKEY_PACKED.load(Ordering::Relaxed));
@@ -5084,6 +5112,25 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             }
         }
 
+        if vk == VK_T.0 && is_down {
+            let chord = HotkeyBinding {
+                vk, win: win_down, ctrl: ctrl_down, alt: alt_down, shift: shift_down,
+            };
+            if route_taskbar_shortcut(
+                chord,
+                NATIVE_HIDDEN.load(Ordering::Acquire),
+                [qs_hotkey, launcher_hotkey],
+                |backward| {
+                    !target.0.is_null()
+                        && PostMessageW(target, WM_APP_FOCUS_TASKBAR, WPARAM(usize::from(backward)), LPARAM(0)).is_ok()
+                },
+            ) {
+                WIN_T_DOWN.store(true, Ordering::Relaxed);
+                send_dummy_mask_key();
+                return LRESULT(1);
+            }
+        }
+
         if intercept_win_a && is_down && vk == 0x41 && win_down && !ctrl_down && !alt_down && !shift_down {
             WIN_L_CLEAN.store(false, Ordering::Relaxed);
             WIN_R_CLEAN.store(false, Ordering::Relaxed);
@@ -5219,8 +5266,8 @@ unsafe extern "system" fn self_tray_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// Hosts FluentBar's own Windows notification area icon so Settings and takeover controls remain
-/// reachable even when FluentBar is in standby mode (`hide_native_taskbar = false`).
+/// Hosts Batten's own Windows notification area icon so Settings and takeover controls remain
+/// reachable even when Batten is in standby mode (`hide_native_taskbar = false`).
 pub struct AppTrayIcon {
     hwnd: HWND,
     hicon: HICON,
@@ -5230,7 +5277,7 @@ pub struct AppTrayIcon {
 impl AppTrayIcon {
     pub fn new(notify_hwnd: HWND, tooltip: &str) -> Option<Self> {
         unsafe {
-            let cls = to_wide("FluentBarSelfTrayHost");
+            let cls = to_wide("BattenSelfTrayHost");
             let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR::null())
                 .unwrap_or_default();
             let wc = WNDCLASSW {
@@ -5241,7 +5288,7 @@ impl AppTrayIcon {
             };
             let _ = RegisterClassW(&wc);
 
-            let hicon = crate::render::create_fluentbar_app_hicon(32);
+            let hicon = crate::render::create_batten_app_hicon(32);
             let tc_name = to_wide("TaskbarCreated");
             let tc_msg = RegisterWindowMessageW(PCWSTR(tc_name.as_ptr()));
             let mut nid = NOTIFYICONDATAW {
@@ -5358,6 +5405,57 @@ impl Drop for AppTrayIcon {
 mod tests {
     use super::*;
 
+    const WIN_T: HotkeyBinding = HotkeyBinding {
+        vk: VK_T.0, win: true, ctrl: false, alt: false, shift: false,
+    };
+
+    #[test]
+    fn taskbar_shortcut_only_posts_win_t_during_takeover_and_preserves_direction() {
+        let mut directions = Vec::new();
+        for shift in [false, true] {
+            let chord = HotkeyBinding { shift, ..WIN_T };
+            assert!(route_taskbar_shortcut(chord, true, [None; 2], |backward| {
+                directions.push(backward);
+                true
+            }));
+            assert!(!route_taskbar_shortcut(chord, false, [None; 2], |_| panic!("preview intercepted Win+T")));
+        }
+        assert_eq!(directions, [false, true]);
+        assert!(is_ordinary_typing_vk(VK_T.0, 0, 0));
+        for chord in [
+            HotkeyBinding { win: false, ..WIN_T },
+            HotkeyBinding { ctrl: true, ..WIN_T },
+            HotkeyBinding { alt: true, ..WIN_T },
+            HotkeyBinding { ctrl: true, alt: true, ..WIN_T },
+            HotkeyBinding { vk: VK_R.0, ..WIN_T },
+        ] {
+            assert!(!route_taskbar_shortcut(chord, true, [None; 2], |_| panic!("unrelated shortcut intercepted")));
+        }
+    }
+
+    #[test]
+    fn taskbar_shortcut_defers_to_exact_custom_bindings_in_either_slot() {
+        for shift in [false, true] {
+            let chord = HotkeyBinding { shift, ..WIN_T };
+            for bindings in [[Some(chord), None], [None, Some(chord)]] {
+                assert!(!route_taskbar_shortcut(chord, true, bindings, |_| panic!("custom action shadowed")));
+                let other_direction = HotkeyBinding { shift: !shift, ..chord };
+                assert!(route_taskbar_shortcut(other_direction, true, bindings, |back| back == !shift));
+            }
+        }
+    }
+
+    #[test]
+    fn taskbar_shortcut_passes_to_windows_when_controller_message_fails() {
+        let mut attempts = 0;
+        let handled = route_taskbar_shortcut(WIN_T, true, [None; 2], |_| {
+            attempts += 1;
+            false
+        });
+        assert_eq!(attempts, 1);
+        assert!(!handled);
+    }
+
     #[test]
     fn preview_leaves_room_for_visible_and_auto_hidden_native_taskbars() {
         let bounds = RECT { left: -3840, top: 0, right: 0, bottom: 2160 };
@@ -5378,7 +5476,7 @@ mod tests {
     #[test]
     fn encode_tray_tip_128_nul_terminates_long_and_unicode_tips() {
         let mut buf = [0xFFFFu16; 128];
-        let long_cn = "FluentBar — 待机中（点击打开设置）".repeat(12);
+        let long_cn = "Batten — 待机中（点击打开设置）".repeat(12);
         encode_tray_tip_128(&long_cn, &mut buf);
         assert_eq!(buf[127], 0);
         assert!(buf[..127].iter().any(|&c| c != 0));

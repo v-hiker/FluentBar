@@ -34,8 +34,30 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 use crate::config::{BackdropMaterial, BarEdge, Config};
 use crate::native::{apply_window_material, to_wide, MonitorDesc};
+use crate::native::text_input::Utf16Input;
 use crate::render::motion::Spring;
 use crate::render::{DCompSurface, RenderEngine};
+use crate::services::indexer::{eval_math, IndexStore, SearchEntry};
+
+#[derive(Default)]
+struct CachedSearch<const LIMIT: usize> {
+    query: String,
+    generation: Option<u64>,
+    entries: Vec<SearchEntry>,
+    calculation: Option<String>,
+}
+
+impl<const LIMIT: usize> CachedSearch<LIMIT> {
+    fn refresh(&mut self, index: &IndexStore, query: &str) {
+        if self.generation == Some(index.generation) && self.query == query {
+            return;
+        }
+        self.entries = index.search(query, LIMIT);
+        self.calculation = eval_math(query).map(|v| v.to_string());
+        query.clone_into(&mut self.query);
+        self.generation = Some(index.generation);
+    }
+}
 
 const POP_ANIM_TIMER: usize = 9001;
 const POP_OUTSIDE_CLICK_TIMER: usize = 9002;
@@ -72,6 +94,7 @@ unsafe fn load_popup_cursor(cursor: PopupCursor) -> windows::Win32::UI::WindowsA
 }
 
 pub enum PopupEvent {
+    Access(crate::accessibility::Request),
     Move(f32, f32),
     Down(f32, f32),
     Up(f32, f32),
@@ -120,6 +143,7 @@ struct HostUserData {
     prev_btn_down: bool,
     tracking_mouse: bool,
     cursor: PopupCursor,
+    text_input: Utf16Input,
 }
 
 impl PopupHost {
@@ -149,6 +173,7 @@ impl PopupHost {
                 prev_btn_down: false,
                 tracking_mouse: false,
                 cursor: PopupCursor::Arrow,
+                text_input: Utf16Input::default(),
             });
             let hwnd = CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -596,11 +621,11 @@ impl PopupHost {
     pub fn start_caret_blink(&self) {
         unsafe {
             let sys_ms = GetCaretBlinkTime();
-            let ms = if sys_ms == 0 || sys_ms == u32::MAX {
-                530
-            } else {
-                sys_ms.clamp(350, 750)
-            };
+            if sys_ms == u32::MAX {
+                self.stop_caret_blink();
+                return;
+            }
+            let ms = if sys_ms == 0 { 530 } else { sys_ms };
             let _ = SetTimer(self.hwnd, POP_CARET_TIMER, ms, None);
         }
     }
@@ -683,6 +708,7 @@ unsafe extern "system" fn popup_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(result) = crate::accessibility::window_message(hwnd, msg, wparam, lparam) { return result; }
     if msg == WM_NCCREATE {
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
@@ -723,6 +749,12 @@ unsafe extern "system" fn popup_wndproc(
     };
 
     match msg {
+        crate::accessibility::WM_ACCESS_ACTION => {
+            if let Some(r) = crate::accessibility::take_request(hwnd, wparam, lparam) {
+                cb(tag, PopupEvent::Access(r));
+            }
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let _ = ValidateRect(hwnd, None);
@@ -815,7 +847,7 @@ unsafe extern "system" fn popup_wndproc(
             LRESULT(0)
         }
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+            if let Some(ch) = (*ptr).text_input.push(wparam.0 as u16) {
                 cb(tag, PopupEvent::Char(ch));
             }
             LRESULT(0)
@@ -826,6 +858,7 @@ unsafe extern "system" fn popup_wndproc(
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                (*ptr).text_input.reset();
                 cb(tag, PopupEvent::Deactivate);
             }
             LRESULT(0)
@@ -838,6 +871,35 @@ unsafe extern "system" fn popup_wndproc(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn search_results_reuse_a_frame_and_follow_index_updates() {
+        use crate::services::indexer::EntryKind;
+        let app = SearchEntry {
+            name: "Batten".into(),
+            subtitle: "Taskbar".into(),
+            path: "Batten.exe".into(),
+            kind: EntryKind::App,
+            initial: 'B',
+            installed_secs: 0,
+        };
+        let mut index = IndexStore {
+            apps: vec![app].into(),
+            ..Default::default()
+        };
+        let mut search = CachedSearch::<7>::default();
+        search.refresh(&index, "bat");
+        assert_eq!(search.entries[0].name, "Batten");
+        let first = search.entries.as_ptr();
+        search.refresh(&index, "bat");
+        assert_eq!(search.entries.as_ptr(), first);
+        index.apps = Default::default();
+        index.generation += 1;
+        search.refresh(&index, "bat");
+        assert!(search.entries.is_empty());
+        search.refresh(&index, "2+2");
+        assert_eq!(search.calculation.as_deref(), Some("4"));
+    }
 
     #[test]
     fn deactivate_debounce_prevents_immediate_reopen() {

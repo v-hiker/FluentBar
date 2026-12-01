@@ -1,8 +1,34 @@
 # Changelog
 
-All notable changes to **FluentBar** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits 1.0.0](https://www.conventionalcommits.org/).
+All notable changes to **Batten** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits 1.0.0](https://www.conventionalcommits.org/).
 
 > Publishing workflow: when pushing a `v0.0.x` tag, GitHub Actions extracts the matching `## [v0.0.x]` section from this file as the Release notes; if no manual entry exists yet, commits since the previous tag are automatically parsed and grouped (`⚠️ Breaking Changes` / `✨ Features` / `🐛 Bug Fixes` / `⚡ Performance` / `♻️ Refactor` / `📝 Documentation` / `🔧 Build & CI` / `📦 Other Changes`).
+
+## [v0.0.8]
+
+This is the first public release under the Batten name. If you are upgrading from FluentBar v0.0.5 or earlier, choose `Batten-x64-setup.exe` for an installed copy or `Batten.exe` for a portable copy.
+
+- Layout presets and third-party components now open inside Settings, using its navigation, light and dark themes, and display scaling.
+- Save or import a first layout directly from the presets page. Overwrite and delete actions ask for confirmation in the same view.
+- The component page shows a compact empty state or a list with per-component display, hosting status and management controls.
+- Use the parent breadcrumb or Escape to return to the previous settings page.
+
+## [v0.0.7]
+
+- Save, apply, import and export named taskbar layouts, and assign layouts to local display arrangements.
+- Inspect the host, display and status of compatible third-party components and enable or disable management per component.
+- Navigate the replacement taskbar with Win+T and expose the taskbar, Quick Settings and Settings controls to Windows accessibility clients.
+- Split the Updates and About settings pages into separate modules. Taskbar pointer actions and keyboard navigation use the rendered control bounds.
+
+## [v0.0.6]
+
+- Rename FluentBar to Batten. Existing profiles and running-instance handoffs remain compatible across the rename.
+- Share immutable search index snapshots across windows and invalidate search results when file indexing completes.
+- Respect the configured telemetry interval during other hardware refreshes and preserve the order of device changes while dragging audio sliders.
+- Apply clock seconds and custom Start/Search settings immediately and respect the saved standard-user startup preference.
+- Reduce wallpaper preview blur cost, avoid redundant glass redraws and align Task View layout with the per-monitor visibility setting.
+- Support supplementary Unicode characters in search and settings, show empty search results and keep file actions separate from app actions.
+- Isolate concurrent notification database reads and release temporary database copies when the query finishes.
 
 ## [v0.0.5] - 2026-12-01
 

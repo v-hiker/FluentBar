@@ -10,7 +10,7 @@ pub mod uninstall;
 pub mod updates;
 pub mod wifi;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -421,20 +421,28 @@ pub(crate) fn post_update_hwnd(notify_raw: isize) {
     }
 }
 
-/// Coalesces consecutive high-frequency slider commands (master volume / app volume)
-/// to latest-value-wins while preserving ordering of all other commands.
-pub fn coalesce_slider_commands(cmd: ServiceCmd, rx: &mpsc::Receiver<ServiceCmd>, queue: &mut VecDeque<ServiceCmd>) -> ServiceCmd {
+/// Only adjacent slider updates to the same target can replace each other.
+fn coalesce_slider_commands(
+    cmd: ServiceCmd,
+    rx: &mpsc::Receiver<ServiceCmd>,
+    pending: &mut Option<ServiceCmd>,
+) -> ServiceCmd {
     let mut cur = cmd;
-    while let Ok(next) = rx.try_recv() {
+    if !matches!(cur, ServiceCmd::SetMasterVolume(_) | ServiceCmd::SetAppVolume(_, _) | ServiceCmd::SetBrightness(_, _)) {
+        return cur;
+    }
+    for next in rx.try_iter().take(64) {
         match (&cur, &next) {
             (ServiceCmd::SetMasterVolume(_), ServiceCmd::SetMasterVolume(_)) => {
                 cur = next;
             }
-            (ServiceCmd::SetAppVolume(id1, _), ServiceCmd::SetAppVolume(id2, _)) if id1 == id2 => {
+            (ServiceCmd::SetAppVolume(id1, _), ServiceCmd::SetAppVolume(id2, _))
+            | (ServiceCmd::SetBrightness(id1, _), ServiceCmd::SetBrightness(id2, _)) if id1 == id2 => {
                 cur = next;
             }
             _ => {
-                queue.push_back(next);
+                *pending = Some(next);
+                break;
             }
         }
     }
@@ -470,7 +478,7 @@ impl ServiceHub {
         let notify_bright = Arc::clone(&notify_raw_arc);
         let shutdown_bright = Arc::clone(&shutdown_flag);
         let bright_thread = std::thread::Builder::new()
-            .name("fluentbar-brightness".into())
+            .name("batten-brightness".into())
             .spawn(move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 loop {
@@ -506,7 +514,7 @@ impl ServiceHub {
 
         let bright_bg = Arc::clone(&bright_pending);
         let svc_thread = std::thread::Builder::new()
-            .name("fluentbar-services".into())
+            .name("batten-services".into())
             .spawn(move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
@@ -550,25 +558,22 @@ impl ServiceHub {
                 let mut last_slow_poll = std::time::Instant::now();
                 let mut last_med_poll = std::time::Instant::now();
                 let mut last_media_poll = std::time::Instant::now();
-                let mut backlog: VecDeque<ServiceCmd> = VecDeque::new();
+                let mut last_telemetry_poll = Instant::now();
+                let mut pending = None;
                 loop {
                     if shutdown_bg.load(Ordering::Acquire) {
                         break;
                     }
-                    let next_cmd = if let Some(c) = backlog.pop_front() {
+                    let med_interval = Duration::from_secs(2);
+                    let slow_interval = Duration::from_secs(if qs_open { 6 } else { 15 });
+                    let next_cmd = if let Some(c) = pending.take() {
                         Ok(c)
                     } else {
-                        let med_interval = Duration::from_secs(2);
-                        let slow_interval = if qs_open {
-                            Duration::from_secs(6)
-                        } else {
-                            Duration::from_secs(15)
-                        };
                         let med_rem = med_interval.saturating_sub(last_med_poll.elapsed());
                         let slow_rem = slow_interval.saturating_sub(last_slow_poll.elapsed());
                         let wait_dur = compute_service_wait_timeout(
                             telemetry_active,
-                            telemetry_interval,
+                            telemetry_interval.saturating_sub(last_telemetry_poll.elapsed()),
                             med_rem,
                             slow_rem,
                         );
@@ -580,7 +585,7 @@ impl ServiceHub {
                     match next_cmd {
                         Ok(ServiceCmd::Shutdown) => break,
                         Ok(raw_cmd) => {
-                            let cmd = coalesce_slider_commands(raw_cmd, &rx, &mut backlog);
+                            let cmd = coalesce_slider_commands(raw_cmd, &rx, &mut pending);
                             match cmd {
                             ServiceCmd::Shutdown => break,
                             ServiceCmd::RefreshAll => {
@@ -669,6 +674,7 @@ impl ServiceHub {
                                     } else {
                                         telemetry = Some(SysTelemetrySampler::new(telemetry_demand));
                                     }
+                                    last_telemetry_poll = Instant::now();
                                 }
                                 telemetry_active = active;
                             }
@@ -679,6 +685,7 @@ impl ServiceHub {
                                     sampler.set_demand(next_demand);
                                     if telemetry_active && expanded {
                                         sampler.refresh(&state_bg);
+                                        last_telemetry_poll = Instant::now();
                                         post_update();
                                     }
                                 }
@@ -977,60 +984,44 @@ impl ServiceHub {
                             }
                         }
                         },
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            // Lightweight background refresh for telemetry, battery, media, notifications
-                            let mut updated = false;
-                            if telemetry_active {
-                                if let Some(sampler) = telemetry.as_mut() {
-                                    sampler.refresh(&state_bg);
-                                    updated = true;
-                                }
-                            }
-                            if last_med_poll.elapsed() >= std::time::Duration::from_secs(2) {
-                                let prev_sig = state_bg.lock().ok().map(|st| service_med_sig(&st));
-                                wifi::refresh_battery(&state_bg);
-                                let media_period = if qs_open {
-                                    std::time::Duration::from_secs(4)
-                                } else {
-                                    std::time::Duration::from_secs(30)
-                                };
-                                if last_media_poll.elapsed() >= media_period {
-                                    media.refresh();
-                                    last_media_poll = std::time::Instant::now();
-                                }
-                                notifications::refresh(&state_bg);
-                                last_med_poll = std::time::Instant::now();
-                                let next_sig = state_bg.lock().ok().map(|st| service_med_sig(&st));
-                                if prev_sig != next_sig {
-                                    updated = true;
-                                }
-                            }
-                            let slow_period = if qs_open {
-                                std::time::Duration::from_secs(6)
-                            } else {
-                                std::time::Duration::from_secs(15)
-                            };
-                            if last_slow_poll.elapsed() >= slow_period {
-                                let prev_sig = state_bg.lock().ok().map(|st| service_slow_sig(&st));
-                                if qs_open {
-                                    audio::refresh_sessions_only(&state_bg);
-                                }
-                                bluetooth::refresh(&state_bg);
-                                bluetooth::reconcile_state_audio(&state_bg);
-                                wifi::refresh_status_only(&state_bg);
-                                last_slow_poll = std::time::Instant::now();
-                                let next_sig = state_bg.lock().ok().map(|st| service_slow_sig(&st));
-                                if prev_sig != next_sig {
-                                    updated = true;
-                                }
-                            }
-                            if updated {
-                                post_update();
-                            }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    let mut updated = false;
+                    if telemetry_active && last_telemetry_poll.elapsed() >= telemetry_interval {
+                        if let Some(sampler) = telemetry.as_mut() {
+                            sampler.refresh(&state_bg);
+                            updated = true;
                         }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            break;
+                        last_telemetry_poll = Instant::now();
+                    }
+                    if last_med_poll.elapsed() >= med_interval {
+                        let prev_sig = state_bg.lock().ok().map(|st| service_med_sig(&st));
+                        wifi::refresh_battery(&state_bg);
+                        let media_period = Duration::from_secs(if qs_open { 4 } else { 30 });
+                        if last_media_poll.elapsed() >= media_period {
+                            media.refresh();
+                            last_media_poll = Instant::now();
                         }
+                        notifications::refresh(&state_bg);
+                        last_med_poll = Instant::now();
+                        let next_sig = state_bg.lock().ok().map(|st| service_med_sig(&st));
+                        updated |= prev_sig != next_sig;
+                    }
+                    if last_slow_poll.elapsed() >= slow_interval {
+                        let prev_sig = state_bg.lock().ok().map(|st| service_slow_sig(&st));
+                        if qs_open {
+                            audio::refresh_sessions_only(&state_bg);
+                        }
+                        bluetooth::refresh(&state_bg);
+                        bluetooth::reconcile_state_audio(&state_bg);
+                        wifi::refresh_status_only(&state_bg);
+                        last_slow_poll = Instant::now();
+                        let next_sig = state_bg.lock().ok().map(|st| service_slow_sig(&st));
+                        updated |= prev_sig != next_sig;
+                    }
+                    if updated {
+                        post_update();
                     }
                 }
                 drop(vol_sub);
@@ -1137,7 +1128,7 @@ impl ServiceHub {
             if h.is_finished() {
                 let _ = h.join();
             } else {
-                eprintln!("[FluentBar] ServiceHub svc_thread did not exit within 350ms shutdown budget");
+                eprintln!("[Batten] ServiceHub svc_thread did not exit within 350ms shutdown budget");
             }
         }
         if let Some(h) = self.bright_thread.take() {
@@ -1147,7 +1138,7 @@ impl ServiceHub {
             if h.is_finished() {
                 let _ = h.join();
             } else {
-                eprintln!("[FluentBar] ServiceHub bright_thread did not exit within 350ms shutdown budget");
+                eprintln!("[Batten] ServiceHub bright_thread did not exit within 350ms shutdown budget");
             }
         }
     }
@@ -1242,15 +1233,15 @@ fn spawn_wifi_connect(
 
 pub(crate) fn compute_service_wait_timeout(
     telemetry_active: bool,
-    telemetry_interval: Duration,
+    telemetry_remaining: Duration,
     med_remaining: Duration,
     slow_remaining: Duration,
 ) -> Duration {
     let next_poll = med_remaining.min(slow_remaining);
     if telemetry_active {
-        telemetry_interval.min(next_poll).max(Duration::from_millis(100))
+        telemetry_remaining.min(next_poll)
     } else {
-        next_poll.max(Duration::from_millis(200))
+        next_poll
     }
 }
 
@@ -1263,18 +1254,18 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send(ServiceCmd::SetMasterVolume(0.2)).unwrap();
         tx.send(ServiceCmd::SetMasterVolume(0.5)).unwrap();
-        tx.send(ServiceCmd::RefreshAudio).unwrap();
+        tx.send(ServiceCmd::SetDefaultAudio("headphones".into(), false)).unwrap();
         tx.send(ServiceCmd::SetMasterVolume(0.85)).unwrap();
 
-        let mut backlog = VecDeque::new();
+        let mut pending = None;
         let first = rx.recv().unwrap();
-        let coalesced = coalesce_slider_commands(first, &rx, &mut backlog);
+        let coalesced = coalesce_slider_commands(first, &rx, &mut pending);
         match coalesced {
-            ServiceCmd::SetMasterVolume(v) => assert!((v - 0.85).abs() < 1e-4),
+            ServiceCmd::SetMasterVolume(v) => assert!((v - 0.5).abs() < 1e-4),
             _ => panic!("expected SetMasterVolume"),
         }
-        assert_eq!(backlog.len(), 1);
-        assert!(matches!(backlog.pop_front().unwrap(), ServiceCmd::RefreshAudio));
+        assert!(matches!(pending, Some(ServiceCmd::SetDefaultAudio(_, false))));
+        assert!(matches!(rx.try_recv(), Ok(ServiceCmd::SetMasterVolume(v)) if (v - 0.85).abs() < 1e-4));
     }
 
     #[test]
@@ -1285,8 +1276,8 @@ mod tests {
         assert_eq!(t_off, med_rem);
         let t_on = compute_service_wait_timeout(true, Duration::from_secs(1), med_rem, slow_rem);
         assert_eq!(t_on, Duration::from_secs(1));
-        let t_min_clamp =
+        let overdue =
             compute_service_wait_timeout(false, Duration::from_secs(1), Duration::ZERO, slow_rem);
-        assert_eq!(t_min_clamp, Duration::from_millis(200));
+        assert_eq!(overdue, Duration::ZERO);
     }
 }

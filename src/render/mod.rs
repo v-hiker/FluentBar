@@ -1,4 +1,7 @@
+mod blur;
 pub mod motion;
+
+pub use blur::blur_bgra_box;
 
 use windows::core::Interface;
 use windows::Foundation::Numerics::Matrix3x2;
@@ -2346,73 +2349,6 @@ impl WallpaperLumaGrid {
             }
         }
         if cnt > 0 { (sum / cnt as f32).clamp(0.0, 1.0) } else { 0.5 }
-    }
-}
-
-pub fn blur_bgra_box(
-    pixels: &mut [u8],
-    width: usize,
-    height: usize,
-    radius: usize,
-    passes: usize,
-    sat_factor: f32,
-) {
-    if width == 0 || height == 0 || pixels.len() < width * height * 4 {
-        return;
-    }
-    if radius > 0 && passes > 0 {
-        let mut tmp = vec![0u8; width * height * 4];
-        let win = (radius * 2 + 1) as f32;
-        for _ in 0..passes {
-            for y in 0..height {
-                let row = y * width * 4;
-                for x in 0..width {
-                    let (mut sb, mut sg, mut sr, mut sa) = (0u32, 0u32, 0u32, 0u32);
-                    for dx in -(radius as isize)..=(radius as isize) {
-                        let sx = (x as isize + dx).clamp(0, width as isize - 1) as usize;
-                        let idx = row + sx * 4;
-                        sb += pixels[idx] as u32;
-                        sg += pixels[idx + 1] as u32;
-                        sr += pixels[idx + 2] as u32;
-                        sa += pixels[idx + 3] as u32;
-                    }
-                    let out = row + x * 4;
-                    tmp[out] = (sb as f32 / win).round().clamp(0.0, 255.0) as u8;
-                    tmp[out + 1] = (sg as f32 / win).round().clamp(0.0, 255.0) as u8;
-                    tmp[out + 2] = (sr as f32 / win).round().clamp(0.0, 255.0) as u8;
-                    tmp[out + 3] = (sa as f32 / win).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-            for y in 0..height {
-                for x in 0..width {
-                    let (mut sb, mut sg, mut sr, mut sa) = (0u32, 0u32, 0u32, 0u32);
-                    for dy in -(radius as isize)..=(radius as isize) {
-                        let sy = (y as isize + dy).clamp(0, height as isize - 1) as usize;
-                        let idx = (sy * width + x) * 4;
-                        sb += tmp[idx] as u32;
-                        sg += tmp[idx + 1] as u32;
-                        sr += tmp[idx + 2] as u32;
-                        sa += tmp[idx + 3] as u32;
-                    }
-                    let out = (y * width + x) * 4;
-                    pixels[out] = (sb as f32 / win).round().clamp(0.0, 255.0) as u8;
-                    pixels[out + 1] = (sg as f32 / win).round().clamp(0.0, 255.0) as u8;
-                    pixels[out + 2] = (sr as f32 / win).round().clamp(0.0, 255.0) as u8;
-                    pixels[out + 3] = (sa as f32 / win).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-    }
-    if (sat_factor - 1.0).abs() > 0.01 {
-        for px in pixels.chunks_exact_mut(4) {
-            let b = px[0] as f32;
-            let g = px[1] as f32;
-            let r = px[2] as f32;
-            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-            px[0] = (luma + (b - luma) * sat_factor).round().clamp(0.0, 255.0) as u8;
-            px[1] = (luma + (g - luma) * sat_factor).round().clamp(0.0, 255.0) as u8;
-            px[2] = (luma + (r - luma) * sat_factor).round().clamp(0.0, 255.0) as u8;
-        }
     }
 }
 
@@ -5111,11 +5047,11 @@ pub fn bluetooth_device_glyph(device_class: u32, is_audio: bool) -> &'static str
 }
 
 /// Uses the executable's icon resource in the settings header and about page.
-pub fn draw_fluentbar_logo(dc: &ID2D1DeviceContext, x: f32, y: f32, size: f32) {
+pub fn draw_batten_logo(dc: &ID2D1DeviceContext, x: f32, y: f32, size: f32) {
     APP_LOGO_BITMAP.with_borrow_mut(|cache| {
         let raw = dc.as_raw() as usize;
         if cache.as_ref().is_none_or(|(context, _)| *context != raw) {
-            *cache = create_fluentbar_app_bitmap(dc).map(|bitmap| (raw, bitmap));
+            *cache = create_batten_app_bitmap(dc).map(|bitmap| (raw, bitmap));
         }
         if let Some((_, bitmap)) = cache {
             draw_bitmap(dc, bitmap, D2D_RECT_F { left: x, top: y, right: x + size, bottom: y + size });
@@ -5126,17 +5062,17 @@ pub fn draw_fluentbar_logo(dc: &ID2D1DeviceContext, x: f32, y: f32, size: f32) {
 const APP_ICON_BITMAP_SIZE: i32 = 128;
 
 /// Keep the full embedded frame for high DPI and for taskbar magnification.
-pub(crate) fn create_fluentbar_app_bitmap(dc: &ID2D1DeviceContext) -> Option<ID2D1Bitmap> {
+pub(crate) fn create_batten_app_bitmap(dc: &ID2D1DeviceContext) -> Option<ID2D1Bitmap> {
     hicon_to_d2d_bitmap_with_limit(
         dc,
-        create_fluentbar_app_hicon(APP_ICON_BITMAP_SIZE),
+        create_batten_app_hicon(APP_ICON_BITMAP_SIZE),
         true,
         APP_ICON_BITMAP_SIZE,
     )
 }
 
 /// Returns an owned icon handle for the requested size.
-pub fn create_fluentbar_app_hicon(size: i32) -> HICON {
+pub fn create_batten_app_hicon(size: i32) -> HICON {
     let size = size.clamp(16, 128);
     unsafe {
         let Ok(module) = GetModuleHandleW(None) else { return HICON::default() };
@@ -5418,7 +5354,7 @@ fn build_backdrop_brush(
                     .cast()
                     .map_err(|e| format!("cast IGraphicsEffectSource: {e}"))?;
                 let sat_obj = CompSaturationEffect {
-                    name: std::sync::Mutex::new(windows_core::HSTRING::from("FluentBarDockVibrancy")),
+                    name: std::sync::Mutex::new(windows_core::HSTRING::from("BattenDockVibrancy")),
                     saturation: eff_sat,
                     source: src_iface,
                 };
@@ -5454,7 +5390,7 @@ fn build_backdrop_brush(
             .cast()
             .map_err(|e| format!("cast IGraphicsEffectSource: {e}"))?;
         let blur_obj = CompBlurEffect {
-            name: std::sync::Mutex::new(windows_core::HSTRING::from("FluentBarDockBlur")),
+            name: std::sync::Mutex::new(windows_core::HSTRING::from("BattenDockBlur")),
             sigma,
             source: src_iface,
         };
@@ -5475,13 +5411,13 @@ fn build_backdrop_brush(
                 .cast()
                 .map_err(|e| format!("cast IGraphicsEffectSource: {e}"))?;
             let blur_obj = CompBlurEffect {
-                name: std::sync::Mutex::new(windows_core::HSTRING::from("FluentBarDockBlur")),
+                name: std::sync::Mutex::new(windows_core::HSTRING::from("BattenDockBlur")),
                 sigma,
                 source: src_iface,
             };
             let blur_src: IGraphicsEffectSource = blur_obj.into();
             let sat_obj = CompSaturationEffect {
-                name: std::sync::Mutex::new(windows_core::HSTRING::from("FluentBarDockVibrancy")),
+                name: std::sync::Mutex::new(windows_core::HSTRING::from("BattenDockVibrancy")),
                 saturation: eff_sat,
                 source: blur_src,
             };
@@ -5541,7 +5477,7 @@ impl RoundedBackdropHost {
         match Self::new_checked_with_options(hwnd, w_px, h_px, radius_px, sigma, saturation, opacity) {
             Ok(host) => Some(host),
             Err(err) => {
-                eprintln!("[FluentBar] RoundedBackdropHost init failed: {err}");
+                eprintln!("[Batten] RoundedBackdropHost init failed: {err}");
                 None
             }
         }
@@ -5772,7 +5708,7 @@ mod tests {
     #[test]
     fn executable_icon_can_be_loaded_at_tray_and_window_sizes() {
         for size in [16, 24, 48, 128] {
-            let icon = create_fluentbar_app_hicon(size);
+            let icon = create_batten_app_hicon(size);
             assert!(!icon.0.is_null(), "could not load {size}px executable icon");
             unsafe { DestroyIcon(icon).unwrap() };
         }
@@ -5780,7 +5716,7 @@ mod tests {
 
     #[test]
     fn brand_icon_conversion_preserves_the_high_dpi_frame() {
-        let icon = create_fluentbar_app_hicon(APP_ICON_BITMAP_SIZE);
+        let icon = create_batten_app_hicon(APP_ICON_BITMAP_SIZE);
         let bitmap = extract_hicon_premul_bgra_with_limit(icon, APP_ICON_BITMAP_SIZE);
         if !icon.0.is_null() {
             unsafe { DestroyIcon(icon).unwrap() };

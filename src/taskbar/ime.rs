@@ -1901,7 +1901,7 @@ unsafe fn send_shift_tap_fallback() {
                     wScan: 0,
                     dwFlags: KEYBD_EVENT_FLAGS(0),
                     time: 0,
-                    dwExtraInfo: crate::native::FLUENTBAR_INJECT_EXTRA_INFO,
+                    dwExtraInfo: crate::native::BATTEN_INJECT_EXTRA_INFO,
                 },
             },
         },
@@ -1913,7 +1913,7 @@ unsafe fn send_shift_tap_fallback() {
                     wScan: 0,
                     dwFlags: KEYEVENTF_KEYUP,
                     time: 0,
-                    dwExtraInfo: crate::native::FLUENTBAR_INJECT_EXTRA_INFO,
+                    dwExtraInfo: crate::native::BATTEN_INJECT_EXTRA_INFO,
                 },
             },
         },
@@ -3178,7 +3178,7 @@ pub fn start_ime_watcher(notify_hwnd: HWND) {
     IME_WAKE_EVENT.store(ev.0 as isize, Ordering::SeqCst);
     if let Ok(mut tg) = IME_WATCHER_THREAD.lock() {
         match std::thread::Builder::new()
-            .name("fluentbar-ime-watcher".into())
+            .name("batten-ime-watcher".into())
             .spawn(run_ime_watcher_loop)
         {
             Ok(h) => *tg = Some(h),

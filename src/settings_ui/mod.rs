@@ -1,3 +1,14 @@
+mod pages;
+mod managers;
+#[cfg(test)]
+mod manager_preview_tests;
+mod accessibility;
+#[cfg(test)]
+mod accessibility_tests;
+mod keyboard;
+use crate::accessibility::Role;
+mod components;
+
 use std::mem::ManuallyDrop;
 use std::os::windows::io::AsRawHandle;
 use std::sync::{Arc, Mutex};
@@ -19,7 +30,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetClientRect, GetWindowLongPtrW,
@@ -72,7 +83,7 @@ use crate::taskbar::ime::{
 use crate::taskbar::plugins::TaskbarDrawingStatus;
 use crate::render::motion::{sample_spring_curve, Spring};
 use crate::render::{
-    create_fluentbar_app_hicon, draw_bitmap, draw_dnd_bell_zz, draw_drag_grip,
+    create_batten_app_hicon, draw_bitmap, draw_dnd_bell_zz, draw_drag_grip,
     draw_fluent_nav_indicator, draw_fluent_slider, draw_fluent_toggle, draw_glass_surface,
     draw_polyline, draw_soft_shadow, draw_text, draw_wallpaper_cover,
     draw_wallpaper_crop_rounded, draw_win11_search_icon, draw_win11_start_emblem, fill_circle,
@@ -106,8 +117,7 @@ const NAV_DIVIDER_HIT_HALF_W: f32 = 4.0;
 const INSPECTOR_W: f32 = 352.0;
 
 thread_local! {
-    static RENDER_TOGGLE_LABELS: std::cell::Cell<(&'static str, &'static str)> =
-        const { std::cell::Cell::new(("开", "关")) };
+    static RENDER_LANGUAGE: std::cell::Cell<Lang> = const { std::cell::Cell::new(Lang::ZhCn) };
 }
 
 const WM_CHAR_MSG: u32 = 0x0102;
@@ -187,6 +197,26 @@ struct SettingsSearchEntry {
 }
 
 const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
+    SettingsSearchEntry {
+        tab: SettingsTab::MultiMonitor,
+        icon: "\u{E7F4}",
+        title_zh: "布局预设与显示器绑定",
+        title_en: "Layout presets and display bindings",
+        desc_zh: "保存、应用、导入或导出布局，指定当前屏幕组合的预设",
+        desc_en: "Save, apply, import or export layouts and assign them to displays",
+        keywords: "布局预设 屏幕组合 自动切换 导入 导出 layout preset profile display binding import export",
+        scroll_bottom: false,
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Tray,
+        icon: "\u{E74C}",
+        title_zh: "第三方任务栏组件管理",
+        title_en: "Third-party taskbar components",
+        desc_zh: "查看组件所在的屏幕、挂载状态与失败原因，逐项启用或禁用",
+        desc_en: "View each component's display and hosting status or enable and disable management",
+        keywords: "第三方 任务栏组件 扩展 管理 Argus 插件 component plugin extension hosting",
+        scroll_bottom: false,
+    },
     SettingsSearchEntry {
         tab: SettingsTab::Material,
         icon: "\u{E790}",
@@ -422,7 +452,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         icon: "\u{E7BA}",
         title_zh: "紧急恢复原生任务栏快捷键 (Ctrl+Alt+Shift+R)",
         title_en: "Emergency Native Restore Hotkey",
-        desc_zh: "开关随时一键退出 FluentBar 并还原原生任务栏的安全热键",
+        desc_zh: "开关随时一键退出 Batten 并还原原生任务栏的安全热键",
         desc_en: "Toggle Ctrl+Alt+Shift+R safety hotkey",
         keywords: "emergency restore ctrl alt shift r 紧急 恢复 原生",
         scroll_bottom: true,
@@ -440,7 +470,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::System,
         icon: "\u{E777}",
-        title_zh: "恢复默认设置、重启与退出 FluentBar",
+        title_zh: "恢复默认设置、重启与退出 Batten",
         title_en: "Reset Defaults, Restart & Exit",
         desc_zh: "重置配置默认值、热重启应用或退出并恢复原生任务栏",
         desc_en: "Reset to defaults, hot-restart app or restore native taskbar",
@@ -500,6 +530,11 @@ enum DetailZoomKind {
 
 #[derive(Debug, Clone, PartialEq)]
 enum SettingAct {
+    ManageProfiles,
+    ManageComponents,
+    BackFromManager,
+    Profile(pages::profiles::Act),
+    Component(components::Act),
     Close,
     Minimize,
     ToggleMaximize,
@@ -706,19 +741,23 @@ enum SettingAct {
 
 #[derive(Clone)]
 struct HitItem {
+    semantics: Option<(String, crate::accessibility::Role)>,
     rect: HitRect,
     act: SettingAct,
     is_slider: bool,
 }
 
 pub enum SettingsEv {
+    RefreshComponents,
+    Access(crate::accessibility::Request),
+    ActivateHit(usize),
     Close,
     Moved(i32, i32),
     Resized(i32, i32, bool),
     DpiChanged(f32, i32, i32, i32, i32),
     NcMaxClick,
     Move(f32, f32),
-    Down(f32, f32),
+    Down(f32, f32, bool),
     Up(f32, f32),
     Leave,
     Cancel,
@@ -733,6 +772,9 @@ pub enum SettingsEv {
 }
 
 pub enum SettingsSideEffect {
+    ApplyProfile(crate::profiles::Layout),
+    RefreshComponents,
+    ToggleComponent(String, bool),
     None,
     ConfigPreview,
     ConfigSaved,
@@ -940,6 +982,8 @@ impl NavigationResize {
 }
 
 struct WndUd {
+    text_input: crate::native::text_input::Utf16Input,
+    owned_dialog_focus: std::cell::RefCell<Option<String>>,
     tag: usize,
     cb: SettingsCb,
     scale: std::cell::Cell<f32>,
@@ -961,7 +1005,18 @@ struct WndUd {
     cursor_kind: std::cell::Cell<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManagerPage {
+    Profiles,
+    Components,
+}
+
 pub struct SettingsWindow {
+    manager_page: Option<ManagerPage>,
+    manager_parent_scroll: f32,
+    profile_confirmation_origin: Option<(pages::profiles::Act, f32)>,
+    profile_page: pages::profiles::ProfilePage,
+    component_page: components::ComponentPage,
     pub hwnd: HWND,
     surface: DCompSurface,
     surface_gen: u64,
@@ -1052,6 +1107,7 @@ pub struct SettingsWindow {
     pending_scroll_bottom: bool,
     update_status: Arc<Mutex<UpdateStatus>>,
     info_modal: Option<InfoModalKind>,
+    keyboard_popup: keyboard::PopupFocus,
     modal_scroll_y: f32,
     modal_max_scroll: f32,
     modal_card_rect: Option<HitRect>,
@@ -1071,10 +1127,11 @@ impl SettingsWindow {
         let w = 1220;
         let h = 790;
         unsafe {
+            // Existing installs locate the settings window through this class name.
             let cls = to_wide("FluentBarSettingsV3");
             let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
-            let icon_big = create_fluentbar_app_hicon(48);
-            let icon_small = create_fluentbar_app_hicon(20);
+            let icon_big = create_batten_app_hicon(48);
+            let icon_small = create_batten_app_hicon(20);
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(settings_wndproc),
                 hInstance: hinst.into(),
@@ -1084,8 +1141,10 @@ impl SettingsWindow {
                 ..Default::default()
             };
             let _ = RegisterClassW(&wc);
-            let title = to_wide("FluentBar");
+            let title = to_wide("Batten");
             let ud = Box::new(WndUd {
+                text_input: Default::default(),
+                owned_dialog_focus: Default::default(),
                 tag,
                 cb,
                 scale: std::cell::Cell::new(1.0),
@@ -1131,6 +1190,11 @@ impl SettingsWindow {
             let _ = ShowWindow(hwnd, SW_HIDE);
             Ok(Self {
                 hwnd,
+                manager_page: None,
+                manager_parent_scroll: 0.0,
+                profile_confirmation_origin: None,
+                profile_page: Default::default(),
+                component_page: Default::default(),
                 surface,
                 surface_gen: 0,
                 visible: false,
@@ -1222,6 +1286,7 @@ impl SettingsWindow {
                 pending_scroll_bottom: false,
                 update_status: Arc::new(Mutex::new(UpdateStatus::Idle)),
                 info_modal: None,
+                keyboard_popup: Default::default(),
                 modal_scroll_y: 0.0,
                 modal_max_scroll: 0.0,
                 modal_card_rect: None,
@@ -1276,7 +1341,7 @@ impl SettingsWindow {
         self.set_taskbar_drawing_status(TaskbarDrawingStatus {
             native,
             hosted,
-            blocked_uipi: native > 0 && hosted == 0 && !crate::native::is_current_process_elevated(),
+            blocked_uipi: false,
             names: Vec::new(),
         })
     }
@@ -1297,6 +1362,7 @@ impl SettingsWindow {
             base.night_light_enabled = saved.night_light_enabled;
             base.pinned_tray_apps = saved.pinned_tray_apps.clone();
             base.hidden_tray_apps = saved.hidden_tray_apps.clone();
+            base.disabled_taskbar_components.clone_from(&saved.disabled_taskbar_components);
             base.tray_order = saved.tray_order.clone();
             base.pinned_order = saved.pinned_order.clone();
             base.taskbar_order = saved.taskbar_order.clone();
@@ -1310,6 +1376,12 @@ impl SettingsWindow {
             base.sys_monitor_metrics = saved.sys_monitor_metrics.clone();
             base.sys_monitor_layout = saved.sys_monitor_layout;
             base.hide_native_taskbar = saved.hide_native_taskbar;
+        }
+    }
+
+    pub fn sync_layout_baseline(&mut self, layout: &crate::profiles::Layout) {
+        if let Some(base) = &mut self.saved_baseline {
+            layout.apply_to(base);
         }
     }
 
@@ -1362,6 +1434,7 @@ impl SettingsWindow {
         self.surface.resize(self.w_px, self.h_px)?;
         self.surface_gen = self.surface.device_generation;
         self.tab = SettingsTab::Material;
+        self.display_hz = 60;
         self.saved_baseline = Some(cfg.clone());
         self.wallpaper_cache = Some(WallpaperSnapshot {
             bmp: None,
@@ -1534,6 +1607,7 @@ impl SettingsWindow {
     }
 
     pub fn show_tab(&mut self, engine: &RenderEngine, cfg: &Config, tab: SettingsTab) {
+        self.leave_manager();
         if self.tab != tab {
             self.center_scroll_y = 0.0;
             self.inspector_scroll_y = 0.0;
@@ -1771,6 +1845,9 @@ impl SettingsWindow {
     }
 
     pub fn hide(&mut self) {
+        self.keyboard_popup = Default::default();
+        crate::accessibility::clear_focus(self.hwnd);
+        self.leave_manager();
         if self.visible {
             self.visible = false;
             self.last_mat_sig.set(None);
@@ -2421,7 +2498,7 @@ impl SettingsWindow {
         let fc = FluentColors::from_palette(&pal, dark);
         let lang = Lang::resolve(cfg.language);
         let s = strings(lang);
-        RENDER_TOGGLE_LABELS.with(|c| c.set((s.toggle_on, s.toggle_off)));
+        RENDER_LANGUAGE.with(|c| c.set(lang));
         let drag_act = self.dragging_slider.clone();
         let hovered = if drag_act.is_some() { None } else { self.hovered };
         let pressed = if drag_act.is_some() { None } else { self.pressed };
@@ -2546,6 +2623,7 @@ impl SettingsWindow {
             );
             nav_tog_rect = r_nav_tog;
             self.hits.push(HitItem {
+                semantics: None,
                 rect: r_nav_tog,
                 act: SettingAct::ToggleNavCollapse,
                 is_slider: false,
@@ -2554,7 +2632,7 @@ impl SettingsWindow {
         } else {
             16.0
         };
-        crate::render::draw_fluentbar_logo(dc, logo_x, 12.0, 26.0);
+        crate::render::draw_batten_logo(dc, logo_x, 12.0, 26.0);
         let title_x = logo_x + 34.0;
 
         let cap_w = 46.0;
@@ -2617,6 +2695,7 @@ impl SettingsWindow {
                     fc.accent_text,
                 );
                 self.hits.push(HitItem {
+                    semantics: None,
                     rect: r_save,
                     act: SettingAct::SaveDraft,
                     is_slider: false,
@@ -2640,6 +2719,7 @@ impl SettingsWindow {
                         fc.ink_primary,
                     );
                     self.hits.push(HitItem {
+                        semantics: None,
                         rect: r_rev,
                         act: SettingAct::RevertDraft,
                         is_slider: false,
@@ -2706,7 +2786,7 @@ impl SettingsWindow {
         if left_btn_edge >= title_x + 36.0 {
             draw_text(
                 dc,
-                "FluentBar",
+                "Batten",
                 &engine.fonts.body_bold_left,
                 title_x,
                 0.0,
@@ -2766,6 +2846,7 @@ impl SettingsWindow {
                 fg,
             );
             self.hits.push(HitItem {
+                semantics: None,
                 rect: btn_rect,
                 act,
                 is_slider: false,
@@ -2825,6 +2906,7 @@ impl SettingsWindow {
                 if self.search_focused { fc.accent } else { fc.ink_secondary },
             );
             self.hits.push(HitItem {
+                semantics: None,
                 rect: r_s,
                 act: SettingAct::FocusSettingsSearch,
                 is_slider: false,
@@ -2897,6 +2979,7 @@ impl SettingsWindow {
                 },
             );
             self.hits.push(HitItem {
+                semantics: None,
                 rect: r_sb,
                 act: SettingAct::FocusSettingsSearch,
                 is_slider: false,
@@ -2930,6 +3013,7 @@ impl SettingsWindow {
                     fc.ink_secondary,
                 );
                 self.hits.push(HitItem {
+                    semantics: None,
                     rect: r_clr,
                     act: SettingAct::ClearSettingsSearch,
                     is_slider: false,
@@ -3070,6 +3154,7 @@ impl SettingsWindow {
             let vis_bot = (r.y + r.h).min(nav_list_bottom);
             if vis_bot - vis_top >= 8.0 {
                 self.hits.push(HitItem {
+                    semantics: None,
                     rect: HitRect::new(r.x, vis_top, r.w, vis_bot - vis_top),
                     act: SettingAct::Tab(tb),
                     is_slider: false,
@@ -3189,16 +3274,27 @@ impl SettingsWindow {
             );
         }
 
-        let page_title = Self::tab_display_name(tab, s);
+        let page_title = match self.manager_page {
+            Some(ManagerPage::Profiles) if lang == Lang::ZhCn => "布局预设",
+            Some(ManagerPage::Profiles) => "Layout presets",
+            Some(ManagerPage::Components) if lang == Lang::ZhCn => "第三方组件",
+            Some(ManagerPage::Components) => "Third-party components",
+            None => Self::tab_display_name(tab, s),
+        };
 
         let c_start_y = c_clip_top + if fixed_err_h > 0.0 { 10.0 } else { 22.0 } - self.center_scroll_y;
         let mut cy = c_start_y;
         let (stage_x, stage_w) = Self::compute_stage_geom(center_x, center_w, has_preview);
         let c_clip = (c_clip_top, c_clip_bottom);
         let center_hits_start = self.hits.len();
+        if self.manager_page.is_some() {
+            let parent = Self::tab_display_name(tab, s);
+            Self::draw_manager_back(&mut self.hits, c_clip, engine, dc, &fc, lang, parent,
+                hovered, pressed, stage_x, &mut cy, stage_w);
+        }
 
         // Header + Page Reset when single-column mode
-        let show_page_reset = !wide_split && tab != SettingsTab::About;
+        let show_page_reset = self.manager_page.is_none() && !wide_split && tab != SettingsTab::About;
         let rst_w = (engine.measure_text_width(s.btn_reset_page, &engine.fonts.caption_center, 130.0, 28.0) + 24.0)
             .clamp(56.0f32.min(stage_w * 0.45), 132.0f32.min(stage_w * 0.5));
         draw_text(
@@ -3380,6 +3476,15 @@ impl SettingsWindow {
                     &mut cy,
                     stage_w,
                 );
+            }
+        } else if let Some(manager) = self.manager_page {
+            match manager {
+                ManagerPage::Profiles => Self::draw_profiles_page(
+                    &mut self.hits, c_clip, engine, dc, &fc, lang, &self.profile_page, hovered, pressed, stage_x, &mut cy, stage_w,
+                ),
+                ManagerPage::Components => self.component_page.draw(
+                    &mut self.hits, c_clip, engine, dc, &fc, lang, hovered, pressed, stage_x, &mut cy, stage_w,
+                ),
             }
         } else {
             // Full-width WinUI 3 SettingsCard flow (zero fake wallpaper preview)
@@ -3642,6 +3747,7 @@ impl SettingsWindow {
                 fc.accent_text,
             );
             self.hits.push(HitItem {
+                semantics: None,
                 rect: cl.r_save_cls,
                 act: SettingAct::SaveAndClose,
                 is_slider: false,
@@ -3660,6 +3766,7 @@ impl SettingsWindow {
                 fc.danger,
             );
             self.hits.push(HitItem {
+                semantics: None,
                 rect: cl.r_discard,
                 act: SettingAct::DiscardAndClose,
                 is_slider: false,
@@ -3679,6 +3786,7 @@ impl SettingsWindow {
                 fc.ink_secondary,
             );
             self.hits.push(HitItem {
+                semantics: None,
                 rect: cl.r_cancel,
                 act: SettingAct::CancelCloseConfirm,
                 is_slider: false,
@@ -3755,6 +3863,7 @@ impl SettingsWindow {
                     if opt.selected { fc.accent } else { fc.ink_primary },
                 );
                 self.hits.push(HitItem {
+                    semantics: Some((opt.label, Role::Toggle(opt.selected))),
                     rect: row_r,
                     act: opt.act,
                     is_slider: false,
@@ -3913,6 +4022,7 @@ impl SettingsWindow {
                         fc.ink_secondary,
                     );
                     self.hits.push(HitItem {
+                        semantics: None,
                         rect: row_r,
                         act: SettingAct::JumpToSearchResult(
                             entry.tab,
@@ -4054,10 +4164,24 @@ impl SettingsWindow {
                 fc.ink_primary,
             );
             self.hits.push(HitItem {
+                semantics: None,
                 rect: r_cls,
                 act: SettingAct::CloseInfoModal,
                 is_slider: false,
             });
+        }
+        let controls = self.access_controls(s, cfg);
+        let popup_open = self.open_combo.is_some() || self.info_modal.is_some() || self.pending_close_confirm;
+        let popup_focus = self.keyboard_popup.transition(self.hwnd, popup_open, &controls, &self.hits);
+        crate::accessibility::publish(self.hwnd, s.settings_title, self.scale, controls.into_iter().map(|(_, c)| c).collect());
+        if let Some(key) = popup_focus {
+            crate::accessibility::focus_control(self.hwnd, &key);
+        }
+        if let Some(r) = crate::accessibility::focus_rect(self.hwnd) {
+            stroke_round_rect(dc, r.x + 1.5, r.y + 1.5, (r.w-3.0).max(1.0), (r.h-3.0).max(1.0), 4.0, 2.0, fc.ink_primary);
+        }
+        if self.visible && self.manager_page == Some(ManagerPage::Profiles) && self.profile_page.is_editing() {
+            self.profile_page.place_ime(self.hwnd, self.scale);
         }
     }
 
@@ -4192,6 +4316,7 @@ impl SettingsWindow {
         engine: &RenderEngine,
         cfg: &Config,
     ) {
+        self.leave_manager();
         self.tab = tab;
         self.open_combo = None;
         self.info_modal = None;
@@ -4487,7 +4612,7 @@ impl SettingsWindow {
                                     fc.accent,
                                 );
                             }
-                            Self::push_scroll_hit(hits, clip, tr, SettingAct::GlassTint(gt), false);
+                            Self::push_named_hit(hits, clip, tr, SettingAct::GlassTint(gt), lbl, Role::Toggle(selected));
                         }
                         let t_rows = (t_count + t_cols - 1) / t_cols;
                         *y += t_rows as f32 * 32.0 + 6.0;
@@ -4620,7 +4745,14 @@ impl SettingsWindow {
                                     fc.accent,
                                 );
                             }
-                            Self::push_scroll_hit(hits, clip, sr, SettingAct::SolidPreset(pr), false);
+                            let name = match pr {
+                                SolidColorPreset::Slate => if lang == Lang::ZhCn {"板岩灰"} else {"Slate"},
+                                SolidColorPreset::Charcoal => if lang == Lang::ZhCn {"炭灰"} else {"Charcoal"},
+                                SolidColorPreset::Midnight => if lang == Lang::ZhCn {"午夜蓝"} else {"Midnight"},
+                                SolidColorPreset::Pearl => if lang == Lang::ZhCn {"珍珠白"} else {"Pearl"},
+                                SolidColorPreset::Mist => if lang == Lang::ZhCn {"雾青"} else {"Mist"},
+                            };
+                            Self::push_named_hit(hits, clip, sr, SettingAct::SolidPreset(pr), name, Role::Toggle(cfg.solid_color_preset == pr));
                         }
                         let rows = (preset_count + cols - 1) / cols;
                         *y += rows as f32 * 34.0 + 4.0;
@@ -5544,6 +5676,13 @@ impl SettingsWindow {
             }
 
             SettingsTab::Tray => {
+                Self::draw_card_action(
+                    hits, clip, engine, dc, fc, hovered, pressed, x, y, w, "\u{E74C}",
+                    if lang == Lang::ZhCn { "第三方任务栏组件" } else { "Third-party taskbar components" },
+                    if lang == Lang::ZhCn { "查看组件所在的屏幕、承载状态，并逐项启用或禁用管理" } else { "Inspect each component’s display and hosting status, or change who manages it" },
+                    if lang == Lang::ZhCn { "管理组件" } else { "Manage" },
+                    fc.ink_primary, SettingAct::ManageComponents,
+                );
                 if taskbar_drawings.native > 0 || taskbar_drawings.hosted > 0 {
                     let native = taskbar_drawings.native;
                     let hosted = taskbar_drawings.hosted;
@@ -5571,9 +5710,9 @@ impl SettingsWindow {
                         }
                     } else if taskbar_drawings.blocked_uipi {
                         if lang == Lang::ZhCn {
-                            "检测到第三方任务栏扩展（需管理员权限承载）"
+                            "第三方组件访问被拒绝"
                         } else {
-                            "Third-party taskbar extension detected (Admin required)"
+                            "Access denied for a taskbar component"
                         }
                     } else if lang == Lang::ZhCn {
                         "检测到第三方任务栏绘制项"
@@ -5582,24 +5721,24 @@ impl SettingsWindow {
                     };
                     let desc_txt = if is_hosted {
                         if lang == Lang::ZhCn {
-                            format!("FluentBar 已承载 {hosted} 项{names_joined} · Windows 原生栏剩余 {native} 项")
+                            format!("Batten 已承载 {hosted} 项{names_joined} · Windows 原生栏剩余 {native} 项")
                         } else {
-                            format!("FluentBar hosts {hosted}{names_joined} · Windows hosts {native}")
+                            format!("Batten hosts {hosted}{names_joined} · Windows hosts {native}")
                         }
                     } else if taskbar_drawings.blocked_uipi {
                         if lang == Lang::ZhCn {
                             format!(
-                                "Windows 原生栏当前挂载 {native} 项{names_joined}，因对方以管理员权限运行被系统 UIPI 安全拦截（0x80070005），以管理员权限运行 FluentBar 即可自动承载。"
+                                "Windows 当前承载 {native} 项{names_joined}。打开组件管理器可查看各项状态和详细原因。"
                             )
                         } else {
                             format!(
-                                "Windows holds {native} item(s){names_joined}; access denied by UIPI (0x80070005). Run FluentBar as Administrator to host them."
+                                "Windows hosts {native} item(s){names_joined}. Open the component manager for individual diagnostics."
                             )
                         }
                     } else if lang == Lang::ZhCn {
-                        format!("Windows 承载 {native} 项{names_joined} · FluentBar 承载 {hosted} 项")
+                        format!("Windows 承载 {native} 项{names_joined} · Batten 承载 {hosted} 项")
                     } else {
-                        format!("Windows hosts {native}{names_joined} · FluentBar hosts {hosted}")
+                        format!("Windows hosts {native}{names_joined} · Batten hosts {hosted}")
                     };
                     draw_text(
                         dc,
@@ -6014,7 +6153,7 @@ impl SettingsWindow {
                         st_t,
                     );
                     if !suppress_hits {
-                        Self::push_scroll_hit(hits, clip, r_tog, SettingAct::ToggleTile(tk), false);
+                        Self::push_named_hit(hits, clip, r_tog, SettingAct::ToggleTile(tk), Self::tile_label(tk,s), Role::Toggle(on));
                     }
                 };
 
@@ -6789,7 +6928,7 @@ impl SettingsWindow {
                         18.0,
                         if is_on { fc.ink_primary } else { fc.ink_secondary },
                     );
-                    Self::push_scroll_hit(hits, clip, rr, SettingAct::MonitorLayout(*st_kind), false);
+                    Self::push_named_hit(hits, clip, rr, SettingAct::MonitorLayout(*st_kind), st_name, Role::Toggle(is_on));
                 }
                 *y += styles_box_h + 10.0;
 
@@ -7020,13 +7159,7 @@ impl SettingsWindow {
                             );
                         }
                         if !suppress_hits {
-                            Self::push_scroll_hit(
-                                hits,
-                                clip,
-                                cr,
-                                SettingAct::ToggleMonitorMetric(mk),
-                                false,
-                            );
+                            Self::push_named_hit(hits,clip,cr,SettingAct::ToggleMonitorMetric(mk),metric_chip_label(mk, lang),Role::Toggle(on));
                         }
                     }
                 };
@@ -8772,6 +8905,13 @@ impl SettingsWindow {
 
             SettingsTab::MultiMonitor => {
                 // Compact Monitor Topology Card + One-Click Recommended Sizes
+                Self::draw_card_action(
+                    hits, clip, engine, dc, fc, hovered, pressed, x, y, w, "\u{E7F4}",
+                    if lang == Lang::ZhCn { "布局预设" } else { "Layout presets" },
+                    if lang == Lang::ZhCn { "保存当前布局，绑定显示器组合，或导入、导出预设" } else { "Save a layout, assign it to a display arrangement, or import and export presets" },
+                    if lang == Lang::ZhCn { "管理预设" } else { "Manage" },
+                    fc.ink_primary, SettingAct::ManageProfiles,
+                );
                 Self::draw_monitor_topology_card(
                     hits,
                     clip,
@@ -9027,7 +9167,7 @@ impl SettingsWindow {
 
             SettingsTab::Hotkeys => {
                 let zh_ui = lang == Lang::ZhCn;
-                let (on_lbl, off_lbl) = RENDER_TOGGLE_LABELS.with(|c| c.get());
+                let (on_lbl, off_lbl) = (s.toggle_on, s.toggle_off);
 
                 // Section 1: Native Panel Replacement & Inline Shortcuts (1 master toggle + inline shortcut sub-row)
                 Self::draw_section_heading(
@@ -9067,7 +9207,7 @@ impl SettingsWindow {
                 let search_desc = if zh_ui {
                     "替换系统原生搜索，呼出轻量极速应用与计算启动器"
                 } else {
-                    "Replace native Windows Search with FluentBar instant app & calculator launcher"
+                    "Replace native Windows Search with Batten instant app & calculator launcher"
                 };
                 let taskview_desc = if zh_ui {
                     "替换系统原生任务视图，在虚拟桌面与运行窗口间快速切换"
@@ -9224,7 +9364,7 @@ impl SettingsWindow {
                         pal,
                         st_head,
                     );
-                    Self::push_scroll_hit(hits, clip, r_head, feat.repl_act, false);
+                    Self::push_named_hit(hits, clip, r_head, feat.repl_act, feat.title, Role::Toggle(feat.repl_on));
 
                     // Embedded Shortcut Sub-row
                     if show_subrow {
@@ -9267,7 +9407,7 @@ impl SettingsWindow {
                                 feat.win_hk_on,
                                 Some(st_chip),
                             );
-                            Self::push_scroll_hit(hits, clip, r_chip, feat.win_hk_act, false);
+                            Self::push_named_hit(hits, clip, r_chip, feat.win_hk_act, feat.win_keycap, Role::Toggle(feat.win_hk_on));
                             cx += cap_w + 8.0;
                         }
                         if let Some((target, binding)) = feat.rec_target {
@@ -9409,7 +9549,7 @@ impl SettingsWindow {
                         pal,
                         st_head,
                     );
-                    Self::push_scroll_hit(hits, clip, r_head, SettingAct::ToggleWinA, false);
+                    Self::push_named_hit(hits, clip, r_head, SettingAct::ToggleWinA, s.quick_settings_title, Role::Toggle(qs_on));
 
                     // Embedded Custom Shortcut Sub-row
                     let div_y = *y + top_h;
@@ -9452,9 +9592,9 @@ impl SettingsWindow {
                     "\u{EA8F}",
                     s.tab_notifications,
                     if zh_ui {
-                        "全局接管系统通知快捷键，打开 FluentBar 通知中心"
+                        "全局接管系统通知快捷键，打开 Batten 通知中心"
                     } else {
-                        "Open FluentBar Notifications center instead of Windows flyout"
+                        "Open Batten Notifications center instead of Windows flyout"
                     },
                     "Win + N",
                     cfg.hotkeys.intercept_win_n,
@@ -9477,7 +9617,7 @@ impl SettingsWindow {
                     if zh_ui {
                         "接管系统输入法切换快捷键，展示带图标的自研浮层"
                     } else {
-                        "Show FluentBar icon-rich IME switcher on system input shortcut"
+                        "Show Batten icon-rich IME switcher on system input shortcut"
                     },
                     "Win + Space",
                     cfg.hotkeys.intercept_win_space,
@@ -9498,9 +9638,9 @@ impl SettingsWindow {
                     "\u{E7BA}",
                     if zh_ui { "紧急恢复原生任务栏" } else { "Emergency Native Restore" },
                     if zh_ui {
-                        "随时按下快捷键立即恢复 Windows 原生任务栏并退出 FluentBar"
+                        "随时按下快捷键立即恢复 Windows 原生任务栏并退出 Batten"
                     } else {
-                        "Immediately restore the native Windows taskbar and exit FluentBar"
+                        "Immediately restore the native Windows taskbar and exit Batten"
                     },
                     "Ctrl + Alt + Shift + R",
                     cfg.hotkeys.emergency_restore_hotkey,
@@ -9873,7 +10013,7 @@ impl SettingsWindow {
             PathSecurity::Unprotected(_) => "unprotected",
         };
         format!(
-            "FluentBar v{} ({})\nInstall: {} ({})\nOS: Windows {}.{} Build {}\nPrivilege: {}\nDisplays: {} ({})\nMaterial: {:?} | Theme: {:?}\nGitHub: {}\nConfig: {}",
+            "Batten v{} ({})\nInstall: {} ({})\nOS: Windows {}.{} Build {}\nPrivilege: {}\nDisplays: {} ({})\nMaterial: {:?} | Theme: {:?}\nGitHub: {}\nConfig: {}",
             CURRENT_VERSION,
             std::env::consts::ARCH,
             install_mode,
@@ -9889,1206 +10029,6 @@ impl SettingsWindow {
             repo_disp,
             cfg_dir.display()
         )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_updates_page(
-        hits: &mut Vec<HitItem>,
-        clip: (f32, f32),
-        engine: &RenderEngine,
-        dc: &ID2D1DeviceContext,
-        pal: &ThemePalette,
-        fc: &FluentColors,
-        cfg: &Config,
-        s: &Strings,
-        lang: Lang,
-        update_status: &UpdateStatus,
-        hovered: Option<usize>,
-        pressed: Option<usize>,
-        open_combo: Option<ComboId>,
-        pending_combo: &mut Option<OpenComboMenu>,
-        x: f32,
-        y: &mut f32,
-        w: f32,
-    ) {
-        let install_st = current_install_status();
-        let kind_lbl = match (install_st.kind, lang) {
-            (InstallKind::Installed, Lang::ZhCn) => "安装版",
-            (InstallKind::Portable, Lang::ZhCn) => "便携版",
-            (InstallKind::Installed, _) => "Installed",
-            (InstallKind::Portable, _) => "Portable",
-        };
-        let ch_lbl = match cfg.update_channel {
-            UpdateChannel::Stable => s.upd_channel_stable,
-            UpdateChannel::Beta => s.upd_channel_beta,
-        };
-        let line1 = if lang == Lang::ZhCn {
-            format!("当前版本 {CURRENT_VERSION} · {kind_lbl} · {ch_lbl}")
-        } else {
-            format!("Current version {CURRENT_VERSION} · {kind_lbl} · {ch_lbl}")
-        };
-        let mut progress_ratio: Option<f32> = None;
-        let (st_title, line2, btn_lbl, btn_act, primary_accent, is_err) = match update_status {
-            UpdateStatus::NotConfigured | UpdateStatus::Idle => (
-                s.upd_status_uptodate.to_string(),
-                if lang == Lang::ZhCn {
-                    format!("准备就绪，来源 GitHub ({})。", resolve_update_repo(&cfg.github_repo))
-                } else {
-                    format!("Ready to check GitHub ({}).", resolve_update_repo(&cfg.github_repo))
-                },
-                s.upd_btn_check,
-                Some(SettingAct::CheckUpdatesNow),
-                false,
-                false,
-            ),
-            UpdateStatus::Checking => (
-                s.upd_status_checking.to_string(),
-                if lang == Lang::ZhCn {
-                    format!("正在查询 GitHub ({})…", resolve_update_repo(&cfg.github_repo))
-                } else {
-                    format!("Querying GitHub ({})…", resolve_update_repo(&cfg.github_repo))
-                },
-                s.upd_btn_checking,
-                None,
-                false,
-                false,
-            ),
-            UpdateStatus::UpToDate {
-                checked_at,
-                source,
-                ..
-            } => (
-                s.upd_status_uptodate.to_string(),
-                if lang == Lang::ZhCn {
-                    format!("上次检查：{checked_at}，来自 {source}。")
-                } else {
-                    format!("Last checked: {checked_at}, from {source}.")
-                },
-                s.upd_btn_check,
-                Some(SettingAct::CheckUpdatesNow),
-                false,
-                false,
-            ),
-            UpdateStatus::Available {
-                info,
-                checked_at,
-                source,
-            } => {
-                let can_inapp = !info.asset_download_url.is_empty()
-                    && info.asset_name.to_ascii_lowercase().ends_with(".exe");
-                let raw_dl = if !info.asset_download_url.is_empty() {
-                    info.asset_download_url.as_str()
-                } else {
-                    info.html_url.as_str()
-                };
-                let dl_url = build_download_url(raw_dl, cfg.update_route, &cfg.update_proxy);
-                let size_hint = if info.asset_size > 0 {
-                    format!(" · {}", format_byte_size(info.asset_size))
-                } else {
-                    String::new()
-                };
-                (
-                    format!("{} · {}", s.upd_status_available, info.tag_name),
-                    if lang == Lang::ZhCn {
-                        format!("上次检查：{checked_at}，来自 {source}{size_hint}。")
-                    } else {
-                        format!("Last checked: {checked_at}, from {source}{size_hint}.")
-                    },
-                    if can_inapp { s.upd_btn_download_inapp } else { s.upd_btn_download },
-                    Some(if can_inapp {
-                        SettingAct::DownloadUpdate
-                    } else {
-                        SettingAct::OpenUpdateDownload(dl_url)
-                    }),
-                    true,
-                    false,
-                )
-            }
-            UpdateStatus::Downloading {
-                info,
-                received,
-                total,
-                source,
-            } => {
-                let ratio = if *total > 0 {
-                    (*received as f32 / *total as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                progress_ratio = Some(ratio);
-                let title = if *total > 0 {
-                    let pct = (ratio * 100.0).floor() as u32;
-                    format!("{} {} ({pct}%)", s.upd_status_downloading, info.tag_name)
-                } else {
-                    format!("{} {}…", s.upd_status_downloading, info.tag_name)
-                };
-                let l2 = if *total > 0 {
-                    if lang == Lang::ZhCn {
-                        format!("{} / {} · 来源 {source}", format_byte_size(*received), format_byte_size(*total))
-                    } else {
-                        format!("{} / {} · from {source}", format_byte_size(*received), format_byte_size(*total))
-                    }
-                } else if lang == Lang::ZhCn {
-                    format!("已下载 {} · 来源 {source}", format_byte_size(*received))
-                } else {
-                    format!("Downloaded {} · from {source}", format_byte_size(*received))
-                };
-                (
-                    title,
-                    l2,
-                    s.upd_btn_cancel_download,
-                    Some(SettingAct::CancelUpdateDownload),
-                    false,
-                    false,
-                )
-            }
-            UpdateStatus::Ready {
-                info,
-                size,
-                source,
-                ..
-            } => {
-                let is_inst = is_installer_asset_name(&info.asset_name);
-                let msg = if is_inst {
-                    if lang == Lang::ZhCn {
-                        format!(
-                            "已完成 SHA-256 校验（{} · {source}），重启后将通过安装程序原地升级并自动恢复运行。",
-                            format_byte_size(*size)
-                        )
-                    } else {
-                        format!(
-                            "SHA-256 verified ({} · {source}); restart to upgrade in place via the installer.",
-                            format_byte_size(*size)
-                        )
-                    }
-                } else if lang == Lang::ZhCn {
-                    format!(
-                        "已完成 SHA-256 校验（{} · {source}），重启即可替换并启动新版本。",
-                        format_byte_size(*size)
-                    )
-                } else {
-                    format!(
-                        "SHA-256 verified ({} · {source}); ready to replace & relaunch.",
-                        format_byte_size(*size)
-                    )
-                };
-                (
-                    format!("{} · {}", s.upd_status_ready, info.tag_name),
-                    msg,
-                    s.upd_btn_restart_install,
-                    Some(SettingAct::InstallStagedUpdate),
-                    true,
-                    false,
-                )
-            }
-            UpdateStatus::Installing { version } => (
-                format!("{} · {version}", s.upd_status_installing),
-                if lang == Lang::ZhCn {
-                    "正在校验并切换至新版本，请稍候…".to_string()
-                } else {
-                    "Verifying and switching to the new version…".to_string()
-                },
-                s.upd_btn_installing,
-                None,
-                false,
-                false,
-            ),
-            UpdateStatus::Error {
-                message,
-                checked_at,
-            } => (
-                s.upd_status_error.to_string(),
-                if checked_at.is_empty() {
-                    message.clone()
-                } else if lang == Lang::ZhCn {
-                    format!("上次检查：{checked_at} · {message}")
-                } else {
-                    format!("Last checked: {checked_at} · {message}")
-                },
-                s.upd_btn_check,
-                Some(SettingAct::CheckUpdatesNow),
-                false,
-                true,
-            ),
-        };
-
-        // 1. Version Status Card (Argus-aligned)
-        let stack_cta = w < 460.0;
-        let cta_w = (engine.measure_text_width(btn_lbl, &engine.fonts.caption_bold_center, 180.0, 24.0)
-            + 28.0)
-            .clamp(92.0, 160.0);
-        let st_text_w = if stack_cta {
-            (w - 66.0).max(80.0)
-        } else {
-            (w - 64.0 - cta_w - 16.0).max(80.0)
-        };
-        let l1_h = engine
-            .measure_text_height(&line1, &engine.fonts.caption_wrap, st_text_w, 60.0)
-            .clamp(16.0, 40.0);
-        let l2_h = engine
-            .measure_text_height(&line2, &engine.fonts.caption_wrap, st_text_w, 90.0)
-            .clamp(16.0, 56.0);
-        let prog_extra = if progress_ratio.is_some() { 14.0 } else { 0.0 };
-        let st_card_h = if stack_cta {
-            (14.0 + 22.0 + l1_h + l2_h + prog_extra + 14.0 + 32.0 + 14.0).max(124.0)
-        } else {
-            (14.0 + 22.0 + l1_h + l2_h + prog_extra + 18.0).max(88.0)
-        };
-        Self::draw_fluent_card(dc, x, *y, w, st_card_h, fc);
-        draw_text(
-            dc,
-            "\u{E896}",
-            &engine.fonts.icon_md,
-            x + 14.0,
-            *y,
-            26.0,
-            if stack_cta { 56.0 } else { st_card_h },
-            fc.ink_secondary,
-        );
-        draw_text(
-            dc,
-            &st_title,
-            &engine.fonts.body_bold_left,
-            x + 48.0,
-            *y + 12.0,
-            st_text_w,
-            22.0,
-            fc.ink_primary,
-        );
-        draw_text(
-            dc,
-            &line1,
-            &engine.fonts.caption_wrap,
-            x + 48.0,
-            *y + 36.0,
-            st_text_w,
-            l1_h + 2.0,
-            fc.ink_secondary,
-        );
-        draw_text(
-            dc,
-            &line2,
-            &engine.fonts.caption_wrap,
-            x + 48.0,
-            *y + 36.0 + l1_h + 2.0,
-            st_text_w,
-            l2_h + 2.0,
-            if is_err { fc.danger } else { fc.ink_secondary },
-        );
-        if let Some(ratio) = progress_ratio {
-            let py = *y + 36.0 + l1_h + 2.0 + l2_h + 6.0;
-            let pw = st_text_w.min(320.0).max(80.0);
-            fill_round_rect(dc, x + 48.0, py, pw, 4.0, 2.0, fc.pill_bg);
-            let fw = (pw * ratio).max(6.0);
-            fill_round_rect(dc, x + 48.0, py, fw, 4.0, 2.0, fc.accent);
-        }
-        let r_cta = if stack_cta {
-            HitRect::new(x + 48.0, *y + st_card_h - 44.0, (w - 64.0).max(80.0), 32.0)
-        } else {
-            HitRect::new(x + w - cta_w - 16.0, *y + (st_card_h - 32.0) * 0.5, cta_w, 32.0)
-        };
-        let st_cta = if btn_act.is_some() {
-            Self::item_state(hits.len(), hovered, pressed, false)
-        } else {
-            ControlVisualState::Rest
-        };
-        if primary_accent && btn_act.is_some() {
-            let bg = match st_cta {
-                ControlVisualState::Hover => Rgba::lerp(fc.accent, Rgba::new(255, 255, 255, 1.0), 0.10),
-                ControlVisualState::Pressed => Rgba::lerp(fc.accent, Rgba::new(0, 0, 0, 1.0), 0.12),
-                _ => fc.accent,
-            };
-            fill_round_rect(dc, r_cta.x, r_cta.y, r_cta.w, r_cta.h, 4.0, bg);
-            draw_text(
-                dc,
-                btn_lbl,
-                &engine.fonts.caption_bold_center,
-                r_cta.x,
-                r_cta.y,
-                r_cta.w,
-                r_cta.h,
-                fc.accent_text,
-            );
-        } else {
-            Self::draw_fluent_btn(dc, r_cta, 4.0, fc, st_cta);
-            draw_text(
-                dc,
-                btn_lbl,
-                &engine.fonts.caption_bold_center,
-                r_cta.x,
-                r_cta.y,
-                r_cta.w,
-                r_cta.h,
-                if btn_act.is_some() {
-                    fc.ink_primary
-                } else {
-                    fc.ink_secondary
-                },
-            );
-        }
-        if let Some(act) = btn_act {
-            Self::push_scroll_hit(hits, clip, r_cta, act, false);
-        }
-        *y += st_card_h + 8.0;
-
-        if install_st.kind == InstallKind::Portable {
-            let releases_url = github_repo_urls_full(&cfg.github_repo).3;
-            Self::draw_card_action(
-                hits,
-                clip,
-                engine,
-                dc,
-                fc,
-                hovered,
-                pressed,
-                x,
-                y,
-                w,
-                "\u{E896}",
-                if lang == Lang::ZhCn {
-                    "当前正在运行便携版"
-                } else {
-                    "Running portable edition"
-                },
-                if lang == Lang::ZhCn {
-                    "建议使用安装版安装到 Program Files，以获得目录写保护、开始菜单快捷方式、标准卸载入口与安装程序自动升级。"
-                } else {
-                    "The installer is recommended for Program Files protection, Start Menu shortcut, standard uninstall, and installer-based updates."
-                },
-                if lang == Lang::ZhCn {
-                    "获取安装版"
-                } else {
-                    "Get Installer"
-                },
-                fc.accent,
-                SettingAct::OpenExternalUrl(releases_url),
-            );
-        }
-
-        // Release Notes Card when a newer release is found / downloading / ready
-        let offered_info = match update_status {
-            UpdateStatus::Available { info, .. }
-            | UpdateStatus::Downloading { info, .. }
-            | UpdateStatus::Ready { info, .. } => Some(info),
-            _ => None,
-        };
-        if let Some(info) = offered_info {
-            let notes_lines = format_release_notes_preview(&info.body, 8);
-            let notes = if notes_lines.is_empty() {
-                info.name.clone()
-            } else {
-                notes_lines.join("\n")
-            };
-            let stack_rel = w < 380.0;
-            let rel_btn_w = (engine.measure_text_width(
-                s.upd_btn_open_releases,
-                &engine.fonts.caption_center,
-                160.0,
-                24.0,
-            ) + 24.0)
-                .clamp(92.0, 148.0);
-            let notes_w = (w - 32.0).max(80.0);
-            let notes_h = engine
-                .measure_text_height(&notes, &engine.fonts.caption_wrap, notes_w, 240.0)
-                .clamp(22.0, 190.0);
-            let hdr_extra = if stack_rel { 34.0 } else { 0.0 };
-            let notes_card_h = 46.0 + hdr_extra + notes_h + 14.0;
-            Self::draw_fluent_card(dc, x, *y, w, notes_card_h, fc);
-            draw_text(
-                dc,
-                s.upd_notes_title,
-                &engine.fonts.body_bold_left,
-                x + 16.0,
-                *y + 12.0,
-                if stack_rel {
-                    (w - 32.0).max(40.0)
-                } else {
-                    (w - rel_btn_w - 42.0).max(40.0)
-                },
-                22.0,
-                fc.ink_primary,
-            );
-            let r_rel = if stack_rel {
-                HitRect::new(x + 16.0, *y + 38.0, (w - 32.0).max(80.0), 26.0)
-            } else {
-                HitRect::new(x + w - rel_btn_w - 16.0, *y + 10.0, rel_btn_w, 26.0)
-            };
-            let st_rel = Self::item_state(hits.len(), hovered, pressed, false);
-            Self::draw_fluent_btn(dc, r_rel, 4.0, fc, st_rel);
-            draw_text(
-                dc,
-                s.upd_btn_open_releases,
-                &engine.fonts.caption_center,
-                r_rel.x,
-                r_rel.y,
-                r_rel.w,
-                r_rel.h,
-                fc.accent,
-            );
-            Self::push_scroll_hit(
-                hits,
-                clip,
-                r_rel,
-                SettingAct::OpenExternalUrl(info.html_url.clone()),
-                false,
-            );
-            draw_text(
-                dc,
-                &notes,
-                &engine.fonts.caption_wrap,
-                x + 16.0,
-                *y + 42.0 + hdr_extra,
-                notes_w,
-                notes_h + 4.0,
-                fc.ink_secondary,
-            );
-            *y += notes_card_h + 8.0;
-        }
-
-        // Local .exe package self-update card (zero-UAC same-privilege swap)
-        {
-            let stack_local = w < 520.0;
-            let lbtn_w = (engine.measure_text_width(s.upd_local_btn, &engine.fonts.caption_bold_center, 180.0, 24.0)
-                + 24.0)
-                .clamp(98.0, 168.0);
-            let ltxt_w = if stack_local {
-                (w - 66.0).max(80.0)
-            } else {
-                (w - 64.0 - lbtn_w - 16.0).max(80.0)
-            };
-            let desc_h = engine
-                .measure_text_height(s.upd_local_desc, &engine.fonts.caption_wrap, ltxt_w, 84.0)
-                .clamp(18.0, 64.0);
-            let lcard_h = if stack_local {
-                (14.0 + 22.0 + desc_h + 12.0 + 30.0 + 14.0).max(106.0)
-            } else {
-                (22.0 + desc_h + 26.0).max(74.0)
-            };
-            Self::draw_fluent_card(dc, x, *y, w, lcard_h, fc);
-            draw_text(
-                dc,
-                "\u{E8E5}",
-                &engine.fonts.icon_md,
-                x + 14.0,
-                *y,
-                26.0,
-                if stack_local { 52.0 } else { lcard_h },
-                fc.ink_secondary,
-            );
-            draw_text(
-                dc,
-                s.upd_local_title,
-                &engine.fonts.body_left,
-                x + 48.0,
-                *y + 12.0,
-                ltxt_w,
-                20.0,
-                fc.ink_primary,
-            );
-            draw_text(
-                dc,
-                s.upd_local_desc,
-                &engine.fonts.caption_wrap,
-                x + 48.0,
-                *y + 34.0,
-                ltxt_w,
-                desc_h + 4.0,
-                fc.ink_secondary,
-            );
-            let r_local = if stack_local {
-                HitRect::new(x + 48.0, *y + lcard_h - 42.0, (w - 64.0).max(80.0), 30.0)
-            } else {
-                HitRect::new(x + w - lbtn_w - 16.0, *y + (lcard_h - 30.0) * 0.5, lbtn_w, 30.0)
-            };
-            let is_installing = matches!(update_status, UpdateStatus::Installing { .. });
-            let st_local = if is_installing {
-                ControlVisualState::Rest
-            } else {
-                Self::item_state(hits.len(), hovered, pressed, false)
-            };
-            Self::draw_fluent_btn(dc, r_local, 4.0, fc, st_local);
-            draw_text(
-                dc,
-                s.upd_local_btn,
-                &engine.fonts.caption_bold_center,
-                r_local.x,
-                r_local.y,
-                r_local.w,
-                r_local.h,
-                if is_installing { fc.ink_secondary } else { fc.ink_primary },
-            );
-            if !is_installing {
-                Self::push_scroll_hit(hits, clip, r_local, SettingAct::InstallLocalUpdate, false);
-            }
-            *y += lcard_h + 8.0;
-        }
-
-        // 2. Auto check updates
-        Self::draw_card_toggle(
-            hits,
-            clip,
-            engine,
-            dc,
-            pal,
-            fc,
-            hovered,
-            pressed,
-            x,
-            y,
-            w,
-            "\u{E916}",
-            s.upd_auto_check_title,
-            s.upd_auto_check_desc,
-            cfg.update_auto_check,
-            SettingAct::ToggleUpdateAutoCheck,
-        );
-
-        // 3. Notify on new version
-        Self::draw_card_toggle(
-            hits,
-            clip,
-            engine,
-            dc,
-            pal,
-            fc,
-            hovered,
-            pressed,
-            x,
-            y,
-            w,
-            "\u{EA8F}",
-            s.upd_notify_title,
-            s.upd_notify_desc,
-            cfg.update_notify_new,
-            SettingAct::ToggleUpdateNotifyNew,
-        );
-
-        // 4. Show release notes after update + "View release notes" button + toggle
-        {
-            let notes_btn_w = (engine.measure_text_width(
-                s.upd_btn_view_this_notes,
-                &engine.fonts.caption_center,
-                200.0,
-                24.0,
-            ) + 24.0)
-                .clamp(108.0, 168.0);
-            let stack_ctrl = w < 540.0;
-            let text_w = if stack_ctrl {
-                (w - 66.0).max(60.0)
-            } else {
-                (w - notes_btn_w - 156.0).max(80.0)
-            };
-            let title_h = 20.0;
-            let desc_h = engine
-                .measure_text_height(s.upd_show_notes_desc, &engine.fonts.caption_wrap, text_w, 80.0)
-                .clamp(18.0, 56.0);
-            let card_h = if stack_ctrl {
-                (14.0 + title_h + 3.0 + desc_h + 12.0 + 32.0 + 14.0).max(106.0)
-            } else {
-                (title_h + desc_h + 26.0).max(68.0)
-            };
-            Self::draw_fluent_card(dc, x, *y, w, card_h, fc);
-            draw_text(
-                dc,
-                "\u{E8A5}",
-                &engine.fonts.icon_md,
-                x + 14.0,
-                *y,
-                26.0,
-                if stack_ctrl { 52.0 } else { card_h },
-                fc.ink_secondary,
-            );
-            let top_pad = if stack_ctrl {
-                12.0
-            } else {
-                ((card_h - title_h - desc_h - 3.0) * 0.5).clamp(10.0, 15.0)
-            };
-            draw_text(
-                dc,
-                s.upd_show_notes_title,
-                &engine.fonts.body_bold_left,
-                x + 48.0,
-                *y + top_pad,
-                text_w,
-                title_h,
-                fc.ink_primary,
-            );
-            draw_text(
-                dc,
-                s.upd_show_notes_desc,
-                &engine.fonts.caption_wrap,
-                x + 48.0,
-                *y + top_pad + title_h + 3.0,
-                text_w,
-                desc_h + 2.0,
-                fc.ink_secondary,
-            );
-
-            let (r_btn, r_tog_area, cy_tog) = if stack_ctrl {
-                let row_y = *y + card_h - 44.0;
-                (
-                    HitRect::new(x + 48.0, row_y, notes_btn_w.min((w - 150.0).max(88.0)), 30.0),
-                    HitRect::new(x + w - 96.0, row_y - 2.0, 88.0, 34.0),
-                    row_y + 5.0,
-                )
-            } else {
-                (
-                    HitRect::new(x + w - 104.0 - notes_btn_w, *y + (card_h - 30.0) * 0.5, notes_btn_w, 30.0),
-                    HitRect::new(x + w - 96.0, *y, 96.0, card_h),
-                    *y + (card_h - 20.0) * 0.5,
-                )
-            };
-            let st_b = Self::item_state(hits.len(), hovered, pressed, false);
-            Self::draw_fluent_btn(dc, r_btn, 4.0, fc, st_b);
-            draw_text(
-                dc,
-                s.upd_btn_view_this_notes,
-                &engine.fonts.caption_center,
-                r_btn.x,
-                r_btn.y,
-                r_btn.w,
-                r_btn.h,
-                fc.ink_primary,
-            );
-            Self::push_scroll_hit(
-                hits,
-                clip,
-                r_btn,
-                SettingAct::OpenInfoModal(InfoModalKind::Changelog),
-                false,
-            );
-
-            let st_t = Self::item_state(hits.len(), hovered, pressed, false);
-            let (on_lbl, off_lbl) = RENDER_TOGGLE_LABELS.with(|c| c.get());
-            draw_text(
-                dc,
-                if cfg.update_show_notes_after { on_lbl } else { off_lbl },
-                &engine.fonts.value_right,
-                x + w - 90.0,
-                cy_tog,
-                26.0,
-                20.0,
-                fc.ink_secondary,
-            );
-            draw_fluent_toggle(
-                dc,
-                x + w - 56.0,
-                cy_tog,
-                if cfg.update_show_notes_after { 1.0 } else { 0.0 },
-                pal,
-                st_t,
-            );
-            Self::push_scroll_hit(
-                hits,
-                clip,
-                r_tog_area,
-                SettingAct::ToggleUpdateShowNotesAfter,
-                false,
-            );
-            *y += card_h + 8.0;
-        }
-
-        // 5. Update channel dropdown card
-        Self::draw_card_combo_desc(
-            hits,
-            clip,
-            engine,
-            dc,
-            fc,
-            hovered,
-            pressed,
-            open_combo,
-            pending_combo,
-            x,
-            y,
-            w,
-            "\u{E734}",
-            s.upd_channel_title,
-            s.upd_channel_desc_argus,
-            ComboId::UpdateChannel,
-            &[
-                (
-                    s.upd_channel_stable,
-                    cfg.update_channel == UpdateChannel::Stable,
-                    SettingAct::UpdateChannel(UpdateChannel::Stable),
-                ),
-                (
-                    s.upd_channel_beta,
-                    cfg.update_channel == UpdateChannel::Beta,
-                    SettingAct::UpdateChannel(UpdateChannel::Beta),
-                ),
-            ],
-        );
-
-        // 6. Download route dropdown card
-        Self::draw_card_combo_desc(
-            hits,
-            clip,
-            engine,
-            dc,
-            fc,
-            hovered,
-            pressed,
-            open_combo,
-            pending_combo,
-            x,
-            y,
-            w,
-            "\u{E774}",
-            s.upd_route_title,
-            s.upd_route_desc,
-            ComboId::UpdateRoute,
-            &[
-                (
-                    s.upd_route_auto,
-                    cfg.update_route == UpdateRoute::Auto,
-                    SettingAct::UpdateRoute(UpdateRoute::Auto),
-                ),
-                (
-                    s.upd_route_direct,
-                    cfg.update_route == UpdateRoute::Direct,
-                    SettingAct::UpdateRoute(UpdateRoute::Direct),
-                ),
-                (
-                    s.upd_route_proxy,
-                    cfg.update_route == UpdateRoute::ProxyOnly,
-                    SettingAct::UpdateRoute(UpdateRoute::ProxyOnly),
-                ),
-            ],
-        );
-
-        // 7. Acceleration proxy dropdown card (shown when not Direct)
-        if cfg.update_route != UpdateRoute::Direct {
-            let proxy_opts: Vec<(&str, bool, SettingAct)> = PROXY_PRESETS
-                .iter()
-                .map(|p| {
-                    (
-                        proxy_display_name(p),
-                        cfg.update_proxy.eq_ignore_ascii_case(p),
-                        SettingAct::UpdateProxy((*p).to_string()),
-                    )
-                })
-                .collect();
-            Self::draw_card_combo_desc(
-                hits,
-                clip,
-                engine,
-                dc,
-                fc,
-                hovered,
-                pressed,
-                open_combo,
-                pending_combo,
-                x,
-                y,
-                w,
-                "\u{E8CB}",
-                s.upd_proxy_title,
-                s.upd_proxy_desc,
-                ComboId::UpdateProxy,
-                &proxy_opts,
-            );
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_about_page(
-        hits: &mut Vec<HitItem>,
-        clip: (f32, f32),
-        engine: &RenderEngine,
-        dc: &ID2D1DeviceContext,
-        _pal: &ThemePalette,
-        fc: &FluentColors,
-        cfg: &Config,
-        s: &Strings,
-        lang: Lang,
-        _monitors: &[MonitorDesc],
-        copied_diag_flash: bool,
-        hovered: Option<usize>,
-        pressed: Option<usize>,
-        x: f32,
-        y: &mut f32,
-        w: f32,
-    ) {
-        let ch_lbl = match cfg.update_channel {
-            UpdateChannel::Stable => s.upd_channel_stable,
-            UpdateChannel::Beta => s.upd_channel_beta,
-        };
-        let elevated = is_current_process_elevated();
-        let elev_line = if lang == Lang::ZhCn {
-            if elevated { "正在以管理员身份运行。" } else { "正在以标准用户权限运行。" }
-        } else if elevated {
-            "Running as administrator."
-        } else {
-            "Running as standard user."
-        };
-        let copy_line = "© 2026 FluentBar contributors";
-
-        // 1. Hero Brand Card (Argus-aligned)
-        let stack_hero = w < 560.0;
-        let btn1_w = (engine.measure_text_width(s.about_btn_changelog, &engine.fonts.caption_bold_center, 150.0, 24.0)
-            + 24.0)
-            .clamp(84.0, 132.0);
-        let btn2_w = (engine.measure_text_width(s.about_btn_exit, &engine.fonts.caption_bold_center, 160.0, 24.0)
-            + 24.0)
-            .clamp(92.0, 148.0);
-        let btns_total_w = btn1_w + 8.0 + btn2_w;
-        let text_left = x + 84.0;
-        let text_w = if stack_hero {
-            (x + w - 16.0 - text_left).max(80.0)
-        } else {
-            (x + w - 16.0 - btns_total_w - 14.0 - text_left).max(100.0)
-        };
-        let tag_h = engine
-            .measure_text_height(s.about_tagline, &engine.fonts.caption_wrap, text_w, 80.0)
-            .clamp(18.0, 56.0);
-        let hero_h = if stack_hero {
-            (46.0 + tag_h + 44.0 + 44.0).max(158.0)
-        } else {
-            (46.0 + tag_h + 46.0).max(118.0)
-        };
-        Self::draw_fluent_card(dc, x, *y, w, hero_h, fc);
-        crate::render::draw_fluentbar_logo(dc, x + 18.0, *y + 20.0, 50.0);
-        draw_text(
-            dc,
-            "FluentBar",
-            &engine.fonts.title_lg,
-            text_left,
-            *y + 14.0,
-            116.0,
-            26.0,
-            fc.ink_primary,
-        );
-        let ver_txt = format!("{CURRENT_VERSION} · {ch_lbl}");
-        draw_text(
-            dc,
-            &ver_txt,
-            &engine.fonts.caption_left,
-            text_left + 112.0,
-            *y + 19.0,
-            (text_w - 112.0).max(40.0),
-            20.0,
-            fc.ink_secondary,
-        );
-        draw_text(
-            dc,
-            s.about_tagline,
-            &engine.fonts.caption_wrap,
-            text_left,
-            *y + 44.0,
-            text_w,
-            tag_h + 2.0,
-            fc.ink_primary,
-        );
-        draw_text(
-            dc,
-            elev_line,
-            &engine.fonts.caption_left,
-            text_left,
-            *y + 46.0 + tag_h,
-            text_w,
-            18.0,
-            fc.ink_secondary,
-        );
-        draw_text(
-            dc,
-            copy_line,
-            &engine.fonts.caption_left,
-            text_left,
-            *y + 64.0 + tag_h,
-            text_w,
-            18.0,
-            fc.ink_secondary,
-        );
-
-        let (r_notes, r_exit) = if stack_hero {
-            let bw = ((w - 40.0) * 0.5).max(72.0);
-            (
-                HitRect::new(x + 16.0, *y + hero_h - 42.0, bw, 30.0),
-                HitRect::new(x + 24.0 + bw, *y + hero_h - 42.0, bw, 30.0),
-            )
-        } else {
-            let by = *y + 16.0;
-            (
-                HitRect::new(x + w - 16.0 - btns_total_w, by, btn1_w, 30.0),
-                HitRect::new(x + w - 16.0 - btn2_w, by, btn2_w, 30.0),
-            )
-        };
-        let st_n = Self::item_state(hits.len(), hovered, pressed, false);
-        Self::draw_fluent_btn(dc, r_notes, 4.0, fc, st_n);
-        draw_text(
-            dc,
-            s.about_btn_changelog,
-            &engine.fonts.caption_bold_center,
-            r_notes.x,
-            r_notes.y,
-            r_notes.w,
-            r_notes.h,
-            fc.ink_primary,
-        );
-        Self::push_scroll_hit(
-            hits,
-            clip,
-            r_notes,
-            SettingAct::OpenInfoModal(InfoModalKind::Changelog),
-            false,
-        );
-
-        let st_ex = Self::item_state(hits.len(), hovered, pressed, false);
-        Self::draw_fluent_btn(dc, r_exit, 4.0, fc, st_ex);
-        draw_text(
-            dc,
-            s.about_btn_exit,
-            &engine.fonts.caption_bold_center,
-            r_exit.x,
-            r_exit.y,
-            r_exit.w,
-            r_exit.h,
-            fc.ink_primary,
-        );
-        Self::push_scroll_hit(hits, clip, r_exit, SettingAct::RestoreAndExit, false);
-        *y += hero_h + 10.0;
-
-        // 2. Full-Width GitHub Repository Card (NO Website / NO QQ / NO Telegram)
-        let repo_slug = resolve_update_repo(&cfg.github_repo);
-        let (repo_url, iss_url, disc_url, rel_url) = github_repo_urls_full(&cfg.github_repo);
-        let link_items = [
-            ("\u{E9CE}", s.about_link_issues, iss_url),
-            ("\u{E8F2}", s.about_link_discussions, disc_url),
-            ("\u{E8EC}", s.about_link_releases, rel_url),
-        ];
-        let stack_links = w < 380.0;
-        let repo_card_h = if stack_links { 68.0 + 36.0 * 3.0 } else { 68.0 + 44.0 };
-        Self::draw_fluent_card(dc, x, *y, w, repo_card_h, fc);
-
-        let top_hit = HitRect::new(x + 2.0, *y + 2.0, (w - 4.0).max(40.0), 64.0);
-        let st_top = Self::item_state(hits.len(), hovered, pressed, false);
-        if st_top != ControlVisualState::Rest {
-            fill_round_rect(
-                dc,
-                top_hit.x,
-                top_hit.y,
-                top_hit.w,
-                top_hit.h,
-                5.0,
-                if st_top == ControlVisualState::Pressed {
-                    fc.ctrl_pressed
-                } else {
-                    fc.nav_hover
-                },
-            );
-        }
-        let badge_bg = if fc.dark {
-            Rgba::new(24, 26, 32, 1.0)
-        } else {
-            Rgba::new(34, 38, 46, 1.0)
-        };
-        fill_round_rect(dc, x + 16.0, *y + 15.0, 38.0, 38.0, 8.0, badge_bg);
-        draw_text(
-            dc,
-            "\u{E774}",
-            &engine.fonts.icon_md,
-            x + 16.0,
-            *y + 15.0,
-            38.0,
-            38.0,
-            Rgba::new(255, 255, 255, 0.96),
-        );
-        draw_text(
-            dc,
-            s.about_repo_card_title,
-            &engine.fonts.body_bold_left,
-            x + 66.0,
-            *y + 14.0,
-            (w - 110.0).max(40.0),
-            20.0,
-            fc.ink_primary,
-        );
-        let repo_sub = format!("github.com/{repo_slug}");
-        draw_text(
-            dc,
-            &repo_sub,
-            &engine.fonts.caption_left,
-            x + 66.0,
-            *y + 36.0,
-            (w - 110.0).max(40.0),
-            18.0,
-            fc.ink_secondary,
-        );
-        draw_text(
-            dc,
-            "\u{E8A7}",
-            &engine.fonts.icon_sm,
-            x + w - 34.0,
-            *y + 24.0,
-            18.0,
-            18.0,
-            fc.ink_secondary,
-        );
-        Self::push_scroll_hit(hits, clip, top_hit, SettingAct::OpenExternalUrl(repo_url), false);
-
-        fill_rect(dc, x + 1.0, *y + 68.0, w - 2.0, 1.0, fc.divider);
-
-        if stack_links {
-            let mut ly = *y + 73.0;
-            for (ic, lbl, url) in link_items {
-                let rr = HitRect::new(x + 14.0, ly, (w - 28.0).max(60.0), 30.0);
-                let st_l = Self::item_state(hits.len(), hovered, pressed, false);
-                if st_l != ControlVisualState::Rest {
-                    fill_round_rect(
-                        dc,
-                        rr.x,
-                        rr.y,
-                        rr.w,
-                        rr.h,
-                        4.0,
-                        if st_l == ControlVisualState::Pressed {
-                            fc.ctrl_pressed
-                        } else {
-                            fc.nav_hover
-                        },
-                    );
-                }
-                draw_text(dc, ic, &engine.fonts.icon_xs, rr.x + 8.0, rr.y, 16.0, rr.h, fc.ink_secondary);
-                draw_text(
-                    dc,
-                    lbl,
-                    &engine.fonts.caption_left,
-                    rr.x + 28.0,
-                    rr.y,
-                    (rr.w - 34.0).max(20.0),
-                    rr.h,
-                    fc.ink_primary,
-                );
-                Self::push_scroll_hit(hits, clip, rr, SettingAct::OpenExternalUrl(url), false);
-                ly += 34.0;
-            }
-        } else {
-            let mut lx = x + 16.0;
-            let ry = *y + 75.0;
-            for (ic, lbl, url) in link_items {
-                let lw = (engine.measure_text_width(lbl, &engine.fonts.caption_left, 140.0, 24.0) + 40.0)
-                    .clamp(76.0, 148.0);
-                let rr = HitRect::new(lx, ry, lw, 30.0);
-                let st_l = Self::item_state(hits.len(), hovered, pressed, false);
-                if st_l != ControlVisualState::Rest {
-                    fill_round_rect(
-                        dc,
-                        rr.x,
-                        rr.y,
-                        rr.w,
-                        rr.h,
-                        4.0,
-                        if st_l == ControlVisualState::Pressed {
-                            fc.ctrl_pressed
-                        } else {
-                            fc.nav_hover
-                        },
-                    );
-                }
-                draw_text(dc, ic, &engine.fonts.icon_xs, rr.x + 8.0, rr.y, 16.0, rr.h, fc.ink_secondary);
-                draw_text(
-                    dc,
-                    lbl,
-                    &engine.fonts.caption_left,
-                    rr.x + 28.0,
-                    rr.y,
-                    (rr.w - 34.0).max(20.0),
-                    rr.h,
-                    fc.ink_primary,
-                );
-                Self::push_scroll_hit(hits, clip, rr, SettingAct::OpenExternalUrl(url), false);
-                lx += lw + 8.0;
-            }
-        }
-        *y += repo_card_h + 14.0;
-
-        // 3. Support & Legal Section
-        Self::draw_section_heading(engine, dc, fc, x, y, w, s.about_section_support);
-        Self::draw_card_action(
-            hits,
-            clip,
-            engine,
-            dc,
-            fc,
-            hovered,
-            pressed,
-            x,
-            y,
-            w,
-            "\u{E9F9}",
-            s.about_diagnostics_title,
-            s.about_diagnostics_desc,
-            if copied_diag_flash {
-                s.about_copied
-            } else {
-                s.about_copy_diagnostics
-            },
-            if copied_diag_flash {
-                if fc.dark {
-                    Rgba::new(134, 239, 172, 1.0)
-                } else {
-                    Rgba::new(21, 128, 61, 1.0)
-                }
-            } else {
-                fc.ink_primary
-            },
-            SettingAct::CopyDiagnostics,
-        );
-        Self::draw_card_action(
-            hits,
-            clip,
-            engine,
-            dc,
-            fc,
-            hovered,
-            pressed,
-            x,
-            y,
-            w,
-            "\u{E8A5}",
-            s.about_license_title,
-            s.about_license_desc,
-            s.about_btn_license,
-            fc.ink_primary,
-            SettingAct::OpenInfoModal(InfoModalKind::License),
-        );
-        Self::draw_card_action(
-            hits,
-            clip,
-            engine,
-            dc,
-            fc,
-            hovered,
-            pressed,
-            x,
-            y,
-            w,
-            "\u{E8F1}",
-            s.about_thirdparty_title,
-            s.about_thirdparty_desc,
-            s.about_btn_thirdparty,
-            fc.ink_primary,
-            SettingAct::OpenInfoModal(InfoModalKind::ThirdParty),
-        );
-        Self::draw_card_action(
-            hits,
-            clip,
-            engine,
-            dc,
-            fc,
-            hovered,
-            pressed,
-            x,
-            y,
-            w,
-            "\u{E8B7}",
-            s.about_logs_title,
-            s.about_logs_desc,
-            s.about_open_config,
-            fc.ink_primary,
-            SettingAct::OpenConfigFolder,
-        );
     }
 
     fn compute_topology_monitor_rects(
@@ -12236,7 +11176,7 @@ impl SettingsWindow {
                 18.0,
                 if active { fc.accent } else { fc.ink_primary },
             );
-            Self::push_scroll_hit(hits, clip, r, SettingAct::Material(m), false);
+            Self::push_named_hit(hits, clip, r, SettingAct::Material(m), lbl, Role::Toggle(active));
         }
         let mat_rows = (mat_count + cols - 1) / cols;
         *y += mat_rows as f32 * 64.0 + 4.0;
@@ -12753,7 +11693,7 @@ impl SettingsWindow {
                         r.h,
                         fg,
                     );
-                    Self::push_scroll_hit(hits, clip, r, act.clone(), false);
+                    Self::push_named_hit(hits, clip, r, act.clone(), txt, Role::Toggle(*active));
                 }
             }
             return;
@@ -12805,7 +11745,7 @@ impl SettingsWindow {
                 r.h,
                 fg,
             );
-            Self::push_scroll_hit(hits, clip, r, act.clone(), false);
+            Self::push_named_hit(hits, clip, r, act.clone(), txt, Role::Toggle(*active));
         }
     }
 
@@ -12872,7 +11812,7 @@ impl SettingsWindow {
             r.h,
             fc.ink_secondary,
         );
-        Self::push_scroll_hit(hits, clip, r, SettingAct::ToggleCombo(id), false);
+        Self::push_named_hit(hits, clip, r, SettingAct::ToggleCombo(id), &format!("{label} · {cur_lbl}"), Role::Button);
         if is_open && r.y + r.h > clip.0 && r.y < clip.1 {
             *pending_combo = Some(OpenComboMenu {
                 id,
@@ -12990,7 +11930,7 @@ impl SettingsWindow {
             r.h,
             fc.ink_secondary,
         );
-        Self::push_scroll_hit(hits, clip, r, SettingAct::ToggleCombo(id), false);
+        Self::push_named_hit(hits, clip, r, SettingAct::ToggleCombo(id), &format!("{title} · {cur_lbl}"), Role::Button);
         if is_open && r.y + r.h > clip.0 && r.y < clip.1 {
             *pending_combo = Some(OpenComboMenu {
                 id,
@@ -13151,7 +12091,7 @@ impl SettingsWindow {
             r.h,
             fc.ink_secondary,
         );
-        Self::push_scroll_hit(hits, clip, r, SettingAct::ToggleCombo(id), false);
+        Self::push_named_hit(hits, clip, r, SettingAct::ToggleCombo(id), &format!("{title} · {cur_lbl}"), Role::Button);
         if is_open && r.y + r.h > clip.0 && r.y < clip.1 {
             *pending_combo = Some(OpenComboMenu {
                 id,
@@ -13278,7 +12218,7 @@ impl SettingsWindow {
             r_btn.h,
             btn_color,
         );
-        Self::push_scroll_hit(hits, clip, r_btn, act, false);
+        Self::push_named_hit(hits, clip, r_btn, act, &format!("{title} · {btn_label}"), Role::Button);
         *y += h + 8.0;
     }
 
@@ -13481,11 +12421,11 @@ impl SettingsWindow {
         };
         let st1 = Self::item_state(hits.len(), hovered, pressed, false);
         Self::draw_styled_action_btn(engine, dc, fc, r1, btn1.0, btn1.1, st1);
-        Self::push_scroll_hit(hits, clip, r1, btn1.2, false);
+        Self::push_named_hit(hits, clip, r1, btn1.2, btn1.0, Role::Button);
 
         let st2 = Self::item_state(hits.len(), hovered, pressed, false);
         Self::draw_styled_action_btn(engine, dc, fc, r2, btn2.0, btn2.1, st2);
-        Self::push_scroll_hit(hits, clip, r2, btn2.2, false);
+        Self::push_named_hit(hits, clip, r2, btn2.2, btn2.0, Role::Button);
         *y += h + 8.0;
     }
 
@@ -13559,7 +12499,7 @@ impl SettingsWindow {
         );
         draw_fluent_toggle(dc, x + w - 40.0, *y + 9.0, if on { 1.0 } else { 0.0 }, pal, st);
         fill_rect(dc, x, *y + h - 0.5, w, 1.0, fc.divider);
-        Self::push_scroll_hit(hits, clip, r, act, false);
+        Self::push_named_hit(hits, clip, r, act, label, Role::Toggle(on));
         *y += h + 2.0;
     }
 
@@ -13618,7 +12558,8 @@ impl SettingsWindow {
                     fc.ink_secondary
                 },
             );
-            Self::push_scroll_hit(hits, clip, r_rst, reset_act, false);
+            let reset_label = strings(RENDER_LANGUAGE.with(|c| c.get())).btn_reset_defaults;
+            Self::push_named_hit(hits, clip, r_rst, reset_act, &format!("{label} · {reset_label}"), Role::Button);
         }
         draw_text(
             dc,
@@ -13632,7 +12573,8 @@ impl SettingsWindow {
         );
         let sl = HitRect::new(x, *y + 20.0, w, 24.0);
         draw_fluent_slider(dc, sl.x, sl.y, sl.w, sl.h, frac, pal, st_sl);
-        Self::push_scroll_hit(hits, clip, sl, act, true);
+        let role = Self::slider_role(&act, frac);
+        Self::push_named_hit(hits, clip, sl, act, label, role);
         *y += 50.0;
     }
 
@@ -13736,7 +12678,8 @@ impl SettingsWindow {
             );
         }
         if show_state_lbl {
-            let (on_lbl, off_lbl) = RENDER_TOGGLE_LABELS.with(|c| c.get());
+            let lang = strings(RENDER_LANGUAGE.with(|c| c.get()));
+            let (on_lbl, off_lbl) = (lang.toggle_on, lang.toggle_off);
             draw_text(
                 dc,
                 if on { on_lbl } else { off_lbl },
@@ -13749,7 +12692,7 @@ impl SettingsWindow {
             );
         }
         draw_fluent_toggle(dc, x + w - 56.0, *y + (h - 20.0) * 0.5, if on { 1.0 } else { 0.0 }, pal, st);
-        Self::push_scroll_hit(hits, clip, r, act, false);
+        Self::push_named_hit(hits, clip, r, act, title, Role::Toggle(on));
         *y += h + 8.0;
     }
 
@@ -14222,7 +13165,8 @@ impl SettingsWindow {
             );
         }
         if show_state_lbl {
-            let (on_lbl, off_lbl) = RENDER_TOGGLE_LABELS.with(|c| c.get());
+            let lang = strings(RENDER_LANGUAGE.with(|c| c.get()));
+            let (on_lbl, off_lbl) = (lang.toggle_on, lang.toggle_off);
             draw_text(
                 dc,
                 if on { on_lbl } else { off_lbl },
@@ -14242,7 +13186,7 @@ impl SettingsWindow {
             pal,
             st,
         );
-        Self::push_scroll_hit(hits, clip, r, act, false);
+        Self::push_named_hit(hits, clip, r, act, title, Role::Toggle(on));
         *y += h + 8.0;
     }
 
@@ -14314,11 +13258,18 @@ impl SettingsWindow {
         let bottom = (rect.y + rect.h).min(clip.1);
         if bottom - top > 2.0 {
             hits.push(HitItem {
+                semantics: None,
                 rect: HitRect::new(rect.x, top, rect.w, bottom - top),
                 act,
                 is_slider,
             });
         }
+    }
+
+    fn push_named_hit(hits: &mut Vec<HitItem>, clip: (f32, f32), rect: HitRect, act: SettingAct, name: &str, role: crate::accessibility::Role) {
+        let pos = hits.len();
+        Self::push_scroll_hit(hits, clip, rect, act, matches!(role, crate::accessibility::Role::Slider {..}));
+        if let Some(h) = hits.get_mut(pos) { h.semantics = Some((name.to_owned(),role)); }
     }
 
     fn clip_hits_x(hits: &mut Vec<HitItem>, start_idx: usize, min_x: f32, max_x: f32) {
@@ -14568,14 +13519,20 @@ impl SettingsWindow {
             drag.row_pitch,
             drag.count,
         );
+        let result = self.reorder_setting(drag.kind,drag.from_idx,target_idx,engine,cfg);
+        self.hovered = self.hits.iter().rposition(|h| h.rect.contains(x, y));
+        result
+    }
+
+    fn reorder_setting(&mut self, kind: ReorderListKind, from:usize, target_idx:usize, engine:&RenderEngine,cfg:&mut Config) -> SettingsSideEffect {
         let mut changed = false;
-        if target_idx != drag.from_idx {
-            match drag.kind {
+        if target_idx != from {
+            match kind {
                 ReorderListKind::Ime => {
                     if let Some(next_order) = reorder_ime_profile_in_order(
                         &self.ime_profiles_cache,
                         &cfg.ime_order,
-                        drag.from_idx,
+                        from,
                         target_idx,
                     ) {
                         cfg.ime_order = next_order;
@@ -14585,14 +13542,14 @@ impl SettingsWindow {
                     }
                 }
                 ReorderListKind::QuickTiles => {
-                    if drag.from_idx < cfg.quick_tiles.len() && target_idx < cfg.quick_tiles.len() {
-                        let moved = cfg.quick_tiles.remove(drag.from_idx);
+                    if from < cfg.quick_tiles.len() && target_idx < cfg.quick_tiles.len() {
+                        let moved = cfg.quick_tiles.remove(from);
                         cfg.quick_tiles.insert(target_idx, moved);
                         changed = true;
                     }
                 }
                 ReorderListKind::MonitorMetrics => {
-                    reorder_ui_group(&mut cfg.sys_monitor_metrics, drag.from_idx, target_idx);
+                    reorder_ui_group(&mut cfg.sys_monitor_metrics, from, target_idx);
                     changed = true;
                 }
             }
@@ -14600,7 +13557,6 @@ impl SettingsWindow {
         if self.visible {
             self.render_and_present(engine, cfg);
         }
-        self.hovered = self.hits.iter().rposition(|h| h.rect.contains(x, y));
         if changed {
             SettingsSideEffect::ConfigPreview
         } else {
@@ -14627,6 +13583,14 @@ impl SettingsWindow {
         cfg: &mut Config,
     ) -> SettingsSideEffect {
         match ev {
+            SettingsEv::Access(r) => self.handle_access(r,engine,cfg),
+            SettingsEv::RefreshComponents => {
+                if self.viewing_components() && !self.is_minimized() {
+                    SettingsSideEffect::RefreshComponents
+                } else {
+                    SettingsSideEffect::None
+                }
+            }
             SettingsEv::Close => {
                 self.cancel_navigation_resize();
                 if self.is_dirty(cfg) {
@@ -14695,6 +13659,11 @@ impl SettingsWindow {
                 SettingsSideEffect::None
             }
             SettingsEv::Char(ch) => {
+                if self.manager_page == Some(ManagerPage::Profiles) && !self.search_focused
+                    && !self.pending_close_confirm && self.profile_page.input_char(ch) {
+                    self.render_and_present(engine, cfg);
+                    return SettingsSideEffect::None;
+                }
                 if self.search_focused
                     && self.recording.is_none()
                     && self.info_modal.is_none()
@@ -14736,7 +13705,7 @@ impl SettingsWindow {
                 SettingsSideEffect::None
             }
             SettingsEv::Leave => {
-                if self.navigation_resize.is_some() {
+                if self.navigation_resize.is_some() || self.profile_page.dragging_name() {
                     return SettingsSideEffect::None;
                 }
                 self.nav_divider_hovered = false;
@@ -14756,6 +13725,7 @@ impl SettingsWindow {
                 SettingsSideEffect::None
             }
             SettingsEv::Cancel => {
+                self.profile_page.end_name_selection();
                 self.cancel_navigation_resize();
                 self.hovered = None;
                 self.pressed = None;
@@ -14954,10 +13924,31 @@ impl SettingsWindow {
                     return SettingsSideEffect::None;
                 }
                 let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+                if self.manager_page == Some(ManagerPage::Profiles) && !self.search_focused
+                    && !self.pending_close_confirm && self.info_modal.is_none() {
+                    if vk == VK_ESCAPE.0 && self.profile_page.has_confirmation() {
+                        return self.activate_profile_action(pages::profiles::Act::Cancel, engine, cfg);
+                    }
+                    let editing = self.profile_page.is_editing();
+                    if self.profile_page.input_key(vk, self.hwnd, Lang::resolve(cfg.language)) {
+                        self.render_and_present(engine, cfg);
+                        if vk == VK_RETURN.0 && editing && !self.profile_page.is_editing() && self.profile_page.has_name() {
+                            self.focus_manager_action(SettingAct::Profile(pages::profiles::Act::Add), cfg);
+                        }
+                        return SettingsSideEffect::None;
+                    }
+                }
+                if !ctrl && self.navigate_keyboard(vk, engine, cfg) {
+                    return SettingsSideEffect::None;
+                }
+                if !ctrl && (!self.search_focused || vk == 0x09) && crate::accessibility::key_down(self.hwnd, vk) {
+                    return SettingsSideEffect::None;
+                }
                 if ctrl && vk == 0x53 {
                     return self.apply_commit_outcome(engine, cfg, false);
                 }
                 if ctrl && vk == 0x46 && self.info_modal.is_none() {
+                    self.profile_page.sync_focus(false);
                     self.search_focused = true;
                     if self.w_log as f32 >= NAV_EXPAND_MIN_WINDOW_W {
                         self.navigation_layout.collapsed = false;
@@ -15046,6 +14037,11 @@ impl SettingsWindow {
                     }
                 }
                 if vk == VK_ESCAPE.0 {
+                    if self.pending_close_confirm {
+                        self.pending_close_confirm = false;
+                        self.render_and_present(engine, cfg);
+                        return SettingsSideEffect::None;
+                    }
                     if self.navigation_resize.is_some() {
                         self.cancel_navigation_resize();
                         self.render_and_present(engine, cfg);
@@ -15059,6 +14055,10 @@ impl SettingsWindow {
                     }
                     if self.open_combo.take().is_some() {
                         self.render_and_present(engine, cfg);
+                        return SettingsSideEffect::None;
+                    }
+                    if self.manager_page.is_some() {
+                        self.back_from_manager(engine, cfg);
                         return SettingsSideEffect::None;
                     }
                     if self.is_dirty(cfg) {
@@ -15132,6 +14132,11 @@ impl SettingsWindow {
             }
             SettingsEv::Move(x, y) => {
                 self.last_cursor = (x, y);
+                if self.profile_page.dragging_name() {
+                    self.profile_page.move_name_selection(x, engine);
+                    if self.visible { self.render_and_present(engine, cfg); }
+                    return SettingsSideEffect::None;
+                }
                 if let Some(resize) = self.navigation_resize {
                     if self.preview_navigation_resize(resize, x) && self.visible {
                         self.render_and_present(engine, cfg);
@@ -15231,8 +14236,12 @@ impl SettingsWindow {
                 }
                 SettingsSideEffect::None
             }
-            SettingsEv::Down(x, y) => {
+            SettingsEv::Down(x, y, shift) => {
                 self.last_cursor = (x, y);
+                if self.manager_page == Some(ManagerPage::Profiles) && self.profile_page.is_editing()
+                    && !self.hits.iter().any(|h| h.act == SettingAct::Profile(pages::profiles::Act::EditName) && h.rect.contains(x,y)) {
+                    self.profile_page.sync_focus(false);
+                }
                 if self.info_modal.is_some() {
                     let in_modal = self
                         .modal_card_rect
@@ -15356,6 +14365,17 @@ impl SettingsWindow {
                     return SettingsSideEffect::ConfigPreview;
                 }
                 if let Some(idx) = self.hits.iter().rposition(|h| h.rect.contains(x, y)) {
+                    if !self.pending_close_confirm
+                        && self.manager_page == Some(ManagerPage::Profiles)
+                        && self.hits[idx].act == SettingAct::Profile(pages::profiles::Act::EditName) {
+                        self.profile_page.begin_name_selection(x,self.hits[idx].rect,shift,engine);
+                        self.pressed = None;
+                        self.pressed_act = None;
+                        self.hovered = Some(idx);
+                        if self.visible { self.render_and_present(engine,cfg); }
+                        self.focus_manager_action(SettingAct::Profile(pages::profiles::Act::EditName),cfg);
+                        return SettingsSideEffect::None;
+                    }
                     if let SettingAct::DragReorder(kind, row_idx) = self.hits[idx].act {
                         if let Some(meta) = self.reorder_list_meta {
                             if meta.kind == kind && meta.count >= 2 && row_idx < meta.count {
@@ -15390,6 +14410,12 @@ impl SettingsWindow {
             }
             SettingsEv::Up(x, y) => {
                 self.last_cursor = (x, y);
+                if self.profile_page.dragging_name() {
+                    self.profile_page.move_name_selection(x,engine);
+                    self.profile_page.end_name_selection();
+                    if self.visible { self.render_and_present(engine,cfg); }
+                    return SettingsSideEffect::None;
+                }
                 if let Some(resize) = self.navigation_resize.take() {
                     self.preview_navigation_resize(resize, x);
                     self.nav_divider_hovered = self.nav_divider_contains(x, y);
@@ -15471,6 +14497,15 @@ impl SettingsWindow {
                         }
                         return SettingsSideEffect::None;
                     }
+                    return self.handle_event(SettingsEv::ActivateHit(idx), engine, cfg);
+                }
+                if prev_pressed.is_some() && self.visible {
+                    self.render_and_present(engine, cfg);
+                }
+                SettingsSideEffect::None
+            }
+            SettingsEv::ActivateHit(idx) => {
+                    let Some(act) = self.hits.get(idx).map(|h| h.act.clone()) else {return SettingsSideEffect::None};
                     let prev_recording = self.recording.take();
                     if !matches!(act, SettingAct::ToggleCombo(_)) {
                         self.open_combo = None;
@@ -15549,6 +14584,7 @@ impl SettingsWindow {
                             return SettingsSideEffect::None;
                         }
                         SettingAct::Tab(tb) => {
+                            self.leave_manager();
                             self.tab = tb;
                             self.open_combo = None;
                             self.info_modal = None;
@@ -15606,6 +14642,19 @@ impl SettingsWindow {
                             self.render_and_present(engine, cfg);
                             return SettingsSideEffect::None;
                         }
+                        SettingAct::ManageProfiles => return self.enter_manager(ManagerPage::Profiles, engine, cfg),
+                        SettingAct::ManageComponents => return self.enter_manager(ManagerPage::Components, engine, cfg),
+                        SettingAct::BackFromManager => {
+                            self.back_from_manager(engine, cfg);
+                            return SettingsSideEffect::None;
+                        }
+                        SettingAct::Profile(act) if self.manager_page == Some(ManagerPage::Profiles) => {
+                            return self.activate_profile_action(act, engine, cfg);
+                        }
+                        SettingAct::Component(act) if self.manager_page == Some(ManagerPage::Components) => {
+                            return self.component_page.activate(act);
+                        }
+                        SettingAct::Profile(_) | SettingAct::Component(_) => return SettingsSideEffect::None,
                         SettingAct::ToggleRunAsAdmin => {
                             if !crate::native::is_current_process_elevated() {
                                 return SettingsSideEffect::SetRunAsAdmin(true);
@@ -16390,6 +15439,7 @@ impl SettingsWindow {
                             return SettingsSideEffect::None;
                         }
                         SettingAct::JumpToUpdatesAndCheck => {
+                            self.leave_manager();
                             self.tab = SettingsTab::Updates;
                             self.open_combo = None;
                             self.info_modal = None;
@@ -16463,12 +15513,7 @@ impl SettingsWindow {
                     if self.visible {
                         self.render_and_present(engine, cfg);
                     }
-                    return SettingsSideEffect::ConfigPreview;
-                }
-                if prev_pressed.is_some() && self.visible {
-                    self.render_and_present(engine, cfg);
-                }
-                SettingsSideEffect::None
+                    SettingsSideEffect::ConfigPreview
             }
         }
     }
@@ -16705,6 +15750,10 @@ unsafe extern "system" fn settings_wndproc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WndUd;
+    if let Some(ud) = ptr.as_ref() {
+        keyboard::owned_window_focus(hwnd, msg, wparam, ud);
+    }
+    if let Some(r) = crate::accessibility::window_message(hwnd,msg,wparam,lparam) {return r;}
     if msg == WM_NCDESTROY {
         if !ptr.is_null() {
             drop(Box::from_raw(ptr));
@@ -16720,6 +15769,10 @@ unsafe extern "system" fn settings_wndproc(
     let cb = ud.cb;
     let tag = ud.tag;
     match msg {
+        crate::accessibility::WM_ACCESS_ACTION => {
+            if let Some(r) = crate::accessibility::take_request(hwnd,wparam,lparam) { cb(tag,SettingsEv::Access(r)); }
+            LRESULT(0)
+        }
         WM_NCCALCSIZE if wparam.0 != 0 => {
             let ncp = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
             if IsZoomed(hwnd).as_bool() {
@@ -16975,6 +16028,8 @@ unsafe extern "system" fn settings_wndproc(
             } else if wparam.0 == TIMER_WALLPAPER_RETRY {
                 let _ = KillTimer(hwnd, TIMER_WALLPAPER_RETRY);
                 cb(tag, SettingsEv::WallpaperRetry);
+            } else if wparam.0 == managers::COMPONENT_TIMER {
+                cb(tag, SettingsEv::RefreshComponents);
             }
             LRESULT(0)
         }
@@ -17024,7 +16079,8 @@ unsafe extern "system" fn settings_wndproc(
             let _ = SetCapture(hwnd);
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / sc;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / sc;
-            cb(tag, SettingsEv::Down(x, y));
+            let shift = wparam.0 & windows::Win32::System::SystemServices::MK_SHIFT.0 as usize != 0;
+            cb(tag, SettingsEv::Down(x, y, shift));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -17053,8 +16109,12 @@ unsafe extern "system" fn settings_wndproc(
             cb(tag, SettingsEv::KeyDown(wparam.0 as u16));
             LRESULT(0)
         }
+        windows::Win32::UI::WindowsAndMessaging::WM_KILLFOCUS => {
+            ud.text_input.reset();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_CHAR_MSG => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+            if let Some(ch) = ud.text_input.push(wparam.0 as u16) {
                 cb(tag, SettingsEv::Char(ch));
             }
             LRESULT(0)
@@ -17095,16 +16155,19 @@ mod tests {
         // Before crossing default: [ResetOpacity, OpacitySlider, ToggleLiquidSpecular]
         let hits_with_reset = vec![
             HitItem {
+                semantics: None,
                 rect: HitRect::new(160.0, 99.0, 20.0, 20.0),
                 act: SettingAct::ResetOpacity,
                 is_slider: false,
             },
             HitItem {
+                semantics: None,
                 rect: slider_rect,
                 act: SettingAct::Opacity,
                 is_slider: true,
             },
             HitItem {
+                semantics: None,
                 rect: toggle_rect,
                 act: SettingAct::ToggleLiquidSpecular,
                 is_slider: false,
@@ -17113,11 +16176,13 @@ mod tests {
         // When crossing default (ResetOpacity disappears): index 1 becomes ToggleLiquidSpecular!
         let hits_without_reset = vec![
             HitItem {
+                semantics: None,
                 rect: slider_rect,
                 act: SettingAct::Opacity,
                 is_slider: true,
             },
             HitItem {
+                semantics: None,
                 rect: toggle_rect,
                 act: SettingAct::ToggleLiquidSpecular,
                 is_slider: false,
@@ -17445,11 +16510,13 @@ mod tests {
     fn clip_hits_x_prevents_center_hitboxes_leaking_into_nav() {
         let mut hits = vec![
             HitItem {
+                semantics: None,
                 rect: HitRect::new(10.0, 60.0, 28.0, 26.0),
                 act: SettingAct::Tab(SettingsTab::Material),
                 is_slider: false,
             },
             HitItem {
+                semantics: None,
                 rect: HitRect::new(0.0, 60.0, 90.0, 50.0),
                 act: SettingAct::Material(BackdropMaterial::Mica),
                 is_slider: false,

@@ -162,7 +162,7 @@ impl IAudioEndpointVolumeCallback_Impl for MasterVolCallback_Impl {
         let prev = self.last_synced_muted.swap(u8::from(muted), Ordering::AcqRel);
         if prev != u8::from(muted) && !self.shutdown_flag.load(Ordering::Acquire) {
             let _ = std::thread::Builder::new()
-                .name("fluentbar-bt-mute-sync".into())
+                .name("batten-bt-mute-sync".into())
                 .spawn(move || unsafe {
                     let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
                     if let Ok(enumerator) =

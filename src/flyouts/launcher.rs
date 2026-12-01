@@ -5,16 +5,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use crate::config::Config;
-use crate::flyouts::{PopupCursor, PopupEvent, PopupHost};
+use crate::flyouts::{CachedSearch, PopupCursor, PopupEvent, PopupHost};
 use crate::i18n::{strings, Lang};
 use crate::native::{
-    copy_text_to_clipboard, shell_open_deelevated, shell_reveal_in_file_manager, MonitorDesc,
+    copy_text_to_clipboard, launch_app_or_shortcut, shell_reveal_in_file_manager, MonitorDesc,
 };
 use crate::render::{
     draw_bitmap, draw_flyout_surface, draw_text, draw_text_clipped, draw_win11_search_icon,
     fill_round_rect, stroke_round_rect, HitRect, RenderEngine, Rgba, ThemePalette,
 };
-use crate::services::indexer::{eval_math, EntryKind, IndexStore, SearchEntry};
+use crate::services::indexer::{EntryKind, IndexStore};
 use crate::taskbar::IconCache;
 
 pub struct LauncherFlyout {
@@ -23,17 +23,12 @@ pub struct LauncherFlyout {
     surface_gen: u64,
     index_gen: u64,
     query: String,
-    results: Vec<SearchEntry>,
-    calc_value: Option<String>,
+    search: CachedSearch<7>,
     calc_rect: Option<HitRect>,
     selected: usize,
     scroll: usize,
     row_rects: Vec<(usize, HitRect)>,
     results_presented_ok: bool,
-    presented_results: Vec<SearchEntry>,
-    presented_calc_value: Option<String>,
-    presented_calc_rect: Option<HitRect>,
-    presented_row_rects: Vec<(usize, HitRect)>,
     copy_failed: bool,
     search_rect: HitRect,
     clear_rect: Option<HitRect>,
@@ -48,24 +43,19 @@ pub struct LauncherFlyout {
 
 impl LauncherFlyout {
     pub fn new(engine: &RenderEngine, tag: usize, cb: unsafe fn(usize, PopupEvent)) -> windows::core::Result<Self> {
-        let host = PopupHost::new(engine, "FluentBarLauncher", 560, 440, tag, cb)?;
+        let host = PopupHost::new(engine, "BattenLauncher", 560, 440, tag, cb)?;
         Ok(Self {
             host,
             icons: IconCache::new(),
             surface_gen: 0,
             index_gen: 0,
             query: String::new(),
-            results: Vec::new(),
-            calc_value: None,
+            search: CachedSearch::default(),
             calc_rect: None,
             selected: 0,
             scroll: 0,
             row_rects: Vec::new(),
             results_presented_ok: false,
-            presented_results: Vec::new(),
-            presented_calc_value: None,
-            presented_calc_rect: None,
-            presented_row_rects: Vec::new(),
             copy_failed: false,
             search_rect: HitRect::new(0.0, 0.0, 0.0, 0.0),
             clear_rect: None,
@@ -92,11 +82,6 @@ impl LauncherFlyout {
         self.hovered_row = None;
         self.clear_rect = None;
         self.results_presented_ok = false;
-        self.presented_results.clear();
-        self.presented_calc_value = None;
-        self.presented_calc_rect = None;
-        self.presented_row_rects.clear();
-        self.results = index.search("", 6);
         self.last_anchor = anchor;
         self.last_mon = Some(mon.clone());
         self.render(engine, cfg, index);
@@ -113,19 +98,11 @@ impl LauncherFlyout {
         animate_open: bool,
     ) {
         if self.host.try_present_and_show(activate, animate_open) {
-            self.presented_results = self.results.clone();
-            self.presented_calc_value = self.calc_value.clone();
-            self.presented_calc_rect = self.calc_rect;
-            self.presented_row_rects = self.row_rects.clone();
             self.results_presented_ok = true;
             return;
         }
         self.render(engine, cfg, index);
         if self.host.try_present_and_show(activate, animate_open) {
-            self.presented_results = self.results.clone();
-            self.presented_calc_value = self.calc_value.clone();
-            self.presented_calc_rect = self.calc_rect;
-            self.presented_row_rects = self.row_rects.clone();
             self.results_presented_ok = true;
         } else {
             self.results_presented_ok = false;
@@ -134,11 +111,11 @@ impl LauncherFlyout {
     }
 
     pub fn render(&mut self, engine: &RenderEngine, cfg: &Config, index: &IndexStore) {
-        let calc = eval_math(&self.query);
-        self.calc_value = calc.map(|v| v.to_string());
+        self.results_presented_ok = false;
+        self.search.refresh(index, &self.query);
+        let calc = self.search.calculation.as_deref();
         self.calc_rect = None;
-        self.results = index.search(&self.query, 7);
-        let rows = self.results.len() + usize::from(calc.is_some());
+        let rows = self.search.entries.len() + usize::from(calc.is_some());
         let pref_h = (88 + rows.max(1) * 48 + 26).min(490) as i32;
         let (w, h) = if let Some(mon) = &self.last_mon {
             let (cw, ch) = PopupHost::compute_clamped_viewport(560, pref_h, mon);
@@ -165,7 +142,7 @@ impl LauncherFlyout {
         let s = strings(Lang::resolve(cfg.language));
         self.row_rects.clear();
         let has_calc = calc.is_some();
-        let total_selectable = usize::from(has_calc) + self.results.len();
+        let total_selectable = usize::from(has_calc) + self.search.entries.len();
         if total_selectable == 0 {
             self.selected = 0;
             self.scroll = 0;
@@ -336,12 +313,13 @@ impl LauncherFlyout {
             }
         }
 
-        if self.results.is_empty() && !has_calc {
-            draw_text(dc, s.launcher_empty, &engine.fonts.caption, 20.0, y + 6.0, wf - 40.0, 26.0, pal.text_secondary);
+        if self.search.entries.is_empty() && !has_calc {
+            let empty_label = if self.query.trim().is_empty() { s.launcher_empty } else { s.search_no_matches };
+            draw_text(dc, empty_label, &engine.fonts.caption, 20.0, y + 6.0, wf - 40.0, 26.0, pal.text_secondary);
         } else {
             let offset = usize::from(has_calc);
             let res_skip = self.scroll.saturating_sub(offset);
-            for (i, item) in self.results.iter().enumerate().skip(res_skip) {
+            for (i, item) in self.search.entries.iter().enumerate().skip(res_skip) {
                 if y + 44.0 > body_bottom {
                     break;
                 }
@@ -379,8 +357,8 @@ impl LauncherFlyout {
                     let g = if item.kind == EntryKind::Folder { "\u{E8B7}" } else { "\u{E8A5}" };
                     draw_text(dc, g, &engine.fonts.icon_md, r.x + 8.0, r.y, 28.0, r.h, if sel { pal.accent } else { pal.text_secondary });
                 }
-                draw_text(dc, &item.name, &engine.fonts.body_bold, r.x + 44.0, r.y + 4.0, r.w - 58.0, 18.0, pal.text_primary);
-                draw_text(dc, &item.subtitle, &engine.fonts.caption, r.x + 44.0, r.y + 22.0, r.w - 58.0, 16.0, pal.text_secondary);
+                draw_text_clipped(dc, &item.name, &engine.fonts.body_bold, r.x + 44.0, r.y + 4.0, r.w - 58.0, 18.0, pal.text_primary);
+                draw_text_clipped(dc, &item.subtitle, &engine.fonts.caption, r.x + 44.0, r.y + 22.0, r.w - 58.0, 16.0, pal.text_secondary);
                 self.row_rects.push((i, r));
                 y += 48.0;
             }
@@ -400,7 +378,10 @@ impl LauncherFlyout {
     }
 
     pub fn handle_event(&mut self, ev: PopupEvent, engine: &RenderEngine, cfg: &Config, index: &IndexStore) {
-        let total = usize::from(self.calc_value.is_some()) + self.results.len();
+        if !self.host.visible && !matches!(ev, PopupEvent::RecoverRedraw | PopupEvent::Deactivate) {
+            return;
+        }
+        let total = usize::from(self.search.calculation.is_some()) + self.search.entries.len();
         match ev {
             PopupEvent::AnimTick => {
                 let _ = self.host.tick_anim();
@@ -423,10 +404,6 @@ impl LauncherFlyout {
             }
             PopupEvent::Deactivate => {
                 self.results_presented_ok = false;
-                self.presented_results.clear();
-                self.presented_calc_value = None;
-                self.presented_calc_rect = None;
-                self.presented_row_rects.clear();
                 self.host.stop_caret_blink();
                 self.host.hide();
             }
@@ -462,9 +439,9 @@ impl LauncherFlyout {
                     self.present_after_render(engine, cfg, index, false, false);
                 } else if vk == VK_RETURN.0 {
                     if self.results_presented_ok {
-                        let has_calc = self.presented_calc_value.is_some();
-                        if has_calc && self.selected == 0 && self.presented_calc_rect.is_some() {
-                            if let Some(val) = self.presented_calc_value.clone() {
+                        let has_calc = self.search.calculation.is_some();
+                        if has_calc && self.selected == 0 && self.calc_rect.is_some() {
+                            if let Some(val) = self.search.calculation.clone() {
                                 if copy_text_to_clipboard(self.host.hwnd, &val) {
                                     self.copy_failed = false;
                                     self.host.hide();
@@ -475,18 +452,18 @@ impl LauncherFlyout {
                                 }
                             }
                         } else if let Some((vis_i, _)) = self
-                            .presented_row_rects
+                            .row_rects
                             .iter()
                             .find(|(idx, _)| usize::from(has_calc) + *idx == self.selected)
                             .copied()
                         {
-                            if let Some(entry) = self.presented_results.get(vis_i).cloned() {
+                            if let Some(entry) = self.search.entries.get(vis_i).cloned() {
                                 let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
                                 self.host.hide();
                                 if ctrl {
                                     shell_reveal_in_file_manager(&entry.path);
                                 } else {
-                                    let _ = shell_open_deelevated(&entry.path.to_string_lossy(), None);
+                                    let _ = launch_app_or_shortcut(&entry.path.to_string_lossy());
                                 }
                             }
                         }
@@ -509,7 +486,7 @@ impl LauncherFlyout {
             PopupEvent::Move(x, y) => {
                 let ch = self.clear_rect.map(|r| r.contains(x, y)).unwrap_or(false);
                 let sh = !ch && self.search_rect.contains(x, y);
-                let has_calc = self.calc_value.is_some();
+                let has_calc = self.search.calculation.is_some();
                 let hr = if self.calc_rect.map(|r| r.contains(x, y)).unwrap_or(false) {
                     Some(0)
                 } else {
@@ -551,6 +528,9 @@ impl LauncherFlyout {
                 }
             }
             PopupEvent::Up(x, y) => {
+                if !self.results_presented_ok {
+                    return;
+                }
                 if self.clear_rect.map(|r| r.contains(x, y)).unwrap_or(false) {
                     self.query.clear();
                     self.selected = 0;
@@ -565,7 +545,7 @@ impl LauncherFlyout {
                     return;
                 }
                 if self.calc_rect.map(|r| r.contains(x, y)).unwrap_or(false) {
-                    if let Some(val) = self.calc_value.clone() {
+                    if let Some(val) = self.search.calculation.clone() {
                         if copy_text_to_clipboard(self.host.hwnd, &val) {
                             self.copy_failed = false;
                             self.host.stop_caret_blink();
@@ -579,10 +559,10 @@ impl LauncherFlyout {
                     }
                 }
                 if let Some((idx, _)) = self.row_rects.iter().find(|(_, r)| r.contains(x, y)) {
-                    if let Some(entry) = self.results.get(*idx).cloned() {
+                    if let Some(entry) = self.search.entries.get(*idx).cloned() {
                         self.host.stop_caret_blink();
                         self.host.hide();
-                        let _ = shell_open_deelevated(&entry.path.to_string_lossy(), None);
+                        let _ = launch_app_or_shortcut(&entry.path.to_string_lossy());
                     }
                 } else if self.search_rect.contains(x, y) {
                     self.search_focused = true;

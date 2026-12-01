@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: fluentbar-release-${{ github.ref }}
+  group: batten-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -37,7 +37,7 @@ jobs:
       - name: Download release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: fluentbar-windows-x64
+          name: batten-windows-x64
           path: release-assets
 
       - name: Verify release tag and asset checksums
@@ -52,7 +52,7 @@ jobs:
             throw 'The release tag no longer points to the commit that was built.'
           }
           $expectedLines = @()
-          foreach ($asset in @('FluentBar-x64-setup.exe', 'FluentBar.exe')) {
+          foreach ($asset in @('Batten-x64-setup.exe', 'Batten.exe')) {
             $checksum = (Get-Content -LiteralPath "release-assets/$asset.sha256" -Raw -Encoding utf8).Trim()
             $actualHash = (Get-FileHash -LiteralPath "release-assets/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($checksum -cne "$actualHash  $asset") {
@@ -83,10 +83,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $assets = @(
-            'release-assets/FluentBar-x64-setup.exe',
-            'release-assets/FluentBar-x64-setup.exe.sha256',
-            'release-assets/FluentBar.exe',
-            'release-assets/FluentBar.exe.sha256',
+            'release-assets/Batten-x64-setup.exe',
+            'release-assets/Batten-x64-setup.exe.sha256',
+            'release-assets/Batten.exe',
+            'release-assets/Batten.exe.sha256',
             'release-assets/SHA256SUMS.txt'
           )
-          gh release create $env:GITHUB_REF_NAME @assets --repo $env:GITHUB_REPOSITORY --verify-tag --title "FluentBar $env:GITHUB_REF_NAME" --notes-file 'release-notes.md'
+          gh release create $env:GITHUB_REF_NAME @assets --repo $env:GITHUB_REPOSITORY --verify-tag --title "Batten $env:GITHUB_REF_NAME" --notes-file 'release-notes.md'

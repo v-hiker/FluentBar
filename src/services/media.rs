@@ -60,7 +60,7 @@ impl MediaWorker {
         let queued_bg = Arc::clone(&refresh_queued);
         let visible_bg = Arc::clone(&visible);
         let _ = std::thread::Builder::new()
-            .name("fluentbar-media".into())
+            .name("batten-media".into())
             .spawn(move || {
                 if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
                     return;

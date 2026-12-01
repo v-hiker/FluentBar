@@ -596,6 +596,8 @@ pub struct Config {
     pub hotkeys: HotkeyConfig,
     pub pinned_tray_apps: Vec<String>,
     pub hidden_tray_apps: Vec<String>,
+    #[serde(default)]
+    pub disabled_taskbar_components: Vec<String>,
     pub tray_order: Vec<String>,
     pub quick_tiles: Vec<QuickTileKind>,
     pub pinned_order: Vec<String>,
@@ -746,6 +748,7 @@ impl Default for Config {
             hotkeys: HotkeyConfig::default(),
             pinned_tray_apps: Vec::new(),
             hidden_tray_apps: Vec::new(),
+            disabled_taskbar_components: Vec::new(),
             tray_order: Vec::new(),
             quick_tiles: QuickTileKind::default_win11(),
             pinned_order: Vec::new(),
@@ -798,7 +801,17 @@ impl Config {
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("FluentBar")
+        Self::profile_dir_in(&base)
+    }
+
+    fn profile_dir_in(base: &std::path::Path) -> PathBuf {
+        let current = base.join("Batten");
+        let legacy = base.join("FluentBar");
+        if !current.exists() && legacy.is_dir() {
+            legacy
+        } else {
+            current
+        }
     }
 
     pub fn config_path() -> PathBuf {
@@ -858,6 +871,17 @@ impl Config {
     }
 
     pub fn save_to(&self, path: &PathBuf) -> std::io::Result<()> {
+        let clean = self.clone().sanitized();
+        let body = toml::to_string_pretty(&clean).map_err(std::io::Error::other)?;
+        Self::write_toml_atomically(path, &body, Some(|text| toml::from_str::<Config>(text).is_ok()))
+    }
+
+    /// Publish a complete document. When a validator is supplied, retain a verified previous revision.
+    pub(crate) fn write_toml_atomically(
+        path: &std::path::Path,
+        body: &str,
+        validator: Option<fn(&str) -> bool>,
+    ) -> std::io::Result<()> {
         use windows::core::PCWSTR;
         use windows::Win32::Storage::FileSystem::{
             MoveFileExW, ReplaceFileW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -878,10 +902,6 @@ impl Config {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let clean = self.clone().sanitized();
-        let body = toml::to_string_pretty(&clean)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-
         let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let file_name = path
@@ -900,7 +920,7 @@ impl Config {
             f.sync_all()?;
             drop(f);
 
-            let to_wide_os = |p: &PathBuf| -> Vec<u16> {
+            let to_wide_os = |p: &std::path::Path| -> Vec<u16> {
                 use std::os::windows::ffi::OsStrExt;
                 p.as_os_str()
                     .encode_wide()
@@ -910,12 +930,20 @@ impl Config {
 
             let w_dst = to_wide_os(path);
             let w_tmp = to_wide_os(&tmp);
+            let Some(validate) = validator else {
+                unsafe {
+                    MoveFileExW(
+                        PCWSTR(w_tmp.as_ptr()), PCWSTR(w_dst.as_ptr()),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    )
+                    .map_err(std::io::Error::other)?;
+                }
+                guard.0 = None;
+                return Ok(());
+            };
             let existing_valid = match fs::read(path) {
                 Ok(bytes) => {
-                    let valid = std::str::from_utf8(&bytes)
-                        .ok()
-                        .and_then(|t| toml::from_str::<Config>(t).ok())
-                        .is_some();
+                    let valid = std::str::from_utf8(&bytes).is_ok_and(validate);
                     if !valid {
                         let corrupt_path = path.with_extension("toml.corrupt");
                         let ctmp = path.with_file_name(format!("{file_name}.{pid}.{seq}.corrupt.tmp"));
@@ -979,10 +1007,7 @@ impl Config {
                 // Recover main config by copying verified `.bak` through a sibling temp file so `.bak` itself stays intact.
                 if existing_valid == Some(true) && !path.exists() && bak.exists() {
                     if let Ok(bak_bytes) = fs::read(&bak) {
-                        let bak_ok = std::str::from_utf8(&bak_bytes)
-                            .ok()
-                            .and_then(|t| toml::from_str::<Config>(t).ok())
-                            .is_some();
+                            let bak_ok = std::str::from_utf8(&bak_bytes).is_ok_and(validate);
                         if bak_ok {
                             let rtmp = path.with_file_name(format!("{file_name}.{pid}.{seq}.recover.tmp"));
                             if let Ok(mut rf) = fs::OpenOptions::new().write(true).create_new(true).open(&rtmp) {
@@ -1243,6 +1268,7 @@ impl Config {
             && self.hotkeys == other.hotkeys
             && self.pinned_tray_apps == other.pinned_tray_apps
             && self.hidden_tray_apps == other.hidden_tray_apps
+            && self.disabled_taskbar_components == other.disabled_taskbar_components
             && self.tray_order == other.tray_order
             && self.quick_tiles == other.quick_tiles
             && self.pinned_order == other.pinned_order
@@ -1254,12 +1280,39 @@ impl Config {
             && self.update_channel == other.update_channel
             && self.update_route == other.update_route
             && self.update_proxy == other.update_proxy
+            && self.github_repo == other.github_repo
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn component_preferences_round_trip_and_old_configs_enable_management() {
+        let old: Config = toml::from_str("bar_height = 48").unwrap();
+        assert!(old.disabled_taskbar_components.is_empty());
+        let mut changed = old.clone();
+        changed.disabled_taskbar_components.push("component-a".to_owned());
+        assert!(!old.approx_eq(&changed));
+        let restored: Config = toml::from_str(&toml::to_string(&changed).unwrap()).unwrap();
+        assert!(changed.approx_eq(&restored));
+    }
+
+    #[test]
+    fn existing_profiles_keep_their_directory_across_the_rename() {
+        let base = std::env::temp_dir().join(format!("batten-profile-test-{}", std::process::id()));
+        let legacy = base.join("FluentBar");
+        let current = base.join("Batten");
+        assert_eq!(Config::profile_dir_in(&base), current);
+        fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(Config::profile_dir_in(&base), legacy);
+        fs::create_dir(&current).unwrap();
+        assert_eq!(Config::profile_dir_in(&base), current);
+        fs::remove_dir(current).unwrap();
+        fs::remove_dir(legacy).unwrap();
+        fs::remove_dir(base).unwrap();
+    }
 
     #[test]
     fn config_round_trip_and_zero_default_hotkeys() {
@@ -1296,7 +1349,7 @@ mod tests {
         cfg.clock_single_line = true;
         cfg.calendar_panel_layout = CalendarPanelLayout::Expanded;
 
-        let dir = std::env::temp_dir().join("fluentbar_test_cfg_v3");
+        let dir = std::env::temp_dir().join("batten_test_cfg_v3");
         let path = dir.join("config.toml");
         cfg.save_to(&path).expect("save config");
         let loaded = Config::load_from(&path);
@@ -1420,7 +1473,7 @@ mod tests {
 
     #[test]
     fn atomic_save_creates_backup_and_recovers_corrupt_toml() {
-        let dir = std::env::temp_dir().join(format!("fluentbar_atomic_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("batten_atomic_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");

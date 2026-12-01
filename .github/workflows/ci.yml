@@ -65,7 +65,7 @@ jobs:
             throw 'A stable v0.0.x tag is required for release.'
           }
           $metadata = cargo "+$env:RUST_VERSION" metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
-          $package = @($metadata.packages | Where-Object { $_.name -ceq 'fluentbar' })
+          $package = @($metadata.packages | Where-Object { $_.name -ceq 'batten' })
           if ($package.Count -ne 1 -or "v$($package[0].version)" -cne $env:RELEASE_TAG) {
             throw "Cargo package version does not match tag $env:RELEASE_TAG."
           }
@@ -86,24 +86,24 @@ jobs:
 
       - name: Build NSIS installer
         shell: pwsh
-        run: ./scripts/build-installer.ps1 -ExePath "target/$env:RUST_TARGET/release/fluentbar.exe" -OutputPath "dist/FluentBar-x64-setup.exe"
+        run: ./scripts/build-installer.ps1 -ExePath "target/$env:RUST_TARGET/release/batten.exe" -OutputPath "dist/Batten-x64-setup.exe"
 
       - name: Verify installer silent install, upgrade, and uninstall
         shell: pwsh
-        run: ./scripts/smoke-installer.ps1 -InstallerPath "dist/FluentBar-x64-setup.exe"
+        run: ./scripts/smoke-installer.ps1 -InstallerPath "dist/Batten-x64-setup.exe"
 
       - name: Verify double-click upgrade from v0.0.1
         if: inputs.release_tag != '' && inputs.release_tag != 'v0.0.1' && github.repository == 'v-hiker/FluentBar'
         shell: pwsh
-        run: ./scripts/smoke-portable-update.ps1 -CandidatePath "target/$env:RUST_TARGET/release/fluentbar.exe"
+        run: ./scripts/smoke-portable-update.ps1 -CandidatePath "target/$env:RUST_TARGET/release/batten.exe"
 
       - name: Stage release assets
         if: inputs.release_tag != ''
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $executable = Get-Item -LiteralPath "target/$env:RUST_TARGET/release/fluentbar.exe"
-          $installer = Get-Item -LiteralPath "dist/FluentBar-x64-setup.exe"
+          $executable = Get-Item -LiteralPath "target/$env:RUST_TARGET/release/batten.exe"
+          $installer = Get-Item -LiteralPath "dist/Batten-x64-setup.exe"
           if ($executable.Length -eq 0 -or $installer.Length -eq 0) {
             throw 'Release executable or installer is empty.'
           }
@@ -112,19 +112,19 @@ jobs:
             throw 'Release executable requires a MinGW runtime DLL.'
           }
           New-Item -ItemType Directory -Path 'release-assets' | Out-Null
-          Copy-Item -LiteralPath $installer.FullName -Destination 'release-assets/FluentBar-x64-setup.exe'
-          Copy-Item -LiteralPath $executable.FullName -Destination 'release-assets/FluentBar.exe'
-          $setupHash = (Get-FileHash -LiteralPath 'release-assets/FluentBar-x64-setup.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          $exeHash = (Get-FileHash -LiteralPath 'release-assets/FluentBar.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$setupHash  FluentBar-x64-setup.exe" | Set-Content -LiteralPath 'release-assets/FluentBar-x64-setup.exe.sha256' -Encoding utf8NoBOM
-          "$exeHash  FluentBar.exe" | Set-Content -LiteralPath 'release-assets/FluentBar.exe.sha256' -Encoding utf8NoBOM
-          @("$setupHash  FluentBar-x64-setup.exe", "$exeHash  FluentBar.exe") | Set-Content -LiteralPath 'release-assets/SHA256SUMS.txt' -Encoding utf8NoBOM
+          Copy-Item -LiteralPath $installer.FullName -Destination 'release-assets/Batten-x64-setup.exe'
+          Copy-Item -LiteralPath $executable.FullName -Destination 'release-assets/Batten.exe'
+          $setupHash = (Get-FileHash -LiteralPath 'release-assets/Batten-x64-setup.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash -LiteralPath 'release-assets/Batten.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$setupHash  Batten-x64-setup.exe" | Set-Content -LiteralPath 'release-assets/Batten-x64-setup.exe.sha256' -Encoding utf8NoBOM
+          "$exeHash  Batten.exe" | Set-Content -LiteralPath 'release-assets/Batten.exe.sha256' -Encoding utf8NoBOM
+          @("$setupHash  Batten-x64-setup.exe", "$exeHash  Batten.exe") | Set-Content -LiteralPath 'release-assets/SHA256SUMS.txt' -Encoding utf8NoBOM
 
       - name: Store release assets
         if: inputs.release_tag != ''
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: fluentbar-windows-x64
+          name: batten-windows-x64
           path: release-assets/
           if-no-files-found: error
           retention-days: 7

@@ -343,7 +343,7 @@ static ANIM_PTR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize
 impl WindowAnimator {
     pub fn new(engine: Arc<RenderEngine>) -> Option<Self> {
         unsafe {
-            let cls = to_wide("FluentBarWinAnim");
+            let cls = to_wide("BattenWinAnim");
             let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(anim_wndproc),

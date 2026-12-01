@@ -1006,7 +1006,7 @@ pub fn write_native_tray_promotion(entry: &TrayIconEntry, promoted: bool) -> Nat
     }
 }
 
-/// Updates `UIOrderList` inside `HKCU\Control Panel\NotifyIconSettings` to match FluentBar's reordered tray icons.
+/// Updates `UIOrderList` inside `HKCU\Control Panel\NotifyIconSettings` to match Batten's reordered tray icons.
 pub fn write_native_tray_order(ordered_entries: &[TrayIconEntry]) -> NativeTrayWriteResult {
     if !os_capabilities().supports_notify_icon_settings || ordered_entries.is_empty() {
         return NativeTrayWriteResult::SkippedUnsupported;
@@ -1617,6 +1617,7 @@ impl TrayProxy {
                 ..Default::default()
             };
             let _ = RegisterClassW(&wc);
+            // Older restore helpers distinguish the proxy from Explorer using this title.
             let title = to_wide("FluentBarTrayProxy");
             // Keep Windows redirection enabled so layered plugin children can draw on this host.
             let hwnd = CreateWindowExW(
@@ -1976,7 +1977,7 @@ impl TrayProxy {
     }
 
     /// Targeted initial `TaskbarCreated` harvest at most once per proxy session (excluding Explorer
-    /// and FluentBar itself) instead of global `HWND_BROADCAST`, keeping the 4-second harvest window.
+    /// and Batten itself) instead of global `HWND_BROADCAST`, keeping the 4-second harvest window.
     pub fn is_startup_broadcast_done(&self) -> bool {
         self.startup_broadcast_done.load(Ordering::SeqCst)
     }
@@ -2005,7 +2006,7 @@ impl TrayProxy {
         broadcast_taskbar_created_windows(exp_pid, missing_exes)
     }
 
-    /// Re-populates Explorer's native notification area after FluentBar releases `Shell_TrayWnd`.
+    /// Re-populates Explorer's native notification area after Batten releases `Shell_TrayWnd`.
     pub fn repopulate_native_tray() -> bool {
         let Some(exp) = crate::native::find_explorer_shell_tray() else {
             return false;
@@ -3298,7 +3299,7 @@ static OVERFLOW_ACTIVE_PTR: std::sync::atomic::AtomicIsize = std::sync::atomic::
 impl TrayOverflowPopup {
     pub fn new(engine: Arc<RenderEngine>, notify_hwnd: HWND) -> Option<Self> {
         unsafe {
-            let cls = to_wide("FluentBarTrayOverflow");
+            let cls = to_wide("BattenTrayOverflow");
             let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
             let wc = WNDCLASSW {
                 style: CS_DBLCLKS,
@@ -4398,10 +4399,10 @@ unsafe fn find_matching_owner_hover_popup(
                 | "Shell_SecondaryTrayWnd"
                 | "Progman"
                 | "WorkerW"
-                | "FluentBarTooltip"
-                | "FluentBarTrayOverflow"
+                | "BattenTooltip"
+                | "BattenTrayOverflow"
                 | "FluentBarOverlay"
-                | "FluentBarBackdrop"
+                | "BattenBackdrop"
         ) {
             return BOOL(1);
         }
@@ -4553,7 +4554,7 @@ pub(crate) fn is_activatable_tray_window_geometry(
             | "Shell_SecondaryTrayWnd"
             | "Progman"
             | "WorkerW"
-    ) || class_name.starts_with("FluentBar")
+    ) || class_name.starts_with("Batten") || class_name.starts_with("FluentBar")
     {
         return false;
     }
@@ -5115,7 +5116,7 @@ impl TrayTooltipPopup {
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         unsafe {
-            let cls = to_wide("FluentBarTooltip");
+            let cls = to_wide("BattenTooltip");
             let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(tooltip_wndproc),

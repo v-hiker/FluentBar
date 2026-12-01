@@ -629,7 +629,7 @@ fn uninstall_uwp_package(pfn: &str) -> UwpRemoveResult {
         .unwrap_or_else(|| PathBuf::from("powershell.exe"));
 
     const SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
-$pfn = $env:FLUENTBAR_UNINSTALL_PFN
+$pfn = $env:BATTEN_UNINSTALL_PFN
 $pkgs = @(Get-AppxPackage | Where-Object { $_.PackageFamilyName -ieq $pfn })
 if ($pkgs.Count -eq 0) { exit 2 }
 if ($pkgs | Where-Object { $_.NonRemovable }) { exit 3 }
@@ -638,7 +638,7 @@ exit 0"#;
 
     let mut cmd = Command::new(ps_exe);
     cmd.creation_flags(CREATE_NO_WINDOW)
-        .env("FLUENTBAR_UNINSTALL_PFN", pfn)
+        .env("BATTEN_UNINSTALL_PFN", pfn)
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT]);
 
     match cmd.output() {
@@ -668,7 +668,7 @@ pub fn launch_app_uninstall(
 ) {
     let notify_raw = notify_hwnd.0 as isize;
     std::thread::Builder::new()
-        .name("fluentbar-uninstall".into())
+        .name("batten-uninstall".into())
         .spawn(move || {
             let _com = ComAptGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() });
             let notify = HWND(notify_raw as *mut _);
@@ -884,14 +884,14 @@ mod tests {
 
     #[test]
     fn env_expansion_and_command_parsing_work() {
-        std::env::set_var("FLUENTBAR_TEST_ENV_DIR", "C:\\TestDir");
+        std::env::set_var("BATTEN_TEST_ENV_DIR", "C:\\TestDir");
         assert_eq!(
-            expand_env_vars("%FLUENTBAR_TEST_ENV_DIR%\\uninst.exe /S"),
+            expand_env_vars("%BATTEN_TEST_ENV_DIR%\\uninst.exe /S"),
             "C:\\TestDir\\uninst.exe /S"
         );
         assert_eq!(
-            expand_env_vars("%FLUENTBAR_NONEXISTENT_XYZ%\\a.exe"),
-            "%FLUENTBAR_NONEXISTENT_XYZ%\\a.exe"
+            expand_env_vars("%BATTEN_NONEXISTENT_XYZ%\\a.exe"),
+            "%BATTEN_NONEXISTENT_XYZ%\\a.exe"
         );
 
         let (p1, a1) = parse_uninstall_command(r#""C:\Program Files\Demo\Uninstall.exe" --uninstall --force"#).unwrap();

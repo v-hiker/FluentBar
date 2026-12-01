@@ -1,4 +1,5 @@
 use std::{sync::Arc, time::Instant};
+mod accessibility;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE};
@@ -472,6 +473,7 @@ fn draw_rotating_text(
 }
 
 pub struct QuickSettingsFlyout {
+    return_focus: Option<String>,
     pub host: PopupHost,
     pub page: QsPage,
     edit_mode: bool,
@@ -550,10 +552,11 @@ impl QuickSettingsFlyout {
         tag: usize,
         cb: unsafe fn(usize, PopupEvent),
     ) -> windows::core::Result<Self> {
-        let host = PopupHost::new(engine, "FluentBarQuickSettings", 360, 480, tag, cb)?;
+        let host = PopupHost::new(engine, "BattenQuickSettings", 360, 480, tag, cb)?;
         let now = Instant::now();
         Ok(Self {
             host,
+            return_focus: None,
             page: QsPage::Main,
             edit_mode: false,
             add_picker_open: false,
@@ -665,7 +668,8 @@ impl QuickSettingsFlyout {
     pub fn redraw_if_visible(&mut self, engine: &RenderEngine, cfg: &Config, sys: &SystemState) {
         if self.host.visible && self.ui.dragging_slider_id.is_none() {
             if let Some((QsAction::SetMasterVol, val)) = &self.active_slider {
-                if (sys.master_volume - *val).abs() > 0.015 {
+                if (sys.master_volume - *val).abs() > 0.015
+                    && self.drag_settle_until.is_none_or(|until| Instant::now() >= until) {
                     self.active_slider = None;
                     self.drag_settle_until = None;
                 }
@@ -1662,7 +1666,6 @@ impl QuickSettingsFlyout {
                                 22.0,
                                 pal.text_secondary,
                             );
-                            y += 30.0;
                         } else {
                             let cw = (wf - 32.0 - 16.0) / 3.0;
                             for (ui, &kind) in unpinned.iter().enumerate() {
@@ -1703,8 +1706,6 @@ impl QuickSettingsFlyout {
                                     false,
                                 );
                             }
-                            let add_rows = ((unpinned.len() + 2) / 3).max(1) as f32;
-                            y += add_rows * 40.0 + 4.0;
                         }
                     }
                 } else {
@@ -1955,7 +1956,6 @@ impl QuickSettingsFlyout {
                         Some(QsAction::OpenPage(QsPage::Audio)),
                         false,
                     );
-                    y += 42.0;
                 }
 
                 unsafe {
@@ -4587,6 +4587,10 @@ impl QuickSettingsFlyout {
                 );
             }
         }
+        self.publish_controls(cfg, sys);
+        if let Some(r) = crate::accessibility::focus_rect(self.host.hwnd) {
+            stroke_round_rect(dc, r.x + 1.5, r.y + 1.5, (r.w - 3.0).max(1.0), (r.h - 3.0).max(1.0), 4.0, 2.0, pal.text_primary);
+        }
     }
 
     fn push_clipped_hit(
@@ -4721,6 +4725,12 @@ impl QuickSettingsFlyout {
         hub: &ServiceHub,
     ) -> QsSideEffect {
         match ev {
+            PopupEvent::Access(request) => self.handle_access(request, engine, cfg, sys, hub),
+            PopupEvent::KeyDown(vk) if crate::accessibility::key_down(self.host.hwnd, vk) => QsSideEffect::None,
+            PopupEvent::KeyDown(0x21 | 0x22) => {
+                let up = matches!(ev, PopupEvent::KeyDown(0x21));
+                self.handle_event(PopupEvent::Wheel(if up { 480 } else { -480 }), engine, cfg, sys, hub)
+            }
             PopupEvent::AnimTick => {
                 let _ = self.host.tick_anim();
                 let now = Instant::now();
@@ -4778,7 +4788,8 @@ impl QuickSettingsFlyout {
                 QsSideEffect::None
             }
             PopupEvent::Char(ch) => {
-                if self.page == QsPage::Wifi && self.wifi_pw_ssid.is_some() {
+                if self.page == QsPage::Wifi && self.wifi_pw_ssid.is_some()
+                    && crate::accessibility::focused_key(self.host.hwnd).is_none_or(|key| key == "WifiPwInput") {
                     if ch == '\u{0016}' {
                         // Ctrl+V paste
                         if let Some(clip) = read_text_from_clipboard(self.host.hwnd) {
@@ -4830,7 +4841,7 @@ impl QuickSettingsFlyout {
                 if vk == VK_ESCAPE.0 {
                     self.close_wifi_pw_prompt();
                     self.redraw_if_visible(engine, cfg, sys);
-                } else if vk == VK_BACK.0 {
+                } else if vk == VK_BACK.0 && crate::accessibility::focused_key(self.host.hwnd).is_none_or(|key| key == "WifiPwInput") {
                     if self.wifi_pw_text.pop().is_some() {
                         self.wifi_pw_local_err = None;
                     }
@@ -5141,11 +5152,13 @@ impl QuickSettingsFlyout {
                     None
                 };
                 self.redraw_if_visible(engine, cfg, sys);
+                if let Some(key) = self.return_focus.take() { crate::accessibility::focus_control(self.host.hwnd, &key); }
                 if self.page_anim_start.is_some() {
                     self.host.ensure_anim_timer();
                 }
             }
             QsAction::OpenPage(p) => {
+                self.return_focus = crate::accessibility::focused_key(self.host.hwnd);
                 self.page = p;
                 self.scroll_y = 0.0;
                 self.content_h = 0.0;
@@ -5179,6 +5192,7 @@ impl QuickSettingsFlyout {
                     QsPage::Accessibility | QsPage::Main => {}
                 }
                 self.redraw_if_visible(engine, cfg, sys);
+                if self.return_focus.is_some() { crate::accessibility::focus_control(self.host.hwnd, "SubBack"); }
                 if self.needs_continuous_anim(cfg, sys) {
                     self.host.ensure_anim_timer();
                 }
@@ -5213,6 +5227,7 @@ impl QuickSettingsFlyout {
                 hub.send(ServiceCmd::ConnectWifi(ssid));
             }
             QsAction::OpenWifiPassword(ssid) => {
+                let from_keyboard = crate::accessibility::focused_key(self.host.hwnd).is_some();
                 self.wifi_pw_ssid = Some(ssid);
                 self.wifi_pw_text.clear();
                 self.wifi_pw_reveal = false;
@@ -5221,6 +5236,7 @@ impl QuickSettingsFlyout {
                 self.wifi_caret_on = true;
                 self.host.start_caret_blink();
                 self.redraw_if_visible(engine, cfg, sys);
+                if from_keyboard {crate::accessibility::focus_control(self.host.hwnd,"WifiPwInput");}
             }
             QsAction::ToggleWifiPwReveal => {
                 self.wifi_pw_reveal = !self.wifi_pw_reveal;

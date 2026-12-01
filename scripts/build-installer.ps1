@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$ExePath = 'target/x86_64-pc-windows-gnu/release/fluentbar.exe',
-    [string]$OutputPath = 'dist/FluentBar-x64-setup.exe',
+    [string]$ExePath = 'target/x86_64-pc-windows-gnu/release/batten.exe',
+    [string]$OutputPath = 'dist/Batten-x64-setup.exe',
     [string]$Version = '',
     [string]$MakensisPath = ''
 )
@@ -20,7 +20,7 @@ function Resolve-RepoPath {
 
 function Find-Makensis {
     param([string]$Explicit)
-    $candidates = @($Explicit, $env:FLUENTBAR_NSIS)
+    $candidates = @($Explicit, $env:BATTEN_NSIS, $env:FLUENTBAR_NSIS)
     $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
     if ($cmd) {
         $candidates += $cmd.Source
@@ -60,22 +60,26 @@ if (-not $Version) {
     }
 }
 $Version = $Version.TrimStart('v', 'V')
-if ($Version -notmatch '^(\d+)\.(\d+)\.(\d+)') {
+if ($Version -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
     throw "Unsupported version format '$Version'; expected X.Y.Z"
 }
 $viVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
+$fileVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($resolvedExe)
+if ($fileVersion.ProductName -cne 'Batten' -or $fileVersion.ProductVersion -cne $Version) {
+    throw "Expected Batten $Version in $resolvedExe, found '$($fileVersion.ProductName)' '$($fileVersion.ProductVersion)'."
+}
 
 $makensis = Find-Makensis -Explicit $MakensisPath
 if (-not $makensis) {
-    throw 'makensis.exe not found. Run ./scripts/install-nsis.ps1 first or set FLUENTBAR_NSIS.'
+    throw 'makensis.exe not found. Run ./scripts/install-nsis.ps1 first or set BATTEN_NSIS.'
 }
 
-$nsiScript = Join-Path $repoRoot 'packaging\windows\fluentbar.nsi'
+$nsiScript = Join-Path $repoRoot 'packaging\windows\batten.nsi'
 if (-not (Test-Path -LiteralPath $nsiScript -PathType Leaf)) {
     throw "NSIS script missing: $nsiScript"
 }
 
-$iconPath = Join-Path $repoRoot 'assets\fluentbar.ico'
+$iconPath = Join-Path $repoRoot 'assets\batten.ico'
 if (-not (Test-Path -LiteralPath $iconPath -PathType Leaf)) {
     throw "Icon missing: $iconPath"
 }
@@ -85,26 +89,32 @@ $outDir = Split-Path -Parent $resolvedOut
 if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 }
-if (Test-Path -LiteralPath $resolvedOut -PathType Leaf) {
-    Remove-Item -LiteralPath $resolvedOut -Force
+if ([IO.Path]::GetFullPath($resolvedOut) -ieq $resolvedExe) {
+    throw 'The installer and its input executable must use different output paths.'
 }
 
-Write-Host "Building FluentBar installer v$Version using $makensis..."
-& $makensis `
-    '/V3' `
-    "/DPRODUCT_VERSION=$Version" `
-    "/DVI_PRODUCT_VERSION=$viVersion" `
-    "/DMAIN_EXE=$resolvedExe" `
-    "/DAPP_ICON=$iconPath" `
-    "/DOUT_FILE=$resolvedOut" `
-    $nsiScript
-if ($LASTEXITCODE -ne 0) {
-    throw "makensis exited with code $LASTEXITCODE"
+Write-Host "Building Batten installer v$Version using $makensis..."
+$stagedOut = Join-Path $outDir ("batten-setup-{0}.tmp" -f [guid]::NewGuid().ToString('N'))
+try {
+    & $makensis `
+        '/V3' '/INPUTCHARSET' 'UTF8' `
+        "/DPRODUCT_VERSION=$Version" `
+        "/DVI_PRODUCT_VERSION=$viVersion" `
+        "/DMAIN_EXE=$resolvedExe" `
+        "/DAPP_ICON=$iconPath" `
+        "/DOUT_FILE=$stagedOut" `
+        $nsiScript
+    if ($LASTEXITCODE -ne 0) {
+        throw "makensis exited with code $LASTEXITCODE"
+    }
+    $item = Get-Item -LiteralPath $stagedOut -ErrorAction Stop
+    if ($item.Length -lt 262144) {
+        throw "Built installer is unexpectedly small ($($item.Length) bytes): $stagedOut"
+    }
+    [IO.File]::Move($stagedOut, $resolvedOut, $true)
+} finally {
+    if (Test-Path -LiteralPath $stagedOut) { Remove-Item -LiteralPath $stagedOut -Force }
 }
-
-$item = Get-Item -LiteralPath $resolvedOut -ErrorAction Stop
-if ($item.Length -lt 262144) {
-    throw "Built installer is unexpectedly small ($($item.Length) bytes): $resolvedOut"
-}
+$item = Get-Item -LiteralPath $resolvedOut
 $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 Write-Host "Built installer: $($item.FullName) ($($item.Length) bytes, SHA-256: $hash)"

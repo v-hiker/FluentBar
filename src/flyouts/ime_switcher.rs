@@ -48,7 +48,7 @@ impl ImeSwitcherFlyout {
         tag: usize,
         cb: unsafe fn(usize, PopupEvent),
     ) -> windows::core::Result<Self> {
-        let host = PopupHost::new(engine, "FluentBarImeSwitcher", 304, 240, tag, cb)?;
+        let host = PopupHost::new(engine, "BattenImeSwitcher", 304, 240, tag, cb)?;
         let mut sel_spring = Spring::new(0.0, 0.16, 0.08);
         sel_spring.snap(0.0);
         Ok(Self {
@@ -175,6 +175,7 @@ impl ImeSwitcherFlyout {
         cfg: &Config,
     ) -> Option<ImeProfileInfo> {
         match ev {
+            PopupEvent::Access(_) => {}
             PopupEvent::Move(lx, ly) => {
                 let next_hov = self.row_rects.iter().position(|r| r.contains(lx, ly));
                 self.host.set_cursor(if next_hov.is_some() {

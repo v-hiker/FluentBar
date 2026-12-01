@@ -37,10 +37,11 @@ const DRIVE_FIXED: u32 = 3;
 use crate::native::to_wide;
 use crate::services::updates::CURRENT_VERSION;
 
+// The installer and existing installations share a stable Windows product identity.
 pub const INSTALL_REG_KEY: &str = "Software\\FluentBar";
 pub const UNINSTALL_REG_KEY: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\FluentBar";
-pub const APP_EXE_NAME: &str = "FluentBar.exe";
+pub const APP_EXE_NAME: &str = "Batten.exe";
 pub const UNINSTALLER_EXE_NAME: &str = "uninstall.exe";
 
 const TRUSTED_INSTALLER_SID: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
@@ -285,7 +286,7 @@ pub(crate) fn detect_install_kind_inner(
     let Some(file_name) = exe_path.file_name().and_then(|s| s.to_str()) else {
         return InstallKind::Portable;
     };
-    if !file_name.eq_ignore_ascii_case(APP_EXE_NAME) {
+    if !file_name.eq_ignore_ascii_case(APP_EXE_NAME) && !file_name.eq_ignore_ascii_case("FluentBar.exe") {
         return InstallKind::Portable;
     }
     if normalize_win_path_key(parent) == normalize_win_path_key(reg_dir) {
@@ -617,16 +618,18 @@ pub fn inspect_current_exe_security() -> PathSecurity {
         .unwrap_or_else(|| PathSecurity::Unprotected("cannot resolve current executable folder".to_string()))
 }
 
-fn is_fluentbar_owned_entry(name: &str) -> bool {
+fn is_batten_owned_entry(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
-    low == "fluentbar.exe"
-        || low == "uninstall.exe"
-        || low == "fluentbar.old.exe"
-        || (low.starts_with("fluentbar.old.") && low.ends_with(".exe"))
-        || (low.starts_with("fluentbar.") && low.ends_with(".tmp"))
+    low == "uninstall.exe" || ["batten.", "fluentbar."].iter().any(|prefix| {
+        low.strip_prefix(prefix).is_some_and(|rest| {
+            rest == "exe" || rest == "old.exe"
+                || (rest.starts_with("old.") && rest.ends_with(".exe"))
+                || rest.ends_with(".tmp")
+        })
+    })
 }
 
-fn dir_contains_only_fluentbar_files(dir: &Path) -> Result<bool, String> {
+fn dir_contains_only_batten_files(dir: &Path) -> Result<bool, String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("read_dir failed: {e}"))?;
     let mut count = 0usize;
     for entry in entries {
@@ -638,7 +641,7 @@ fn dir_contains_only_fluentbar_files(dir: &Path) -> Result<bool, String> {
         let name = entry.file_name().to_string_lossy().into_owned();
         let meta = std::fs::symlink_metadata(entry.path())
             .map_err(|e| format!("symlink_metadata({name}) failed: {e}"))?;
-        if meta.is_dir() || meta.file_type().is_symlink() || !is_fluentbar_owned_entry(&name) {
+        if meta.is_dir() || meta.file_type().is_symlink() || !is_batten_owned_entry(&name) {
             return Ok(false);
         }
     }
@@ -728,7 +731,7 @@ fn apply_protected_dir_acl(dir: &Path) -> Result<(), String> {
 }
 
 /// Ensures `dir` exists without following reparse points and hardens its ACL when on a local
-/// fixed NTFS/ACL volume and newly created or holding only FluentBar files.
+/// fixed NTFS/ACL volume and newly created or holding only Batten files.
 pub fn prepare_protected_install_dir(dir: &Path) -> Result<(), String> {
     if dir.as_os_str().is_empty() {
         return Err("install directory path is empty".to_string());
@@ -759,7 +762,7 @@ pub fn prepare_protected_install_dir(dir: &Path) -> Result<(), String> {
     }
 
     let existed = dir.exists();
-    let can_harden = !existed || dir_contains_only_fluentbar_files(dir)?;
+    let can_harden = !existed || dir_contains_only_batten_files(dir)?;
     if !existed {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("create_dir_all({}) failed: {e}", dir.display()))?;
@@ -780,12 +783,16 @@ mod tests {
 
     #[test]
     fn detect_install_kind_matches_normalized_paths_and_requires_uninstaller() {
-        let exe = Path::new(r"C:\Program Files\FluentBar\FluentBar.exe");
-        let reg = Path::new(r"c:/program files/fluentbar/\");
+        let exe = Path::new(r"C:\Program Files\Batten\Batten.exe");
+        let reg = Path::new(r"c:/program files/batten/\");
         assert_eq!(
             detect_install_kind_inner(exe, Some(reg), true),
             InstallKind::Installed
         );
+        let legacy = Path::new(r"C:\Program Files\FluentBar");
+        for name in ["FluentBar.exe", APP_EXE_NAME] {
+            assert_eq!(detect_install_kind_inner(&legacy.join(name), Some(legacy), true), InstallKind::Installed);
+        }
         assert_eq!(
             detect_install_kind_inner(exe, Some(reg), false),
             InstallKind::Portable
@@ -794,12 +801,12 @@ mod tests {
             detect_install_kind_inner(exe, None, true),
             InstallKind::Portable
         );
-        let other_name = Path::new(r"C:\Program Files\FluentBar\FluentBar-copy.exe");
+        let other_name = Path::new(r"C:\Program Files\Batten\Batten-copy.exe");
         assert_eq!(
             detect_install_kind_inner(other_name, Some(reg), true),
             InstallKind::Portable
         );
-        let downloads_exe = Path::new(r"C:\Users\demo\Downloads\FluentBar.exe");
+        let downloads_exe = Path::new(r"C:\Users\demo\Downloads\Batten.exe");
         assert_eq!(
             detect_install_kind_inner(downloads_exe, Some(reg), true),
             InstallKind::Portable
@@ -808,12 +815,12 @@ mod tests {
 
     #[test]
     fn validate_local_dir_path_rejects_unc_relative_and_reserved_names() {
-        assert!(validate_local_dir_path(Path::new(r"\\server\share\FluentBar")).is_err());
-        assert!(validate_local_dir_path(Path::new(r"FluentBar")).is_err());
+        assert!(validate_local_dir_path(Path::new(r"\\server\share\Batten")).is_err());
+        assert!(validate_local_dir_path(Path::new(r"Batten")).is_err());
         assert!(validate_local_dir_path(Path::new(r"C:\")).is_err());
-        assert!(validate_local_dir_path(Path::new(r"C:\CON\FluentBar")).is_err());
-        assert!(validate_local_dir_path(Path::new(r"C:\Apps\FluentBar ")).is_err());
-        assert!(validate_local_dir_path(Path::new(r"C:\Program Files\FluentBar")).is_ok());
+        assert!(validate_local_dir_path(Path::new(r"C:\CON\Batten")).is_err());
+        assert!(validate_local_dir_path(Path::new(r"C:\Apps\Batten ")).is_err());
+        assert!(validate_local_dir_path(Path::new(r"C:\Program Files\Batten")).is_ok());
     }
 
     #[test]
@@ -822,10 +829,10 @@ mod tests {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
         assert_eq!(
-            inspect_dir_security(&pf.join("FluentBar")),
+            inspect_dir_security(&pf.join("Batten")),
             PathSecurity::Protected
         );
-        let tmp = std::env::temp_dir().join("FluentBar");
+        let tmp = std::env::temp_dir().join("Batten");
         assert!(matches!(
             inspect_dir_security(&tmp),
             PathSecurity::Unprotected(_)

@@ -32,6 +32,7 @@ use crate::services::{NotificationItem, SystemState};
 
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
+const SQLITE_DONE: c_int = 101;
 const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
 
 type FnSqliteOpenV2 = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
@@ -80,6 +81,55 @@ fn winsqlite() -> Option<&'static WinSqlite> {
         })
     })
     .as_ref()
+}
+
+// Each reader owns its copy. Notification refresh and click handlers may overlap,
+// including during a handoff to another process.
+struct SqliteSnapshot {
+    dir: PathBuf,
+    db: *mut c_void,
+    sql: &'static WinSqlite,
+}
+
+impl SqliteSnapshot {
+    fn open(src: &Path, sql: &'static WinSqlite) -> Option<Self> {
+        let id = windows::core::GUID::new().ok()?;
+        let dir = std::env::temp_dir().join(format!("Batten-{id:?}"));
+        fs::create_dir(&dir).ok()?;
+        let mut snapshot = Self {
+            dir,
+            db: std::ptr::null_mut(),
+            sql,
+        };
+        let dest = snapshot.dir.join("snapshot.db");
+        fs::copy(src, &dest).ok()?;
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = src.as_os_str().to_owned();
+            sidecar.push(suffix);
+            match fs::copy(sidecar, snapshot.dir.join(format!("snapshot.db{suffix}"))) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+        let path = CString::new(dest.to_str()?).ok()?;
+        let rc = unsafe {
+            (sql.open_v2)(path.as_ptr(), &mut snapshot.db, SQLITE_OPEN_READONLY, std::ptr::null())
+        };
+        (rc == SQLITE_OK && !snapshot.db.is_null()).then_some(snapshot)
+    }
+}
+
+impl Drop for SqliteSnapshot {
+    fn drop(&mut self) {
+        if !self.db.is_null() {
+            unsafe { (self.sql.close_v2)(self.db) };
+        }
+        for name in ["snapshot.db", "snapshot.db-wal", "snapshot.db-shm", "snapshot.db-journal"] {
+            let _ = fs::remove_file(self.dir.join(name));
+        }
+        let _ = fs::remove_dir(&self.dir);
+    }
 }
 
 const MAX_HISTORY_ITEMS: usize = 300;
@@ -681,36 +731,14 @@ pub fn read_windows_notifications_checked() -> Option<Vec<NotificationItem>> {
         return Some(Vec::new());
     };
 
-    let snap_dir = std::env::temp_dir().join("FluentBar");
-    let _ = fs::create_dir_all(&snap_dir);
-    let snap_db = snap_dir.join("wpn_snap.db");
-    if fs::copy(&db_src, &snap_db).is_err() {
+    let snapshot = SqliteSnapshot::open(&db_src, sql)?;
+    if read_wpn_meta_key(&db_src) != meta_now {
         return None;
     }
-    for ext in ["-wal", "-shm"] {
-        let src_aux = PathBuf::from(format!("{}{}", db_src.display(), ext));
-        let dst_aux = PathBuf::from(format!("{}{}", snap_db.display(), ext));
-        if src_aux.exists() {
-            let _ = fs::copy(&src_aux, &dst_aux);
-        } else if dst_aux.exists() {
-            let _ = fs::remove_file(&dst_aux);
-        }
-    }
-
-    let Ok(c_path) = CString::new(snap_db.to_string_lossy().as_bytes()) else {
-        return None;
-    };
 
     let mut items = Vec::new();
     let mut query_ok = false;
     unsafe {
-        let mut db: *mut c_void = std::ptr::null_mut();
-        if (sql.open_v2)(c_path.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null()) != SQLITE_OK
-            || db.is_null()
-        {
-            return None;
-        }
-
         const TOAST_QUERY: &CStr = c"SELECT n.Id, COALESCE(h.PrimaryId, 'Windows'), n.Payload, n.ArrivalTime, COALESCE(h.HandlerType, ''), COALESCE(n.Tag, ''), COALESCE(n.\"Group\", '') \
              FROM Notification n \
              LEFT JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
@@ -718,10 +746,9 @@ pub fn read_windows_notifications_checked() -> Option<Vec<NotificationItem>> {
              ORDER BY n.ArrivalTime DESC LIMIT 128";
 
         let mut stmt: *mut c_void = std::ptr::null_mut();
-        if (sql.prepare_v2)(db, TOAST_QUERY.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == SQLITE_OK
+        if (sql.prepare_v2)(snapshot.db, TOAST_QUERY.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == SQLITE_OK
             && !stmt.is_null()
         {
-            query_ok = true;
             let col_str = |stmt: *mut c_void, col: c_int, default: &str| -> String {
                 let p = (sql.col_text)(stmt, col);
                 if !p.is_null() {
@@ -732,7 +759,15 @@ pub fn read_windows_notifications_checked() -> Option<Vec<NotificationItem>> {
                     default.to_string()
                 }
             };
-            while (sql.step)(stmt) == SQLITE_ROW {
+            loop {
+                match (sql.step)(stmt) {
+                    SQLITE_ROW => {}
+                    SQLITE_DONE => {
+                        query_ok = true;
+                        break;
+                    }
+                    _ => break,
+                }
                 let id = (sql.col_int64)(stmt, 0);
                 let app_raw = col_str(stmt, 1, "Windows");
                 let blob_ptr = (sql.col_blob)(stmt, 2);
@@ -772,7 +807,6 @@ pub fn read_windows_notifications_checked() -> Option<Vec<NotificationItem>> {
             }
             (sql.finalize)(stmt);
         }
-        (sql.close_v2)(db);
     }
     if !query_ok {
         return None;
@@ -1332,7 +1366,7 @@ pub fn open_app_notification_settings(raw_app_id: &str, app_name: &str) {
     }
 
     std::thread::Builder::new()
-        .name("fluentbar-uia-notif".into())
+        .name("batten-uia-notif".into())
         .spawn(move || unsafe {
             use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
             use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -2486,7 +2520,7 @@ unsafe fn read_lnk_toast_props(lnk_path: &std::path::Path) -> Option<LnkToastPro
 fn collect_start_menu_lnks(index: &crate::services::indexer::IndexStore) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for app in &index.apps {
+    for app in index.apps.iter() {
         if app
             .path
             .extension()
@@ -2745,7 +2779,7 @@ fn decode_hex_utf8(hex: &str) -> Option<String> {
 }
 
 fn toast_status_dir() -> PathBuf {
-    std::env::temp_dir().join("FluentBar")
+    std::env::temp_dir().join("Batten")
 }
 
 fn is_safe_toast_status_path(path: &Path) -> bool {
@@ -2836,7 +2870,7 @@ pub fn maybe_run_toast_activator_cli(args: &[String]) -> Option<i32> {
         return None;
     }
     let _ = std::thread::Builder::new()
-        .name("fluentbar-toast-wd".into())
+        .name("batten-toast-wd".into())
         .spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(4));
             std::process::exit(2);
@@ -3065,22 +3099,6 @@ pub(crate) fn filetime_to_unix_secs(filetime: i64) -> Option<i64> {
     (unix > 0).then_some(unix)
 }
 
-fn copy_sqlite_with_aux(src: &Path, dst: &Path) -> bool {
-    if fs::copy(src, dst).is_err() {
-        return false;
-    }
-    for ext in ["-wal", "-shm"] {
-        let src_aux = PathBuf::from(format!("{}{}", src.display(), ext));
-        let dst_aux = PathBuf::from(format!("{}{}", dst.display(), ext));
-        if src_aux.exists() {
-            let _ = fs::copy(&src_aux, &dst_aux);
-        } else if dst_aux.exists() {
-            let _ = fs::remove_file(&dst_aux);
-        }
-    }
-    true
-}
-
 fn is_generic_codex_notif_title(title_lower: &str) -> bool {
     matches!(
         title_lower.trim(),
@@ -3283,51 +3301,39 @@ fn resolve_codex_thread_deep_link(item: &NotificationItem) -> Option<String> {
     let mut seen_ids: HashSet<String> = HashSet::new();
 
     if let (Some(src_db), Some(sql)) = (find_latest_codex_state_db(&codex_dir), winsqlite()) {
-        let snap_dir = std::env::temp_dir().join("FluentBar");
-        let _ = fs::create_dir_all(&snap_dir);
-        let snap_db = snap_dir.join("codex_state_snap.sqlite");
-        if copy_sqlite_with_aux(&src_db, &snap_db) {
-            if let Ok(c_path) = CString::new(snap_db.to_string_lossy().as_bytes()) {
-                unsafe {
-                    let mut db: *mut c_void = std::ptr::null_mut();
-                    if (sql.open_v2)(c_path.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null())
-                        == SQLITE_OK
-                        && !db.is_null()
-                    {
-                        const THREAD_Q: &CStr = c"SELECT COALESCE(id, ''), COALESCE(name, ''), COALESCE(title, ''), COALESCE(cwd, ''), COALESCE(created_at, 0), COALESCE(updated_at, 0) FROM threads WHERE COALESCE(archived, 0) = 0 AND COALESCE(source, '') NOT LIKE '%subagent%' ORDER BY updated_at DESC LIMIT 80";
-                        let mut stmt: *mut c_void = std::ptr::null_mut();
-                        if (sql.prepare_v2)(db, THREAD_Q.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
-                            == SQLITE_OK
-                            && !stmt.is_null()
-                        {
-                            let col_str = |stmt: *mut c_void, col: c_int| -> String {
-                                let p = (sql.col_text)(stmt, col);
-                                if p.is_null() {
-                                    String::new()
-                                } else {
-                                    CStr::from_ptr(p as *const c_char)
-                                        .to_string_lossy()
-                                        .to_string()
-                                }
-                            };
-                            while (sql.step)(stmt) == SQLITE_ROW {
-                                let id = col_str(stmt, 0);
-                                if id.is_empty() || !seen_ids.insert(id.clone()) {
-                                    continue;
-                                }
-                                candidates.push(CodexThreadCandidate {
-                                    id,
-                                    name: col_str(stmt, 1),
-                                    title: col_str(stmt, 2),
-                                    cwd: col_str(stmt, 3),
-                                    created_at: (sql.col_int64)(stmt, 4),
-                                    updated_at: (sql.col_int64)(stmt, 5),
-                                });
-                            }
-                            (sql.finalize)(stmt);
+        if let Some(snapshot) = SqliteSnapshot::open(&src_db, sql) {
+            unsafe {
+                const THREAD_Q: &CStr = c"SELECT COALESCE(id, ''), COALESCE(name, ''), COALESCE(title, ''), COALESCE(cwd, ''), COALESCE(created_at, 0), COALESCE(updated_at, 0) FROM threads WHERE COALESCE(archived, 0) = 0 AND COALESCE(source, '') NOT LIKE '%subagent%' ORDER BY updated_at DESC LIMIT 80";
+                let mut stmt: *mut c_void = std::ptr::null_mut();
+                if (sql.prepare_v2)(snapshot.db, THREAD_Q.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
+                    == SQLITE_OK
+                    && !stmt.is_null()
+                {
+                    let col_str = |stmt: *mut c_void, col: c_int| -> String {
+                        let p = (sql.col_text)(stmt, col);
+                        if p.is_null() {
+                            String::new()
+                        } else {
+                            CStr::from_ptr(p as *const c_char)
+                                .to_string_lossy()
+                                .to_string()
                         }
-                        (sql.close_v2)(db);
+                    };
+                    while (sql.step)(stmt) == SQLITE_ROW {
+                        let id = col_str(stmt, 0);
+                        if id.is_empty() || !seen_ids.insert(id.clone()) {
+                            continue;
+                        }
+                        candidates.push(CodexThreadCandidate {
+                            id,
+                            name: col_str(stmt, 1),
+                            title: col_str(stmt, 2),
+                            cwd: col_str(stmt, 3),
+                            created_at: (sql.col_int64)(stmt, 4),
+                            updated_at: (sql.col_int64)(stmt, 5),
+                        });
                     }
+                    (sql.finalize)(stmt);
                 }
             }
         }
@@ -3434,59 +3440,46 @@ fn resolve_antigravity_window_hints(item: &NotificationItem) -> Vec<String> {
     if !db_src.is_file() {
         return hints;
     }
-    let snap_dir = std::env::temp_dir().join("FluentBar");
-    let _ = fs::create_dir_all(&snap_dir);
-    let snap_db = snap_dir.join("ag_conv_snap.sqlite");
-    if !copy_sqlite_with_aux(&db_src, &snap_db) {
-        return hints;
-    }
-    let Ok(c_path) = CString::new(snap_db.to_string_lossy().as_bytes()) else {
+    let Some(snapshot) = SqliteSnapshot::open(&db_src, sql) else {
         return hints;
     };
 
     unsafe {
-        let mut db: *mut c_void = std::ptr::null_mut();
-        if (sql.open_v2)(c_path.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null())
-            == SQLITE_OK
-            && !db.is_null()
+        const AG_Q: &CStr = c"SELECT COALESCE(title, ''), COALESCE(workspace_uris, '') FROM conversation_summaries WHERE title != '' ORDER BY last_modified_time DESC LIMIT 80";
+        let mut stmt: *mut c_void = std::ptr::null_mut();
+        if (sql.prepare_v2)(snapshot.db, AG_Q.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == SQLITE_OK
+            && !stmt.is_null()
         {
-            const AG_Q: &CStr = c"SELECT COALESCE(title, ''), COALESCE(workspace_uris, '') FROM conversation_summaries WHERE title != '' ORDER BY last_modified_time DESC LIMIT 80";
-            let mut stmt: *mut c_void = std::ptr::null_mut();
-            if (sql.prepare_v2)(db, AG_Q.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == SQLITE_OK
-                && !stmt.is_null()
-            {
-                let col_str = |stmt: *mut c_void, col: c_int| -> String {
-                    let p = (sql.col_text)(stmt, col);
-                    if p.is_null() {
-                        String::new()
-                    } else {
-                        CStr::from_ptr(p as *const c_char)
-                            .to_string_lossy()
-                            .to_string()
-                    }
-                };
-                while (sql.step)(stmt) == SQLITE_ROW {
-                    let title = col_str(stmt, 0);
-                    let title_l = title.trim().to_ascii_lowercase();
-                    let matched = conv_titles.iter().any(|ct| {
-                        let ctl = ct.to_ascii_lowercase();
-                        title_l == ctl
-                            || (ctl.chars().count() >= 4
-                                && (title_l.contains(&ctl) || ctl.contains(&title_l)))
-                    });
-                    if matched {
-                        let ws_uris = col_str(stmt, 1);
-                        for base in extract_workspace_basenames(&ws_uris) {
-                            if !hints.iter().any(|h| h.eq_ignore_ascii_case(&base)) {
-                                hints.push(base);
-                            }
-                        }
-                        break;
-                    }
+            let col_str = |stmt: *mut c_void, col: c_int| -> String {
+                let p = (sql.col_text)(stmt, col);
+                if p.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(p as *const c_char)
+                        .to_string_lossy()
+                        .to_string()
                 }
-                (sql.finalize)(stmt);
+            };
+            while (sql.step)(stmt) == SQLITE_ROW {
+                let title = col_str(stmt, 0);
+                let title_l = title.trim().to_ascii_lowercase();
+                let matched = conv_titles.iter().any(|ct| {
+                    let ctl = ct.to_ascii_lowercase();
+                    title_l == ctl
+                        || (ctl.chars().count() >= 4
+                            && (title_l.contains(&ctl) || ctl.contains(&title_l)))
+                });
+                if matched {
+                    let ws_uris = col_str(stmt, 1);
+                    for base in extract_workspace_basenames(&ws_uris) {
+                        if !hints.iter().any(|h| h.eq_ignore_ascii_case(&base)) {
+                            hints.push(base);
+                        }
+                    }
+                    break;
+                }
             }
-            (sql.close_v2)(db);
+            (sql.finalize)(stmt);
         }
     }
     hints
@@ -3595,7 +3588,7 @@ unsafe fn snapshot_activation_windows(own_pid: u32) -> HashMap<isize, (u32, Stri
                 | "Shell_SecondaryTrayWnd"
                 | "Progman"
                 | "WorkerW"
-        ) || cname.starts_with("FluentBar")
+        ) || cname.starts_with("Batten") || cname.starts_with("FluentBar")
         {
             return BOOL(1);
         }
@@ -3741,7 +3734,7 @@ pub fn activate_notification_item(
 
     let item_owned = item.clone();
     let _ = std::thread::Builder::new()
-        .name("fluentbar-toast-act".into())
+        .name("batten-toast-act".into())
         .spawn(move || unsafe {
             use windows::Win32::System::Com::{
                 CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
@@ -3871,6 +3864,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overlapping_sqlite_reads_own_and_release_only_their_copies() {
+        let sql = winsqlite().expect("Windows SQLite");
+        let src = std::env::temp_dir().join(format!("batten-source-{:?}.db", windows::core::GUID::new().unwrap()));
+        fs::write(&src, []).unwrap();
+        let first = SqliteSnapshot::open(&src, sql).unwrap();
+        let second = SqliteSnapshot::open(&src, sql).unwrap();
+        let first_dir = first.dir.clone();
+        let second_dir = second.dir.clone();
+        assert_ne!(first_dir, second_dir);
+        drop(first);
+        assert!(!first_dir.exists());
+        assert!(second_dir.join("snapshot.db").is_file());
+        drop(second);
+        assert!(!second_dir.exists());
+        assert!(src.is_file());
+        fs::remove_file(src).unwrap();
+    }
+
+    #[test]
     fn toast_xml_parsing_works() {
         let xml = r#"<toast><visual><binding template="ToastGeneric"><text>WeChat</text><text>Hello &amp; world</text></binding></visual></toast>"#;
         let (t, b) = parse_toast_xml(xml);
@@ -3942,9 +3954,9 @@ mod tests {
             },
             CodexThreadCandidate {
                 id: "01901234-0000-7000-8000-000000000002".into(),
-                name: "检查 FluentBar 任务栏体验".into(),
-                title: "检查 FluentBar 任务栏体验".into(),
-                cwd: r"C:\Test\FluentBar".into(),
+                name: "检查 Batten 任务栏体验".into(),
+                title: "检查 Batten 任务栏体验".into(),
+                cwd: r"C:\Test\Batten".into(),
                 created_at: 1_795_860_974,
                 updated_at: 1_795_884_923,
             },
@@ -3955,7 +3967,7 @@ mod tests {
             pick_best_codex_thread_id(
                 &candidates,
                 "Command approval",
-                "是否允许运行 FluentBar 回归测试？",
+                "是否允许运行 Batten 回归测试？",
                 Some(1_795_882_798),
             )
             .as_deref(),
@@ -4067,7 +4079,7 @@ mod tests {
 
         let valid_status = toast_status_dir().join("toast_act_42_7.res");
         let valid_args = vec![
-            "fluentbar.exe".to_string(),
+            "batten.exe".to_string(),
             "--activate-toast-com".to_string(),
             encode_hex_utf8("{e6c6b502-4270-49b1-8c2f-c5ce63c2846e}"),
             encode_hex_utf8("electron.app.Antigravity"),

@@ -19,7 +19,7 @@ use crate::config::{Config, StartMenuLayout, StartShortcut};
 use crate::flyouts::context_menu::{
     ContextMenuAction, ContextMenuEntry, ContextMenuRequest, MenuIcon,
 };
-use crate::flyouts::{PopupCursor, PopupEvent, PopupHost};
+use crate::flyouts::{CachedSearch, PopupCursor, PopupEvent, PopupHost};
 use crate::i18n::{strings, Lang};
 use crate::native::power::PowerAction;
 use crate::native::{
@@ -32,7 +32,7 @@ use crate::render::{
     load_wallpaper_d2d_bitmap, stroke_round_rect, HitRect, RenderEngine, Rgba, ThemePalette,
 };
 use crate::services::indexer::{
-    current_unix_secs, eval_math, format_installed_age, is_recently_added_app, EntryKind,
+    current_unix_secs, format_installed_age, is_recently_added_app, EntryKind,
     IndexStore, SearchEntry,
 };
 use crate::services::uninstall::AppUninstallTarget;
@@ -60,7 +60,7 @@ enum StartAction {
 enum RightTarget {
     PinnedTile(usize, String, PathBuf),
     AllApp(String, PathBuf),
-    RecentItem(String, PathBuf),
+    FileOrFolder(String, PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,11 +88,9 @@ pub struct StartMenuFlyout {
     search_selected: usize,
     search_scroll: usize,
     search_vis_cap: usize,
-    search_results: Vec<SearchEntry>,
+    search: CachedSearch<8>,
     search_visible_count: usize,
     search_presented_ok: bool,
-    presented_search_results: Vec<SearchEntry>,
-    presented_search_visible: usize,
     show_all: bool,
     letter_overlay: bool,
     power_menu_open: bool,
@@ -264,6 +262,7 @@ struct RecommendedItem {
 fn build_recommended_items(
     cfg: &Config,
     index: &IndexStore,
+    recent_apps: &[SearchEntry],
     now_secs: u64,
     is_zh: bool,
 ) -> Vec<RecommendedItem> {
@@ -271,20 +270,20 @@ fn build_recommended_items(
     let mut seen: HashSet<String> = HashSet::new();
     if cfg.start_highlight_new_apps {
         let app_cap = if cfg.start_show_recent_files { 4 } else { 6 };
-        for app in index.recently_added_apps(now_secs, cfg.start_new_app_days, app_cap) {
+        for app in recent_apps.iter().take(app_cap) {
             let key = app.name.to_lowercase();
             if seen.insert(key) {
                 out.push(RecommendedItem {
-                    name: app.name,
+                    name: app.name.clone(),
                     subtitle: format_installed_age(app.installed_secs, now_secs, is_zh),
-                    path: app.path,
+                    path: app.path.clone(),
                     is_new_app: true,
                 });
             }
         }
     }
     if cfg.start_show_recent_files {
-        for rec in &index.recent {
+        for rec in index.recent.iter() {
             if out.len() >= 6 {
                 break;
             }
@@ -340,7 +339,7 @@ fn draw_new_badge_pill(
 
 impl StartMenuFlyout {
     pub fn new(engine: &RenderEngine, tag: usize, cb: unsafe fn(usize, PopupEvent)) -> windows::core::Result<Self> {
-        let host = PopupHost::new(engine, "FluentBarStartMenu", 640, 640, tag, cb)?;
+        let host = PopupHost::new(engine, "BattenStartMenu", 640, 640, tag, cb)?;
         Ok(Self {
             host,
             icons: IconCache::new(),
@@ -351,11 +350,9 @@ impl StartMenuFlyout {
             search_selected: 0,
             search_scroll: 0,
             search_vis_cap: 6,
-            search_results: Vec::new(),
+            search: CachedSearch::default(),
             search_visible_count: 0,
             search_presented_ok: false,
-            presented_search_results: Vec::new(),
-            presented_search_visible: 0,
             show_all: false,
             letter_overlay: false,
             power_menu_open: false,
@@ -394,11 +391,8 @@ impl StartMenuFlyout {
         self.query.clear();
         self.search_selected = 0;
         self.search_scroll = 0;
-        self.search_results.clear();
         self.search_visible_count = 0;
         self.search_presented_ok = false;
-        self.presented_search_results.clear();
-        self.presented_search_visible = 0;
         self.show_all = cfg.start_default_all_apps;
         self.letter_overlay = false;
         self.power_menu_open = false;
@@ -435,15 +429,11 @@ impl StartMenuFlyout {
         animate_open: bool,
     ) {
         if self.host.try_present_and_show(activate, animate_open) {
-            self.presented_search_results = self.search_results.clone();
-            self.presented_search_visible = self.search_visible_count;
             self.search_presented_ok = true;
             return;
         }
         self.render(engine, cfg, index, pinned);
         if self.host.try_present_and_show(activate, animate_open) {
-            self.presented_search_results = self.search_results.clone();
-            self.presented_search_visible = self.search_visible_count;
             self.search_presented_ok = true;
         } else {
             self.search_presented_ok = false;
@@ -474,7 +464,7 @@ impl StartMenuFlyout {
                 )
             })
             .collect();
-        for app in &index.apps {
+        for app in index.apps.iter() {
             if tiles.len() >= max_items {
                 break;
             }
@@ -489,13 +479,18 @@ impl StartMenuFlyout {
     }
 
     pub fn render(&mut self, engine: &RenderEngine, cfg: &Config, index: &IndexStore, pinned: &[PinnedApp]) {
+        self.search_presented_ok = false;
         let now_secs = current_unix_secs();
         let lang = Lang::resolve(cfg.language);
         let is_zh = lang == Lang::ZhCn;
         let s = strings(lang);
-        let recommended_items = build_recommended_items(cfg, index, now_secs, is_zh);
         let recent_apps = if cfg.start_highlight_new_apps {
             index.recently_added_apps(now_secs, cfg.start_new_app_days, 8)
+        } else {
+            Vec::new()
+        };
+        let recommended_items = if cfg.start_show_recent && !self.show_all {
+            build_recommended_items(cfg, index, &recent_apps, now_secs, is_zh)
         } else {
             Vec::new()
         };
@@ -657,8 +652,8 @@ impl StartMenuFlyout {
 
         if !self.query.is_empty() {
             self.max_scroll = 0.0;
-            let search_list = index.search(&self.query, 8);
-            self.search_results = search_list.clone();
+            self.search.refresh(index, &self.query);
+            let search_list = &self.search.entries;
             self.search_visible_count = 0;
             if search_list.is_empty() {
                 self.search_selected = 0;
@@ -666,13 +661,15 @@ impl StartMenuFlyout {
             } else if self.search_selected >= search_list.len() {
                 self.search_selected = search_list.len() - 1;
             }
-            if let Some(val) = eval_math(&self.query) {
+            if let Some(val) = &self.search.calculation {
                 if y + 44.0 <= footer_top - 4.0 {
                     fill_round_rect(dc, 24.0, y, wf - 48.0, 44.0, 8.0, pal.card_active);
                     stroke_round_rect(dc, 24.5, y + 0.5, wf - 49.0, 43.0, 8.0, 1.0, pal.border);
                     draw_text(dc, &format!("= {val}"), &engine.fonts.title_md, 38.0, y, wf - 76.0, 44.0, pal.accent);
                     y += 52.0;
                 }
+            } else if search_list.is_empty() {
+                draw_text(dc, s.search_no_matches, &engine.fonts.body, side_pad, y, wf - side_pad * 2.0, 32.0, pal.text_secondary);
             }
             let avail_rows_h = (footer_top - 8.0 - y).max(0.0);
             let vis_cap = if avail_rows_h >= 46.0 {
@@ -689,7 +686,7 @@ impl StartMenuFlyout {
                 self.search_scroll = self.search_selected + 1 - vis_cap;
             }
             for (si, entry) in search_list
-                .into_iter()
+                .iter()
                 .enumerate()
                 .skip(self.search_scroll)
                 .take(vis_cap)
@@ -722,14 +719,18 @@ impl StartMenuFlyout {
                     };
                     draw_text(dc, g, &engine.fonts.icon_md, rr.x + 8.0, rr.y, 28.0, rr.h, pal.accent);
                 }
-                draw_text(dc, &entry.name, &engine.fonts.body_bold, rr.x + 48.0, rr.y + 5.0, rr.w - 60.0, 19.0, pal.text_primary);
-                draw_text(dc, &entry.subtitle, &engine.fonts.caption, rr.x + 48.0, rr.y + 24.0, rr.w - 60.0, 16.0, pal.text_secondary);
-                self.right_hits.push((rr, RightTarget::AllApp(entry.name.clone(), entry.path.clone())));
-                self.hits.push((rr, StartAction::Launch(entry.path)));
+                draw_text_clipped(dc, &entry.name, &engine.fonts.body_bold, rr.x + 48.0, rr.y + 5.0, rr.w - 60.0, 19.0, pal.text_primary);
+                draw_text_clipped(dc, &entry.subtitle, &engine.fonts.caption, rr.x + 48.0, rr.y + 24.0, rr.w - 60.0, 16.0, pal.text_secondary);
+                let target = if entry.kind == EntryKind::App {
+                    RightTarget::AllApp(entry.name.clone(), entry.path.clone())
+                } else {
+                    RightTarget::FileOrFolder(entry.name.clone(), entry.path.clone())
+                };
+                self.right_hits.push((rr, target));
+                self.hits.push((rr, StartAction::Launch(entry.path.clone())));
                 y += 52.0;
             }
         } else {
-            self.search_results.clear();
             self.search_visible_count = 0;
             // Section Header: Left bold title, Right subtle Win11 pill buttons
             draw_text(
@@ -1066,7 +1067,7 @@ impl StartMenuFlyout {
                                 let rt = if rec.is_new_app {
                                     RightTarget::AllApp(rec.name.clone(), rec.path.clone())
                                 } else {
-                                    RightTarget::RecentItem(rec.name.clone(), rec.path.clone())
+                                    RightTarget::FileOrFolder(rec.name.clone(), rec.path.clone())
                                 };
                                 self.right_hits.push((car, rt));
                                 self.hits.push((car, StartAction::Launch(rec.path.clone())));
@@ -1752,7 +1753,14 @@ impl StartMenuFlyout {
         index: &IndexStore,
         pinned: &[PinnedApp],
     ) -> StartSideEffect {
+        if !self.host.visible && !matches!(ev, PopupEvent::RecoverRedraw | PopupEvent::Deactivate) {
+            return StartSideEffect::None;
+        }
+        if !self.search_presented_ok && matches!(ev, PopupEvent::Down(_, _) | PopupEvent::RightUp(_, _)) {
+            return StartSideEffect::None;
+        }
         match ev {
+            PopupEvent::Access(_) => {}
             PopupEvent::AnimTick => {
                 let _ = self.host.tick_anim();
             }
@@ -1774,8 +1782,6 @@ impl StartMenuFlyout {
             }
             PopupEvent::Deactivate => {
                 self.search_presented_ok = false;
-                self.presented_search_results.clear();
-                self.presented_search_visible = 0;
                 self.drag_src = None;
                 self.drag_active = false;
                 self.drag_target = None;
@@ -1829,8 +1835,8 @@ impl StartMenuFlyout {
                     self.render(engine, cfg, index, pinned);
                     self.present_after_render(engine, cfg, index, pinned, false, false);
                 } else if vk == VK_DOWN.0 && !self.query.is_empty() {
-                    if !self.search_results.is_empty() && self.search_visible_count > 0 {
-                        self.search_selected = (self.search_selected + 1) % self.search_results.len();
+                    if !self.search.entries.is_empty() && self.search_visible_count > 0 {
+                        self.search_selected = (self.search_selected + 1) % self.search.entries.len();
                         self.search_focused = true;
                         self.caret_visible = true;
                         self.host.start_caret_blink();
@@ -1838,9 +1844,9 @@ impl StartMenuFlyout {
                         self.present_after_render(engine, cfg, index, pinned, false, false);
                     }
                 } else if vk == VK_UP.0 && !self.query.is_empty() {
-                    if !self.search_results.is_empty() && self.search_visible_count > 0 {
+                    if !self.search.entries.is_empty() && self.search_visible_count > 0 {
                         self.search_selected = if self.search_selected == 0 {
-                            self.search_results.len() - 1
+                            self.search.entries.len() - 1
                         } else {
                             self.search_selected - 1
                         };
@@ -1851,13 +1857,13 @@ impl StartMenuFlyout {
                         self.present_after_render(engine, cfg, index, pinned, false, false);
                     }
                 } else if vk == VK_RETURN.0 && !self.query.is_empty() {
-                    if self.search_presented_ok && self.presented_search_visible > 0 {
-                        let vis_end = (self.search_scroll + self.presented_search_visible)
-                            .min(self.presented_search_results.len());
+                    if self.search_presented_ok && self.search_visible_count > 0 {
+                        let vis_end = (self.search_scroll + self.search_visible_count)
+                            .min(self.search.entries.len());
                         let chosen = if self.search_selected >= self.search_scroll && self.search_selected < vis_end {
-                            self.presented_search_results.get(self.search_selected).cloned()
+                            self.search.entries.get(self.search_selected).cloned()
                         } else {
-                            self.presented_search_results.get(self.search_scroll).cloned()
+                            self.search.entries.get(self.search_scroll).cloned()
                         };
                         if let Some(entry) = chosen {
                             self.host.stop_caret_blink();
@@ -2108,7 +2114,7 @@ impl StartMenuFlyout {
                     let items = match target {
                         RightTarget::PinnedTile(i, name, path) => build_app_menu(Some(i), name, path),
                         RightTarget::AllApp(name, path) => build_app_menu(None, name, path),
-                        RightTarget::RecentItem(name, path) => {
+                        RightTarget::FileOrFolder(name, path) => {
                             let path_str = path.to_string_lossy().to_string();
                             vec![
                                 ContextMenuEntry::Item {
@@ -2148,6 +2154,12 @@ impl StartMenuFlyout {
             }
             PopupEvent::Up(x, y) => {
                 self.host.set_refresh_timer_interval(None);
+                if !self.search_presented_ok {
+                    self.drag_src = None;
+                    self.drag_active = false;
+                    self.drag_target = None;
+                    return StartSideEffect::None;
+                }
                 if self.drag_active {
                     let src = self.drag_src.take();
                     let tgt = self.drag_target.take();
@@ -2521,7 +2533,7 @@ mod tests {
                     initial: 'Z',
                     installed_secs: 0,
                 },
-            ],
+            ].into(),
             ..Default::default()
         };
         // 0 recently added: grid A row (32 header + 86 row) = 118, Z row = 118 -> total 236

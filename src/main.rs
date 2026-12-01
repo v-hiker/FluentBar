@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod accessibility;
 mod config;
 mod flyouts;
 mod i18n;
 mod native;
+mod profiles;
 #[cfg(test)]
 mod readme_screenshots;
 mod render;
@@ -110,6 +112,7 @@ mod taskbar_session_tests {
 }
 
 struct AppRuntime {
+    display_topology: Option<String>,
     cfg: Config,
     persisted_cfg: Config,
     last_applied_cfg: Config,
@@ -126,7 +129,7 @@ struct AppRuntime {
     notifications: NotificationFlyout,
     start_menu: StartMenuFlyout,
     launcher: LauncherFlyout,
-    task_view: Option<TaskViewFlyout>,
+    task_view: Option<Box<TaskViewFlyout>>,
     context_menu: ModernContextMenu,
     ime_switcher: ImeSwitcherFlyout,
     monitor_panel: MonitorPanelFlyout,
@@ -137,8 +140,41 @@ struct AppRuntime {
 }
 
 impl AppRuntime {
-    /// Commits a field-scoped immediate change directly to `persisted_cfg` without flushing
-    /// unrelated unsaved Settings window drafts, then mirrors the field into `cfg` & `last_applied_cfg`.
+    fn apply_layout(&mut self, layout: &profiles::Layout) -> bool {
+        if profiles::Layout::capture(&self.persisted_cfg) != *layout {
+            let mut saved = self.persisted_cfg.clone();
+            layout.apply_to(&mut saved);
+            if !self.apply_persisted_snapshot(saved) {
+                return false;
+            }
+        }
+        layout.apply_to(&mut self.cfg);
+        self.settings_win.sync_layout_baseline(layout);
+        self.finish_persisted_commit();
+        unsafe { apply_settings_side_effect(self, SettingsSideEffect::ConfigPreview) };
+        self.settings_win.sync_theme(&self.cfg);
+        if self.settings_win.visible && !self.settings_win.is_minimized() {
+            self.settings_win.render_and_present(&self.engine, &self.cfg);
+        }
+        self.sync_telemetry_sampling();
+        true
+    }
+
+    fn sync_display_layout(&mut self) {
+        let Some(key) = profiles::topology_key(&enumerate_monitors()) else { return };
+        if self.display_topology.as_ref() == Some(&key) { return; }
+        self.settings_win.refresh_profile_displays(&self.engine, &self.cfg);
+        match profiles::automatic_layout(&key) {
+            Ok(Some(layout)) if !self.apply_layout(&layout) => return,
+            Err(err) => {
+                self.settings_win.set_save_error_and_redraw(Some(err), &self.engine, &self.cfg);
+                return;
+            }
+            _ => {}
+        }
+        self.display_topology = Some(key);
+    }
+
     fn effective_hide_native(&self) -> bool {
         self.session == TaskbarSession::Replacement && self.cfg.hide_native_taskbar
     }
@@ -321,14 +357,14 @@ impl AppRuntime {
         }
         items.push(ContextMenuEntry::Separator);
         items.push(ContextMenuEntry::Item {
-            label: s.ctx_restart_fluentbar.to_string(),
+            label: s.ctx_restart_batten.to_string(),
             icon: MenuIcon::Glyph("\u{E777}"),
             danger: false,
             checked: false,
             action: ContextMenuAction::RestartApp,
         });
         items.push(ContextMenuEntry::Item {
-            label: s.ctx_exit_fluentbar.to_string(),
+            label: s.ctx_exit_batten.to_string(),
             icon: MenuIcon::Glyph("\u{E7E8}"),
             danger: true,
             checked: false,
@@ -540,7 +576,7 @@ impl AppRuntime {
 
     fn apply_persisted_snapshot(&mut self, next: Config) -> bool {
         if let Err(e) = next.save() {
-            eprintln!("[FluentBar] persist config field failed: {e}");
+            eprintln!("[Batten] persist config field failed: {e}");
             self.settings_win
                 .set_save_error_and_redraw(Some(e.to_string()), &self.engine, &self.cfg);
             return false;
@@ -667,7 +703,6 @@ const TAG_MON_PANEL: usize = 8;
 const TAG_CTX_SUB: usize = 9;
 
 unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEvent) {
-    let sys = app.hub.snapshot();
     let is_deact = matches!(ev, PopupEvent::Deactivate);
     let is_escape = matches!(
         ev,
@@ -700,6 +735,7 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
 
     match tag {
         TAG_QS => {
+            let sys = app.hub.snapshot();
             let eff = app.qs.handle_event(ev, &app.engine, &app.cfg, &sys, &app.hub);
             if is_deact && !app.qs.host.visible {
                 app.qs.host.mark_deactivated();
@@ -781,6 +817,7 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
                     return;
                 }
             }
+            let sys = app.hub.snapshot();
             let idx = app.index.lock().map(|g| g.clone()).unwrap_or_default();
             let eff = app.notifications.handle_event(ev, &app.engine, &app.cfg, &sys, &idx, &app.hub);
             if is_deact && !app.notifications.host.visible {
@@ -898,6 +935,7 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
             }
         }
         TAG_MON_PANEL => {
+            let sys = app.hub.snapshot();
             let eff = app.monitor_panel.handle_event(ev, &app.engine, &app.cfg, &sys);
             if is_deact && !app.monitor_panel.host.visible {
                 app.monitor_panel.host.mark_deactivated();
@@ -954,7 +992,37 @@ unsafe fn handle_settings_event_inner(app: &mut AppRuntime, ev: SettingsEv) {
     let eff = app.settings_win.handle_event(ev, &app.engine, &mut app.cfg);
     app.taskbar
         .set_edge_trigger_preview(app.settings_win.active_edge_trigger_preview(&app.cfg));
+    apply_settings_side_effect(app, eff);
+}
+
+unsafe fn apply_settings_side_effect(app: &mut AppRuntime, eff: SettingsSideEffect) {
     match eff {
+        SettingsSideEffect::ApplyProfile(layout) => {
+            let ok = app.apply_layout(&layout);
+            app.settings_win.profile_applied(ok, &app.engine, &app.cfg);
+        }
+        SettingsSideEffect::RefreshComponents => {
+            let rows = app.taskbar.component_inventory();
+            app.settings_win.set_component_inventory(rows, None, &app.engine, &app.cfg);
+        }
+        SettingsSideEffect::ToggleComponent(key, enabled) => {
+            let saved = app.commit_persisted_field(|cfg| {
+                cfg.disabled_taskbar_components.retain(|k| k != &key);
+                if !enabled { cfg.disabled_taskbar_components.push(key.clone()); }
+            });
+            let result = if saved {
+                app.taskbar.sync_disabled_components(&app.cfg.disabled_taskbar_components);
+                Ok(())
+            } else {
+                Err(if Lang::resolve(app.cfg.language) == Lang::ZhCn {
+                    "组件管理设置保存失败".to_owned()
+                } else {
+                    "Could not save component preferences".to_owned()
+                })
+            };
+            let rows = app.taskbar.component_inventory();
+            app.settings_win.set_component_inventory(rows, Some(result), &app.engine, &app.cfg);
+        }
         SettingsSideEffect::None => {}
         SettingsSideEffect::ConfigPreview
         | SettingsSideEffect::ConfigSaved
@@ -976,8 +1044,12 @@ unsafe fn handle_settings_event_inner(app: &mut AppRuntime, ev: SettingsEv) {
             let hide_native_changed = app.cfg.hide_native_taskbar != prev.hide_native_taskbar;
             let theme_mode_changed = app.cfg.theme_mode != prev.theme_mode;
             let dnd_changed = app.cfg.dnd_enabled != prev.dnd_enabled;
+            let components_changed = app.cfg.disabled_taskbar_components != prev.disabled_taskbar_components;
             let lang_changed = app.cfg.language != prev.language;
             let taskbar_changed = lang_changed
+                || custom_start_changed
+                || app.cfg.ime_order != prev.ime_order
+                || app.cfg.show_clock_seconds != prev.show_clock_seconds
                 || app.cfg.bar_style != prev.bar_style
                 || app.cfg.bar_edge != prev.bar_edge
                 || app.cfg.icon_align != prev.icon_align
@@ -1084,6 +1156,7 @@ unsafe fn handle_settings_event_inner(app: &mut AppRuntime, ev: SettingsEv) {
                 || app.cfg.window_scope != prev.window_scope
                 || app.cfg.overflow_mode != prev.overflow_mode
                 || app.cfg.search_scope != prev.search_scope
+                || app.cfg.task_view_scope != prev.task_view_scope
                 || app.cfg.tray_scope != prev.tray_scope
                 || app.cfg.sys_monitor_scope != prev.sys_monitor_scope
                 || app.cfg.ime_scope != prev.ime_scope
@@ -1116,12 +1189,15 @@ unsafe fn handle_settings_event_inner(app: &mut AppRuntime, ev: SettingsEv) {
             if app.cfg.sys_monitor_interval_ms != prev.sys_monitor_interval_ms {
                 app.hub.send(ServiceCmd::SetTelemetryInterval(app.cfg.sys_monitor_interval_ms));
             }
+            if components_changed {
+                app.taskbar.sync_disabled_components(&app.cfg.disabled_taskbar_components);
+            }
             if taskbar_changed {
                 app.update_taskbar_config();
                 app.taskbar.refresh_popups_theme();
                 app.context_menu.refresh_theme_if_visible(&app.engine, &app.cfg);
             }
-            if hotkeys_changed || custom_start_changed {
+            if hotkeys_changed || custom_start_changed || hide_native_changed {
                 let _ = set_win_key_wake_enabled(app.wants_win_key_wake());
                 let effective_hk = app.effective_hotkeys();
                 sync_global_hotkey_hook(app.taskbar.main_hwnd, &effective_hk);
@@ -1235,7 +1311,7 @@ unsafe fn handle_settings_event_inner(app: &mut AppRuntime, ev: SettingsEv) {
                 let file_name = path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("fluentbar.exe")
+                    .unwrap_or("batten.exe")
                     .to_string();
                 let is_inst = services::updates::is_installer_asset_name(&file_name);
                 app.apply_update_package(&path, None, &file_name, is_inst);
@@ -2113,7 +2189,6 @@ impl AppRuntime {
         self.qs.show(&self.engine, &self.cfg, &sys, anchor, &mon);
         self.sync_open_flyouts_to_taskbar();
         self.hub.send(ServiceCmd::RefreshAll);
-        self.hub.send(ServiceCmd::RefreshBluetooth);
     }
 
     fn open_fluent_panel(&mut self, panel: FluentPanel, anchor: POINT) {
@@ -2414,7 +2489,7 @@ impl AppRuntime {
                 BarCommand::ClockSecondTick => {
                     self.calendar.tick_clock(&self.engine, &self.cfg);
                     if self.settings_win.visible {
-                        if self.settings_win.active_tab() == SettingsTab::Tray
+                        if self.settings_win.active_tab() == SettingsTab::Tray && !self.settings_win.viewing_components()
                             && self.refresh_taskbar_drawing_counts()
                         {
                             self.settings_win.render_and_present(&self.engine, &self.cfg);
@@ -2503,7 +2578,9 @@ impl AppRuntime {
                     self.taskbar.sync_ime_watcher_flags();
                     self.update_taskbar_config();
                 }
+                BarCommand::DisplayTopologyChanged => self.sync_display_layout(),
                 BarCommand::SystemResumed => {
+                    self.sync_display_layout();
                     let prev_dark = self.cfg.is_dark();
                     native::refresh_system_dark_mode();
                     self.settings_win.invalidate_wallpaper_cache();
@@ -2528,11 +2605,10 @@ impl AppRuntime {
 
 fn run_self_test() -> i32 {
     println!(
-        "=== FluentBar v{} Self-Test (GPU DirectComposition & Live Hardware Probe) ===",
+        "=== Batten v{} Self-Test (GPU DirectComposition & Live Hardware Probe) ===",
         env!("CARGO_PKG_VERSION")
     );
     native::refresh_system_dark_mode();
-    native::refresh_native_task_view_visibility();
     let cfg = Config::load();
     let lang = Lang::resolve(cfg.language);
     println!(
@@ -2556,6 +2632,9 @@ fn run_self_test() -> i32 {
 
     let monitors = enumerate_monitors();
     println!("3. Monitors detected: {}", monitors.len());
+    let physical_displays = native::displays::monitor_device_paths();
+    let identified = monitors.iter().filter(|m| physical_displays.contains_key(&m.device_name.to_lowercase())).count();
+    println!("3b. Display sources with physical identifiers for layout presets: {identified}/{}", monitors.len());
     for (i, m) in monitors.iter().enumerate() {
         println!(
             "   - [{}] {} {}x{} @ {}Hz dpi={} primary={}",
@@ -2732,8 +2811,8 @@ fn run_self_test() -> i32 {
         let mut sim_sys = services::SystemState::default();
         sim_sys.notifications.push(services::NotificationItem {
             id: 9001,
-            raw_app_id: "FluentBar.SelfTest".into(),
-            app_name: "FluentBar SelfTest".into(),
+            raw_app_id: "Batten.SelfTest".into(),
+            app_name: "Batten SelfTest".into(),
             title: "Simulated Alert".into(),
             body: "Verifying notification layout and render path.".into(),
             arrival_time: 1_700_000_000,
@@ -2768,7 +2847,7 @@ fn run_self_test() -> i32 {
             WS_EX_TOOLWINDOW, WS_POPUP,
         };
         let cls = to_wide("STATIC");
-        let ttl = to_wide("FluentBarSelfTestRoundedBackdrop");
+        let ttl = to_wide("BattenSelfTestRoundedBackdrop");
         let hinst = unsafe { GetModuleHandleW(windows::core::PCWSTR::null()).unwrap_or_default() };
         let tmp_hwnd = unsafe {
             CreateWindowExW(
@@ -2954,9 +3033,9 @@ fn main() {
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(
                 dir.join("restore.log"),
-                "--restore could not confirm previous FluentBar instance exit within timeout.\n",
+                "--restore could not confirm previous Batten instance exit within timeout.\n",
             );
-            eprintln!("[FluentBar] --restore: previous instance did not exit within timeout.");
+            eprintln!("[Batten] --restore: previous instance did not exit within timeout.");
             std::process::exit(1);
         }
         return;
@@ -2988,7 +3067,7 @@ fn main() {
             match services::install::inspect_dir_security(std::path::Path::new(dir)) {
                 services::install::PathSecurity::Protected => 0,
                 services::install::PathSecurity::Unprotected(reason) => {
-                    eprintln!("[FluentBar] Unprotected install directory ({dir}): {reason}");
+                    eprintln!("[Batten] Unprotected install directory ({dir}): {reason}");
                     2
                 }
             }
@@ -3001,7 +3080,7 @@ fn main() {
         let code = if dir.is_empty() {
             1
         } else if let Err(err) = services::install::prepare_protected_install_dir(std::path::Path::new(dir)) {
-            eprintln!("[FluentBar] Failed to prepare install directory ({dir}): {err}");
+            eprintln!("[Batten] Failed to prepare install directory ({dir}): {err}");
             1
         } else {
             0
@@ -3009,15 +3088,20 @@ fn main() {
         unsafe { CoUninitialize() };
         std::process::exit(code);
     }
-    if args.iter().any(|a| a == "--refresh-autostart") {
-        let _ = native::refresh_autostart_target_if_enabled();
+    let autostart_result = if args.iter().any(|a| a == "--refresh-autostart") {
+        Some(native::refresh_autostart_target_if_enabled().map(|_| ()))
+    } else if args.iter().any(|a| a == "--remove-autostart") {
+        Some(native::set_autostart_registry(false))
+    } else {
+        None
+    };
+    if let Some(result) = autostart_result {
         unsafe { CoUninitialize() };
-        std::process::exit(0);
-    }
-    if args.iter().any(|a| a == "--remove-autostart") {
-        let _ = native::set_autostart_registry(false);
-        unsafe { CoUninitialize() };
-        std::process::exit(0);
+        if let Err(error) = result {
+            eprintln!("[Batten] Could not update autostart: {error}");
+            std::process::exit(1);
+        }
+        return;
     }
     if let Some(pos) = args.iter().position(|a| a == "--launch-installed") {
         let forwarded: Vec<String> = args.iter().skip(pos + 1).cloned().collect();
@@ -3167,8 +3251,8 @@ fn main() {
                 log_path,
                 "Elevated replacement timed out waiting for previous instance mutex release.\n",
             );
-            let title = to_wide("FluentBar");
-            let msg = to_wide("FluentBar elevated handoff timed out waiting for the previous instance to exit.\n提权重启交接超时：未能等到旧实例退出。");
+            let title = to_wide("Batten");
+            let msg = to_wide("Batten elevated handoff timed out waiting for the previous instance to exit.\n提权重启交接超时：未能等到旧实例退出。");
             unsafe {
                 let _ = MessageBoxW(None, PCWSTR(msg.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONWARNING);
             }
@@ -3252,9 +3336,9 @@ fn main() {
             std::process::exit(1);
         }
         restore_native_taskbar_now();
-        let title_w = to_wide("FluentBar Startup Error");
+        let title_w = to_wide("Batten Startup Error");
         let msg_w = to_wide(&format!(
-            "FluentBar failed to initialize and restored the Windows taskbar.\n\nDetails: {detail}"
+            "Batten failed to initialize and restored the Windows taskbar.\n\nDetails: {detail}"
         ));
         unsafe {
             let _ = MessageBoxW(
@@ -3285,14 +3369,10 @@ fn main() {
     }
     if native::is_current_process_elevated() && !downloaded_update_child {
         services::install::sync_installed_registry_version_if_needed();
-        if !cfg.run_as_admin {
-            cfg.run_as_admin = true;
-            let _ = cfg.save();
-        }
-        if cfg.autostart {
+        if cfg.autostart && cfg.run_as_admin {
             native::migrate_autostart_to_scheduled_task_if_needed();
         }
-    } else if !force_standard && !no_elevate_sync {
+    } else if cfg.run_as_admin && !force_standard && !no_elevate_sync {
         if native::restart_as_admin_for_handoff(handoff_hwnd, wait_pid, session.restart_flags()) {
             drop(_mtx_guard);
             unsafe { CoUninitialize() };
@@ -3321,7 +3401,7 @@ fn main() {
         session == TaskbarSession::Preview,
     ) {
         Ok(tb) => tb,
-        Err(err) => fatal_startup_error(&format!("Failed to create FluentBar taskbar: {err}")),
+        Err(err) => fatal_startup_error(&format!("Failed to create Batten taskbar: {err}")),
     };
     if native::is_emergency_restore_signaled(restore_ev.0) {
         drop(taskbar);
@@ -3346,7 +3426,8 @@ fn main() {
         .unwrap_or_else(|e| fatal_startup_error(&format!("Failed to create Start Menu flyout: {e}")));
     let launcher = LauncherFlyout::new(&engine, TAG_LAUNCH, on_popup_event)
         .unwrap_or_else(|e| fatal_startup_error(&format!("Failed to create Launcher flyout: {e}")));
-    let mut task_view = TaskViewFlyout::new(Arc::clone(&engine), main_hwnd);
+    // The window procedure retains the flyout's address while its panes exist.
+    let mut task_view = TaskViewFlyout::new(Arc::clone(&engine), main_hwnd).map(Box::new);
     let context_menu = ModernContextMenu::new(&engine, TAG_CTX, TAG_CTX_SUB, on_popup_event)
         .unwrap_or_else(|e| fatal_startup_error(&format!("Failed to create Context Menu: {e}")));
     let ime_switcher = ImeSwitcherFlyout::new(&engine, TAG_IME_SWITCHER, on_popup_event)
@@ -3355,7 +3436,6 @@ fn main() {
         .unwrap_or_else(|e| fatal_startup_error(&format!("Failed to create Monitor Panel: {e}")));
     if let Some(tv) = &mut task_view {
         tv.set_allowed_menu_hwnd(context_menu.host.hwnd);
-        tv.bind_ptr();
     }
     let mut settings_win = SettingsWindow::new(&engine, 1, on_settings_event)
         .unwrap_or_else(|e| fatal_startup_error(&format!("Failed to create Settings Window: {e}")));
@@ -3367,6 +3447,7 @@ fn main() {
     let was_updated = args.iter().any(|a| a == "--updated");
 
     let app = AppRuntime {
+        display_topology: None,
         cfg: cfg.clone(),
         persisted_cfg: cfg.clone(),
         last_applied_cfg: cfg.clone(),
@@ -3443,6 +3524,7 @@ fn main() {
                     app.taskbar.schedule_workarea_release_refit();
                 }
             }
+            app.sync_display_layout();
             app.sync_self_tray();
             if was_updated && app.cfg.update_show_notes_after {
                 app.settings_win.set_session(app.session == TaskbarSession::Replacement);
@@ -3474,7 +3556,7 @@ fn main() {
         let sh_raw = sh.0 as isize;
         let hwnd_raw = main_hwnd.0 as isize;
         std::thread::Builder::new()
-            .name("fluentbar-restore-watch".into())
+            .name("batten-restore-watch".into())
             .spawn(move || unsafe {
                 let hs = [HANDLE(rh_raw as *mut _), HANDLE(sh_raw as *mut _)];
                 let wr = WaitForMultipleObjects(&hs, false, INFINITE);
@@ -3558,6 +3640,15 @@ fn main() {
                                 app.launcher.present_after_render(&app.engine, &app.cfg, &idx, false, false);
                             }
                         }
+                    }
+                });
+                drain_deferred_events();
+            }
+            native::WM_APP_FOCUS_TASKBAR if msg.hwnd == main_hwnd => {
+                RUNTIME.with_borrow_mut(|slot| {
+                    if let Some(app) = slot.as_mut().filter(|app| app.taskbar.is_native_taken_over()) {
+                        let mon = app.hotkey_target_monitor();
+                        app.taskbar.focus_keyboard_on_monitor(&mon, msg.wParam.0 != 0);
                     }
                 });
                 drain_deferred_events();
@@ -3867,7 +3958,7 @@ fn main() {
                     MWMO_INPUTAVAILABLE,
                 );
                 if wr == WAIT_FAILED {
-                    eprintln!("[FluentBar] MsgWaitForMultipleObjectsEx failed: {:?}", GetLastError());
+                    eprintln!("[Batten] MsgWaitForMultipleObjectsEx failed: {:?}", GetLastError());
                     exit_code = 1;
                     break 'main_loop;
                 }

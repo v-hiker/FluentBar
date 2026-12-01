@@ -8,7 +8,7 @@ $expectedSha256 = 'DB9A1038BBC0E53FEF24F423FD609979BD578E942F1BE1198DB186D1C4265
 $url = 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13-setup.exe'
 
 function Find-Makensis {
-    $candidates = @($env:FLUENTBAR_NSIS)
+    $candidates = @($env:BATTEN_NSIS, $env:FLUENTBAR_NSIS)
     $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
     if ($cmd) {
         $candidates += $cmd.Source

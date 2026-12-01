@@ -340,7 +340,7 @@ static THUMB_ACTIVE_PTR: std::sync::atomic::AtomicIsize = std::sync::atomic::Ato
 impl ThumbnailPopup {
     pub fn new(engine: Arc<RenderEngine>, notify_hwnd: HWND) -> Option<Self> {
         unsafe {
-            let cls = to_wide("FluentBarThumbPopup");
+            let cls = to_wide("BattenThumbPopup");
             let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(thumb_wndproc),
@@ -350,7 +350,7 @@ impl ThumbnailPopup {
                 ..Default::default()
             };
             let _ = RegisterClassW(&wc);
-            let title = to_wide("FluentBarThumb");
+            let title = to_wide("BattenThumb");
             let hwnd = CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 PCWSTR(cls.as_ptr()),

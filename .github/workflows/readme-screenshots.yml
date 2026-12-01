@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   render:
-    name: Render FluentBar on Windows
+    name: Render Batten on Windows
     runs-on: windows-2025
     timeout-minutes: 20
     env:
@@ -42,10 +42,10 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $env:FLUENTBAR_README_SCREENSHOTS_DIR = Join-Path $env:RUNNER_TEMP 'fluentbar-readme-screenshots'
+          $env:BATTEN_README_SCREENSHOTS_DIR = Join-Path $env:RUNNER_TEMP 'batten-readme-screenshots'
           cargo "+$env:RUST_VERSION" test --locked --target $env:RUST_TARGET quick_settings_and_settings_readme_screenshots -- --ignored --nocapture
           foreach ($name in 'taskbar-settings.png', 'quick-settings.png') {
-            $image = Get-Item -LiteralPath (Join-Path $env:FLUENTBAR_README_SCREENSHOTS_DIR $name)
+            $image = Get-Item -LiteralPath (Join-Path $env:BATTEN_README_SCREENSHOTS_DIR $name)
             if ($image.Length -lt 1024) {
               throw "Missing or empty screenshot: $name"
             }
@@ -54,10 +54,10 @@ jobs:
       - name: Upload screenshots
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: fluentbar-readme-screenshots
+          name: batten-readme-screenshots
           path: |
-            ${{ runner.temp }}/fluentbar-readme-screenshots/taskbar-settings.png
-            ${{ runner.temp }}/fluentbar-readme-screenshots/quick-settings.png
+            ${{ runner.temp }}/batten-readme-screenshots/taskbar-settings.png
+            ${{ runner.temp }}/batten-readme-screenshots/quick-settings.png
           if-no-files-found: error
 
   publish:
@@ -75,7 +75,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: fluentbar-readme-screenshots
+          name: batten-readme-screenshots
           path: docs/screenshots
 
       - name: Commit the screenshots

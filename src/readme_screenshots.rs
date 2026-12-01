@@ -30,7 +30,7 @@ use crate::services::{MediaArtwork, MediaInfo, MediaTimeline, MonitorBrightnessI
 use crate::settings_ui::{SettingsEv, SettingsWindow};
 
 // Read the renderer's frame before Present. The owning window stays hidden.
-fn capture_frame(surface: &DCompSurface) -> (u32, u32, Vec<u8>) {
+pub(crate) fn capture_frame(surface: &DCompSurface) -> (u32, u32, Vec<u8>) {
     assert!(!unsafe { IsWindowVisible(surface.hwnd) }.as_bool());
     assert!(surface.in_draw.replace(false));
     unsafe {
@@ -79,7 +79,14 @@ fn save_png(
     path: &Path,
     background_bgr: [u8; 3],
 ) -> windows::core::Result<()> {
-    let (width, height, mut pixels) = capture_frame(surface);
+    save_frame_png(capture_frame(surface), path, background_bgr)
+}
+
+pub(crate) fn save_frame_png(
+    (width, height, mut pixels): (u32, u32, Vec<u8>),
+    path: &Path,
+    background_bgr: [u8; 3],
+) -> windows::core::Result<()> {
     for pixel in pixels.chunks_exact_mut(4) {
         let inverse_alpha = 255 - u16::from(pixel[3]);
         for (source, background) in pixel[..3].iter_mut().zip(background_bgr) {
@@ -138,7 +145,7 @@ fn quick_settings_demo() -> SystemState {
             playing: true,
             paused: false,
             title: "After the Rain".into(),
-            artist: "FluentBar Demo".into(),
+            artist: "Batten Demo".into(),
             album: String::new(),
             source_name: "Media Player".into(),
             timeline: Some(MediaTimeline::new(242_000, 86_000, Instant::now(), None)),
@@ -169,9 +176,9 @@ fn quick_settings_and_settings_readme_screenshots() {
         .expect("initialize COM");
     let _com = ComApartment;
     let engine = RenderEngine::new().expect("create screenshot render engine");
-    let output = std::env::var_os("FLUENTBAR_README_SCREENSHOTS_DIR")
+    let output = std::env::var_os("BATTEN_README_SCREENSHOTS_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("FluentBar-readme-screenshots"));
+        .unwrap_or_else(|| std::env::temp_dir().join("Batten-readme-screenshots"));
     fs::create_dir_all(&output).expect("create screenshot directory");
 
     let mut cfg = Config {
@@ -189,7 +196,7 @@ fn quick_settings_and_settings_readme_screenshots() {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let apps = [
-        ("fluentbar.exe", PathBuf::from("fluentbar.exe")),
+        ("batten.exe", PathBuf::from("batten.exe")),
         ("explorer.exe", windows.join("explorer.exe")),
         ("notepad.exe", windows.join("System32/notepad.exe")),
         (

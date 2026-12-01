@@ -16,13 +16,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTRANSPARENT, HWND_TOP, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_ERASEBKGND, WM_NCHITTEST,
     WM_PAINT, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOPARENTNOTIFY,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_VISIBLE,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_VISIBLE,
 };
 
 use crate::config::BarEdge;
 use crate::native::{find_explorer_shell_tray, find_native_taskbars, to_wide, window_exe_name, MonitorDesc};
 
 use super::argus_popup::MonitorFlyoutWatch;
+mod components;
+pub use components::{ComponentInfo, ComponentStatus};
+use components::{FloatPlacement, ReleasedChild};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TaskbarDrawing {
@@ -111,7 +114,7 @@ pub(crate) fn is_adoptable_top_level_monitor(
         || class_l.contains("tooltips")
         || class_l.contains("tooltip")
         || class_l.contains("ime")
-        || class_l.contains("fluentbar")
+        || class_l.contains("batten")
         || class_l.contains("cicero")
         || class_l.contains("progman")
         || class_l.contains("workerw")
@@ -278,7 +281,7 @@ impl DockedArgus {
             }
             let mut proxy_rect = RECT::default();
             GetWindowRect(proxy, &mut proxy_rect)?;
-            let class = to_wide("FluentBarMonitorHost");
+            let class = to_wide("BattenMonitorHost");
             let instance = GetModuleHandleW(None)?;
             let _ = RegisterClassW(&WNDCLASSW {
                 lpfnWndProc: Some(holder_proc),
@@ -323,11 +326,14 @@ impl DockedArgus {
         unsafe { GetParent(self.window).ok() == Some(self.holder) }
     }
 
-    fn restore(&self) -> bool {
+    fn restore(&self) -> bool { self.restore_detailed().is_ok() }
+
+    fn restore_detailed(&self) -> Result<(), ComponentStatus> {
         if !self.is_attached() {
-            return !self.child_still_in_holder();
+            return if self.child_still_in_holder() { Err(ComponentStatus::OwnerUnavailable) } else { Ok(()) };
         }
         let native_bars = find_native_taskbars();
+        let mut reason = ComponentStatus::ParentMismatch;
         unsafe {
             let original = native_bars.iter().copied().find(|&candidate| {
                 let mut pid = 0;
@@ -344,20 +350,22 @@ impl DockedArgus {
                 if !AreDpiAwarenessContextsEqual(child_dpi, GetWindowDpiAwarenessContext(target))
                     .as_bool()
                 {
+                    reason = ComponentStatus::DpiMismatch;
                     continue;
                 }
                 if !self.is_attached() {
-                    return !self.child_still_in_holder();
+                    return if self.child_still_in_holder() { Err(ComponentStatus::OwnerUnavailable) } else { Ok(()) };
                 }
-                let _ = SetParent(self.window, target);
+                let result = SetParent(self.window, target);
                 if GetParent(self.window).ok() == Some(target) {
                     let _ = SetWindowPos(self.window, HWND_TOP, self.original_offset.x, self.original_offset.y, 0, 0,
                         SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-                    return true;
+                    return Ok(());
                 }
+                reason = ComponentStatus::Failed("SetParent", result.err().map_or(E_FAIL.0, |e| e.code().0));
             }
         }
-        !self.child_still_in_holder()
+        if self.child_still_in_holder() { Err(reason) } else { Ok(()) }
     }
 
     fn position(&self, right: i32, top: i32, bar_height: i32) -> bool {
@@ -398,7 +406,7 @@ impl Drop for DockedArgus {
         if self.restore() {
             unsafe { let _ = DestroyWindow(self.holder); }
         } else {
-            eprintln!("[FluentBar] Could not restore the docked Argus window to Explorer");
+            eprintln!("[Batten] Could not restore the docked Argus window to Explorer");
         }
     }
 }
@@ -406,9 +414,13 @@ impl Drop for DockedArgus {
 /// Tracks widgets already attached to the proxy and independent monitors along its edge.
 pub struct PluginHostManager {
     adopted: HashMap<isize, HostedPlugin>,
+    disabled: BTreeSet<String>,
+    placements: HashMap<isize, FloatPlacement>,
+    released: HashMap<(isize, u32), ReleasedChild>,
+    issues: HashMap<(isize, u32), ComponentStatus>,
+    delivery: HashMap<u32, ComponentStatus>,
     explorer_tray: isize,
     explorer_pid: u32,
-    self_pid: u32,
     stuck_pids: BTreeSet<u32>,
     reattach_attempts: HashMap<u32, (u32, Instant)>,
     last_proxy: isize,
@@ -423,7 +435,7 @@ pub struct PluginHostManager {
 }
 
 impl PluginHostManager {
-    pub fn new() -> Self {
+    pub fn new(disabled: &[String]) -> Self {
         let explorer_tray = find_explorer_shell_tray().map(|h| h.0 as isize).unwrap_or(0);
         let explorer_pid = if explorer_tray != 0 {
             let mut p = 0u32;
@@ -434,9 +446,13 @@ impl PluginHostManager {
         };
         Self {
             adopted: HashMap::new(),
+            disabled: disabled.iter().cloned().collect(),
+            placements: HashMap::new(),
+            released: HashMap::new(),
+            issues: HashMap::new(),
+            delivery: HashMap::new(),
             explorer_tray,
             explorer_pid,
-            self_pid: unsafe { windows::Win32::System::Threading::GetCurrentProcessId() },
             stuck_pids: BTreeSet::new(),
             reattach_attempts: HashMap::new(),
             last_proxy: 0,
@@ -455,9 +471,25 @@ impl PluginHostManager {
         self.diag_tray_count = count;
     }
 
+    pub fn inventory(&self, proxy: Option<HWND>, edge: BarEdge) -> Vec<ComponentInfo> {
+        components::inventory(self, proxy, edge)
+    }
+
+    pub fn set_disabled(&mut self, disabled: &[String]) {
+        let next = disabled.iter().cloned().collect();
+        if self.disabled != next {
+            self.disabled = next;
+            self.attempted_docks.clear();
+            self.issues.clear();
+            self.delivery.clear();
+            self.reattach_attempts.clear();
+            self.last_top_level_scan = None;
+        }
+    }
+
     pub fn scan_and_adopt(
         &mut self,
-        target_parent: HWND,
+        _target_parent: HWND,
         proxy_hwnd: Option<HWND>,
         primary_mon: Option<&MonitorDesc>,
         edge: BarEdge,
@@ -491,8 +523,48 @@ impl PluginHostManager {
             self.reattach_attempts.clear();
             self.last_reattach_diag.clear();
             self.last_proxy = proxy_raw;
+            self.released.clear();
         }
 
+        // Release windows Batten actually positioned before excluding their slots.
+        self.placements.retain(|&raw, original| {
+            let hwnd = HWND(raw as *mut _);
+            if !unsafe { IsWindow(hwnd).as_bool() } { return false; }
+            if !self.disabled.contains(&original.id) { return true; }
+            self.adopted.remove(&raw);
+            match original.restore(hwnd) {
+                Ok(()) => {
+                    self.issues.remove(&(raw, original.pid));
+                    false
+                }
+                Err(e) => {
+                    let mut pid = 0;
+                    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+                    self.issues.insert((raw, pid), e);
+                    true
+                }
+            }
+        });
+        if let Some(dock) = &self.docked_argus {
+            if self.disabled.contains(&components::identity(dock.window)) {
+                match dock.restore_detailed() {
+                    Ok(()) => {
+                        self.issues.remove(&(dock.window.0 as isize, dock.owner_pid));
+                        self.docked_argus = None;
+                    }
+                    Err(e) => { self.issues.insert((dock.window.0 as isize, dock.owner_pid), e); }
+                }
+            }
+        }
+        if let Some(proxy) = proxy_hwnd {
+            self.released.retain(|key, child| match child.resume_if_enabled(&self.disabled, proxy) {
+                Ok(done) => {
+                    if done { self.issues.remove(key); }
+                    !done
+                }
+                Err(e) => { self.issues.insert(*key, e); true }
+            });
+        }
         // The proxy scan below supplies all attached windows and their latest geometry.
         let primary_bounds = primary_mon
             .map(|m| m.bounds)
@@ -527,6 +599,7 @@ impl PluginHostManager {
         }
         let docked_window = self.docked_argus.as_ref().map(|argus| argus.window.0 as isize);
         let proxy_drawings = proxy_hwnd.map(|proxy| (proxy, attached_drawings(proxy)));
+        let native_roots: Vec<_> = native_drawings.iter().map(|(root, _)| *root).collect();
         let roots = proxy_drawings.into_iter().chain(native_drawings);
 
         let mut diag_attach_line = String::from("attach=none");
@@ -542,6 +615,22 @@ impl PluginHostManager {
                     continue;
                 }
                 let hwnd = HWND(h_raw as *mut _);
+                if !self.disabled.is_empty() {
+                    let id = components::identity(hwnd);
+                    if self.disabled.contains(&id) {
+                        if is_proxy_root && docked_window != Some(h_raw) {
+                            let key = (h_raw, owner_pid);
+                            match ReleasedChild::release(TaskbarDrawing { hwnd: h_raw, rect: rc, owner_pid }, root, &native_roots, id) {
+                                Ok(child) => {
+                                    self.issues.remove(&key);
+                                    self.released.insert(key, child);
+                                }
+                                Err(e) => { self.issues.insert(key, e); }
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let cname = unsafe { window_class_name(hwnd) };
                 if cname == "ArgusTaskbarMonitor" {
                     argus_pids.insert(owner_pid);
@@ -579,6 +668,12 @@ impl PluginHostManager {
         // Argus 0.7.0 keeps its live Explorer host when it receives TaskbarCreated.
         self.stuck_pids.retain(|pid| !argus_pids.contains(pid));
         self.reattach_attempts.retain(|pid, _| self.stuck_pids.contains(pid));
+        self.delivery.retain(|pid, _| self.stuck_pids.contains(pid));
+        self.issues.retain(|&(raw, pid), _| unsafe {
+            let mut current = 0;
+            GetWindowThreadProcessId(HWND(raw as *mut _), Some(&mut current));
+            current == pid
+        });
         let now = Instant::now();
         for &pid in &self.stuck_pids {
             self.reattach_attempts.entry(pid).or_insert((0, now));
@@ -592,7 +687,7 @@ impl PluginHostManager {
             .last_top_level_scan
             .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(5))
         {
-            self.scan_top_level_monitors(target_parent, primary_mon, edge);
+            self.scan_top_level_monitors(primary_mon, edge);
             self.last_top_level_scan = Some(now);
         }
 
@@ -626,13 +721,16 @@ impl PluginHostManager {
                 for &drawing in drawings {
                     let hwnd = HWND(drawing.hwnd as *mut _);
                     let candidate = (drawing.hwnd, drawing.owner_pid);
-                    if window_class_name(hwnd) != "ArgusTaskbarMonitor"
-                        || GetParent(hwnd).ok() != Some(root)
-                        || !self.attempted_docks.insert(candidate)
-                    {
+                    if window_class_name(hwnd) != "ArgusTaskbarMonitor" || (!self.disabled.is_empty() && self.disabled.contains(&components::identity(hwnd))) {
                         continue;
                     }
+                    if GetParent(hwnd).ok() != Some(root) {
+                        self.issues.insert(candidate, ComponentStatus::ParentMismatch);
+                        continue;
+                    }
+                    if !self.attempted_docks.insert(candidate) { continue; }
                     let Some(exe) = window_exe_name(hwnd) else {
+                        self.issues.insert(candidate, ComponentStatus::OwnerUnavailable);
                         self.dock_diag = "dock=owner_unavailable".to_owned();
                         continue;
                     };
@@ -640,16 +738,21 @@ impl PluginHostManager {
                         continue;
                     }
                     if !AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(proxy), GetWindowDpiAwarenessContext(hwnd)).as_bool() {
+                        self.issues.insert(candidate, ComponentStatus::DpiMismatch);
                         self.dock_diag = "dock=skipped_dpi".to_owned();
                         continue;
                     }
                     match DockedArgus::attach(drawing, root, proxy) {
                         Ok(docked) => {
+                            self.issues.remove(&candidate);
                             self.docked_argus = Some(docked);
                             self.dock_diag = "dock=hosted".to_owned();
                             return;
                         }
-                        Err(err) => self.dock_diag = format!("dock=failed({})", err.code()),
+                        Err(err) => {
+                            self.issues.insert(candidate, ComponentStatus::Failed("Argus", err.code().0));
+                            self.dock_diag = format!("dock=failed({})", err.code());
+                        }
                     }
                 }
             }
@@ -673,6 +776,10 @@ impl PluginHostManager {
             if let Some((attempts, last)) = self.reattach_attempts.get_mut(pid) {
                 *attempts += 1;
                 *last = now;
+                let status = if access_denied > 0 { ComponentStatus::AccessDenied }
+                    else if sent == 0 { ComponentStatus::NoRecipient }
+                    else { ComponentStatus::ReattachIgnored };
+                self.delivery.insert(*pid, status);
             }
         }
         self.last_reattach_diag = format!(
@@ -727,9 +834,8 @@ impl PluginHostManager {
         }
         let native = native_list.len();
         let hosted = hosted_list.len();
-        let blocked_uipi = native > 0
-            && hosted == 0
-            && (self.dock_diag.contains("0x80070005") || !crate::native::is_current_process_elevated());
+        let blocked_uipi = self.delivery.values().any(|s| *s == ComponentStatus::AccessDenied)
+            || self.issues.values().any(|s| matches!(s, ComponentStatus::Failed(_, hr) if *hr as u32 == 0x80070005));
         TaskbarDrawingStatus {
             native,
             hosted,
@@ -825,66 +931,19 @@ impl PluginHostManager {
         }
     }
 
-    fn scan_top_level_monitors(&mut self, target_parent: HWND, primary_mon: Option<&MonitorDesc>, edge: BarEdge) {
-        struct Ctx {
-            self_pid: u32,
-            explorer_pid: u32,
-            mon_bounds: RECT,
-            edge: BarEdge,
-            found: Vec<(isize, i32, i32, bool, RECT)>,
-        }
-        let bounds = primary_mon.map(|m| m.bounds).unwrap_or(RECT { left: 0, top: 0, right: 3840, bottom: 2160 });
-        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let ctx = &mut *(lparam.0 as *mut Ctx);
-            let Some(rc) = is_effectively_visible(hwnd, false) else {
-                return BOOL(1);
-            };
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == 0 || pid == ctx.self_pid || (ctx.explorer_pid != 0 && pid == ctx.explorer_pid) {
-                return BOOL(1);
-            }
-            let cname = window_class_name(hwnd);
-            let exe = window_exe_name(hwnd).unwrap_or_default();
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            if is_adoptable_top_level_monitor(&cname, &exe, ex, rc, ctx.mon_bounds, ctx.edge) {
-                let w = rc.right - rc.left;
-                let h = rc.bottom - rc.top;
-                ctx.found.push((hwnd.0 as isize, w, h, false, rc));
-            }
-            BOOL(1)
-        }
-        let mut ctx = Ctx {
-            self_pid: self.self_pid,
-            explorer_pid: self.explorer_pid,
-            mon_bounds: bounds,
-            edge,
-            found: Vec::new(),
-        };
-        unsafe {
-            let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
-        }
-        for (h_raw, w, h, is_argus, rc) in ctx.found {
-            if is_argus {
-                // ArgusTaskbarMonitor creates itself as WS_CHILD of Shell_TrayWnd (not top-level)
-                continue;
-            }
-            if !self.adopted.contains_key(&h_raw) {
-                let par = unsafe { GetParent(HWND(h_raw as *mut _)).unwrap_or_default().0 as isize };
-                if par != target_parent.0 as isize && par == 0 {
-                    self.adopted.insert(
-                        h_raw,
-                        HostedPlugin {
-                            hwnd: h_raw,
-                            width_px: w,
-                            height_px: h,
-                            observed_rect: rc,
-                            self_positioned: false,
-                            attached_to_proxy: false,
-                        },
-                    );
-                }
-            }
+    fn scan_top_level_monitors(&mut self, monitor: Option<&MonitorDesc>, edge: BarEdge) {
+        let Some(mon) = monitor else { return };
+        for (hwnd, rect) in components::floating_candidates(edge, self.explorer_pid) {
+            if unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize != mon.handle { continue; }
+            let raw = hwnd.0 as isize;
+            if self.adopted.contains_key(&raw) { continue; }
+            let original = FloatPlacement::capture(hwnd, rect);
+            if self.disabled.contains(&original.id) { continue; }
+            self.placements.entry(raw).or_insert(original);
+            self.adopted.insert(raw, HostedPlugin {
+                hwnd: raw, width_px: rect.right - rect.left, height_px: rect.bottom - rect.top,
+                observed_rect: rect, self_positioned: false, attached_to_proxy: false,
+            });
         }
     }
 
@@ -918,7 +977,7 @@ impl PluginHostManager {
             let y_off = (bar_h_px - h) / 2;
             unsafe {
                 let hwnd = HWND(p.hwnd as *mut _);
-                let _ = SetWindowPos(
+                let result = SetWindowPos(
                     hwnd,
                     HWND_TOPMOST,
                     rx,
@@ -927,6 +986,13 @@ impl PluginHostManager {
                     h,
                     SWP_NOACTIVATE,
                 );
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if let Err(e) = result {
+                    self.issues.insert((p.hwnd, pid), ComponentStatus::Failed("SetWindowPos", e.code().0));
+                } else {
+                    self.issues.remove(&(p.hwnd, pid));
+                }
             }
             rx -= 8;
         }
@@ -1004,6 +1070,34 @@ impl PluginHostManager {
             return false;
         }
         self.docked_argus = None;
+        self.issues.clear();
+        if self.last_proxy != 0 {
+            let proxy = HWND(self.last_proxy as *mut _);
+            let mut owner = 0;
+            unsafe { GetWindowThreadProcessId(proxy, Some(&mut owner)); }
+            if owner == std::process::id() && unsafe { window_class_name(proxy) } == "Shell_TrayWnd" {
+                let roots = find_native_taskbars();
+                for drawing in attached_drawings(proxy) {
+                    let id = components::identity(HWND(drawing.hwnd as *mut _));
+                    let key = (drawing.hwnd, drawing.owner_pid);
+                    match ReleasedChild::release(drawing, proxy, &roots, id) {
+                        Ok(released) => { self.released.insert(key, released); }
+                        Err(issue) => { self.issues.insert(key, issue); }
+                    }
+                }
+                if !self.issues.is_empty() { return false; }
+            }
+        }
+        for (raw, original) in self.placements.drain() {
+            let hwnd = HWND(raw as *mut _);
+            if let Err(e) = original.restore(hwnd) {
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+                self.issues.insert((raw, pid), e);
+            }
+        }
+        self.released.clear();
+        self.delivery.clear();
         self.argus_flyout.track(None);
         self.attempted_docks.clear();
         self.dock_diag.clear();
@@ -1020,6 +1114,7 @@ impl PluginHostManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW;
 
     #[test]
     fn adoptable_top_level_monitor_rejects_arbitrary_toolwindows_and_accepts_known_edge_monitors() {

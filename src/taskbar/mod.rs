@@ -927,7 +927,7 @@ pub(crate) fn resolve_window_app_display_name_with_props(
         let clen = unsafe { GetClassNameW(HWND(hwnd as *mut _), &mut cls) };
         let cname = String::from_utf16_lossy(&cls[..clen as usize]);
         if cname == "FluentBarSettingsV3" {
-            return "FluentBar 设置".to_string();
+            return if window_title.trim().is_empty() { "Batten" } else { window_title }.to_owned();
         }
         static HWND_NAME_CACHE: OnceLock<Mutex<HashMap<(isize, u32, u64, String), Option<String>>>> =
             OnceLock::new();
@@ -2612,18 +2612,14 @@ pub fn extract_d2d_icon(dc: &ID2D1DeviceContext, source_path: &str, hwnd: isize)
         source_path.replace('/', "\\")
     };
     let lower = norm_path.to_ascii_lowercase();
-    let stem_lower = Path::new(&norm_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let is_batten_exe = Path::new(&lower).file_name().is_some_and(|name| name == "batten.exe");
     let is_self_hwnd = hwnd != 0 && unsafe {
         let mut wpid = 0u32;
         GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut wpid));
         wpid != 0 && wpid == GetCurrentProcessId()
     };
-    if is_self_hwnd || stem_lower.starts_with("fluentbar") {
-        if let Some(bitmap) = crate::render::create_fluentbar_app_bitmap(dc) {
+    if is_self_hwnd || is_batten_exe {
+        if let Some(bitmap) = crate::render::create_batten_app_bitmap(dc) {
             return Some(bitmap);
         }
     }
@@ -2634,7 +2630,7 @@ pub fn extract_d2d_icon(dc: &ID2D1DeviceContext, source_path: &str, hwnd: isize)
         || lower.ends_with("java.exe")
         || lower.ends_with("pythonw.exe")
         || lower.ends_with("msedgewebview2.exe")
-        || stem_lower.starts_with("fluentbar");
+        || is_batten_exe;
 
     if hwnd != 0 {
         let props = unsafe { read_window_prop_strings(hwnd) };
@@ -3657,7 +3653,7 @@ mod tests {
             r"C:\NonExistent\VSCodium.exe"
         );
 
-        let dir = std::env::temp_dir().join(format!("fluentbar_wh_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("batten_wh_test_{}", std::process::id()));
         let ui_dir = dir.join("UI");
         let _ = std::fs::create_dir_all(&ui_dir);
         let wh_exe = dir.join("windhawk.exe");

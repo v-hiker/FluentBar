@@ -1,3 +1,5 @@
+mod controls;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,8 +52,8 @@ use crate::native::{
     allow_uipi_window_message, appbar_workarea_intact, enforce_native_taskbar_hidden,
     force_activate_window, is_appbar_registered, is_current_process_elevated,
     is_fullscreen_active_on_monitor, is_window_elevated, minimize_task_window,
-    native_task_view_visible, native_taskbar_preview_area, promote_native_taskbars_topmost,
-    refresh_native_task_view_visibility, register_appbar, register_wts_session_notification,
+    native_taskbar_preview_area, promote_native_taskbars_topmost,
+    register_appbar, register_wts_session_notification,
     restore_native_taskbar_shielded, set_native_taskbar_visible_ex,
     should_preserve_native_workarea, to_wide, trigger_native_start_menu, trigger_show_desktop,
     unregister_appbar, unregister_wts_session_notification, MonitorDesc, WM_APP_BAR_CB,
@@ -129,6 +131,17 @@ pub(crate) struct BarControlPlateStyle {
 
 const BAR_INK_DARK_SURFACE_BELOW: f32 = 0.44;
 const BAR_INK_LIGHT_SURFACE_ABOVE: f32 = 0.54;
+
+fn backdrop_strip_changed(previous: &[f32], next: &[f32], tint_luma: f32, tint_alpha: f32) -> bool {
+    let surface = |luma: f32| luma * (1.0 - tint_alpha) + tint_luma * tint_alpha;
+    previous.len() != next.len() || previous.iter().zip(next).any(|(&old, &new)| {
+        let old_surface = surface(old);
+        let new_surface = surface(new);
+        (old - new).abs() > 0.04
+            || (old_surface >= BAR_INK_DARK_SURFACE_BELOW && new_surface < BAR_INK_DARK_SURFACE_BELOW)
+            || (old_surface <= BAR_INK_LIGHT_SURFACE_ABOVE && new_surface > BAR_INK_LIGHT_SURFACE_ABOVE)
+    })
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BarInkPalette {
@@ -403,6 +416,8 @@ const INTERACT_TIMER_ID: usize = 5;
 const FOLLOWUP_REFRESH_TIMER_ID: usize = 6;
 const ELEV_FALLBACK_TIMER_ID: usize = 7;
 const IME_REFRESH_TIMER_ID: usize = 8;
+const DISPLAY_TOPOLOGY_TIMER_ID: usize = 9;
+const DBT_DEVNODES_CHANGED: usize = 0x0007;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
 const PBT_APMRESUMESUSPEND_CODE: usize = 0x0007;
@@ -442,6 +457,7 @@ unsafe extern "system" fn fg_win_event_proc(
 
 #[derive(Debug, Clone)]
 pub enum BarCommand {
+    DisplayTopologyChanged,
     ToggleStart(POINT),
     ToggleSearch(POINT),
     OpenTaskView(MonitorDesc),
@@ -524,8 +540,8 @@ struct BarViewState {
     backdrop_hwnd: HWND,
     rounded_backdrop: Option<crate::render::RoundedBackdropHost>,
     mica_wallpaper: Option<crate::render::MicaWallpaperCache>,
-    wallpaper_luma: Option<Option<crate::render::WallpaperLumaGrid>>,
-    live_backdrop_luma: Option<Vec<f32>>,
+    wallpaper_luma: Option<Option<std::rc::Rc<crate::render::WallpaperLumaGrid>>>,
+    live_backdrop_luma: Option<std::rc::Rc<[f32]>>,
     segment_dark_backdrop: [bool; crate::render::LIVE_BAR_LUMA_COLS],
     last_drawn_tint: (f32, f32),
     last_backdrop_sample_at: Option<Instant>,
@@ -675,7 +691,7 @@ impl EdgeTriggerPreviewOverlay {
         }
         unsafe {
             let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
-            let cls = to_wide("FluentBarEdgePreview");
+            let cls = to_wide("BattenEdgePreview");
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(edge_preview_wndproc),
                 hInstance: hinst.into(),
@@ -1395,7 +1411,7 @@ fn sync_bar_backdrop(bar: &mut BarViewState, geom: &BarGeom, cfg: &Config) {
     let bd_op = crate::render::compute_glass_backdrop_opacity(cfg.material, cfg.glass_blur);
     if let Some(ref mut rb) = bar.rounded_backdrop {
         if let Err(err) = rb.update_effect(geom.bar_w as f32, geom.bar_h as f32, r_px, sigma, sat, bd_op) {
-            eprintln!("[FluentBar] RoundedBackdropHost update_effect failed (keeping previous brush): {err}");
+            eprintln!("[Batten] RoundedBackdropHost update_effect failed (keeping previous brush): {err}");
         }
     } else {
         bar.rounded_backdrop = crate::render::RoundedBackdropHost::new_with_options(
@@ -1720,7 +1736,8 @@ impl TaskbarManager {
     ) -> windows::core::Result<Box<Self>> {
         let hinst = unsafe { GetModuleHandleW(PCWSTR::null()).unwrap_or_default() };
         unsafe {
-            let bd_cls = to_wide("FluentBarBackdrop");
+            let bd_cls = to_wide("BattenBackdrop");
+            // Older update helpers discover our overlay and controller by these class names.
             let ov_cls = to_wide("FluentBarOverlay");
             let wc_bd = WNDCLASSW {
                 lpfnWndProc: Some(backdrop_wndproc),
@@ -1741,7 +1758,6 @@ impl TaskbarManager {
             let _ = RegisterClassW(&wc_ov);
         }
 
-        refresh_native_task_view_visibility();
         let pinned = scan_pinned_apps(&cfg.pinned_order);
         let live_windows = enumerate_live_windows(&HashSet::new());
         let native_app_order = native_order::read();
@@ -1768,7 +1784,7 @@ impl TaskbarManager {
             app_overflow: None,
             thumbnails: None,
             win_anim,
-            plugins: PluginHostManager::new(),
+            plugins: PluginHostManager::new(&cfg.disabled_taskbar_components),
             plugin_width_px: 0,
             last_proxy_geom: None,
             proxy_rebroadcast_after_geom: false,
@@ -1935,27 +1951,14 @@ impl TaskbarManager {
             } else {
                 bar.bar_y
             };
-            let rect = match kind {
-                BarControlKind::Start => bar.start_rect,
-                BarControlKind::Search => {
-                    if bar.search_rect.w > 0.0 { bar.search_rect } else { bar.start_rect }
-                }
-                BarControlKind::TaskView => {
-                    if bar.task_view_rect.w > 0.0 { bar.task_view_rect } else { bar.start_rect }
-                }
-                BarControlKind::QuickSettings => {
-                    if bar.qs_capsule_rect.w > 0.0 {
-                        bar.qs_capsule_rect
-                    } else if bar.clock_rect.w > 0.0 {
-                        bar.clock_rect
-                    } else {
-                        HitRect::new(0.0, 0.0, 0.0, 0.0)
-                    }
-                }
-                BarControlKind::Clock => bar.clock_rect,
-                BarControlKind::Notifications => bar.notif_rect,
-                _ => HitRect::new(0.0, 0.0, 0.0, 0.0),
-            };
+            let mut rect = bar.control_rect(kind);
+            if rect.w <= 0.0 {
+                rect = match kind {
+                    BarControlKind::Search | BarControlKind::TaskView => bar.start_rect,
+                    BarControlKind::QuickSettings => bar.clock_rect,
+                    _ => rect,
+                };
+            }
             if rect.w > 0.0 {
                 return POINT {
                     x: bar.ov_x + ((rect.x + rect.w * 0.5) * sc).round() as i32,
@@ -2189,7 +2192,7 @@ impl TaskbarManager {
     }
 
     fn record_takeover_failure(&mut self, msg: String) {
-        eprintln!("[FluentBar] native takeover failed: {msg}");
+        eprintln!("[Batten] native takeover failed: {msg}");
         self.last_takeover_error = Some(msg.clone());
         let dir = crate::config::Config::config_dir();
         let _ = std::fs::create_dir_all(&dir);
@@ -2268,7 +2271,7 @@ impl TaskbarManager {
             return false;
         }
 
-        // Cover-first: reveal pre-rendered FluentBar surfaces over the taskbar strip and flush DWM
+        // Cover-first: reveal pre-rendered Batten surfaces over the taskbar strip and flush DWM
         // BEFORE hiding Explorer's native taskbar underneath so no black uncomposited gap is exposed.
         unsafe {
             let _ = DwmFlush();
@@ -2302,7 +2305,7 @@ impl TaskbarManager {
             )
         });
 
-        // Step A: Hide Explorer's native taskbars underneath the FluentBar cover BEFORE creating TrayProxy.
+        // Step A: Hide Explorer's native taskbars underneath the Batten cover BEFORE creating TrayProxy.
         if !set_native_taskbar_visible_ex(false, !preserve_native) {
             for b in &self.bars {
                 unsafe {
@@ -2521,7 +2524,7 @@ impl TaskbarManager {
         };
 
         let hinst = unsafe { GetModuleHandleW(PCWSTR::null()).unwrap_or_default() };
-        let bd_cls = to_wide("FluentBarBackdrop");
+        let bd_cls = to_wide("BattenBackdrop");
         let ov_cls = to_wide("FluentBarOverlay");
 
         let mut new_bars = PartialBarsGuard(Vec::with_capacity(filtered.len()));
@@ -2529,8 +2532,8 @@ impl TaskbarManager {
 
         for (idx, mon) in filtered.into_iter().enumerate() {
             let geom = compute_bar_geometry(&mon, cfg, None, self.keep_native_preview);
-            let bd_title = to_wide(&format!("FluentBarBackdrop_{idx}"));
-            let ov_title = to_wide(&format!("FluentBarOverlay_{idx}"));
+            let bd_title = to_wide(&format!("BattenBackdrop_{idx}"));
+            let ov_title = to_wide(&format!("BattenOverlay_{idx}"));
 
             unsafe {
                 let backdrop_hwnd = CreateWindowExW(
@@ -2954,6 +2957,9 @@ impl TaskbarManager {
         if !cfg.hide_native_taskbar && self.cfg.hide_native_taskbar && !self.release_hosted_windows() {
             return;
         }
+        if self.cfg.disabled_taskbar_components != cfg.disabled_taskbar_components {
+            self.plugins.set_disabled(&cfg.disabled_taskbar_components);
+        }
         if !self.bars.is_empty() && is_pure_visual_config_change(&self.cfg, cfg) {
             let reset_luma = cfg.theme_mode != self.cfg.theme_mode || cfg.material != self.cfg.material;
             self.last_effective_dark = cfg.is_dark();
@@ -3343,6 +3349,22 @@ impl TaskbarManager {
     pub fn native_drawing_status(&self) -> crate::taskbar::plugins::TaskbarDrawingStatus {
         let proxy_hwnd = self.tray_proxy.as_ref().map(|p| p.hwnd);
         self.plugins.drawing_status(proxy_hwnd)
+    }
+
+    pub fn component_inventory(&self) -> Vec<crate::taskbar::plugins::ComponentInfo> {
+        self.plugins.inventory(self.tray_proxy.as_ref().map(|p| p.hwnd), self.cfg.bar_edge)
+    }
+
+    pub fn sync_disabled_components(&mut self, ids: &[String]) {
+        self.cfg.disabled_taskbar_components = ids.to_vec();
+        self.plugins.set_disabled(ids);
+        if let Some(proxy) = &self.tray_proxy {
+            let monitor = self.bars.get(self.tray_host_bar_idx().unwrap_or(0)).map(|bar| &bar.mon);
+            self.plugin_width_px = self.plugins.scan_and_adopt(self.main_hwnd, Some(proxy.hwnd), monitor, self.cfg.bar_edge);
+            self.last_plugin_slot = None;
+            proxy.sync_plugin_clip();
+            self.render_all();
+        }
     }
 
     pub fn tray_snapshot(&self) -> Vec<TrayIconEntry> {
@@ -4392,7 +4414,7 @@ impl TaskbarManager {
             AppSlotClickPlan::Launch => unreachable!(),
         };
 
-        // If target app runs elevated (e.g. Windhawk) while FluentBar runs Standard IL, UIPI drops
+        // If target app runs elevated (e.g. Windhawk) while Batten runs Standard IL, UIPI drops
         // async ShowWindowAsync/SetForegroundWindow; defer checking state before falling back once to tray click.
         let _ = win32_ok;
         if !is_current_process_elevated() && is_window_elevated(target_hwnd) {
@@ -4571,7 +4593,7 @@ impl TaskbarManager {
             min_left,
             right_reserve_x,
             self.cfg.effective_show_search(bar.mon.is_primary),
-            bar.mon.is_primary && native_task_view_visible(),
+            self.cfg.effective_show_task_view(bar.mon.is_primary),
             self.cfg.icon_align,
             self.cfg.icon_size,
             self.cfg.icon_gap,
@@ -4877,7 +4899,7 @@ impl TaskbarManager {
                 action: ContextMenuAction::OpenFluentSettings(SettingsTab::Material),
             },
             ContextMenuEntry::Item {
-                label: s.ctx_restart_fluentbar.to_string(),
+                label: s.ctx_restart_batten.to_string(),
                 icon: MenuIcon::Glyph("\u{E777}"),
                 danger: false,
                 checked: false,
@@ -4920,8 +4942,6 @@ impl TaskbarManager {
         let sys = &self.last_sys_state;
         let ime = &self.ime_status;
         let expand_downward = cfg.bar_edge == BarEdge::Top;
-        let clock_second_only_or_custom = true;
-        let _ = clock_second_only_or_custom;
 
         let mut proxy_geom: Option<(i32, i32, i32, i32, i32, i32)> = None;
         let mut proxy_apps_px: Option<(i32, i32)> = None;
@@ -5029,8 +5049,9 @@ impl TaskbarManager {
                 cfg.material
             };
             if eff_mat != BackdropMaterial::Solid && bar.wallpaper_luma.is_none() {
-                bar.wallpaper_luma =
-                    Some(crate::render::sample_monitor_wallpaper_luma_grid(&bar.mon));
+                bar.wallpaper_luma = Some(
+                    crate::render::sample_monitor_wallpaper_luma_grid(&bar.mon).map(std::rc::Rc::new)
+                );
             }
             let luma_grid = if eff_mat != BackdropMaterial::Solid {
                 bar.wallpaper_luma.as_ref().and_then(|opt| opt.clone())
@@ -5938,7 +5959,7 @@ impl TaskbarManager {
 
             if let Some((_, _, bar_w, _, tray_left, tray_w)) = &mut proxy_geom {
                 if bar.sys_monitor_rect.w > 0.0 {
-                    // The proxy's notification area also reserves FluentBar's own monitor.
+                    // The proxy's notification area also reserves Batten's own monitor.
                     *tray_left = ((rx - cap_x) * sc).round().max(60.0) as i32;
                     *tray_w = (*bar_w - *tray_left).max(60);
                 }
@@ -6688,6 +6709,7 @@ impl TaskbarManager {
         }
 
         bar.segment_dark_backdrop = seg_dark_cell.into_inner();
+        bar.draw_keyboard_focus();
         let present_ok = bar.surface.present_clean();
         if bar.surface.device_generation != bar.surface_gen {
             bar.surface_gen = bar.surface.device_generation;
@@ -6700,6 +6722,7 @@ impl TaskbarManager {
         if present_ok {
             bar.first_frame_presented = true;
             bar.present_gen = bar.surface.device_generation;
+            bar.publish_controls(lang, ime, sys);
         } else {
             bar.first_frame_presented = false;
             bar.present_gen = 0;
@@ -7157,34 +7180,8 @@ impl TaskbarManager {
 
         let new_ctrl = if did_app_drag || bar.tray_drag_active || new_slot.is_some() {
             None
-        } else if bar.start_rect.contains(lx, ly) {
-            Some(BarControlKind::Start)
-        } else if bar.search_rect.w > 0.0 && bar.search_rect.contains(lx, ly) {
-            Some(BarControlKind::Search)
-        } else if bar.task_view_rect.w > 0.0 && bar.task_view_rect.contains(lx, ly) {
-            Some(BarControlKind::TaskView)
-        } else if bar.app_overflow_rect.w > 0.0 && bar.app_overflow_rect.contains(lx, ly) {
-            Some(BarControlKind::AppOverflow)
-        } else if bar.tray_overflow_rect.w > 0.0 && bar.tray_overflow_rect.contains(lx, ly) {
-            Some(BarControlKind::TrayOverflow)
-        } else if bar.sys_monitor_rect.w > 0.0 && bar.sys_monitor_rect.contains(lx, ly) {
-            Some(BarControlKind::SysMonitor)
-        } else if bar.ime_mode_rect.w > 0.0 && bar.ime_mode_rect.contains(lx, ly) {
-            Some(BarControlKind::ImeMode)
-        } else if bar.ime_brand_rect.w > 0.0 && bar.ime_brand_rect.contains(lx, ly) {
-            Some(BarControlKind::ImeBrand)
-        } else if bar.qs_capsule_rect.w > 0.0 && bar.qs_capsule_rect.contains(lx, ly) {
-            Some(BarControlKind::QuickSettings)
-        } else if bar.clock_rect.w > 0.0 && bar.clock_rect.contains(lx, ly) {
-            Some(BarControlKind::Clock)
-        } else if bar.notif_rect.w > 0.0 && bar.notif_rect.contains(lx, ly) {
-            Some(BarControlKind::Notifications)
-        } else if bar.show_desktop_rect.w > 0.0 && bar.show_desktop_rect.contains(lx, ly) {
-            Some(BarControlKind::ShowDesktop)
-        } else if let Some(ti) = bar.tray_rects.iter().position(|(r, _)| r.contains(lx, ly)) {
-            Some(BarControlKind::TrayItem(ti))
         } else {
-            None
+            bar.control_at(lx, ly)
         };
 
         let slot_changed = bar.hovered_slot != new_slot;
@@ -7788,8 +7785,15 @@ impl TaskbarManager {
             return;
         }
 
+        let target = self.bars[idx].pointer_target(lx, ly, clicked_tray_key.as_deref(), app_drag_start_idx);
+        self.activate_target(idx, target, anchor_y, click_prev_fg);
+    }
+
+    fn activate_target(&mut self, idx: usize, target: Option<controls::Target>, anchor_y: i32, click_prev_fg: Option<(isize, Instant)>) {
         let bar = &self.bars[idx];
-        if bar.start_rect.contains(lx, ly) {
+        let hwnd = bar.overlay_hwnd;
+        let control = match target { Some(controls::Target::Control(kind)) => Some(kind), _ => None };
+        if control == Some(BarControlKind::Start) {
             if self.cfg.custom_start_menu {
                 self.pending_cmds.push(BarCommand::ToggleStart(POINT {
                     x: bar.ov_x + ((bar.start_rect.x + bar.start_rect.w * 0.5) * bar.scale) as i32,
@@ -7801,7 +7805,7 @@ impl TaskbarManager {
             }
             return;
         }
-        if bar.search_rect.w > 0.0 && bar.search_rect.contains(lx, ly) {
+        if control == Some(BarControlKind::Search) {
             if self.cfg.custom_search {
                 let sx = bar.ov_x + ((bar.search_rect.x + bar.search_rect.w * 0.5) * bar.scale) as i32;
                 self.pending_cmds.push(BarCommand::ToggleSearch(POINT { x: sx, y: anchor_y }));
@@ -7811,18 +7815,18 @@ impl TaskbarManager {
             }
             return;
         }
-        if bar.task_view_rect.w > 0.0 && bar.task_view_rect.contains(lx, ly) {
+        if control == Some(BarControlKind::TaskView) {
             let mon = bar.mon.clone();
             self.close_all_open_flyouts();
             self.pending_cmds.push(BarCommand::OpenTaskView(mon));
             return;
         }
-        if bar.sys_monitor_rect.w > 0.0 && bar.sys_monitor_rect.contains(lx, ly) {
+        if control == Some(BarControlKind::SysMonitor) {
             self.close_all_open_flyouts();
             self.pending_cmds.push(BarCommand::OpenTaskManager);
             return;
         }
-        if bar.ime_mode_rect.w > 0.0 && bar.ime_mode_rect.contains(lx, ly) {
+        if control == Some(BarControlKind::ImeMode) {
             let is_top = self.cfg.bar_edge == BarEdge::Top;
             let icon_rc = RECT {
                 left: bar.ov_x + (bar.ime_mode_rect.x * bar.scale).round() as i32,
@@ -7868,7 +7872,7 @@ impl TaskbarManager {
             self.render_all();
             return;
         }
-        if bar.ime_brand_rect.w > 0.0 && bar.ime_brand_rect.contains(lx, ly) {
+        if control == Some(BarControlKind::ImeBrand) {
             let is_top = self.cfg.bar_edge == BarEdge::Top;
             let pt = POINT {
                 x: bar.ov_x + (bar.ime_brand_rect.x * bar.scale).round() as i32,
@@ -7885,33 +7889,33 @@ impl TaskbarManager {
             }
             return;
         }
-        if bar.qs_capsule_rect.w > 0.0 && bar.qs_capsule_rect.contains(lx, ly) {
+        if control == Some(BarControlKind::QuickSettings) {
             self.pending_cmds.push(BarCommand::ToggleQuickSettings(POINT {
                 x: bar.mon.bounds.right,
                 y: anchor_y,
             }));
             return;
         }
-        if bar.clock_rect.w > 0.0 && bar.clock_rect.contains(lx, ly) {
+        if control == Some(BarControlKind::Clock) {
             self.pending_cmds.push(BarCommand::ToggleCalendar(POINT {
                 x: bar.mon.bounds.right,
                 y: anchor_y,
             }));
             return;
         }
-        if bar.notif_rect.w > 0.0 && bar.notif_rect.contains(lx, ly) {
+        if control == Some(BarControlKind::Notifications) {
             self.pending_cmds.push(BarCommand::ToggleNotifications(POINT {
                 x: bar.mon.bounds.right,
                 y: anchor_y,
             }));
             return;
         }
-        if bar.show_desktop_rect.w > 0.0 && bar.show_desktop_rect.contains(lx, ly) {
+        if control == Some(BarControlKind::ShowDesktop) {
             self.close_all_open_flyouts();
             trigger_show_desktop();
             return;
         }
-        if bar.app_overflow_rect.w > 0.0 && bar.app_overflow_rect.contains(lx, ly) {
+        if control == Some(BarControlKind::AppOverflow) {
             let anchor_x = bar.ov_x + ((bar.app_overflow_rect.x + bar.app_overflow_rect.w * 0.5) * bar.scale) as i32;
             let mon = bar.mon.clone();
             let vc = bar.visible_app_count.min(bar.entries.len());
@@ -7957,7 +7961,7 @@ impl TaskbarManager {
             self.render_all();
             return;
         }
-        if bar.tray_overflow_rect.w > 0.0 && bar.tray_overflow_rect.contains(lx, ly) {
+        if control == Some(BarControlKind::TrayOverflow) {
             let anchor_x = bar.ov_x + ((bar.tray_overflow_rect.x + bar.tray_overflow_rect.w * 0.5) * bar.scale) as i32;
             let mon = bar.mon.clone();
             let over = self.overflow_list_for_bar(idx);
@@ -8000,29 +8004,19 @@ impl TaskbarManager {
             return;
         }
 
-        let hit_tray = bar
-            .tray_rects
-            .iter()
-            .find(|(r, _)| r.contains(lx, ly))
-            .or_else(|| {
-                clicked_tray_key
-                    .as_deref()
-                    .and_then(|ck| bar.tray_rects.iter().find(|(_, ic)| ic.key == ck))
-            })
-            .map(|(r, ic)| {
-                let icon_rc = RECT {
-                    left: bar.ov_x + (r.x * bar.scale).round() as i32,
-                    top: bar.ov_y + (r.y * bar.scale).round() as i32,
-                    right: bar.ov_x + ((r.x + r.w) * bar.scale).round() as i32,
-                    bottom: bar.ov_y + ((r.y + r.h) * bar.scale).round() as i32,
-                };
-                let forward_pt = POINT {
-                    x: (icon_rc.left + icon_rc.right) / 2,
-                    y: (icon_rc.top + icon_rc.bottom) / 2,
-                };
-                (ic.clone(), icon_rc, forward_pt)
-            });
-        if let Some((ic, icon_rc, forward_pt)) = hit_tray {
+        if let Some(BarControlKind::TrayItem(i)) = control {
+            let (r, ic) = &bar.tray_rects[i];
+            let icon_rc = RECT {
+                left: bar.ov_x + (r.x * bar.scale).round() as i32,
+                top: bar.ov_y + (r.y * bar.scale).round() as i32,
+                right: bar.ov_x + ((r.x + r.w) * bar.scale).round() as i32,
+                bottom: bar.ov_y + ((r.y + r.h) * bar.scale).round() as i32,
+            };
+            let forward_pt = POINT {
+                x: (icon_rc.left + icon_rc.right) / 2,
+                y: (icon_rc.top + icon_rc.bottom) / 2,
+            };
+            let ic = ic.clone();
             self.suppressed_tray_hover_key = Some(ic.key.clone());
             self.clear_tray_hover_immediately();
             let now = Instant::now();
@@ -8051,39 +8045,15 @@ impl TaskbarManager {
             return;
         }
 
-        let bar_top_log = (bar.bar_y - bar.ov_y) as f32 / bar.scale.max(1.0);
-        let bar_h_log = bar.bar_h as f32 / bar.scale.max(1.0);
-        let hit_app = bar
-            .slots
-            .iter()
-            .position(|slot| {
-                lx >= slot.hit_rect.left as f32
-                    && lx <= slot.hit_rect.right as f32
-                    && ly >= slot.hit_rect.top as f32
-                    && ly <= slot.hit_rect.bottom as f32
-            })
-            .or_else(|| {
-                app_drag_start_idx.filter(|&si| {
-                    si < bar.slots.len()
-                        && si < bar.entries.len()
-                        && lx >= bar.slots[si].hit_rect.left as f32 - 6.0
-                        && lx <= bar.slots[si].hit_rect.right as f32 + 6.0
-                        && ly >= bar_top_log - 4.0
-                        && ly <= bar_top_log + bar_h_log + 4.0
-                })
-            })
-            .map(|si| {
-                let entry = bar.entries[si].clone();
-                let slot = bar.slots[si].clone();
-                let icon_screen_rect = RECT {
-                    left: bar.ov_x + ((slot.center_x - slot.size * 0.5) * bar.scale) as i32,
-                    top: bar.ov_y + ((slot.center_y - slot.size * 0.5) * bar.scale) as i32,
-                    right: bar.ov_x + ((slot.center_x + slot.size * 0.5) * bar.scale) as i32,
-                    bottom: bar.ov_y + ((slot.center_y + slot.size * 0.5) * bar.scale) as i32,
-                };
-                (si, entry, icon_screen_rect)
-            });
-        if let Some((si, entry, icon_screen_rect)) = hit_app {
+        if let Some(controls::Target::App(si)) = target {
+            let entry = bar.entries[si].clone();
+            let slot = &bar.slots[si];
+            let icon_screen_rect = RECT {
+                left: bar.ov_x + ((slot.center_x - slot.size * 0.5) * bar.scale) as i32,
+                top: bar.ov_y + ((slot.center_y - slot.size * 0.5) * bar.scale) as i32,
+                right: bar.ov_x + ((slot.center_x + slot.size * 0.5) * bar.scale) as i32,
+                bottom: bar.ov_y + ((slot.center_y + slot.size * 0.5) * bar.scale) as i32,
+            };
             let should_bounce = entry.windows.is_empty() && self.cfg.launch_bounce && self.cfg.animations_enabled;
             self.close_all_open_flyouts();
             if let Some(th) = &mut self.thumbnails {
@@ -9524,7 +9494,8 @@ impl TaskbarManager {
                     };
                 let drag_active = bar.drag_from.is_some() || bar.tray_drag_id.is_some();
                 let summoned_focused = bar.fullscreen_summoned_for.is_some() && fg_is_chrome;
-                let keep_shown = any_flyout_open || drag_active || summoned_focused;
+                let keyboard_focused = fg_is_chrome && crate::accessibility::focus_rect(bar.overlay_hwnd).is_some();
+                let keep_shown = any_flyout_open || drag_active || summoned_focused || keyboard_focused;
 
                 if bar.auto_hidden {
                     bar.auto_hide_leave_since = None;
@@ -9646,9 +9617,7 @@ impl TaskbarManager {
             {
                 continue;
             }
-            let wait = if bar.live_backdrop_luma.is_none() {
-                Duration::from_millis(0)
-            } else if bar.backdrop_resample_requested {
+            let wait = if bar.backdrop_resample_requested {
                 Duration::from_millis(160)
             } else {
                 Duration::from_millis(700)
@@ -9679,34 +9648,11 @@ impl TaskbarManager {
             else {
                 continue;
             };
-            let changed = match bar.live_backdrop_luma.as_ref() {
-                None => true,
-                Some(prev) if prev.len() != new_strip.len() => true,
-                Some(prev) => {
-                    let mut diff = false;
-                    for (i, (&p, &n)) in prev.iter().zip(new_strip.iter()).enumerate() {
-                        if (p - n).abs() > 0.04 {
-                            diff = true;
-                            break;
-                        }
-                        let surf = (n * (1.0 - tint_a) + tint_luma * tint_a).clamp(0.0, 1.0);
-                        let prev_dark = bar.segment_dark_backdrop[i];
-                        let next_dark = resolve_bar_dark_backdrop(
-                            self.cfg.material,
-                            self.cfg.is_dark(),
-                            Some(surf),
-                            prev_dark,
-                        );
-                        if next_dark != prev_dark {
-                            diff = true;
-                            break;
-                        }
-                    }
-                    diff
-                }
-            };
-            bar.live_backdrop_luma = Some(new_strip);
-            if changed {
+            if bar.live_backdrop_luma.as_deref().is_none_or(|previous| {
+                backdrop_strip_changed(previous, &new_strip, tint_luma, tint_a)
+            }) {
+                // Keep the accepted sample as the baseline so gradual wallpaper changes accumulate.
+                bar.live_backdrop_luma = Some(new_strip.into());
                 bar.needs_render = true;
                 any_changed = true;
             }
@@ -9779,13 +9725,6 @@ impl TaskbarManager {
 
     fn slow_tick(&mut self) {
         crate::native::poll_hotkey_resync();
-        let task_view_was_visible = native_task_view_visible();
-        refresh_native_task_view_visibility();
-        if native_task_view_visible() != task_view_was_visible {
-            for bar in self.bars.iter_mut().filter(|bar| bar.mon.is_primary) {
-                bar.needs_render = true;
-            }
-        }
         if !self.cfg.hide_native_taskbar && crate::native::has_active_native_takeover_state() {
             let _ = crate::native::restore_native_taskbar_if_taken_over();
         }
@@ -9884,8 +9823,10 @@ impl TaskbarManager {
                     let stuck_pids = self.plugins.retryable_stuck_pids(now);
                     if !stuck_pids.is_empty() {
                         if proxy.ensure_findwindow_topmost() {
-                            let (sent, denied) = TrayProxy::notify_pids_taskbar_created(&stuck_pids);
-                            self.plugins.record_reattach_delivery(&stuck_pids, now, sent, denied);
+                            for pid in stuck_pids {
+                                let (sent, denied) = TrayProxy::notify_pids_taskbar_created(&[pid]);
+                                self.plugins.record_reattach_delivery(&[pid], now, sent, denied);
+                            }
                         } else {
                             proxy.keep_topmost(true, bar_bottom_visible_hwnd(hb, &self.cfg));
                             unsafe {
@@ -10067,6 +10008,10 @@ impl TaskbarManager {
     }
 
     pub fn wake_for_shell_hotkey(&mut self, target_mon: Option<&MonitorDesc>) {
+        self.reveal_for_hotkey(target_mon, self.cfg.auto_hide_wake_on_win_key);
+    }
+
+    fn reveal_for_hotkey(&mut self, target_mon: Option<&MonitorDesc>, wake_auto_hidden: bool) {
         if !self.bars_active() {
             return;
         }
@@ -10077,7 +10022,7 @@ impl TaskbarManager {
             .map(|p| p.hwnd)
             .or_else(|| self.plugins.primary_overlay_anchor());
         let now = Instant::now();
-        let allow_auto_wake = self.cfg.auto_hide && self.cfg.auto_hide_wake_on_win_key;
+        let allow_auto_wake = self.cfg.auto_hide && wake_auto_hidden;
         let mut any_revealed = false;
         let mut indices_to_render = Vec::new();
         for idx in 0..self.bars.len() {
@@ -10129,7 +10074,7 @@ impl TaskbarManager {
                     indices_to_render.push(idx);
                     any_revealed = true;
                 }
-            } else if allow_auto_wake && !self.bars[idx].hidden_for_fullscreen {
+            } else if matches_mon && allow_auto_wake && !self.bars[idx].hidden_for_fullscreen {
                 let bar = &mut self.bars[idx];
                 bar.auto_hide_hover_since = None;
                 bar.auto_hide_leave_since = Some(now);
@@ -10417,7 +10362,17 @@ impl TaskbarManager {
         }
     }
 
+    fn queue_topology_refresh(&mut self) {
+        // Allow Windows to finish publishing display paths and collapse a burst of dock notifications.
+        if unsafe { SetTimer(self.main_hwnd, DISPLAY_TOPOLOGY_TIMER_ID, 350, None) } == 0 {
+            self.pending_cmds.push(BarCommand::DisplayTopologyChanged);
+        }
+    }
+
     pub fn handle_message(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        if let Some(result) = self.keyboard_message(hwnd, msg, wparam, lparam) {
+            return Some(result);
+        }
         if msg == WM_APP_OVERFLOW_ACTION {
             self.process_pending_overflow_actions();
             return Some(LRESULT(0));
@@ -10626,7 +10581,10 @@ impl TaskbarManager {
                 self.hit_test_overflow_nchittest(hwnd, sx, sy)
             }
             WM_TIMER => {
-                if wparam.0 == SLOW_TIMER_ID {
+                if hwnd == self.main_hwnd && wparam.0 == DISPLAY_TOPOLOGY_TIMER_ID {
+                    unsafe { let _ = KillTimer(hwnd, DISPLAY_TOPOLOGY_TIMER_ID); }
+                    self.pending_cmds.push(BarCommand::DisplayTopologyChanged);
+                } else if wparam.0 == SLOW_TIMER_ID {
                     self.slow_tick();
                 } else if wparam.0 == CLOCK_TIMER_ID {
                     self.schedule_next_clock_timer();
@@ -10824,10 +10782,17 @@ impl TaskbarManager {
                 self.handle_wheel(hwnd, delta, x, y);
                 Some(LRESULT(0))
             }
+            windows::Win32::UI::WindowsAndMessaging::WM_DEVICECHANGE
+                if hwnd == self.main_hwnd && wparam.0 == DBT_DEVNODES_CHANGED => {
+                // DBT_DEVNODES_CHANGED also arrives when a monitor changes on the same display mode.
+                self.queue_topology_refresh();
+                Some(LRESULT(1))
+            }
             WM_DISPLAYCHANGE => {
                 if hwnd != self.main_hwnd {
                     return Some(LRESULT(0));
                 }
+                self.queue_topology_refresh();
                 let cfg = self.cfg.clone();
                 if self.engine.is_device_lost() || self.monitors_layout_changed(&cfg) {
                     self.invalidate_wallpaper_cache();
@@ -10845,6 +10810,7 @@ impl TaskbarManager {
                         .iter()
                         .any(|b| b.overlay_hwnd == hwnd && b.mon.dpi != new_dpi);
                 if dpi_changed {
+                    self.queue_topology_refresh();
                     self.invalidate_wallpaper_cache();
                     let cfg = self.cfg.clone();
                     let _ = self.rebuild_monitors(&cfg);
@@ -10888,12 +10854,9 @@ impl TaskbarManager {
                 if hwnd != self.main_hwnd {
                     return Some(LRESULT(0));
                 }
-                if msg == WM_SETTINGCHANGE {
-                    refresh_native_task_view_visibility();
-                    if self.keep_native_preview {
-                        let cfg = self.cfg.clone();
-                        self.reposition_bars_in_place(&cfg);
-                    }
+                if msg == WM_SETTINGCHANGE && self.keep_native_preview {
+                    let cfg = self.cfg.clone();
+                    self.reposition_bars_in_place(&cfg);
                 }
                 self.pending_cmds.push(BarCommand::ThemeChanged);
                 Some(LRESULT(0))
@@ -11243,6 +11206,7 @@ pub(crate) fn should_forward_overlay_wndproc_message(
     taskbar_created_msg: u32,
 ) -> bool {
     msg < WM_APP
+        || msg == crate::accessibility::WM_ACCESS_ACTION
         || msg == WM_APP_OVERFLOW_ACTION
         || msg == WM_APP_APP_OVERFLOW_ACTION
         || msg == WM_APP_THUMB_CLOSED_WIN
@@ -11261,6 +11225,9 @@ unsafe extern "system" fn overlay_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(result) = crate::accessibility::window_message(hwnd, msg, wparam, lparam) {
+        return result;
+    }
     if msg == WM_ERASEBKGND {
         return LRESULT(1);
     }
@@ -12096,7 +12063,7 @@ mod tests {
                 label,
                 action: ContextMenuAction::RestartApp,
                 ..
-            } if label == s.ctx_restart_fluentbar
+            } if label == s.ctx_restart_batten
         ));
         assert!(matches!(
             &items[4],
@@ -12618,6 +12585,16 @@ mod tests {
         // Solid material strictly follows theme_dark regardless of sampled luminance
         assert!(!resolve_bar_dark_backdrop(BackdropMaterial::Solid, false, Some(0.05), true));
         assert!(resolve_bar_dark_backdrop(BackdropMaterial::Solid, true, Some(0.95), false));
+    }
+
+    #[test]
+    fn backdrop_strip_redraws_on_visible_drift_or_contrast_threshold_crossings() {
+        assert!(!backdrop_strip_changed(&[0.10, 0.90], &[0.10, 0.90], 0.0, 0.0));
+        assert!(!backdrop_strip_changed(&[0.48], &[0.50], 0.0, 0.0));
+        assert!(backdrop_strip_changed(&[0.48], &[0.53], 0.0, 0.0));
+        assert!(backdrop_strip_changed(&[0.45], &[0.43], 0.0, 0.0));
+        assert!(backdrop_strip_changed(&[0.53], &[0.55], 0.0, 0.0));
+        assert!(!backdrop_strip_changed(&[0.53], &[0.55], 0.0, 0.5));
     }
 
     #[test]

@@ -104,7 +104,7 @@ $fixtureAppData = Join-Path $fixtureRoot 'App Data'
 $installedDir = Join-Path $fixtureRoot 'Installed Copy'
 $downloadDir = Join-Path $fixtureRoot 'Downloaded Copy'
 $installedExe = Join-Path $installedDir 'FluentBar.exe'
-$downloadedExe = Join-Path $downloadDir 'FluentBar.exe'
+$downloadedExe = Join-Path $downloadDir 'Batten.exe'
 $sidecar = Join-Path $installedDir 'FluentBar.exe.sha256'
 $configDir = Join-Path $fixtureAppData 'FluentBar'
 $explorerPath = Join-Path $env:SystemRoot 'explorer.exe'
@@ -291,7 +291,7 @@ try {
 } finally {
     # Never send stop commands to Explorer or processes outside the generated fixture.
     $cleanupFailed = $false
-    foreach ($process in @(Get-Process -Name 'FluentBar*' -ErrorAction SilentlyContinue)) {
+    foreach ($process in @(Get-Process -Name 'FluentBar*', 'Batten*' -ErrorAction SilentlyContinue)) {
         try {
             $image = Get-ProcessImage $process.Id
             if (-not $image -or -not $image.StartsWith($fixturePrefix, [StringComparison]::OrdinalIgnoreCase)) {

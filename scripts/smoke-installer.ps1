@@ -22,14 +22,20 @@ if (-not $AllowLocal) {
 
 $resolvedInstaller = (Resolve-Path -LiteralPath $InstallerPath).ProviderPath
 $baseTemp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
-$scratch = Join-Path $baseTemp "FluentBar-installer-smoke-$([guid]::NewGuid().ToString('N'))"
+$scratch = Join-Path $baseTemp "Batten-installer-smoke-$([guid]::NewGuid().ToString('N'))"
 $installDir = Join-Path $scratch 'App'
 $uninstCopyDir = Join-Path $scratch 'UninstallerRun'
-$installedExe = Join-Path $installDir 'FluentBar.exe'
+$installedExe = Join-Path $installDir 'Batten.exe'
 $installedUninst = Join-Path $installDir 'uninstall.exe'
 $installRegPath = 'HKLM:\Software\FluentBar'
 $uninstRegPath = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FluentBar'
-$shortcutPath = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)) 'FluentBar.lnk'
+$shortcutPath = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)) 'Batten.lnk'
+$legacyShortcut = Join-Path (Split-Path -Parent $shortcutPath) 'FluentBar.lnk'
+foreach ($sharedPath in @($installRegPath, $uninstRegPath, $shortcutPath, $legacyShortcut)) {
+    if (Test-Path -LiteralPath $sharedPath) {
+        throw "The smoke test requires a fresh installation environment. Existing entry: $sharedPath"
+    }
+}
 
 function Invoke-CliCheck {
     param(
@@ -70,7 +76,7 @@ try {
         throw "Install registry key missing: $installRegPath"
     }
     $uninstProps = Get-ItemProperty -LiteralPath $uninstRegPath -ErrorAction Stop
-    if (-not $uninstProps.DisplayVersion -or -not $uninstProps.InstallLocation -or -not $uninstProps.UninstallString) {
+    if ($uninstProps.DisplayName -cne 'Batten' -or -not $uninstProps.DisplayVersion -or -not $uninstProps.InstallLocation -or -not $uninstProps.UninstallString) {
         throw 'Uninstall registry metadata is incomplete.'
     }
     if (-not (Test-Path -LiteralPath $shortcutPath -PathType Leaf)) {
@@ -83,7 +89,7 @@ try {
     Invoke-CliCheck -Exe $installedExe -Arguments @('--compare-version', '0.0.1') -ExpectedExitCode 1
     Invoke-CliCheck -Exe $installedExe -Arguments @('--compare-version', '99.0.0') -ExpectedExitCode 2
     Invoke-CliCheck -Exe $installedExe -Arguments @('--check-install-dir', $env:ProgramFiles) -ExpectedExitCode 0
-    $userTempCheck = Join-Path ([IO.Path]::GetTempPath()) 'FluentBar'
+    $userTempCheck = Join-Path ([IO.Path]::GetTempPath()) 'Batten'
     Invoke-CliCheck -Exe $installedExe -Arguments @('--check-install-dir', $userTempCheck) -ExpectedExitCode 2
 
     Write-Host '3. Verify silent in-place upgrade...'
@@ -94,8 +100,27 @@ try {
     if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf) -or -not (Test-Path -LiteralPath $uninstRegPath)) {
         throw 'Files or registry missing after in-place upgrade.'
     }
+    $otherDir = Join-Path $scratch 'Other'
+    $relocation = Start-Process -FilePath $resolvedInstaller -ArgumentList '/S', "/D=$otherDir" -Wait -PassThru -WindowStyle Hidden
+    if ($relocation.ExitCode -ne 4 -or (Test-Path -LiteralPath $otherDir) -or
+        (Get-ItemPropertyValue -LiteralPath $uninstRegPath -Name InstallLocation) -ine $installDir) {
+        throw 'An upgrade with a conflicting install directory changed the existing installation.'
+    }
 
-    Write-Host '4. Verify synchronous silent uninstall leaves zero leftovers...'
+    Write-Host '4. Verify migration of the registered FluentBar installation layout...'
+    $legacyExe = Join-Path $installDir 'FluentBar.exe'
+    Move-Item -LiteralPath $installedExe -Destination $legacyExe
+    Move-Item -LiteralPath $shortcutPath -Destination $legacyShortcut
+    Set-ItemProperty -LiteralPath $uninstRegPath -Name DisplayName -Value 'FluentBar'
+    $migrated = Start-Process -FilePath $resolvedInstaller -ArgumentList '/S', '/UPDATE' -Wait -PassThru -WindowStyle Hidden
+    if ($migrated.ExitCode -ne 0 -or
+        (Test-Path -LiteralPath $legacyExe) -or (Test-Path -LiteralPath $legacyShortcut) -or
+        -not (Test-Path -LiteralPath $installedExe) -or -not (Test-Path -LiteralPath $shortcutPath) -or
+        (Get-ItemPropertyValue -LiteralPath $uninstRegPath -Name DisplayName) -cne 'Batten') {
+        throw 'Upgrade did not migrate the installed executable, start-menu shortcut, and display name in place.'
+    }
+
+    Write-Host '5. Verify synchronous silent uninstall leaves zero leftovers...'
     New-Item -ItemType Directory -Path $uninstCopyDir -Force | Out-Null
     $uninstCopy = Join-Path $uninstCopyDir 'uninstall.exe'
     Copy-Item -LiteralPath $installedUninst -Destination $uninstCopy -Force

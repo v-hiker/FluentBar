@@ -900,7 +900,7 @@ pub struct CalendarFlyout {
 
 impl CalendarFlyout {
     pub fn new(engine: &RenderEngine, tag: usize, cb: unsafe fn(usize, PopupEvent)) -> windows::core::Result<Self> {
-        let host = PopupHost::new(engine, "FluentBarCalendar", 372, 418, tag, cb)?;
+        let host = PopupHost::new(engine, "BattenCalendar", 372, 418, tag, cb)?;
         let st = unsafe { GetLocalTime() };
         let today = (st.wYear as i32, st.wMonth as i32, st.wDay as i32);
         Ok(Self {

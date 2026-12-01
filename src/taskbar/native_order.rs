@@ -95,7 +95,7 @@ pub(super) fn request() -> Option<mpsc::Receiver<NativeAppOrder>> {
     let worker_opt = WORKER_TX.get_or_init(|| {
         let (req_tx, req_rx) = mpsc::channel::<mpsc::SyncSender<NativeAppOrder>>();
         std::thread::Builder::new()
-            .name("fluentbar-native-taskbar-order".into())
+            .name("batten-native-taskbar-order".into())
             .spawn(move || unsafe {
                 let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
                 let mut uia_state: Option<NativeOrderWorkerState> = if com_ok {

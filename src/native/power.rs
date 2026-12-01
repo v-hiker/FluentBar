@@ -88,7 +88,7 @@ impl Drop for ShutdownPrivilege {
                 )
                 .and_then(|_| GetLastError().ok());
                 if let Err(error) = restored {
-                    eprintln!("FluentBar could not restore the shutdown privilege: {error}");
+                    eprintln!("Batten could not restore the shutdown privilege: {error}");
                 }
             }
         }
@@ -120,7 +120,7 @@ pub fn execute(action: PowerAction) -> Result<()> {
 
 pub fn request(action: PowerAction, lang: Lang) {
     let worker = std::thread::Builder::new()
-        .name("fluentbar-power".into())
+        .name("batten-power".into())
         .spawn(move || {
             if let Err(error) = execute(action) {
                 show_error(action, lang, &error);
@@ -154,7 +154,7 @@ fn show_error(action: PowerAction, lang: Lang, error: &impl Display) {
         let _ = MessageBoxW(
             None,
             PCWSTR(message.as_ptr()),
-            windows::core::w!("FluentBar"),
+            windows::core::w!("Batten"),
             MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
         );
     }

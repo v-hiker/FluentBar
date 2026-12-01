@@ -373,8 +373,8 @@ impl ModernContextMenu {
         sub_tag: usize,
         cb: unsafe fn(usize, PopupEvent),
     ) -> windows::core::Result<Self> {
-        let host = PopupHost::new(engine, "FluentBarContextMenu", 240, 200, tag, cb)?;
-        let sub_host = PopupHost::new(engine, "FluentBarContextSubMenu", 220, 160, sub_tag, cb)?;
+        let host = PopupHost::new(engine, "BattenContextMenu", 240, 200, tag, cb)?;
+        let sub_host = PopupHost::new(engine, "BattenContextSubMenu", 220, 160, sub_tag, cb)?;
         Ok(Self {
             host,
             sub_host,
@@ -1765,7 +1765,7 @@ mod tests {
             anchor: POINT { x: 100, y: 100 },
             align_bottom: true,
             items: vec![ContextMenuEntry::Item {
-                label: "FluentBar Settings".to_string(),
+                label: "Batten Settings".to_string(),
                 icon: MenuIcon::Glyph("\u{E713}"),
                 danger: false,
                 checked: false,

@@ -101,7 +101,7 @@ static APP_OVERFLOW_ACTIVE_PTR: std::sync::atomic::AtomicIsize =
 impl AppOverflowPopup {
     pub fn new(engine: Arc<RenderEngine>, notify_hwnd: HWND) -> Option<Self> {
         unsafe {
-            let cls = to_wide("FluentBarAppOverflow");
+            let cls = to_wide("BattenAppOverflow");
             let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(app_overflow_wndproc),

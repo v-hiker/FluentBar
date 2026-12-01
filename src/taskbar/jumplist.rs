@@ -1593,16 +1593,16 @@ mod tests {
 
     #[test]
     fn expand_env_vars_and_remote_path_checks_work() {
-        let key = "FLUENTBAR_TEST_ENV_PATH";
+        let key = "BATTEN_TEST_ENV_PATH";
         std::env::set_var(key, r"D:\TestFolder");
         assert_eq!(
-            expand_env_vars(r"%FLUENTBAR_TEST_ENV_PATH%\app.exe"),
+            expand_env_vars(r"%BATTEN_TEST_ENV_PATH%\app.exe"),
             r"D:\TestFolder\app.exe"
         );
         std::env::remove_var(key);
         assert_eq!(
-            expand_env_vars(r"%FLUENTBAR_MISSING_VAR_XYZ%\x"),
-            r"%FLUENTBAR_MISSING_VAR_XYZ%\x"
+            expand_env_vars(r"%BATTEN_MISSING_VAR_XYZ%\x"),
+            r"%BATTEN_MISSING_VAR_XYZ%\x"
         );
         assert!(is_remote_path(r"\\server\share\file.txt"));
         assert!(is_remote_path(r"\\?\UNC\server\share"));

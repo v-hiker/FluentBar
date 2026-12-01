@@ -201,7 +201,7 @@ function Build-NotesFromGitCommits {
                 $type = 'feat'
             } elseif ($subject -match '^(Refactor)\b|重构') {
                 $type = 'refactor'
-            } elseif ($subject -match '^(Doc|Docs|README|Show FluentBar screenshots)\b|文档') {
+            } elseif ($subject -match '^(Doc|Docs|README|Show Batten screenshots)\b|文档') {
                 $type = 'docs'
             } elseif ($subject -match '^(ci|build|workflow|action|release|Generate README)\b') {
                 $type = 'ci'
@@ -299,7 +299,7 @@ if (-not $body) {
     $body = Build-NotesFromGitCommits -TargetTag $Tag -PreviousTag $prevTag -Repo $Repository
 }
 if (-not $body) {
-    $body = "### 📦 Release`n- FluentBar $Tag"
+    $body = "### 📦 Release`n- Batten $Tag"
 }
 
 $footer = New-Object System.Collections.Generic.List[string]
@@ -307,8 +307,8 @@ $footer.Add('### 📦 下载说明 / Downloads')
 $footer.Add('')
 $footer.Add('| 版本 | 文件 | 说明 |')
 $footer.Add('| --- | --- | --- |')
-$footer.Add('| **安装版（推荐）** | `FluentBar-x64-setup.exe` | 安装到 `Program Files`（受管理员权限保护），提供开始菜单快捷方式、标准卸载入口与应用内安装器更新 |')
-$footer.Add('| **便携版** | `FluentBar.exe` | 单文件直接运行，与安装版共用 `%APPDATA%\FluentBar\config.toml` 配置 |')
+$footer.Add('| **安装版（推荐）** | `Batten-x64-setup.exe` | 安装到 `Program Files`（受管理员权限保护），提供开始菜单快捷方式、标准卸载入口与应用内安装器更新 |')
+$footer.Add('| **便携版** | `Batten.exe` | 单文件运行，与安装版共用用户配置；新用户使用 `%APPDATA%\Batten`，从 FluentBar 升级时沿用原配置目录 |')
 
 if ($ChecksumPath) {
     $resolvedChecksum = Resolve-PsPath -Path $ChecksumPath

@@ -198,22 +198,22 @@ pub fn is_allowed_external_url(url: &str) -> bool {
 pub fn current_version_changelog(lang: Lang) -> (&'static str, &'static [&'static str]) {
     if lang == Lang::ZhCn {
         (
-            concat!("FluentBar v", env!("CARGO_PKG_VERSION"), " · 稳定版"),
+            concat!("Batten v", env!("CARGO_PKG_VERSION"), " · 稳定版"),
             &[
-                "• 新增 NSIS 标准安装版与安装目录 ACL 安全校验：默认安装至 Program Files（受管理员保护），提供开始菜单快捷方式、系统“已安装的应用”卸载入口（自动还原原生任务栏）及安装器原地升级；便携版在非保护目录下限制为标准权限自启。",
-                "• 开始菜单对齐 Windows 11 原版比例并支持视觉与内容升级：支持紧凑/标准/舒展三种尺寸、真实系统账户头像、无广告两列“最近使用”推荐区、UWP/MSIX 应用索引与固定磁贴拖拽重排。",
-                "• 补全任务栏与开始菜单双向应用右键菜单，新增悬停侧边展开“更多”二级子菜单、右键图标保持放大锁定并防遮挡避让，以及通知角标/面板宽度、开始菜单和日历排版设置。",
-                "• 修复通知“全部清除”后收到新通知复现的问题、解决多处窗口切换最小化/还原动效与 TSF 输入法状态采集细节，并消除二级子菜单移动失焦与图标持续跳动问题。",
+                "• 布局预设和第三方组件在设置窗口内打开，沿用当前主题与显示缩放。",
+                "• 可以直接创建或导入第一个预设，在页内确认覆盖或删除。",
+                "• 组件页逐项显示所在屏幕和挂载状态，检测不到组件时给出操作提示。",
+                "• 点击页首的上级页面名称或按 Esc 可返回原设置页。",
             ],
         )
     } else {
         (
-            concat!("FluentBar v", env!("CARGO_PKG_VERSION"), " · Stable"),
+            concat!("Batten v", env!("CARGO_PKG_VERSION"), " · Stable"),
             &[
-                "• Added NSIS x64 installer and directory ACL hardening: installs to protected Program Files with Start Menu shortcut, standard Apps & Features uninstaller (restoring the native taskbar), and in-app installer updates; portable copies restrict autostart elevation in unprotected folders.",
-                "• Redesigned Start Menu with Windows 11 proportions, real Windows account avatar, ad-free Recent items, UWP/MSIX AppsFolder indexing, and drag-to-reorder pinned tiles.",
-                "• Completed bidirectional Taskbar/Start app context menus with floating hover submenus, magnified-icon zoom lock on right-click without menu overlap, and layout controls for Start Menu, Notifications, and Clock & Calendar.",
-                "• Fixed cleared notifications reappearing on new toasts, improved window minimize/restore warp animations and TSF IME detection, and resolved floating submenu dismissal and continuous icon hover bounce.",
+                "• Open layout presets and third-party components inside Settings with the current theme and display scale.",
+                "• Create or import a first preset and confirm overwrites and deletions on the same page.",
+                "• See each component’s display and hosting status, with guidance when the list is empty.",
+                "• Select the parent page at the top or press Escape to go back.",
             ],
         )
     }
@@ -225,7 +225,7 @@ pub fn mit_license_text() -> &'static str {
 
 pub fn third_party_notices_text(lang: Lang) -> &'static str {
     if lang == Lang::ZhCn {
-        "FluentBar 开源组件许可声明（依据 Cargo.toml 直接依赖）：\n\n\
+        "Batten 开源组件许可声明（依据 Cargo.toml 直接依赖）：\n\n\
          1. windows / windows-core (0.58)\n\
             Microsoft Windows API bindings for Rust\n\
             License: MIT OR Apache-2.0\n\
@@ -239,7 +239,7 @@ pub fn third_party_notices_text(lang: Lang) -> &'static str {
             License: MIT OR Apache-2.0\n\
             https://github.com/toml-rs/toml"
     } else {
-        "FluentBar Third-Party Open Source Notices (direct Cargo.toml dependencies):\n\n\
+        "Batten Third-Party Open Source Notices (direct Cargo.toml dependencies):\n\n\
          1. windows / windows-core (0.58)\n\
             Microsoft Windows API bindings for Rust\n\
             License: MIT OR Apache-2.0\n\
@@ -673,8 +673,8 @@ fn parse_single_release_object(obj_src: &str, prefer_installer: bool) -> Option<
     let mut asset_name = String::new();
     let mut asset_download_url = String::new();
     let mut asset_size = 0u64;
-    let mut exact_checksum_url = String::new();
-    let mut generic_checksum_url = String::new();
+    let mut checksum_asset_url = String::new();
+    let mut asset_digest = None;
     if let Some(assets_raw) = find_raw("assets") {
         let ab = assets_raw.as_bytes();
         let mut idx = skip_json_ws(ab, 0);
@@ -720,10 +720,10 @@ fn parse_single_release_object(obj_src: &str, prefer_installer: bool) -> Option<
                     } else {
                         let low = aname.to_ascii_lowercase();
                         let arch = asset_arch_matches_current(&low);
-                        let rank = if low.ends_with(".exe") {
-                            if arch < 0 {
-                                1
-                            } else if prefer_installer {
+                        let rank = if arch < 0 {
+                            0
+                        } else if low.ends_with(".exe") {
+                            if prefer_installer {
                                 if is_installer_asset_name(&low) {
                                     if arch > 0 { 6 } else { 5 }
                                 } else if arch > 0 {
@@ -741,7 +741,7 @@ fn parse_single_release_object(obj_src: &str, prefer_installer: bool) -> Option<
                         } else if low.ends_with(".msi") {
                             2
                         } else if low.ends_with(".zip") {
-                            if arch < 0 { 0 } else { 1 }
+                            1
                         } else {
                             0
                         };
@@ -750,37 +750,31 @@ fn parse_single_release_object(obj_src: &str, prefer_installer: bool) -> Option<
                             asset_name = aname;
                             asset_download_url = aurl;
                             asset_size = asize;
+                            asset_digest = af.iter().find(|(k, _)| k == "digest")
+                                .and_then(|(_, v)| json_str_val(v))
+                                .and_then(|digest| {
+                                    let hash = digest.strip_prefix("sha256:")?;
+                                    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                                        .then(|| hash.to_ascii_lowercase())
+                                });
                         }
                     }
                 }
                 idx = end;
             }
             let asset_low = asset_name.to_ascii_lowercase();
-            let mut sums_checksum_url = String::new();
             for (cname, curl) in checksum_candidates {
                 let clow = cname.to_ascii_lowercase();
-                if !asset_low.is_empty() && clow == format!("{asset_low}.sha256") {
-                    exact_checksum_url = curl;
+                if clow == format!("{asset_low}.sha256") || clow == format!("{asset_low}.sha256.txt") {
+                    checksum_asset_url = curl;
                     break;
-                } else if clow == "sha256sums.txt" || clow == "checksums.txt" || clow.contains("sha256sums") {
-                    if sums_checksum_url.is_empty() {
-                        sums_checksum_url = curl;
-                    }
-                } else if generic_checksum_url.is_empty() {
-                    generic_checksum_url = curl;
+                } else if checksum_asset_url.is_empty() && (clow == "checksums.txt" || clow.contains("sha256sums")) {
+                    checksum_asset_url = curl;
                 }
-            }
-            if exact_checksum_url.is_empty() && !sums_checksum_url.is_empty() {
-                exact_checksum_url = sums_checksum_url;
             }
         }
     }
-    let checksum_asset_url = if !exact_checksum_url.is_empty() {
-        exact_checksum_url
-    } else {
-        generic_checksum_url
-    };
-    let expected_sha256 = parse_sha256_from_text(&body, &asset_name);
+    let expected_sha256 = asset_digest.or_else(|| parse_sha256_from_text(&body, &asset_name));
 
     Some((
         ReleaseInfo {
@@ -992,7 +986,7 @@ fn fetch_github_json(path: &str) -> Result<(u32, String), String> {
 
     let api = winhttp().ok_or_else(|| "winhttp.dll unavailable".to_string())?;
     unsafe {
-        let ua = to_wide(&format!("FluentBar/{CURRENT_VERSION}"));
+        let ua = to_wide(&format!("Batten/{CURRENT_VERSION}"));
         let mut h_sess = (api.open)(
             PCWSTR(ua.as_ptr()),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -1127,7 +1121,7 @@ pub fn parse_https_url(url: &str) -> Option<(String, u16, String)> {
     {
         return None;
     }
-    if !trimmed[..8].eq_ignore_ascii_case("https://") {
+    if !trimmed.get(..8)?.eq_ignore_ascii_case("https://") {
         return None;
     }
     let rest = &trimmed[8..];
@@ -1504,7 +1498,7 @@ fn download_https_to_memory(url: &str, max_bytes: usize) -> Result<Vec<u8>, Stri
         parse_https_url(url).ok_or_else(|| "Invalid HTTPS URL".to_string())?;
     let api = winhttp().ok_or_else(|| "winhttp.dll unavailable".to_string())?;
     unsafe {
-        let ua = to_wide(&format!("FluentBar/{CURRENT_VERSION}"));
+        let ua = to_wide(&format!("Batten/{CURRENT_VERSION}"));
         let mut h_sess = (api.open)(
             PCWSTR(ua.as_ptr()),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -1626,7 +1620,7 @@ fn download_https_to_file(
         parse_https_url(url).ok_or_else(|| DownloadOutcome::Err("Invalid HTTPS URL".to_string()))?;
     let api = winhttp().ok_or_else(|| DownloadOutcome::Err("winhttp.dll unavailable".to_string()))?;
     unsafe {
-        let ua = to_wide(&format!("FluentBar/{CURRENT_VERSION}"));
+        let ua = to_wide(&format!("Batten/{CURRENT_VERSION}"));
         let mut h_sess = (api.open)(
             PCWSTR(ua.as_ptr()),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -1835,7 +1829,7 @@ pub fn start_in_app_update_download(
     post_ready();
 
     let _ = std::thread::Builder::new()
-        .name("fluentbar-update-download".into())
+        .name("batten-update-download".into())
         .spawn(move || {
             let dir = updates_cache_dir();
             let _ = std::fs::create_dir_all(&dir);
@@ -2094,7 +2088,7 @@ impl SwappedExecutable {
         }
         let temp_bad = self
             .target_exe
-            .with_file_name(format!("fluentbar.failed.{}.tmp", std::process::id()));
+            .with_file_name(format!("batten.failed.{}.tmp", std::process::id()));
         if self.target_exe.exists() {
             let _ = std::fs::remove_file(&temp_bad);
             if std::fs::rename(&self.target_exe, &temp_bad).is_err() {
@@ -2193,10 +2187,10 @@ fn downloaded_version_can_replace(source_version: &str, installed_version: &str,
     }
 }
 
-fn fluentbar_product_version(path: &Path) -> Option<String> {
+fn batten_product_version(path: &Path) -> Option<String> {
     let exe = path.to_str()?;
     let name = crate::taskbar::read_pe_version_string(exe, "ProductName")?;
-    if !name.eq_ignore_ascii_case("FluentBar") {
+    if !name.eq_ignore_ascii_case("Batten") && !name.eq_ignore_ascii_case("FluentBar") {
         return None;
     }
     crate::taskbar::read_pe_version_string(exe, "ProductVersion")
@@ -2321,7 +2315,7 @@ fn spawn_downloaded_update_process(
         CreateProcessWithTokenW(
             primary.0, LOGON_WITH_PROFILE, PCWSTR(exe.as_ptr()), PWSTR(command_line.as_mut_ptr()),
             Default::default(), None, PCWSTR::null(), &si, &mut pi,
-        ).map_err(|e| format!("Could not launch FluentBar as the existing standard user: {e}"))?;
+        ).map_err(|e| format!("Could not launch Batten as the existing standard user: {e}"))?;
         let _ = CloseHandle(pi.hThread);
         Ok((pi.dwProcessId, UpdateHandle(pi.hProcess)))
     }
@@ -2406,26 +2400,26 @@ pub(crate) fn try_install_downloaded_update(old_hwnd: HWND, expected_pid: Option
         return Ok(false);
     }
     let (Some(new_version), Some(old_version)) = (
-        fluentbar_product_version(&source), fluentbar_product_version(&target),
+        batten_product_version(&source), batten_product_version(&target),
     ) else { return Ok(false) };
     if !downloaded_version_can_replace(&new_version, &old_version, CURRENT_VERSION) {
         return Ok(false);
     }
 
-    let identity_error = "Could not verify that both FluentBar instances belong to the same Windows account";
+    let identity_error = "Could not verify that both Batten instances belong to the same Windows account";
     let current_token = open_process_query_token(unsafe { GetCurrentProcess() }).ok_or(identity_error)?;
     let previous_token = open_process_query_token(previous.0).ok_or(identity_error)?;
     if !tokens_belong_to_same_user(&current_token, &previous_token) {
         return Err(identity_error.into());
     }
-    let old_elevated = process_token_elevated(&previous_token).ok_or("Could not identify the previous FluentBar privilege mode")?;
-    let elevated = process_token_elevated(&current_token).ok_or("Could not identify the downloaded FluentBar privilege mode")?;
+    let old_elevated = process_token_elevated(&previous_token).ok_or("Could not identify the previous Batten privilege mode")?;
+    let elevated = process_token_elevated(&current_token).ok_or("Could not identify the downloaded Batten privilege mode")?;
     if old_elevated && !elevated {
         return request_downloaded_update_elevation(&source, old_pid);
     }
     let Some(guard) = try_begin_apply_update() else { return Ok(true) };
     if update_window_pid(old_hwnd) != old_pid
-        || fluentbar_product_version(&target).as_deref() != Some(old_version.as_str())
+        || batten_product_version(&target).as_deref() != Some(old_version.as_str())
     {
         return Ok(false);
     }
@@ -2462,11 +2456,11 @@ pub(crate) fn try_install_downloaded_update(old_hwnd: HWND, expected_pid: Option
                 unsafe {
                     let _ = TerminateProcess(replacement.0, 1);
                     if WaitForSingleObject(replacement.0, 3000) != WAIT_OBJECT_0 {
-                        return Err(format!("New FluentBar did not finish starting; backup retained at {}", swapped.backup_path.display()));
+                        return Err(format!("New Batten did not finish starting; backup retained at {}", swapped.backup_path.display()));
                     }
                 }
             }
-            "New FluentBar did not finish starting".to_string()
+            "New Batten did not finish starting".to_string()
         }
         Err(error) => error,
     };
@@ -2553,9 +2547,9 @@ fn swap_executable_bytes(
     })?;
     let pid = std::process::id();
     let new_tmp = target_dir.join(if downloaded {
-        format!("fluentbar.downloaded.{pid}.tmp")
+        format!("batten.downloaded.{pid}.tmp")
     } else {
-        format!("fluentbar.new.{pid}.tmp")
+        format!("batten.new.{pid}.tmp")
     });
     let _ = std::fs::remove_file(&new_tmp);
     {
@@ -2582,16 +2576,16 @@ fn swap_executable_bytes(
             })?;
     }
 
-    let default_old = target_dir.join("fluentbar.old.exe");
+    let default_old = target_dir.join("batten.old.exe");
     if !downloaded {
         let _ = std::fs::remove_file(&default_old);
     }
     let backup_path = if downloaded {
-        target_dir.join(format!("fluentbar.downloaded-backup.{pid}.exe"))
+        target_dir.join(format!("batten.downloaded-backup.{pid}.exe"))
     } else if !default_old.exists() {
         default_old
     } else {
-        target_dir.join(format!("fluentbar.old.{pid}.exe"))
+        target_dir.join(format!("batten.old.{pid}.exe"))
     };
     let _ = std::fs::remove_file(&backup_path);
 
@@ -2636,11 +2630,12 @@ pub fn cleanup_old_update_artifacts_in(exe_dir: &Path, cache_dir: &Path) {
             }
             if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
                 let low = name.to_ascii_lowercase();
-                let is_old_exe = low == "fluentbar.old.exe"
-                    || (low.starts_with("fluentbar.old.") && low.ends_with(".exe"));
-                let is_tmp = (low.starts_with("fluentbar.new.") || low.starts_with("fluentbar.failed."))
-                    && low.ends_with(".tmp");
-                if is_old_exe || is_tmp {
+                if ["batten.", "fluentbar."].iter().any(|prefix| {
+                    low.strip_prefix(prefix).is_some_and(|rest| {
+                        (rest.starts_with("old.") && rest.ends_with(".exe"))
+                            || ((rest.starts_with("new.") || rest.starts_with("failed.")) && rest.ends_with(".tmp"))
+                    })
+                }) {
                     let _ = std::fs::remove_file(&p);
                 }
             }
@@ -2677,7 +2672,7 @@ pub fn spawn_post_update_cleanup() {
         return;
     };
     let _ = std::thread::Builder::new()
-        .name("fluentbar-update-cleanup".into())
+        .name("batten-update-cleanup".into())
         .spawn(move || {
             for delay_ms in [0u64, 450, 1500] {
                 if delay_ms > 0 {
@@ -2710,7 +2705,7 @@ pub fn start_github_update_check(
 
     let hwnd_raw = target_hwnd.0 as isize;
     let _ = std::thread::Builder::new()
-        .name("fluentbar-update-check".into())
+        .name("batten-update-check".into())
         .spawn(move || {
             let include_pre = channel == UpdateChannel::Beta;
             let api_path = if include_pre {
@@ -2832,12 +2827,12 @@ mod tests {
     #[test]
     fn normalize_github_repo_accepts_valid_and_rejects_bad_inputs() {
         assert_eq!(
-            normalize_github_repo("  owner/FluentBar "),
-            Some("owner/FluentBar".to_string())
+            normalize_github_repo("  owner/Batten "),
+            Some("owner/Batten".to_string())
         );
         assert_eq!(
-            normalize_github_repo("https://github.com/Ray-lea/FluentBar.git"),
-            Some("Ray-lea/FluentBar".to_string())
+            normalize_github_repo("https://github.com/Ray-lea/Batten.git"),
+            Some("Ray-lea/Batten".to_string())
         );
         assert_eq!(
             normalize_github_repo("github.com/org_1/my.bar/releases/latest"),
@@ -2850,10 +2845,10 @@ mod tests {
         assert_eq!(normalize_github_repo("owner/bad repo"), None);
         assert_eq!(normalize_github_repo("123456789012345678丰/bar"), None);
 
-        let urls = github_repo_urls("https://github.com/demo/FluentBar").unwrap();
-        assert_eq!(urls.0, "https://github.com/demo/FluentBar");
-        assert_eq!(urls.1, "https://github.com/demo/FluentBar/releases");
-        assert_eq!(urls.2, "https://github.com/demo/FluentBar/issues");
+        let urls = github_repo_urls("https://github.com/demo/Batten").unwrap();
+        assert_eq!(urls.0, "https://github.com/demo/Batten");
+        assert_eq!(urls.1, "https://github.com/demo/Batten/releases");
+        assert_eq!(urls.2, "https://github.com/demo/Batten/issues");
     }
 
     #[test]
@@ -2873,37 +2868,37 @@ mod tests {
     fn parse_github_release_json_handles_single_array_and_assets() {
         let single = r###"{
           "tag_name": "v0.2.0",
-          "name": "FluentBar 0.2.0",
-          "html_url": "https://github.com/demo/FluentBar/releases/tag/v0.2.0",
+          "name": "Batten 0.2.0",
+          "html_url": "https://github.com/demo/Batten/releases/tag/v0.2.0",
           "published_at": "2026-11-30T12:00:00Z",
           "draft": false,
           "prerelease": false,
           "body": "## Highlights\r\n- Adaptive settings UI\r\n- GitHub release updater",
           "assets": [
             {
-              "name": "fluentbar-0.2.0-x64.zip",
-              "browser_download_url": "https://github.com/demo/FluentBar/releases/download/v0.2.0/fluentbar-0.2.0-x64.zip"
+              "name": "batten-0.2.0-x64.zip",
+              "browser_download_url": "https://github.com/demo/Batten/releases/download/v0.2.0/batten-0.2.0-x64.zip"
             },
             {
-              "name": "fluentbar-setup.exe",
-              "browser_download_url": "https://github.com/demo/FluentBar/releases/download/v0.2.0/fluentbar-setup.exe"
+              "name": "batten-setup.exe",
+              "browser_download_url": "https://github.com/demo/Batten/releases/download/v0.2.0/batten-setup.exe"
             }
           ]
         }"###;
         let parsed = parse_github_release_json(single, false).expect("valid single release");
         assert_eq!(parsed.tag_name, "v0.2.0");
         assert_eq!(parsed.published_at, "2026-11-30");
-        assert_eq!(parsed.asset_name, "fluentbar-setup.exe");
-        assert!(parsed.asset_download_url.ends_with("fluentbar-setup.exe"));
+        assert_eq!(parsed.asset_name, "batten-setup.exe");
+        assert!(parsed.asset_download_url.ends_with("batten-setup.exe"));
         let preview = format_release_notes_preview(&parsed.body, 4);
         assert_eq!(preview.len(), 3);
         assert_eq!(preview[1], "• Adaptive settings UI");
 
         // Array: skips draft and prerelease when include_prerelease=false
         let list = r#"[
-          {"tag_name":"v0.3.0-draft","draft":true,"prerelease":false,"html_url":"https://github.com/demo/FluentBar/releases/tag/v0.3.0-draft"},
-          {"tag_name":"v0.3.0-beta.1","draft":false,"prerelease":true,"html_url":"https://github.com/demo/FluentBar/releases/tag/v0.3.0-beta.1"},
-          {"tag_name":"v0.2.1","draft":false,"prerelease":false,"html_url":"https://github.com/demo/FluentBar/releases/tag/v0.2.1"}
+          {"tag_name":"v0.3.0-draft","draft":true,"prerelease":false,"html_url":"https://github.com/demo/Batten/releases/tag/v0.3.0-draft"},
+          {"tag_name":"v0.3.0-beta.1","draft":false,"prerelease":true,"html_url":"https://github.com/demo/Batten/releases/tag/v0.3.0-beta.1"},
+          {"tag_name":"v0.2.1","draft":false,"prerelease":false,"html_url":"https://github.com/demo/Batten/releases/tag/v0.2.1"}
         ]"#;
         assert_eq!(
             parse_github_release_json(list, false).unwrap().tag_name,
@@ -2921,20 +2916,20 @@ mod tests {
             "tag_name": "v0.0.2",
             "assets": [
                 {"name":"checksums.txt","browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.2/checksums.txt"},
-                {"name":"FluentBar-setup.exe","browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.2/FluentBar-setup.exe"},
-                {"name":"FluentBar.exe","size":4000000,"browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.2/FluentBar.exe"},
-                {"name":"FluentBar.exe.sha256","browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.2/FluentBar.exe.sha256"}
+                {"name":"Batten-setup.exe","browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.2/Batten-setup.exe"},
+                {"name":"Batten.exe","size":4000000,"browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.2/Batten.exe"},
+                {"name":"Batten.exe.sha256","browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.2/Batten.exe.sha256"}
             ]
         }"#;
         let parsed = parse_github_release_json(release, false).expect("valid release");
         assert_eq!(parsed.tag_name, "v0.0.2");
-        assert_eq!(parsed.asset_name, "FluentBar.exe");
+        assert_eq!(parsed.asset_name, "Batten.exe");
         assert_eq!(parsed.asset_size, 4_000_000);
-        assert!(parsed.asset_download_url.ends_with("/FluentBar.exe"));
-        assert!(parsed.checksum_asset_url.ends_with("/FluentBar.exe.sha256"));
+        assert!(parsed.asset_download_url.ends_with("/Batten.exe"));
+        assert!(parsed.checksum_asset_url.ends_with("/Batten.exe.sha256"));
         let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         assert_eq!(
-            parse_sha256_from_text(&format!("{hash}  FluentBar.exe\n"), &parsed.asset_name)
+            parse_sha256_from_text(&format!("{hash}  Batten.exe\n"), &parsed.asset_name)
                 .as_deref(),
             Some(hash),
         );
@@ -2953,7 +2948,7 @@ mod tests {
         assert_eq!(rel, format!("{base}/releases"));
 
         assert_eq!(proxy_display_name("https://gh-proxy.com/"), "gh-proxy.com");
-        let raw_dl = "https://github.com/FluentBar/FluentBar/releases/download/v0.2.0/fluentbar.exe";
+        let raw_dl = "https://github.com/Batten/Batten/releases/download/v0.2.0/batten.exe";
         assert_eq!(
             build_download_url(raw_dl, UpdateRoute::Direct, PROXY_PRESETS[0]),
             raw_dl
@@ -2972,6 +2967,26 @@ mod tests {
         assert!(current_version_changelog(Lang::EnUs).0.contains(CURRENT_VERSION));
         assert!(mit_license_text().contains("MIT License"));
         assert!(third_party_notices_text(Lang::EnUs).contains("windows"));
+    }
+
+    #[test]
+    fn release_digest_belongs_to_selected_asset_and_wrong_arch_is_skipped() {
+        let other_arch = if cfg!(target_arch = "aarch64") { "x64" } else { "arm64" };
+        let hash = "a".repeat(64);
+        let release = format!(r#"{{
+            "tag_name":"v1.0.0","assets":[
+            {{"name":"Batten-{other_arch}.exe","browser_download_url":"https://github.com/o/r/wrong.exe"}},
+            {{"name":"Batten.exe","browser_download_url":"https://github.com/o/r/Batten.exe","digest":"sha256:{hash}"}},
+            {{"name":"other.exe.sha256","browser_download_url":"https://github.com/o/r/other.exe.sha256"}}
+            ]}}"#);
+        let info = parse_github_release_json(&release, false).unwrap();
+        assert_eq!(info.asset_name, "Batten.exe");
+        assert_eq!(info.expected_sha256.as_deref(), Some(hash.as_str()));
+        assert!(info.checksum_asset_url.is_empty());
+        let only_wrong_arch = format!(r#"{{"tag_name":"v1.0.0","assets":[
+            {{"name":"Batten-{other_arch}.exe","browser_download_url":"https://github.com/o/r/wrong.exe"}}
+        ]}}"#);
+        assert!(parse_github_release_json(&only_wrong_arch, false).unwrap().asset_download_url.is_empty());
     }
 
     fn make_synthetic_pe(size: usize, machine: u16, dll: bool) -> Vec<u8> {
@@ -3010,11 +3025,11 @@ mod tests {
     #[test]
     fn parse_https_url_and_download_candidates_validate_strictly() {
         assert_eq!(
-            parse_https_url("https://github.com/FluentBar/FluentBar/releases/download/v0.2.0/fluentbar.exe"),
+            parse_https_url("https://github.com/Batten/Batten/releases/download/v0.2.0/batten.exe"),
             Some((
                 "github.com".to_string(),
                 443,
-                "/FluentBar/FluentBar/releases/download/v0.2.0/fluentbar.exe".to_string()
+                "/Batten/Batten/releases/download/v0.2.0/batten.exe".to_string()
             ))
         );
         assert_eq!(
@@ -3024,8 +3039,9 @@ mod tests {
         assert_eq!(parse_https_url("http://github.com/a/b"), None);
         assert_eq!(parse_https_url("https://user@github.com/a/b"), None);
         assert_eq!(parse_https_url("https://github.com/bad path"), None);
+        assert_eq!(parse_https_url("七七七.invalid"), None);
 
-        let raw_dl = "https://github.com/FluentBar/FluentBar/releases/download/v0.2.0/fluentbar.exe";
+        let raw_dl = "https://github.com/Batten/Batten/releases/download/v0.2.0/batten.exe";
         let auto_cands = build_download_candidates(raw_dl, UpdateRoute::Auto, PROXY_PRESETS[1]);
         assert_eq!(auto_cands.len(), 4);
         assert_eq!(auto_cands[0], (raw_dl.to_string(), "GitHub".to_string()));
@@ -3052,8 +3068,8 @@ mod tests {
         assert!(validate_pe_executable_bytes(&dll_pe).is_err());
 
         let h1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let sums = format!("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210  other.zip\n{h1} *fluentbar-x64.exe\n");
-        assert_eq!(parse_sha256_from_text(&sums, "fluentbar-x64.exe"), Some(h1.to_string()));
+        let sums = format!("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210  other.zip\n{h1} *batten-x64.exe\n");
+        assert_eq!(parse_sha256_from_text(&sums, "batten-x64.exe"), Some(h1.to_string()));
         assert_eq!(parse_sha256_from_text(&format!("SHA256: `{}`", h1.to_ascii_uppercase()), "any.exe"), Some(h1.to_string()));
         assert_eq!(parse_sha256_from_text(h1, "any.exe"), Some(h1.to_string()));
     }
@@ -3065,12 +3081,12 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(1);
-        let root = std::env::temp_dir().join(format!("fluentbar-upd-test-{}-{stamp}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("batten-upd-test-{}-{stamp}", std::process::id()));
         let cache = root.join("cache");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&cache).unwrap();
 
-        let target = root.join("fluentbar.exe");
+        let target = root.join("batten.exe");
         let src = root.join("staged-v0.2.0.exe");
         let mut old_bytes = make_synthetic_pe(MIN_UPDATE_EXE_BYTES + 512, machine, false);
         old_bytes[0x200] = 0x11;
@@ -3103,11 +3119,11 @@ mod tests {
         assert!(!swapped.backup_path.exists());
 
         // Cleanup removes old/tmp artifacts
-        std::fs::write(root.join("fluentbar.old.exe"), b"old").unwrap();
-        std::fs::write(root.join("fluentbar.new.999.tmp"), b"tmp").unwrap();
+        std::fs::write(root.join("batten.old.exe"), b"old").unwrap();
+        std::fs::write(root.join("batten.new.999.tmp"), b"tmp").unwrap();
         cleanup_old_update_artifacts_in(&root, &cache);
-        assert!(!root.join("fluentbar.old.exe").exists());
-        assert!(!root.join("fluentbar.new.999.tmp").exists());
+        assert!(!root.join("batten.old.exe").exists());
+        assert!(!root.join("batten.new.999.tmp").exists());
 
         let downloaded = swap_executable_bytes(&new_bytes, &target, Lang::EnUs, true)
             .unwrap_or_else(|failure| panic!("{}", failure.message));
@@ -3148,20 +3164,20 @@ mod tests {
             "tag_name": "v0.0.4",
             "assets": [
                 {"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.4/SHA256SUMS.txt"},
-                {"name":"FluentBar-x64-setup.exe","size":4200000,"browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.4/FluentBar-x64-setup.exe"},
-                {"name":"FluentBar-x64-setup.exe.sha256","browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.4/FluentBar-x64-setup.exe.sha256"},
-                {"name":"FluentBar.exe","size":4000000,"browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.4/FluentBar.exe"},
-                {"name":"FluentBar.exe.sha256","browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.4/FluentBar.exe.sha256"}
+                {"name":"Batten-x64-setup.exe","size":4200000,"browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.4/Batten-x64-setup.exe"},
+                {"name":"Batten-x64-setup.exe.sha256","browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.4/Batten-x64-setup.exe.sha256"},
+                {"name":"Batten.exe","size":4000000,"browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.4/Batten.exe"},
+                {"name":"Batten.exe.sha256","browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.4/Batten.exe.sha256"}
             ]
         }"#;
 
         let installed = parse_github_release_json_for_install(release, false, true).expect("installed release");
-        assert_eq!(installed.asset_name, "FluentBar-x64-setup.exe");
-        assert!(installed.checksum_asset_url.ends_with("/FluentBar-x64-setup.exe.sha256"));
+        assert_eq!(installed.asset_name, "Batten-x64-setup.exe");
+        assert!(installed.checksum_asset_url.ends_with("/Batten-x64-setup.exe.sha256"));
 
         let portable = parse_github_release_json_for_install(release, false, false).expect("portable release");
-        assert_eq!(portable.asset_name, "FluentBar.exe");
-        assert!(portable.checksum_asset_url.ends_with("/FluentBar.exe.sha256"));
+        assert_eq!(portable.asset_name, "Batten.exe");
+        assert!(portable.checksum_asset_url.ends_with("/Batten.exe.sha256"));
     }
 
     #[test]
@@ -3169,25 +3185,25 @@ mod tests {
         let h_setup = "1111111111111111111111111111111111111111111111111111111111111111";
         let h_exe = "2222222222222222222222222222222222222222222222222222222222222222";
         let md = format!(
-            "### Checksums\n- `FluentBar-x64-setup.exe` SHA-256: `{h_setup}`\n- `FluentBar.exe` SHA-256: `{h_exe}`\n"
+            "### Checksums\n- `Batten-x64-setup.exe` SHA-256: `{h_setup}`\n- `Batten.exe` SHA-256: `{h_exe}`\n"
         );
         assert_eq!(
-            parse_sha256_from_text(&md, "FluentBar-x64-setup.exe").as_deref(),
+            parse_sha256_from_text(&md, "Batten-x64-setup.exe").as_deref(),
             Some(h_setup)
         );
         assert_eq!(
-            parse_sha256_from_text(&md, "FluentBar.exe").as_deref(),
+            parse_sha256_from_text(&md, "Batten.exe").as_deref(),
             Some(h_exe)
         );
         assert_eq!(parse_sha256_from_text(&md, "Missing.exe"), None);
 
-        let sums = format!("{h_setup}  FluentBar-x64-setup.exe\n{h_exe}  FluentBar.exe\n");
+        let sums = format!("{h_setup}  Batten-x64-setup.exe\n{h_exe}  Batten.exe\n");
         assert_eq!(
-            parse_sha256_from_text(&sums, "FluentBar-x64-setup.exe").as_deref(),
+            parse_sha256_from_text(&sums, "Batten-x64-setup.exe").as_deref(),
             Some(h_setup)
         );
         assert_eq!(
-            parse_sha256_from_text(&sums, "FluentBar.exe").as_deref(),
+            parse_sha256_from_text(&sums, "Batten.exe").as_deref(),
             Some(h_exe)
         );
         assert_eq!(parse_sha256_from_text(&sums, "Other.exe"), None);

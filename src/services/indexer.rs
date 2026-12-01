@@ -42,9 +42,9 @@ pub struct RecentEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct IndexStore {
-    pub apps: Vec<SearchEntry>,
-    pub files: Vec<SearchEntry>,
-    pub recent: Vec<RecentEntry>,
+    pub apps: Arc<[SearchEntry]>,
+    pub files: Arc<[SearchEntry]>,
+    pub recent: Arc<[RecentEntry]>,
     pub generation: u64,
 }
 
@@ -251,14 +251,14 @@ impl IndexStore {
         let raw = notify_hwnd.map(|h| h.0 as isize).unwrap_or(0);
 
         std::thread::Builder::new()
-            .name("fluentbar-indexer".into())
+            .name("batten-indexer".into())
             .spawn(move || {
                 let apps = scan_start_menu_apps();
                 let recent = scan_recent_items(12);
                 LAST_APPS_SCAN_SECS.store(current_unix_secs(), Ordering::Relaxed);
                 if let Ok(mut g) = bg.lock() {
-                    g.apps = apps;
-                    g.recent = recent;
+                    g.apps = apps.into();
+                    g.recent = recent.into();
                     g.generation = g.generation.wrapping_add(1);
                 }
                 if raw != 0 {
@@ -268,7 +268,8 @@ impl IndexStore {
                 }
                 let files = scan_user_files();
                 if let Ok(mut g) = bg.lock() {
-                    g.files = files;
+                    g.files = files.into();
+                    g.generation = g.generation.wrapping_add(1);
                 }
                 if raw != 0 {
                     unsafe {
@@ -293,7 +294,7 @@ impl IndexStore {
         let bg = Arc::clone(store);
         let raw = notify_hwnd.map(|h| h.0 as isize).unwrap_or(0);
         if std::thread::Builder::new()
-            .name("fluentbar-index-refresh".into())
+            .name("batten-index-refresh".into())
             .spawn(move || {
                 loop {
                     APPS_REFRESH_PENDING.store(false, Ordering::Release);
@@ -301,8 +302,8 @@ impl IndexStore {
                     let recent = scan_recent_items(12);
                     LAST_APPS_SCAN_SECS.store(current_unix_secs(), Ordering::Relaxed);
                     if let Ok(mut g) = bg.lock() {
-                        g.apps = apps;
-                        g.recent = recent;
+                        g.apps = apps.into();
+                        g.recent = recent.into();
                         g.generation = g.generation.wrapping_add(1);
                     }
                     if raw != 0 {
@@ -427,7 +428,7 @@ fn start_apps_change_watcher(store: Arc<Mutex<IndexStore>>, notify_raw: isize) {
     }
 
     let _ = std::thread::Builder::new()
-        .name("fluentbar-apps-watch".into())
+        .name("batten-apps-watch".into())
         .spawn(move || {
             let mut handles: Vec<HANDLE> = Vec::new();
             let mut kinds: Vec<WatchKind> = Vec::new();
@@ -1017,7 +1018,7 @@ mod tests {
                     initial: 'N',
                     installed_secs: now - 1200,
                 },
-            ],
+            ].into(),
             ..Default::default()
         };
         let recent = store.recently_added_apps(now, 7, 6);

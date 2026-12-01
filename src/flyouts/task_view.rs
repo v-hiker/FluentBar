@@ -44,7 +44,7 @@ pub const WM_APP_TASK_VIEW_SYNC: u32 = WM_APP + 31;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TV_REFRESH_TIMER: usize = 7301;
 const TV_NEW_DESKTOP_MOVE_TIMER: usize = 7302;
-const TV_CLASS_NAME: &str = "FluentBarTaskView";
+const TV_CLASS_NAME: &str = "BattenTaskView";
 
 #[derive(Clone)]
 pub struct TaskViewContextRequest {
@@ -527,7 +527,7 @@ impl TaskViewFlyout {
         })
     }
 
-    pub fn bind_ptr(&mut self) {
+    fn bind_ptr(&mut self) {
         TASK_VIEW_PTR.store(self as *mut Self as isize, std::sync::atomic::Ordering::SeqCst);
     }
 

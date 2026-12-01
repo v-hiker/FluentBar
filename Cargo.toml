@@ -1,13 +1,13 @@
 [package]
-name = "fluentbar"
-version = "0.0.5"
+name = "batten"
+version = "0.0.8"
 edition = "2021"
 description = "Windows taskbar"
 license = "MIT"
 repository = "https://github.com/v-hiker/FluentBar"
 
 [[bin]]
-name = "fluentbar"
+name = "batten"
 path = "src/main.rs"
 
 [dependencies]
@@ -83,6 +83,9 @@ windows = { version = "0.58", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
 ] }
+
+[dev-dependencies]
+windows = { version = "0.58", features = ["Win32_System_StationsAndDesktops"] }
 
 [profile.release]
 opt-level = 3

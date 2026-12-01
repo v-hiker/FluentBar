@@ -1,14 +1,8 @@
-use std::collections::HashMap;
+use crate::native::displays::resolve_monitor_friendly_names;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{BSTR, PCWSTR, VARIANT};
-use windows::Win32::Devices::Display::{
-    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
-    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, PHYSICAL_MONITOR,
-    QDC_ONLY_ACTIVE_PATHS,
-};
+use windows::Win32::Devices::Display::PHYSICAL_MONITOR;
 use windows::Win32::Foundation::{BOOL, HANDLE, HMODULE};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Com::{
@@ -59,77 +53,6 @@ fn dxva2_api() -> Option<&'static Dxva2Api> {
         })
     })
     .as_ref()
-}
-
-/// Queries Windows DisplayConfig to map GDI device name (`\\.\DISPLAY1`) -> friendly hardware model name (`Mi Monitor`, `P27A6VP`).
-pub fn resolve_monitor_friendly_names() -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    unsafe {
-        let mut num_paths = 0u32;
-        let mut num_modes = 0u32;
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes).0 != 0 {
-            return map;
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
-        if QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut num_paths,
-            paths.as_mut_ptr(),
-            &mut num_modes,
-            modes.as_mut_ptr(),
-            None,
-        )
-        .0 != 0
-        {
-            return map;
-        }
-        for path in paths.iter().take(num_paths as usize) {
-            let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                    adapterId: path.sourceInfo.adapterId,
-                    id: path.sourceInfo.id,
-                },
-                ..Default::default()
-            };
-            if DisplayConfigGetDeviceInfo(&mut src.header) != 0 {
-                continue;
-            }
-            let slen = src
-                .viewGdiDeviceName
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(src.viewGdiDeviceName.len());
-            let gdi_name = String::from_utf16_lossy(&src.viewGdiDeviceName[..slen]);
-
-            let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-                    size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
-                    adapterId: path.targetInfo.adapterId,
-                    id: path.targetInfo.id,
-                },
-                ..Default::default()
-            };
-            if DisplayConfigGetDeviceInfo(&mut tgt.header) != 0 {
-                continue;
-            }
-            let tlen = tgt
-                .monitorFriendlyDeviceName
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(tgt.monitorFriendlyDeviceName.len());
-            let friendly = String::from_utf16_lossy(&tgt.monitorFriendlyDeviceName[..tlen])
-                .trim()
-                .to_string();
-            if !gdi_name.is_empty() && !friendly.is_empty() {
-                map.insert(gdi_name, friendly);
-            }
-        }
-    }
-    map
 }
 
 unsafe fn connect_wmi_root() -> Option<IWbemServices> {

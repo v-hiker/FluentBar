@@ -60,7 +60,7 @@ impl MonitorPanelFlyout {
         tag: usize,
         cb: unsafe fn(usize, PopupEvent),
     ) -> windows::core::Result<Self> {
-        let host = PopupHost::new(engine, "FluentBarMonitorPanelV1", PANEL_W, 444, tag, cb)?;
+        let host = PopupHost::new(engine, "BattenMonitorPanelV1", PANEL_W, 444, tag, cb)?;
         Ok(Self {
             host,
             surface_gen: 0,
