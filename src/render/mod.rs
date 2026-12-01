@@ -17,11 +17,11 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES,
     D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_CAP_STYLE_ROUND,
     D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB, D2D1_COMBINE_MODE_EXCLUDE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1_UNIT_MODE_DIPS,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_UNIT_MODE_DIPS,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -35,7 +35,8 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
     IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -50,9 +51,9 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDIBits,
-    GetObjectW, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    HBITMAP, HDC,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, GetDIBits,
+    GetObjectW, ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAP,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -396,6 +397,10 @@ pub struct FontBank {
     pub clock_bar: IDWriteTextFormat,
     pub clock_date: IDWriteTextFormat,
     pub value_right: IDWriteTextFormat,
+    pub mon_label_sm: IDWriteTextFormat,
+    pub mon_val_sm: IDWriteTextFormat,
+    pub mon_val_md: IDWriteTextFormat,
+    pub mon_val_lg: IDWriteTextFormat,
     pub icon_xs: IDWriteTextFormat,
     pub icon_sm: IDWriteTextFormat,
     pub icon_md: IDWriteTextFormat,
@@ -462,6 +467,10 @@ impl FontBank {
             clock_bar: make_fmt(dw, "Microsoft YaHei UI", 12.0, true, true, true, false)?,
             clock_date: make_fmt(dw, "Microsoft YaHei UI", 10.5, false, true, true, false)?,
             value_right: make_fmt_right(dw, "Microsoft YaHei UI", 12.5, true)?,
+            mon_label_sm: make_fmt_weight(dw, "Segoe UI Variable Text", 11.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+            mon_val_sm: make_fmt_weight(dw, "Segoe UI Variable Text", 11.5, DWRITE_FONT_WEIGHT_MEDIUM)?,
+            mon_val_md: make_fmt_weight(dw, "Segoe UI Variable Text", 13.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
+            mon_val_lg: make_fmt_weight(dw, "Segoe UI Variable Text", 18.5, DWRITE_FONT_WEIGHT_MEDIUM)?,
             icon_xs: make_fmt(dw, icon_family, 9.5, false, true, true, false)?,
             icon_sm: make_fmt(dw, icon_family, 11.5, false, true, true, false)?,
             icon_md: make_fmt(dw, icon_family, 15.0, false, true, true, false)?,
@@ -523,6 +532,37 @@ fn make_fmt_right(dw: &IDWriteFactory, family: &str, size: f32, bold: bool) -> w
         fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
     }
     Ok(fmt)
+}
+
+fn make_fmt_weight(
+    dw: &IDWriteFactory,
+    family: &str,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> windows::core::Result<IDWriteTextFormat> {
+    unsafe {
+        let fam = to_wide(family);
+        let locale = to_wide("zh-CN");
+        let fmt = dw.CreateTextFormat(
+            windows::core::PCWSTR(fam.as_ptr()),
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            windows::core::PCWSTR(locale.as_ptr()),
+        )?;
+        fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        let _ = fmt.SetTrimming(&trimming, None);
+        Ok(fmt)
+    }
 }
 
 pub fn make_scaled_center_text_format(dw: &IDWriteFactory, size: f32) -> Option<IDWriteTextFormat> {
@@ -1946,6 +1986,41 @@ pub fn fill_round_rect(dc: &ID2D1DeviceContext, x: f32, y: f32, w: f32, h: f32, 
     }
 }
 
+pub fn fill_circle(dc: &ID2D1DeviceContext, cx: f32, cy: f32, r: f32, color: Rgba) {
+    if r <= 0.0 {
+        return;
+    }
+    if let Some(b) = brush(dc, color) {
+        let ell = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: r,
+            radiusY: r,
+        };
+        unsafe { dc.FillEllipse(&ell, &b) };
+    }
+}
+
+pub fn stroke_circle(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    stroke_w: f32,
+    color: Rgba,
+) {
+    if r <= 0.0 || stroke_w <= 0.0 {
+        return;
+    }
+    if let Some(b) = brush(dc, color) {
+        let ell = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: r,
+            radiusY: r,
+        };
+        unsafe { dc.DrawEllipse(&ell, &b, stroke_w, None) };
+    }
+}
+
 /// Draws a crisp 2×3 six-dot drag grip centered at `(cx, cy)`.
 pub fn draw_drag_grip(dc: &ID2D1DeviceContext, cx: f32, cy: f32, color: Rgba) {
     let dot = 2.6f32;
@@ -2017,6 +2092,140 @@ pub struct MicaWallpaperCache {
     pub bmp: Option<ID2D1Bitmap>,
     pub fit: WallpaperFit,
     pub fallback: Rgba,
+}
+
+pub const LIVE_BAR_LUMA_COLS: usize = 32;
+
+/// Recovers the underlying backdrop luminance behind a translucent glass tint overlay:
+/// `measured ≈ backdrop * (1 - a) + tint * a` -> `backdrop = (measured - tint * a) / (1 - a)`.
+#[inline]
+pub fn invert_glass_strip_luma(measured_luma: f32, tint_luma: f32, tint_a: f32) -> f32 {
+    let a = tint_a.clamp(0.0, 1.0);
+    if a < 0.85 {
+        ((measured_luma - tint_luma.clamp(0.0, 1.0) * a) / (1.0 - a).max(0.15)).clamp(0.0, 1.0)
+    } else {
+        measured_luma.clamp(0.0, 1.0)
+    }
+}
+
+/// Applies a mild [0.2, 0.6, 0.2] 3-tap horizontal filter to dampen single-pixel edge jitter.
+pub fn smooth_luma_strip_3tap(raw: &[f32]) -> Vec<f32> {
+    if raw.len() <= 2 {
+        return raw.to_vec();
+    }
+    let last = raw.len() - 1;
+    (0..raw.len())
+        .map(|i| {
+            let l = raw[i.saturating_sub(1)];
+            let c = raw[i];
+            let r = raw[(i + 1).min(last)];
+            (0.2 * l + 0.6 * c + 0.2 * r).clamp(0.0, 1.0)
+        })
+        .collect()
+}
+
+/// Samples mean luminance across normalized horizontal range `[u0, u1]` within a 1D strip.
+pub fn sample_luma_strip_range(strip: &[f32], u0: f32, u1: f32) -> f32 {
+    if strip.is_empty() {
+        return 0.5;
+    }
+    let a = u0.clamp(0.0, 1.0);
+    let b = u1.clamp(0.0, 1.0);
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let n = strip.len();
+    let c0 = ((lo * n as f32).floor() as usize).min(n - 1);
+    let c1 = ((hi * n as f32).ceil() as usize).saturating_sub(1).clamp(c0, n - 1);
+    let mut sum = 0.0f32;
+    for &v in &strip[c0..=c1] {
+        sum += v;
+    }
+    (sum / (c1 - c0 + 1) as f32).clamp(0.0, 1.0)
+}
+
+/// Samples a thin live screen strip directly behind the translucent glass bar using `StretchBlt`
+/// into a 32x1 DIB, recovering per-column backdrop luminance with tint compensation.
+pub fn sample_live_bar_strip_luma(
+    x_px: i32,
+    y_px: i32,
+    w_px: i32,
+    h_px: i32,
+    tint_luma: f32,
+    tint_a: f32,
+) -> Option<Vec<f32>> {
+    if w_px < 16 || h_px < 1 {
+        return None;
+    }
+    unsafe {
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            return None;
+        }
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: LIVE_BAR_LUMA_COLS as i32,
+            biHeight: -1,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hdib = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
+            Ok(h) if !h.is_invalid() && !bits_ptr.is_null() => h,
+            _ => {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+                return None;
+            }
+        };
+        let old = SelectObject(mem_dc, hdib);
+        let _ = SetStretchBltMode(mem_dc, HALFTONE);
+        let _ = SetBrushOrgEx(mem_dc, 0, 0, None);
+        let copied = StretchBlt(
+            mem_dc,
+            0,
+            0,
+            LIVE_BAR_LUMA_COLS as i32,
+            1,
+            screen_dc,
+            x_px,
+            y_px,
+            w_px,
+            h_px,
+            SRCCOPY,
+        )
+        .as_bool();
+        let out = if copied {
+            let _ = GdiFlush();
+            let px = std::slice::from_raw_parts(
+                bits_ptr as *const u8,
+                LIVE_BAR_LUMA_COLS * 4,
+            );
+            let mut raw = Vec::with_capacity(LIVE_BAR_LUMA_COLS);
+            for c in 0..LIVE_BAR_LUMA_COLS {
+                let i = c * 4;
+                let b = px[i] as f32 / 255.0;
+                let g = px[i + 1] as f32 / 255.0;
+                let r = px[i + 2] as f32 / 255.0;
+                let measured = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+                raw.push(invert_glass_strip_luma(measured, tint_luma, tint_a));
+            }
+            Some(smooth_luma_strip_3tap(&raw))
+        } else {
+            None
+        };
+        SelectObject(mem_dc, old);
+        let _ = DeleteObject(hdib);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+        out
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2590,6 +2799,65 @@ pub fn draw_polyline(dc: &ID2D1DeviceContext, pts: &[(f32, f32)], stroke_w: f32,
             }
         }
     }
+}
+
+/// Draws a filled sparkline area + crisp top polyline inside `[x, y, w, h]`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_sparkline_area(
+    dc: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    values: &[f32],
+    fill_color: Rgba,
+    line_color: Rgba,
+    stroke_w: f32,
+) {
+    if w < 3.0 || h < 3.0 {
+        return;
+    }
+    if values.len() < 2 {
+        let by = y + h - 1.5;
+        draw_polyline(dc, &[(x, by), (x + w, by)], stroke_w.max(1.0), line_color);
+        return;
+    }
+    let usable_h = (h - 2.0).max(1.0);
+    let bottom = y + h;
+    let count = values.len();
+    let step = w / (count - 1) as f32;
+    let mut pts = Vec::with_capacity(count);
+    for (i, &val) in values.iter().enumerate() {
+        let px = x + i as f32 * step;
+        let py = bottom - usable_h * val.clamp(0.0, 1.0);
+        pts.push((px, py));
+    }
+
+    unsafe {
+        if let Ok(path) = d2d_factory.CreatePathGeometry() {
+            if let Ok(sink) = path.Open() {
+                sink.BeginFigure(
+                    D2D_POINT_2F { x: x, y: bottom },
+                    D2D1_FIGURE_BEGIN_FILLED,
+                );
+                for &(px, py) in &pts {
+                    sink.AddLine(D2D_POINT_2F { x: px, y: py });
+                }
+                sink.AddLine(D2D_POINT_2F {
+                    x: pts.last().map(|p| p.0).unwrap_or(x + w),
+                    y: bottom,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_ok() {
+                    if let Some(fb) = brush(dc, fill_color) {
+                        dc.FillGeometry(&path, &fb, None);
+                    }
+                }
+            }
+        }
+    }
+    draw_polyline(dc, &pts, stroke_w, line_color);
 }
 
 fn cached_linear_gradient_brush(
@@ -5757,5 +6025,28 @@ mod tests {
         let right_luma = grid.sample_norm_rect(0.75, 1.0, 0.90, 1.0);
         assert!(left_luma < 0.12, "expected dark left segment, got {left_luma}");
         assert!(right_luma > 0.88, "expected light right segment, got {right_luma}");
+    }
+
+    #[test]
+    fn invert_glass_strip_luma_recovers_true_backdrop_without_feedback() {
+        // Pure black wallpaper under light glass tint (tint_luma=0.98, alpha=0.05) -> measured ≈ 0.049
+        let rec_black = invert_glass_strip_luma(0.05, 0.98, 0.05);
+        assert!(rec_black < 0.02, "expected recovered black backdrop, got {rec_black}");
+
+        // Pure white wallpaper under dark glass tint (tint_luma=0.09, alpha=0.25) -> measured ≈ 0.7725
+        let rec_white = invert_glass_strip_luma(0.7725, 0.09, 0.25);
+        assert!((rec_white - 1.0).abs() < 0.02, "expected recovered white backdrop, got {rec_white}");
+    }
+
+    #[test]
+    fn luma_strip_smoothing_and_range_sampling_distinguish_dark_and_light_halves() {
+        let mut raw = vec![0.05f32; 16];
+        raw.extend(vec![0.92f32; 16]);
+        let smoothed = smooth_luma_strip_3tap(&raw);
+        assert_eq!(smoothed.len(), 32);
+        let left = sample_luma_strip_range(&smoothed, 0.05, 0.35);
+        let right = sample_luma_strip_range(&smoothed, 0.65, 0.95);
+        assert!(left < 0.10, "expected dark left strip, got {left}");
+        assert!(right > 0.88, "expected light right strip, got {right}");
     }
 }

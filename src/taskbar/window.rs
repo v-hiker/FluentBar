@@ -60,8 +60,8 @@ use crate::native::{
 };
 use crate::render::motion::Spring;
 use crate::render::{
-    draw_bitmap, draw_bitmap_alpha, draw_text, draw_win11_search_icon, draw_win11_start_emblem,
-    fill_round_rect, DCompSurface, HitRect, RenderEngine, Rgba, ThemePalette,
+    draw_bitmap, draw_bitmap_alpha, draw_win11_search_icon, draw_win11_start_emblem, DCompSurface,
+    HitRect, RenderEngine, Rgba, ThemePalette,
 };
 use crate::services::SystemState;
 use crate::settings_ui::SettingsTab;
@@ -123,6 +123,104 @@ pub(crate) struct BarControlPlateStyle {
     pub hover_border: Rgba,
     pub active_fill: Rgba,
     pub active_border: Rgba,
+}
+
+const BAR_INK_DARK_SURFACE_BELOW: f32 = 0.44;
+const BAR_INK_LIGHT_SURFACE_ABOVE: f32 = 0.54;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BarInkPalette {
+    pub dark_backdrop: bool,
+    pub text_primary: Rgba,
+    pub text_secondary: Rgba,
+    pub accent: Rgba,
+    pub accent_text: Rgba,
+    pub border: Rgba,
+}
+
+#[inline]
+pub(crate) fn resolve_bar_dark_backdrop(
+    material: BackdropMaterial,
+    theme_dark: bool,
+    surface_luma: Option<f32>,
+    prev_dark_backdrop: bool,
+) -> bool {
+    if material == BackdropMaterial::Solid {
+        return theme_dark;
+    }
+    if let Some(luma) = surface_luma {
+        if luma < BAR_INK_DARK_SURFACE_BELOW {
+            true
+        } else if luma > BAR_INK_LIGHT_SURFACE_ABOVE {
+            false
+        } else {
+            prev_dark_backdrop
+        }
+    } else {
+        theme_dark
+    }
+}
+
+pub(crate) fn compute_bar_ink_palette(
+    material: BackdropMaterial,
+    theme_dark: bool,
+    surface_luma: Option<f32>,
+    prev_dark_backdrop: bool,
+) -> BarInkPalette {
+    let dark_backdrop =
+        resolve_bar_dark_backdrop(material, theme_dark, surface_luma, prev_dark_backdrop);
+    if dark_backdrop {
+        BarInkPalette {
+            dark_backdrop: true,
+            text_primary: Rgba::new(248, 250, 252, 0.96),
+            text_secondary: Rgba::new(212, 220, 232, 0.88),
+            accent: Rgba::new(96, 205, 255, 1.0),
+            accent_text: Rgba::new(12, 16, 24, 0.98),
+            border: Rgba::new(255, 255, 255, 0.22),
+        }
+    } else {
+        BarInkPalette {
+            dark_backdrop: false,
+            text_primary: Rgba::new(22, 24, 29, 0.96),
+            text_secondary: Rgba::new(66, 76, 92, 0.88),
+            accent: Rgba::new(0, 109, 210, 1.0),
+            accent_text: Rgba::new(255, 255, 255, 0.98),
+            border: Rgba::new(0, 0, 0, 0.14),
+        }
+    }
+}
+
+pub(crate) fn compute_live_bar_sample_rect(
+    bar_x: i32,
+    bar_y: i32,
+    bar_w: i32,
+    bar_h: i32,
+    scale: f32,
+    bar_edge: BarEdge,
+    bar_style: BarStyle,
+    dock_corner_radius: f32,
+) -> Option<(i32, i32, i32, i32)> {
+    let sc = scale.max(1.0);
+    let inset_x = if bar_style == BarStyle::FloatingDock {
+        let bar_h_log = bar_h as f32 / sc;
+        let dock_r = dock_corner_radius.min(bar_h_log * 0.5);
+        (dock_r * 0.7 * sc).round() as i32
+    } else {
+        (2.0 * sc).round() as i32
+    };
+    let sx = bar_x + inset_x;
+    let sw = bar_w - inset_x * 2;
+    if sw < 16 || bar_h < 8 {
+        return None;
+    }
+    let outer_rim_px = (0.5 * sc).round().clamp(1.0, 2.0) as i32;
+    let strip_h = (1.2 * sc).round().clamp(1.0, 3.0) as i32;
+    let sy = if bar_edge == BarEdge::Top {
+        (bar_y + outer_rim_px).min(bar_y + bar_h - strip_h)
+    } else {
+        (bar_y + bar_h - outer_rim_px - strip_h).max(bar_y)
+    };
+    Some((sx, sy, sw, strip_h))
 }
 
 #[inline]
@@ -346,6 +444,7 @@ pub enum BarCommand {
     ToggleSearch(POINT),
     OpenTaskView(MonitorDesc),
     ToggleQuickSettings(POINT),
+    ToggleMonitorPanel(POINT),
     ToggleCalendar(POINT),
     ToggleNotifications(POINT),
     OpenSettingsWindow,
@@ -394,6 +493,7 @@ pub struct OpenFlyoutFlags {
     pub notif: bool,
     pub ctx: bool,
     pub ime_switcher: bool,
+    pub monitor_panel: bool,
 }
 
 #[derive(Clone)]
@@ -423,6 +523,11 @@ struct BarViewState {
     rounded_backdrop: Option<crate::render::RoundedBackdropHost>,
     mica_wallpaper: Option<crate::render::MicaWallpaperCache>,
     wallpaper_luma: Option<Option<crate::render::WallpaperLumaGrid>>,
+    live_backdrop_luma: Option<Vec<f32>>,
+    segment_dark_backdrop: [bool; crate::render::LIVE_BAR_LUMA_COLS],
+    last_drawn_tint: (f32, f32),
+    last_backdrop_sample_at: Option<Instant>,
+    backdrop_resample_requested: bool,
     overlay_rgn_rect: Option<Option<RECT>>,
     overlay_hwnd: HWND,
     surface: DCompSurface,
@@ -2401,6 +2506,11 @@ impl TaskbarManager {
                     rounded_backdrop,
                     mica_wallpaper: None,
                     wallpaper_luma: None,
+                    live_backdrop_luma: None,
+                    segment_dark_backdrop: [cfg.is_dark(); crate::render::LIVE_BAR_LUMA_COLS],
+                    last_drawn_tint: (if cfg.is_dark() { 0.1 } else { 0.95 }, 0.05),
+                    last_backdrop_sample_at: None,
+                    backdrop_resample_requested: true,
                     overlay_rgn_rect: None,
                     overlay_hwnd,
                     surface,
@@ -2706,12 +2816,18 @@ impl TaskbarManager {
             return;
         }
         if !self.bars.is_empty() && is_pure_visual_config_change(&self.cfg, cfg) {
+            let reset_luma = cfg.theme_mode != self.cfg.theme_mode || cfg.material != self.cfg.material;
             self.last_effective_dark = cfg.is_dark();
             self.cfg = cfg.clone();
             let bars_active = self.bars_active();
             let proxy_host_idx = self.tray_host_bar_idx().unwrap_or(0);
             let mut z_toggle_bars = Vec::new();
             for (idx, bar) in self.bars.iter_mut().enumerate() {
+                if reset_luma {
+                    bar.live_backdrop_luma = None;
+                    bar.segment_dark_backdrop = [cfg.is_dark(); crate::render::LIVE_BAR_LUMA_COLS];
+                }
+                bar.backdrop_resample_requested = true;
                 let geom = BarGeom {
                     layout_bounds: bar.layout_bounds,
                     bar_x: bar.bar_x,
@@ -2765,6 +2881,8 @@ impl TaskbarManager {
         let prev_bar_edge = self.cfg.bar_edge;
         let prev_bar_height = self.cfg.bar_height;
 
+        let prev_theme_mode = self.cfg.theme_mode;
+        let prev_material = self.cfg.material;
         let dark_changed = cfg.is_dark() != self.last_effective_dark;
         self.last_effective_dark = cfg.is_dark();
 
@@ -2870,6 +2988,15 @@ impl TaskbarManager {
                 bar.needs_render = true;
             }
             self.wake_vsync();
+        }
+        if need_in_place {
+            for bar in &mut self.bars {
+                if cfg.theme_mode != prev_theme_mode || cfg.material != prev_material {
+                    bar.live_backdrop_luma = None;
+                    bar.segment_dark_backdrop = [cfg.is_dark(); crate::render::LIVE_BAR_LUMA_COLS];
+                }
+                bar.backdrop_resample_requested = true;
+            }
         }
         self.plugin_width_px = if cfg.hide_native_taskbar {
             let host_idx = self.tray_host_bar_idx().unwrap_or(0);
@@ -3645,7 +3772,8 @@ impl TaskbarManager {
             || prev.battery.charging != sys.battery.charging
             || prev.battery.percent != sys.battery.percent;
         let notifications_changed = prev.unread_notifications != sys.unread_notifications;
-        let telemetry_changed = prev.sys_cpu_pct != sys.sys_cpu_pct
+        let telemetry_changed = prev.telemetry.sample_seq != sys.telemetry.sample_seq
+            || prev.sys_cpu_pct != sys.sys_cpu_pct
             || prev.sys_gpu_pct != sys.sys_gpu_pct
             || prev.sys_mem_pct != sys.sys_mem_pct
             || prev.sys_net_down_bps != sys.sys_net_down_bps
@@ -4438,6 +4566,10 @@ impl TaskbarManager {
 
         let (
             luma_grid,
+            live_strip,
+            seg_dark,
+            bar_x_px,
+            bar_w_px,
             mon_w_px,
             bar_v0,
             bar_v1,
@@ -4495,6 +4627,15 @@ impl TaskbarManager {
             let tint_luma =
                 (0.2126 * eff_tint.r + 0.7152 * eff_tint.g + 0.0722 * eff_tint.b).clamp(0.0, 1.0);
             let tint_a = eff_tint.a.clamp(0.0, 1.0);
+            bar.last_drawn_tint = (tint_luma, tint_a);
+            let live_strip = if matches!(eff_mat, BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic) {
+                bar.live_backdrop_luma.clone()
+            } else {
+                None
+            };
+            let seg_dark = bar.segment_dark_backdrop;
+            let bar_x_px = bar.bar_x;
+            let bar_w_px = bar.bar_w.max(1) as f32;
             const CTRL_INSET_V: f32 = 5.0;
             let ctrl_h = (bar_h - CTRL_INSET_V * 2.0).max(20.0);
             let ctrl_y = bar_top + CTRL_INSET_V;
@@ -4508,6 +4649,10 @@ impl TaskbarManager {
             );
             (
                 luma_grid,
+                live_strip,
+                seg_dark,
+                bar_x_px,
+                bar_w_px,
                 mon_w_px,
                 bar_v0,
                 bar_v1,
@@ -4523,16 +4668,56 @@ impl TaskbarManager {
             )
         };
         let bar_style_now = cfg.bar_style;
-        let plate_style_for = |rect_x: f32, rect_w: f32| -> BarControlPlateStyle {
-            let local_luma = luma_grid.as_ref().map(|grid| {
+        let seg_dark_cell = std::cell::RefCell::new(seg_dark);
+        let surface_luma_for = |rect_x: f32, rect_w: f32| -> Option<f32> {
+            if eff_mat_for_plate == BackdropMaterial::Solid {
+                return None;
+            }
+            if let Some(strip) = live_strip.as_ref() {
+                let sx0 = ov_x_px as f32 + rect_x * plate_sc;
+                let sx1 = sx0 + rect_w.max(1.0) * plate_sc;
+                let u0 = ((sx0 - bar_x_px as f32) / bar_w_px).clamp(0.0, 1.0);
+                let u1 = ((sx1 - bar_x_px as f32) / bar_w_px).clamp(0.0, 1.0);
+                let bg_luma = crate::render::sample_luma_strip_range(strip, u0, u1);
+                return Some((bg_luma * (1.0 - tint_a) + tint_luma * tint_a).clamp(0.0, 1.0));
+            }
+            luma_grid.as_ref().map(|grid| {
                 let sx0 = ov_x_px as f32 + rect_x * plate_sc;
                 let sx1 = sx0 + rect_w.max(1.0) * plate_sc;
                 let u0 = ((sx0 - mon_left as f32) / mon_w_px).clamp(0.0, 1.0);
                 let u1 = ((sx1 - mon_left as f32) / mon_w_px).clamp(0.0, 1.0);
                 let wall_luma = grid.sample_norm_rect(u0, u1, bar_v0, bar_v1);
                 (wall_luma * (1.0 - tint_a) + tint_luma * tint_a).clamp(0.0, 1.0)
-            });
-            compute_control_plate_style(bar_style_now, eff_mat_for_plate, dark_mode, local_luma)
+            })
+        };
+        let plate_style_for = |rect_x: f32, rect_w: f32| -> BarControlPlateStyle {
+            compute_control_plate_style(
+                bar_style_now,
+                eff_mat_for_plate,
+                dark_mode,
+                surface_luma_for(rect_x, rect_w),
+            )
+        };
+        let ink_for = |rect_x: f32, rect_w: f32| -> BarInkPalette {
+            let surf = surface_luma_for(rect_x, rect_w);
+            let sx_mid = ov_x_px as f32 + (rect_x + rect_w * 0.5) * plate_sc;
+            let u_mid = ((sx_mid - bar_x_px as f32) / bar_w_px).clamp(0.0, 1.0);
+            let bucket = ((u_mid * crate::render::LIVE_BAR_LUMA_COLS as f32).floor() as usize)
+                .min(crate::render::LIVE_BAR_LUMA_COLS - 1);
+            let mut arr = seg_dark_cell.borrow_mut();
+            let prev = arr[bucket];
+            let ink = compute_bar_ink_palette(eff_mat_for_plate, dark_mode, surf, prev);
+            arr[bucket] = ink.dark_backdrop;
+            ink
+        };
+        let pal_with_ink = |ink: BarInkPalette| -> ThemePalette {
+            let mut p = pal.clone();
+            p.text_primary = ink.text_primary;
+            p.text_secondary = ink.text_secondary;
+            p.accent = ink.accent;
+            p.accent_text = ink.accent_text;
+            p.border = ink.border;
+            p
         };
 
         {
@@ -4616,13 +4801,14 @@ impl TaskbarManager {
             if show_show_desktop {
                 let (line_x, hit) = compute_show_desktop_rect(cap_x, cap_w, bar_top, bar_h, is_dock, right_pad);
                 bar.show_desktop_rect = hit;
+                let sd_ink = ink_for(hit.x, hit.w);
                 if bar.hovered_control == Some(BarControlKind::ShowDesktop) {
                     let sd_x = line_x + 2.0;
                     let sd_w = (hit.w - 4.0).max(6.0);
                     draw_control_plate(&bar.surface, sd_x, ctrl_y, sd_w, ctrl_h, ctrl_r, plate_style_for(sd_x, sd_w), false);
-                    bar.surface.fast_fill_round_rect(line_x, bar_top + 10.0, 2.0, bar_h - 20.0, 1.0, pal.text_secondary);
+                    bar.surface.fast_fill_round_rect(line_x, bar_top + 10.0, 2.0, bar_h - 20.0, 1.0, sd_ink.text_secondary);
                 } else {
-                    bar.surface.fast_fill_rect(line_x, bar_top + 14.0, 1.0, bar_h - 28.0, pal.border);
+                    bar.surface.fast_fill_rect(line_x, bar_top + 14.0, 1.0, bar_h - 28.0, sd_ink.border);
                 }
                 rx = line_x - 4.0;
             } else {
@@ -4634,12 +4820,13 @@ impl TaskbarManager {
                 let notif_w = 34.0;
                 rx -= notif_w;
                 bar.notif_rect = HitRect::new(rx, ctrl_y, notif_w, ctrl_h);
+                let notif_ink = ink_for(rx, notif_w);
                 if open_flags.notif {
                     draw_control_plate(&bar.surface, rx, ctrl_y, notif_w, ctrl_h, ctrl_r, plate_style_for(rx, notif_w), true);
                 } else if bar.hovered_control == Some(BarControlKind::Notifications) {
                     draw_control_plate(&bar.surface, rx, ctrl_y, notif_w, ctrl_h, ctrl_r, plate_style_for(rx, notif_w), false);
                 }
-                let bell_col = if open_flags.notif { pal.accent } else { pal.text_primary };
+                let bell_col = if open_flags.notif { notif_ink.accent } else { notif_ink.text_primary };
                 if cfg.dnd_enabled {
                     crate::render::draw_dnd_bell_zz(
                         engine,
@@ -4670,8 +4857,8 @@ impl TaskbarManager {
                         let bw = if badge_txt.len() >= 3 { 20.0 } else if badge_txt.len() == 2 { 16.0 } else { 13.0 };
                         let bx = rx + notif_w - bw - 1.5;
                         let by = bar_top + 7.5;
-                        bar.surface.fast_fill_round_rect(bx, by, bw, 13.0, 6.5, pal.accent);
-                        bar.surface.fast_draw_text(&badge_txt, &engine.fonts.clock_date, bx, by - 1.0, bw, 14.0, pal.accent_text);
+                        bar.surface.fast_fill_round_rect(bx, by, bw, 13.0, 6.5, notif_ink.accent);
+                        bar.surface.fast_draw_text(&badge_txt, &engine.fonts.clock_date, bx, by - 1.0, bw, 14.0, notif_ink.accent_text);
                     }
                 }
                 rx -= 4.0;
@@ -4722,17 +4909,18 @@ impl TaskbarManager {
                 let clock_w = bar.cached_clock_w;
                 rx -= clock_w;
                 bar.clock_rect = HitRect::new(rx, ctrl_y, clock_w, ctrl_h);
+                let clock_ink = ink_for(rx, clock_w);
                 if open_flags.cal {
                     draw_control_plate(&bar.surface, rx, ctrl_y, clock_w, ctrl_h, ctrl_r, plate_style_for(rx, clock_w), true);
                 } else if bar.hovered_control == Some(BarControlKind::Clock) {
                     draw_control_plate(&bar.surface, rx, ctrl_y, clock_w, ctrl_h, ctrl_r, plate_style_for(rx, clock_w), false);
                 }
                 if bar.cached_date_str.is_empty() {
-                    bar.surface.fast_draw_text(&bar.cached_time_str, &engine.fonts.clock_bar, rx, ctrl_y, clock_w, ctrl_h, pal.text_primary);
+                    bar.surface.fast_draw_text(&bar.cached_time_str, &engine.fonts.clock_bar, rx, ctrl_y, clock_w, ctrl_h, clock_ink.text_primary);
                 } else {
                     let top_off = (bar_h - 36.0) * 0.5;
-                    bar.surface.fast_draw_text(&bar.cached_time_str, &engine.fonts.clock_bar, rx, bar_top + top_off, clock_w, 18.0, pal.text_primary);
-                    bar.surface.fast_draw_text(&bar.cached_date_str, &engine.fonts.clock_date, rx, bar_top + top_off + 17.0, clock_w, 17.0, pal.text_secondary);
+                    bar.surface.fast_draw_text(&bar.cached_time_str, &engine.fonts.clock_bar, rx, bar_top + top_off, clock_w, 18.0, clock_ink.text_primary);
+                    bar.surface.fast_draw_text(&bar.cached_date_str, &engine.fonts.clock_date, rx, bar_top + top_off + 17.0, clock_w, 17.0, clock_ink.text_secondary);
                 }
                 rx -= 4.0;
             } else {
@@ -4777,6 +4965,7 @@ impl TaskbarManager {
                     let qs_w = qs_items.len() as f32 * 22.0 + 10.0;
                     rx -= qs_w;
                     bar.qs_capsule_rect = HitRect::new(rx, ctrl_y, qs_w, ctrl_h);
+                    let qs_ink = ink_for(rx, qs_w);
                     if open_flags.qs {
                         draw_control_plate(&bar.surface, rx, ctrl_y, qs_w, ctrl_h, ctrl_r, plate_style_for(rx, qs_w), true);
                     } else if bar.hovered_control == Some(BarControlKind::QuickSettings) {
@@ -4796,11 +4985,24 @@ impl TaskbarManager {
                                     pct,
                                     false,
                                     enabled,
-                                    pal.text_primary,
+                                    qs_ink.text_primary,
                                     pal.bar_tint,
                                 );
                             }
                             QsCapItem::Glyph(glyph, col) => {
+                                let eff_col = if glyph == "\u{E702}" {
+                                    let any_bt_conn = sys.bt_devices.iter().any(|d| d.audio_connected || d.connected);
+                                    if !sys.bt_enabled {
+                                        qs_ink.text_secondary
+                                    } else if any_bt_conn {
+                                        qs_ink.accent
+                                    } else {
+                                        qs_ink.text_primary
+                                    }
+                                } else {
+                                    let _ = col;
+                                    qs_ink.text_primary
+                                };
                                 bar.surface.fast_draw_text(
                                     glyph,
                                     &engine.fonts.icon_md,
@@ -4808,7 +5010,7 @@ impl TaskbarManager {
                                     ctrl_y,
                                     22.0,
                                     ctrl_h,
-                                    col,
+                                    eff_col,
                                 );
                             }
                         }
@@ -4818,6 +5020,7 @@ impl TaskbarManager {
                     let qs_w = 28.0;
                     rx -= qs_w;
                     bar.qs_capsule_rect = HitRect::new(rx, ctrl_y, qs_w, ctrl_h);
+                    let qs_ink = ink_for(rx, qs_w);
                     if open_flags.qs {
                         draw_control_plate(&bar.surface, rx, ctrl_y, qs_w, ctrl_h, ctrl_r, plate_style_for(rx, qs_w), true);
                     } else if bar.hovered_control == Some(BarControlKind::QuickSettings) {
@@ -4830,7 +5033,7 @@ impl TaskbarManager {
                         ctrl_y,
                         qs_w,
                         ctrl_h,
-                        if open_flags.qs { pal.accent } else { pal.text_primary },
+                        if open_flags.qs { qs_ink.accent } else { qs_ink.text_primary },
                     );
                     rx -= 4.0;
                 }
@@ -4843,6 +5046,7 @@ impl TaskbarManager {
                 let brand_w = if ime.icon_file.is_empty() { 28.0 } else { 26.0 };
                 rx -= brand_w;
                 bar.ime_brand_rect = HitRect::new(rx, ctrl_y, brand_w, ctrl_h);
+                let brand_ink = ink_for(rx, brand_w);
                 if bar.hovered_control == Some(BarControlKind::ImeBrand) {
                     draw_control_plate(&bar.surface, rx, ctrl_y, brand_w, ctrl_h, ctrl_r, plate_style_for(rx, brand_w), false);
                 }
@@ -4862,7 +5066,7 @@ impl TaskbarManager {
                         ctrl_y,
                         brand_w,
                         ctrl_h,
-                        pal.text_primary,
+                        brand_ink.text_primary,
                     );
                 }
 
@@ -4871,13 +5075,14 @@ impl TaskbarManager {
                     let mode_w = 24.0;
                     rx -= mode_w;
                     bar.ime_mode_rect = HitRect::new(rx, ctrl_y, mode_w, ctrl_h);
+                    let mode_ink = ink_for(rx, mode_w);
                     if bar.hovered_control == Some(BarControlKind::ImeMode) {
                         draw_control_plate(&bar.surface, rx, ctrl_y, mode_w, ctrl_h, ctrl_r, plate_style_for(rx, mode_w), false);
                     }
                     if let Some(bmp) = ime
                         .mode_icon
                         .as_ref()
-                        .and_then(|ic| bar.ime_icons.get_mode_icon(dc, ic, dark_mode))
+                        .and_then(|ic| bar.ime_icons.get_mode_icon(dc, ic, mode_ink.dark_backdrop))
                     {
                         let mx = rx + (mode_w - 16.0) * 0.5;
                         let my = bar_top + (bar_h - 16.0) * 0.5;
@@ -4899,7 +5104,7 @@ impl TaskbarManager {
                         } else {
                             s.ime_en
                         };
-                        bar.surface.fast_draw_text(ime_txt, &engine.fonts.clock_bar, rx, ctrl_y, mode_w, ctrl_h, pal.text_primary);
+                        bar.surface.fast_draw_text(ime_txt, &engine.fonts.clock_bar, rx, ctrl_y, mode_w, ctrl_h, mode_ink.text_primary);
                     }
                 } else {
                     bar.ime_mode_rect = HitRect::new(0.0, 0.0, 0.0, 0.0);
@@ -4913,7 +5118,11 @@ impl TaskbarManager {
                 bar.ime_mode_rect = HitRect::new(0.0, 0.0, 0.0, 0.0);
             }
 
-            let mon_w_est = compute_sys_monitor_width(&cfg);
+            let mon_w_est = crate::taskbar::monitor::compute_monitor_width(
+                &cfg,
+                ctrl_h,
+                Lang::resolve(cfg.language),
+            );
             let incoming_drag = if show_tray && incoming_target_idx == Some(idx) {
                 self.incoming_promote_drag.clone()
             } else {
@@ -5021,7 +5230,8 @@ impl TaskbarManager {
                             // plus the crisp 100% original icon following the cursor.
                             if !bar.tray_drag_in_overflow_popup {
                                 if !bar.tray_drag_over_overflow {
-                                    let slot_fill = if dark_mode {
+                                    let slot_ink = ink_for(tr.x, tr.w);
+                                    let slot_fill = if slot_ink.dark_backdrop {
                                         Rgba::new(255, 255, 255, 0.08)
                                     } else {
                                         Rgba::new(0, 0, 0, 0.05)
@@ -5034,7 +5244,7 @@ impl TaskbarManager {
                                         tr.h - 1.0,
                                         6.0,
                                         1.0,
-                                        pal.accent.with_alpha(0.32),
+                                        slot_ink.accent.with_alpha(0.32),
                                     );
                                     let dst = D2D_RECT_F {
                                         left: tr.x + (tw - 16.0) * 0.5,
@@ -5042,13 +5252,14 @@ impl TaskbarManager {
                                         right: tr.x + (tw + 16.0) * 0.5,
                                         bottom: tr.y + (tr.h + 16.0) * 0.5,
                                     };
+                                    let slot_pal = pal_with_ink(slot_ink);
                                     draw_tray_icon_or_fallback_alpha(
                                         dc,
                                         engine,
                                         &mut bar.tray_bitmaps,
                                         ic,
-                                        dark_mode,
-                                        &pal,
+                                        slot_ink.dark_backdrop,
+                                        &slot_pal,
                                         dst,
                                         0.42,
                                     );
@@ -5060,6 +5271,7 @@ impl TaskbarManager {
                             }
                         } else {
                             let rect_idx = bar.tray_rects.len();
+                            let item_ink = ink_for(draw_tx, tr.w);
                             if is_drag {
                                 draw_control_plate(&bar.surface, draw_tx, ctrl_y, tr.w, ctrl_h, ctrl_r, plate_style_for(draw_tx, tr.w), true);
                             } else if bar.hovered_control == Some(BarControlKind::TrayItem(rect_idx)) && !bar.tray_drag_active {
@@ -5071,13 +5283,14 @@ impl TaskbarManager {
                                 right: draw_tx + (tw + 16.0) * 0.5,
                                 bottom: tr.y + (tr.h + 16.0) * 0.5,
                             };
+                            let item_pal = pal_with_ink(item_ink);
                             draw_tray_icon_or_fallback(
                                 dc,
                                 engine,
                                 &mut bar.tray_bitmaps,
                                 ic,
-                                dark_mode,
-                                &pal,
+                                item_ink.dark_backdrop,
+                                &item_pal,
                                 dst,
                             );
                         }
@@ -5170,6 +5383,7 @@ impl TaskbarManager {
                 let chev_w = 24.0;
                 rx -= chev_w;
                 bar.tray_overflow_rect = HitRect::new(rx, ctrl_y, chev_w, ctrl_h);
+                let chev_ink = ink_for(rx, chev_w);
                 if bar.tray_drag_over_overflow || overflow_open {
                     draw_control_plate(&bar.surface, rx, ctrl_y, chev_w, ctrl_h, ctrl_r, plate_style_for(rx, chev_w), true);
                 } else if bar.hovered_control == Some(BarControlKind::TrayOverflow) {
@@ -5186,7 +5400,7 @@ impl TaskbarManager {
                     ctrl_y,
                     chev_w,
                     ctrl_h,
-                    if bar.tray_drag_over_overflow || overflow_open { pal.accent } else { pal.text_secondary },
+                    if bar.tray_drag_over_overflow || overflow_open { chev_ink.accent } else { chev_ink.text_secondary },
                 );
 
                 // Render dragged outer tray icon cleanly above the chevron and neighbor icons
@@ -5204,13 +5418,15 @@ impl TaskbarManager {
                         right: fcx + isz * 0.5,
                         bottom: fcy + isz * 0.5,
                     };
+                    let f_ink = ink_for(ftr.x, ftr.w);
+                    let f_pal = pal_with_ink(f_ink);
                     draw_tray_icon_or_fallback(
                         dc,
                         engine,
                         &mut bar.tray_bitmaps,
                         &f_ic,
-                        dark_mode,
-                        &pal,
+                        f_ink.dark_backdrop,
+                        &f_pal,
                         dst,
                     );
                 }
@@ -5254,15 +5470,17 @@ impl TaskbarManager {
                     bar.sys_monitor_rect = HitRect::new(rx, ctrl_y, mon_w, ctrl_h);
                     let hov = bar.hovered_control == Some(BarControlKind::SysMonitor);
                     let mon_plate = plate_style_for(rx, mon_w);
-                    draw_sys_monitor_capsule_with_style(
+                    let mon_ink = ink_for(rx, mon_w);
+                    crate::taskbar::monitor::draw_monitor_strip(
                         &bar.surface.dc,
-                        &pal,
                         &engine,
                         &cfg,
                         &sys,
+                        Lang::resolve(cfg.language),
                         rx,
                         ctrl_y,
                         ctrl_h,
+                        mon_ink.dark_backdrop,
                         hov,
                         ctrl_r,
                         Some((mon_plate.hover_fill, mon_plate.hover_border)),
@@ -5312,7 +5530,8 @@ impl TaskbarManager {
                 let sep_x = rx - plugin_w_log - 5.0;
                 let sep_h = (bar_h * 0.46).max(14.0);
                 let sep_y = bar_top + (bar_h - sep_h) * 0.5;
-                let sep_col = if dark_mode {
+                let sep_ink = ink_for(sep_x - 2.0, 5.0);
+                let sep_col = if sep_ink.dark_backdrop {
                     Rgba::new(255, 255, 255, 0.26)
                 } else {
                     Rgba::new(0, 0, 0, 0.14)
@@ -5408,6 +5627,7 @@ impl TaskbarManager {
         let start_w = START_BUTTON_WIDTH;
         bar.start_rect = HitRect::new(eff_group_left, ctrl_y, start_w, ctrl_h);
         let start_hov = bar.hovered_control == Some(BarControlKind::Start);
+        let start_ink = ink_for(bar.start_rect.x, start_w);
         if open_flags.start {
             draw_control_plate(&bar.surface, bar.start_rect.x, ctrl_y, start_w, ctrl_h, ctrl_r, plate_style_for(bar.start_rect.x, start_w), true);
         } else if start_hov {
@@ -5418,7 +5638,7 @@ impl TaskbarManager {
             bar.start_rect.x + start_w * 0.5,
             bar_top + bar_h * 0.5,
             (bar_h * 0.47).clamp(18.0, 26.0),
-            cfg.is_dark(),
+            start_ink.dark_backdrop,
             start_hov || open_flags.start,
             false,
         );
@@ -5429,6 +5649,7 @@ impl TaskbarManager {
             let search_x = next_control_x;
             let search_w = SEARCH_BUTTON_WIDTH;
             bar.search_rect = HitRect::new(search_x, ctrl_y, search_w, ctrl_h);
+            let search_ink = ink_for(search_x, search_w);
             if open_flags.search {
                 draw_control_plate(&bar.surface, search_x, ctrl_y, search_w, ctrl_h, ctrl_r, plate_style_for(search_x, search_w), true);
             } else if bar.hovered_control == Some(BarControlKind::Search) {
@@ -5439,7 +5660,7 @@ impl TaskbarManager {
                 search_x + search_w * 0.5,
                 bar_top + bar_h * 0.5,
                 (bar_h * 0.40).clamp(16.0, 22.0),
-                if open_flags.search { pal.accent } else { pal.text_primary },
+                if open_flags.search { search_ink.accent } else { search_ink.text_primary },
             );
             next_control_x += search_w + LEADING_BUTTON_GAP;
         } else {
@@ -5449,6 +5670,7 @@ impl TaskbarManager {
         if show_task_view {
             let r = HitRect::new(next_control_x, ctrl_y, TASK_VIEW_BUTTON_WIDTH, ctrl_h);
             bar.task_view_rect = r;
+            let tv_ink = ink_for(r.x, r.w);
             if bar.hovered_control == Some(BarControlKind::TaskView) {
                 draw_control_plate(&bar.surface, r.x, r.y, r.w, r.h, ctrl_r, plate_style_for(r.x, r.w), false);
             }
@@ -5458,7 +5680,7 @@ impl TaskbarManager {
                 r.x + r.w * 0.5,
                 r.y + r.h * 0.5,
                 (bar_h * 0.46).clamp(18.0, 25.0),
-                cfg.is_dark(),
+                tv_ink.dark_backdrop,
                 tv_hov,
                 false,
             );
@@ -5501,7 +5723,8 @@ impl TaskbarManager {
                 let plate_h = (bar_h - 8.0).max(24.0);
                 let px = slot.center_x - plate_w * 0.5;
                 let py = slot.center_y - plate_h * 0.5;
-                let slot_fill = if dark_mode {
+                let slot_ink = ink_for(px, plate_w);
+                let slot_fill = if slot_ink.dark_backdrop {
                     Rgba::new(255, 255, 255, 0.07)
                 } else {
                     Rgba::new(0, 0, 0, 0.045)
@@ -5514,7 +5737,7 @@ impl TaskbarManager {
                     plate_h - 1.0,
                     7.0,
                     1.0,
-                    pal.accent.with_alpha(0.32),
+                    slot_ink.accent.with_alpha(0.32),
                 );
                 let g_sz = slot.size;
                 if let Some(bmp) = bar
@@ -5543,9 +5766,9 @@ impl TaskbarManager {
                     let base_col = if entry.any_flashing {
                         Rgba::new(251, 146, 60, 1.0)
                     } else if entry.any_active {
-                        pal.accent
+                        slot_ink.accent
                     } else {
-                        pal.text_secondary.with_alpha(if multi_win { 0.72 } else { 0.68 })
+                        slot_ink.text_secondary.with_alpha(if multi_win { 0.72 } else { 0.68 })
                     };
                     let pill_col = base_col.with_alpha(base_col.a * 0.42);
                     let rest_pill_y = if expand_downward { bar_top + 2.5 } else { bar_top + bar_h - 5.0 };
@@ -5590,6 +5813,7 @@ impl TaskbarManager {
             let plate_x = cx - plate_w * 0.5;
             let plate_y = draw_cy - plate_h * 0.5;
             let slot_plate = plate_style_for(plate_x, plate_w);
+            let slot_ink = ink_for(plate_x, plate_w);
             if is_dock {
                 // Atrium-style Dock plates: concentric soft wash; fade out smoothly on hover wave.
                 let dock_plate_r = compute_dock_plate_radius(
@@ -5704,9 +5928,9 @@ impl TaskbarManager {
                     let dot_col = if entry.any_flashing {
                         Rgba::new(251, 146, 60, 1.0)
                     } else if entry.any_active {
-                        pal.accent
-                    } else if dark_mode {
-                        Rgba::new(255, 255, 255, 0.58)
+                        slot_ink.accent
+                    } else if slot_ink.dark_backdrop {
+                        Rgba::new(255, 255, 255, 0.64)
                     } else {
                         Rgba::new(0, 0, 0, 0.46)
                     };
@@ -5728,9 +5952,9 @@ impl TaskbarManager {
                     let pill_col = if entry.any_flashing {
                         Rgba::new(251, 146, 60, 1.0)
                     } else if entry.any_active {
-                        pal.accent
+                        slot_ink.accent
                     } else {
-                        pal.text_secondary.with_alpha(if multi_win { 0.72 } else { 0.68 })
+                        slot_ink.text_secondary.with_alpha(if multi_win { 0.72 } else { 0.68 })
                     };
                     let rest_pill_y = if expand_downward { bar_top + 2.5 } else { bar_top + bar_h - 5.0 };
                     let pill_y = rest_pill_y + lift_dy * 0.35;
@@ -5790,6 +6014,7 @@ impl TaskbarManager {
             let ob_w = 34.0f32;
             let ob_x = layout.overflow_btn_x;
             bar.app_overflow_rect = HitRect::new(ob_x, ctrl_y, ob_w, ctrl_h);
+            let ov_ink = ink_for(ob_x, ob_w);
             if app_overflow_open_here || any_over_active {
                 draw_control_plate(&bar.surface, ob_x, ctrl_y, ob_w, ctrl_h, ctrl_r, plate_style_for(ob_x, ob_w), true);
             } else if bar.hovered_control == Some(BarControlKind::AppOverflow) {
@@ -5802,13 +6027,13 @@ impl TaskbarManager {
                 ctrl_y,
                 ob_w,
                 ctrl_h,
-                if app_overflow_open_here || any_over_active { pal.accent } else { pal.text_primary },
+                if app_overflow_open_here || any_over_active { ov_ink.accent } else { ov_ink.text_primary },
             );
             if any_over_flashing || any_over_active {
                 let pcol = if any_over_flashing {
                     Rgba::new(251, 146, 60, 1.0)
                 } else {
-                    pal.accent
+                    ov_ink.accent
                 };
                 let pill_y = if expand_downward { bar_top + 2.5 } else { bar_top + bar_h - 5.0 };
                 bar.surface.fast_fill_round_rect(ob_x + (ob_w - 12.0) * 0.5, pill_y, 12.0, 3.0, 1.5, pcol);
@@ -5849,12 +6074,13 @@ impl TaskbarManager {
                 if entry.is_running() {
                     let multi_win = entry.windows.len() > 1;
                     let zoom_ratio = (1.0 + 0.12 * lift).clamp(0.85, 2.2);
+                    let drag_ink = ink_for(fcx - fsize * 0.5, fsize);
                     let pill_col = if entry.any_flashing {
                         Rgba::new(251, 146, 60, 1.0)
                     } else if entry.any_active {
-                        pal.accent
+                        drag_ink.accent
                     } else {
-                        pal.text_secondary.with_alpha(if multi_win { 0.72 } else { 0.68 })
+                        drag_ink.text_secondary.with_alpha(if multi_win { 0.72 } else { 0.68 })
                     };
                     let rest_pill_y = if expand_downward { bar_top + 2.5 } else { bar_top + bar_h - 5.0 };
                     let pill_y = rest_pill_y + lift_y * 0.35;
@@ -5997,23 +6223,7 @@ impl TaskbarManager {
                 Some(BarControlKind::TrayItem(_)) => None,
                 Some(BarControlKind::SysMonitor) => Some((
                     bar.sys_monitor_rect,
-                    if lang == Lang::ZhCn {
-                        format!(
-                            "CPU {}% · GPU {}% · ↓ {} / ↑ {}（点击打开任务管理器）",
-                            sys.sys_cpu_pct,
-                            sys.sys_gpu_pct,
-                            format_net_rate(sys.sys_net_down_bps),
-                            format_net_rate(sys.sys_net_up_bps)
-                        )
-                    } else {
-                        format!(
-                            "CPU {}% · GPU {}% · ↓ {} / ↑ {} (Click for Task Manager)",
-                            sys.sys_cpu_pct,
-                            sys.sys_gpu_pct,
-                            format_net_rate(sys.sys_net_down_bps),
-                            format_net_rate(sys.sys_net_up_bps)
-                        )
-                    },
+                    crate::taskbar::monitor::format_monitor_tooltip(sys, cfg, lang),
                 )),
                 _ => None,
             };
@@ -6034,6 +6244,7 @@ impl TaskbarManager {
             }
         }
 
+        bar.segment_dark_backdrop = seg_dark_cell.into_inner();
         let present_ok = bar.surface.present_clean();
         if bar.surface.device_generation != bar.surface_gen {
             bar.surface_gen = bar.surface.device_generation;
@@ -7432,7 +7643,7 @@ impl TaskbarManager {
             b.hovered_slot = None;
             b.pressed_slot = None;
         }
-        let (lx, ly, pt, menu_y, ime_mode_r, ime_brand_r, tray_rects, hit_slot) = {
+        let (lx, ly, pt, menu_y, ime_mode_r, ime_brand_r, mon_rect, tray_rects, hit_slot) = {
             let bar = &mut self.bars[idx];
             bar.anim.sync_len_params(
                 bar.entries.len(),
@@ -7464,12 +7675,26 @@ impl TaskbarManager {
                 menu_y,
                 bar.ime_mode_rect,
                 bar.ime_brand_rect,
+                bar.sys_monitor_rect,
                 bar.tray_rects.clone(),
                 hit_slot,
             )
         };
         self.render_bar(idx);
         self.wake_vsync();
+
+        if mon_rect.w > 0.0 && mon_rect.contains(lx, ly) {
+            let bar = &self.bars[idx];
+            let anchor_x = bar.ov_x + ((mon_rect.x + mon_rect.w * 0.5) * bar.scale).round() as i32;
+            let anchor_y = if is_top {
+                bar.bar_y + bar.bar_h
+            } else {
+                bar.bar_y
+            };
+            self.pending_cmds
+                .push(BarCommand::ToggleMonitorPanel(POINT { x: anchor_x, y: anchor_y }));
+            return;
+        }
 
         if (ime_mode_r.w > 0.0 && ime_mode_r.contains(lx, ly))
             || (ime_brand_r.w > 0.0 && ime_brand_r.contains(lx, ly))
@@ -8596,7 +8821,107 @@ impl TaskbarManager {
                 self.render_all();
             }
         }
+        if self.refresh_live_backdrop_luma(screenshot_active) && !self.is_animating {
+            self.render_dirty_bars();
+        }
         self.sync_interact_timer();
+    }
+
+    fn refresh_live_backdrop_luma(&mut self, screenshot_active: bool) -> bool {
+        if screenshot_active
+            || self.is_animating
+            || !matches!(
+                self.cfg.material,
+                BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic
+            )
+        {
+            return false;
+        }
+        let any_flyout_open = self.open_flyouts != OpenFlyoutFlags::default()
+            || self.tray_overflow.as_ref().is_some_and(|p| p.visible)
+            || self.app_overflow.as_ref().is_some_and(|p| p.visible)
+            || self.thumbnails.as_ref().is_some_and(|t| t.visible);
+        if any_flyout_open {
+            return false;
+        }
+        let now = Instant::now();
+        let mut any_changed = false;
+        for bar in &mut self.bars {
+            if bar.hidden_for_fullscreen
+                || bar.auto_hidden
+                || !bar.first_frame_presented
+                || bar.hovered_slot.is_some()
+                || bar.drag_active
+                || bar.tray_drag_active
+            {
+                continue;
+            }
+            let wait = if bar.live_backdrop_luma.is_none() {
+                Duration::from_millis(0)
+            } else if bar.backdrop_resample_requested {
+                Duration::from_millis(160)
+            } else {
+                Duration::from_millis(700)
+            };
+            if bar
+                .last_backdrop_sample_at
+                .is_some_and(|t| now.duration_since(t) < wait)
+            {
+                continue;
+            }
+            bar.last_backdrop_sample_at = Some(now);
+            bar.backdrop_resample_requested = false;
+            let Some((sx, sy, sw, sh)) = compute_live_bar_sample_rect(
+                bar.bar_x,
+                bar.bar_y,
+                bar.bar_w,
+                bar.bar_h,
+                bar.scale,
+                self.cfg.bar_edge,
+                self.cfg.bar_style,
+                self.cfg.dock_corner_radius,
+            ) else {
+                continue;
+            };
+            let (tint_luma, tint_a) = bar.last_drawn_tint;
+            let Some(new_strip) =
+                crate::render::sample_live_bar_strip_luma(sx, sy, sw, sh, tint_luma, tint_a)
+            else {
+                continue;
+            };
+            let changed = match bar.live_backdrop_luma.as_ref() {
+                None => true,
+                Some(prev) if prev.len() != new_strip.len() => true,
+                Some(prev) => {
+                    let mut diff = false;
+                    for (i, (&p, &n)) in prev.iter().zip(new_strip.iter()).enumerate() {
+                        if (p - n).abs() > 0.04 {
+                            diff = true;
+                            break;
+                        }
+                        let surf = (n * (1.0 - tint_a) + tint_luma * tint_a).clamp(0.0, 1.0);
+                        let prev_dark = bar.segment_dark_backdrop[i];
+                        let next_dark = resolve_bar_dark_backdrop(
+                            self.cfg.material,
+                            self.cfg.is_dark(),
+                            Some(surf),
+                            prev_dark,
+                        );
+                        if next_dark != prev_dark {
+                            diff = true;
+                            break;
+                        }
+                    }
+                    diff
+                }
+            };
+            bar.live_backdrop_luma = Some(new_strip);
+            if changed {
+                bar.needs_render = true;
+                any_changed = true;
+            }
+        }
+        any_changed
     }
 
     fn refresh_native_app_order(&mut self) {
@@ -8740,6 +9065,9 @@ impl TaskbarManager {
         self.refresh_native_app_order();
         self.refresh_entries();
         self.sync_tray_partition();
+        if self.refresh_live_backdrop_luma(screenshot_active) {
+            need_render = true;
+        }
         if need_render {
             self.render_all();
         } else {
@@ -8844,6 +9172,8 @@ impl TaskbarManager {
         for b in &mut self.bars {
             b.mica_wallpaper = None;
             b.wallpaper_luma = None;
+            b.live_backdrop_luma = None;
+            b.backdrop_resample_requested = true;
             b.needs_render = true;
         }
     }
@@ -9344,6 +9674,9 @@ impl TaskbarManager {
             if !fg_now.0.is_null() && !self.is_bar_chrome_hwnd(fg_now) {
                 self.last_external_fg = Some((fg_now.0 as isize, Instant::now()));
             }
+            for b in &mut self.bars {
+                b.backdrop_resample_requested = true;
+            }
             notify_ime_foreground_changed(self.last_external_fg_hwnd());
             let _ = self.sync_fullscreen_visibility();
             return Some(LRESULT(0));
@@ -9821,186 +10154,12 @@ pub fn compute_show_desktop_rect(
     (line_x, hit)
 }
 
-const SYS_NET_TWO_ROW_COL_W: f32 = 84.0;
-const SYS_NET_SINGLE_COL_W: f32 = 60.0;
-const SYS_NET_MINIMAL_COL_W: f32 = 62.0;
-
 pub fn compute_sys_monitor_width(cfg: &Config) -> f32 {
-    let pct_count = u8::from(cfg.sys_monitor_show_cpu)
-        + u8::from(cfg.sys_monitor_show_gpu)
-        + u8::from(cfg.sys_monitor_show_mem);
-    if pct_count == 0 && !cfg.sys_monitor_show_net {
-        return 0.0;
-    }
-    match cfg.sys_monitor_layout {
-        SysMonitorLayout::TwoRow => {
-            let mut w = 10.0 + pct_count as f32 * 38.0;
-            if cfg.sys_monitor_show_net {
-                w += SYS_NET_TWO_ROW_COL_W + 4.0;
-            }
-            w
-        }
-        SysMonitorLayout::SingleLine => {
-            let mut w = 12.0 + pct_count as f32 * 60.0;
-            if cfg.sys_monitor_show_net {
-                w += SYS_NET_SINGLE_COL_W * 2.0 + 6.0;
-            }
-            w
-        }
-        SysMonitorLayout::Minimal => {
-            let mut w = 8.0 + pct_count as f32 * 36.0;
-            if cfg.sys_monitor_show_net {
-                w += SYS_NET_MINIMAL_COL_W + 4.0;
-            }
-            w
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn draw_sys_monitor_capsule(
-    dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
-    pal: &ThemePalette,
-    engine: &RenderEngine,
-    cfg: &Config,
-    sys: &SystemState,
-    x: f32,
-    y: f32,
-    h: f32,
-    hovered: bool,
-) -> f32 {
-    let plate = compute_control_plate_style(cfg.bar_style, cfg.material, cfg.is_dark(), None);
-    draw_sys_monitor_capsule_with_style(
-        dc,
-        pal,
-        engine,
+    crate::taskbar::monitor::compute_monitor_width(
         cfg,
-        sys,
-        x,
-        y,
-        h,
-        hovered,
-        6.0,
-        Some((plate.hover_fill, plate.hover_border)),
+        cfg.bar_height as f32,
+        Lang::resolve(cfg.language),
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn draw_sys_monitor_capsule_with_style(
-    dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
-    pal: &ThemePalette,
-    engine: &RenderEngine,
-    cfg: &Config,
-    sys: &SystemState,
-    x: f32,
-    y: f32,
-    h: f32,
-    hovered: bool,
-    radius: f32,
-    hover_style: Option<(Rgba, Rgba)>,
-) -> f32 {
-    let w = compute_sys_monitor_width(cfg);
-    if w <= 0.0 {
-        return 0.0;
-    }
-    let (bg, border) = if hovered {
-        hover_style.unwrap_or((pal.card_hover, Rgba::new(0, 0, 0, 0.0)))
-    } else {
-        (
-            pal.pill_bg.with_alpha((pal.pill_bg.a * 0.72).max(0.10)),
-            Rgba::new(0, 0, 0, 0.0),
-        )
-    };
-    fill_round_rect(dc, x, y, w, h, radius, bg);
-    if border.a > 0.005 {
-        crate::render::stroke_round_rect(
-            dc,
-            x + 0.5,
-            y + 0.5,
-            (w - 1.0).max(1.0),
-            (h - 1.0).max(1.0),
-            radius,
-            1.0,
-            border,
-        );
-    }
-
-    let cpu_col = if cfg.sys_monitor_colored { Rgba::new(0, 132, 224, 1.0) } else { pal.text_secondary };
-    let gpu_col = if cfg.sys_monitor_colored { Rgba::new(214, 58, 136, 1.0) } else { pal.text_secondary };
-    let mem_col = if cfg.sys_monitor_colored { Rgba::new(139, 92, 246, 1.0) } else { pal.text_secondary };
-    let dn_col = if cfg.sys_monitor_colored { Rgba::new(22, 163, 74, 1.0) } else { pal.text_primary };
-    let up_col = if cfg.sys_monitor_colored { Rgba::new(14, 165, 233, 1.0) } else { pal.text_secondary };
-
-    let mut cx = x + 6.0;
-    match cfg.sys_monitor_layout {
-        SysMonitorLayout::TwoRow => {
-            let top_r = y + (h - 28.0) * 0.5;
-            if cfg.sys_monitor_show_cpu {
-                draw_text(dc, "CPU", &engine.fonts.caption_bold, cx, top_r, 34.0, 14.0, cpu_col);
-                draw_text(dc, &format!("{}%", sys.sys_cpu_pct), &engine.fonts.caption_bold, cx, top_r + 13.0, 34.0, 15.0, pal.text_primary);
-                cx += 38.0;
-            }
-            if cfg.sys_monitor_show_gpu {
-                draw_text(dc, "GPU", &engine.fonts.caption_bold, cx, top_r, 34.0, 14.0, gpu_col);
-                draw_text(dc, &format!("{}%", sys.sys_gpu_pct), &engine.fonts.caption_bold, cx, top_r + 13.0, 34.0, 15.0, pal.text_primary);
-                cx += 38.0;
-            }
-            if cfg.sys_monitor_show_mem {
-                draw_text(dc, "MEM", &engine.fonts.caption_bold, cx, top_r, 34.0, 14.0, mem_col);
-                draw_text(dc, &format!("{}%", sys.sys_mem_pct), &engine.fonts.caption_bold, cx, top_r + 13.0, 34.0, 15.0, pal.text_primary);
-                cx += 38.0;
-            }
-            if cfg.sys_monitor_show_net {
-                let dn_txt = format!("↓ {}", format_net_rate(sys.sys_net_down_bps));
-                let up_txt = format!("↑ {}", format_net_rate(sys.sys_net_up_bps));
-                draw_text(dc, &dn_txt, &engine.fonts.caption, cx, top_r, SYS_NET_TWO_ROW_COL_W, 14.0, dn_col);
-                draw_text(dc, &up_txt, &engine.fonts.caption, cx, top_r + 13.0, SYS_NET_TWO_ROW_COL_W, 15.0, up_col);
-            }
-        }
-        SysMonitorLayout::SingleLine => {
-            let cy = y + (h - 16.0) * 0.5;
-            if cfg.sys_monitor_show_cpu {
-                draw_text(dc, "CPU", &engine.fonts.caption_bold_left, cx, cy, 26.0, 16.0, cpu_col);
-                draw_text(dc, &format!("{}%", sys.sys_cpu_pct), &engine.fonts.caption_bold_left, cx + 27.0, cy, 30.0, 16.0, pal.text_primary);
-                cx += 60.0;
-            }
-            if cfg.sys_monitor_show_gpu {
-                draw_text(dc, "GPU", &engine.fonts.caption_bold_left, cx, cy, 26.0, 16.0, gpu_col);
-                draw_text(dc, &format!("{}%", sys.sys_gpu_pct), &engine.fonts.caption_bold_left, cx + 27.0, cy, 30.0, 16.0, pal.text_primary);
-                cx += 60.0;
-            }
-            if cfg.sys_monitor_show_mem {
-                draw_text(dc, "MEM", &engine.fonts.caption_bold_left, cx, cy, 30.0, 16.0, mem_col);
-                draw_text(dc, &format!("{}%", sys.sys_mem_pct), &engine.fonts.caption_bold_left, cx + 31.0, cy, 28.0, 16.0, pal.text_primary);
-                cx += 60.0;
-            }
-            if cfg.sys_monitor_show_net {
-                let dn = format!("↓{}", format_net_rate_compact(sys.sys_net_down_bps));
-                let up = format!("↑{}", format_net_rate_compact(sys.sys_net_up_bps));
-                draw_text(dc, &dn, &engine.fonts.caption_left, cx, cy, SYS_NET_SINGLE_COL_W, 16.0, dn_col);
-                draw_text(dc, &up, &engine.fonts.caption_left, cx + SYS_NET_SINGLE_COL_W + 2.0, cy, SYS_NET_SINGLE_COL_W, 16.0, up_col);
-            }
-        }
-        SysMonitorLayout::Minimal => {
-            let cy = y + (h - 16.0) * 0.5;
-            if cfg.sys_monitor_show_cpu {
-                draw_text(dc, &format!("C{}%", sys.sys_cpu_pct), &engine.fonts.caption_bold_center, cx, cy, 34.0, 16.0, cpu_col);
-                cx += 36.0;
-            }
-            if cfg.sys_monitor_show_gpu {
-                draw_text(dc, &format!("G{}%", sys.sys_gpu_pct), &engine.fonts.caption_bold_center, cx, cy, 34.0, 16.0, gpu_col);
-                cx += 36.0;
-            }
-            if cfg.sys_monitor_show_mem {
-                draw_text(dc, &format!("M{}%", sys.sys_mem_pct), &engine.fonts.caption_bold_center, cx, cy, 34.0, 16.0, mem_col);
-                cx += 36.0;
-            }
-            if cfg.sys_monitor_show_net {
-                draw_text(dc, &format!("↓{}", format_net_rate_compact(sys.sys_net_down_bps)), &engine.fonts.caption_center, cx, cy, SYS_NET_MINIMAL_COL_W, 16.0, dn_col);
-            }
-        }
-    }
-    w
 }
 
 fn compute_bar_geometry(
@@ -10533,21 +10692,23 @@ mod tests {
     #[test]
     fn sys_monitor_width_tracks_enabled_metrics_and_layout() {
         let mut cfg = Config::default();
-        cfg.sys_monitor_show_cpu = false;
-        cfg.sys_monitor_show_gpu = false;
-        cfg.sys_monitor_show_mem = false;
-        cfg.sys_monitor_show_net = false;
+        cfg.sys_monitor_metrics.clear();
         assert_eq!(compute_sys_monitor_width(&cfg), 0.0);
 
-        cfg.sys_monitor_show_cpu = true;
-        cfg.sys_monitor_show_mem = true;
-        cfg.sys_monitor_layout = SysMonitorLayout::TwoRow;
-        let w_two = compute_sys_monitor_width(&cfg);
-        cfg.sys_monitor_layout = SysMonitorLayout::SingleLine;
-        let w_single = compute_sys_monitor_width(&cfg);
-        cfg.sys_monitor_layout = SysMonitorLayout::Minimal;
-        let w_min = compute_sys_monitor_width(&cfg);
-        assert!(w_single > w_two && w_two > w_min && w_min > 0.0);
+        cfg.sys_monitor_metrics = vec![
+            crate::config::SysMonitorMetric::Cpu,
+            crate::config::SysMonitorMetric::Memory,
+            crate::config::SysMonitorMetric::Network,
+        ];
+        cfg.sys_monitor_layout = SysMonitorLayout::Labels;
+        let w_labels = compute_sys_monitor_width(&cfg);
+        cfg.sys_monitor_layout = SysMonitorLayout::Curves;
+        let w_curves = compute_sys_monitor_width(&cfg);
+        cfg.sys_monitor_layout = SysMonitorLayout::Capsules;
+        let w_capsules = compute_sys_monitor_width(&cfg);
+        cfg.sys_monitor_layout = SysMonitorLayout::Figures;
+        let w_figures = compute_sys_monitor_width(&cfg);
+        assert!(w_curves > w_labels && w_capsules > w_labels && w_figures > 80.0);
     }
 
     #[test]
@@ -11532,6 +11693,53 @@ mod tests {
         assert!(!should_handle_volume_wheel(true, cap, 1580.0));
         assert!(should_handle_volume_wheel(true, cap, 1584.0));
         assert!(should_handle_volume_wheel(true, cap, 1650.0));
+    }
+
+    #[test]
+    fn bar_ink_palette_adapts_to_dark_glass_and_respects_hysteresis() {
+        // Light theme + LiquidGlass over black backdrop -> light ink (dark_backdrop=true)
+        let dark_bg_ink = compute_bar_ink_palette(
+            BackdropMaterial::LiquidGlass,
+            false,
+            Some(0.08),
+            false,
+        );
+        assert!(dark_bg_ink.dark_backdrop);
+        assert!(dark_bg_ink.text_primary.r > 0.9);
+        assert!(dark_bg_ink.border.r > 0.9);
+
+        // Light theme + LiquidGlass over bright backdrop -> dark ink (dark_backdrop=false)
+        let light_bg_ink = compute_bar_ink_palette(
+            BackdropMaterial::LiquidGlass,
+            false,
+            Some(0.88),
+            true,
+        );
+        assert!(!light_bg_ink.dark_backdrop);
+        assert!(light_bg_ink.text_primary.r < 0.2);
+
+        // Deadband hysteresis (0.44..=0.54) preserves previous polarity
+        assert!(resolve_bar_dark_backdrop(BackdropMaterial::LiquidGlass, false, Some(0.49), true));
+        assert!(!resolve_bar_dark_backdrop(BackdropMaterial::LiquidGlass, false, Some(0.49), false));
+
+        // Solid material strictly follows theme_dark regardless of sampled luminance
+        assert!(!resolve_bar_dark_backdrop(BackdropMaterial::Solid, false, Some(0.05), true));
+        assert!(resolve_bar_dark_backdrop(BackdropMaterial::Solid, true, Some(0.95), false));
+    }
+
+    #[test]
+    fn live_bar_sample_rect_avoids_borders_controls_and_dock_corners() {
+        let win11 = compute_live_bar_sample_rect(0, 2064, 3840, 96, 2.0, BarEdge::Bottom, BarStyle::Windows11, 24.0)
+            .expect("valid win11 sample rect");
+        assert!(win11.0 >= 4 && win11.2 <= 3832);
+        // Strip sits on bottom screen-edge glass margin (2064 + 92..95), below running dots and away from top window blur bleed
+        assert!(win11.1 >= 2064 + 92 && win11.1 + win11.3 <= 2064 + 95);
+
+        let dock_top = compute_live_bar_sample_rect(400, 12, 1000, 96, 2.0, BarEdge::Top, BarStyle::FloatingDock, 24.0)
+            .expect("valid dock sample rect");
+        assert!(dock_top.0 > 420 && dock_top.2 < 960);
+        // On top edge, strip sits on top screen-edge glass margin (12 + 1..4), above top running dots and away from bottom blur bleed
+        assert!(dock_top.1 >= 12 + 1 && dock_top.1 + dock_top.3 <= 12 + 4);
     }
 }
 

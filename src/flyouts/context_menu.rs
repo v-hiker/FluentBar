@@ -68,6 +68,7 @@ pub enum ContextMenuAction {
     OpenFluentPanel(FluentPanel, POINT),
     ToggleNativeTakeover,
     ToggleBarStyle,
+    SetMonitorLayout(crate::config::SysMonitorLayout),
     RestartApp,
     RestoreNativeAndExit,
     ToggleDnd,

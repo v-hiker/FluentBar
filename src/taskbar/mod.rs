@@ -2,6 +2,7 @@ pub mod app_overflow;
 mod argus_popup;
 pub mod ime;
 pub mod jumplist;
+pub mod monitor;
 pub(crate) mod native_order;
 pub mod plugins;
 pub mod thumbnail;

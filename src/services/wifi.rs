@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{GUID, PCWSTR};
@@ -9,7 +9,7 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
 use crate::native::to_wide;
 use crate::services::{
-    BatteryInfo, PowerMode, SystemState, WifiNetworkInfo, WifiSavedProfile,
+    BatteryInfo, PowerMode, SystemState, WifiConnectError, WifiNetworkInfo, WifiSavedProfile,
 };
 
 // Dynamic wlanapi.dll bindings for clean GNU linking
@@ -92,6 +92,10 @@ type FnWlanConnect = unsafe extern "system" fn(HANDLE, *const GUID, *const WlanC
 type FnWlanDisconnect = unsafe extern "system" fn(HANDLE, *const GUID, *mut c_void) -> u32;
 type FnWlanScan = unsafe extern "system" fn(HANDLE, *const GUID, *const Dot11Ssid, *const c_void, *mut c_void) -> u32;
 type FnWlanGetProfileList = unsafe extern "system" fn(HANDLE, *const GUID, *mut c_void, *mut *mut WlanProfileInfoList) -> u32;
+type FnWlanSetProfile = unsafe extern "system" fn(HANDLE, *const GUID, u32, PCWSTR, PCWSTR, i32, *mut c_void, *mut u32) -> u32;
+type FnWlanDeleteProfile = unsafe extern "system" fn(HANDLE, *const GUID, PCWSTR, *mut c_void) -> u32;
+
+const WLAN_PROFILE_USER: u32 = 2;
 
 struct WlanApi {
     open: FnWlanOpenHandle,
@@ -103,6 +107,8 @@ struct WlanApi {
     disconnect: FnWlanDisconnect,
     scan: Option<FnWlanScan>,
     get_profile_list: Option<FnWlanGetProfileList>,
+    set_profile: Option<FnWlanSetProfile>,
+    delete_profile: Option<FnWlanDeleteProfile>,
 }
 
 fn wlan_api() -> Option<&'static WlanApi> {
@@ -126,9 +132,19 @@ fn wlan_api() -> Option<&'static WlanApi> {
             disconnect: load!("WlanDisconnect", FnWlanDisconnect)?,
             scan: load!("WlanScan", FnWlanScan),
             get_profile_list: load!("WlanGetProfileList", FnWlanGetProfileList),
+            set_profile: load!("WlanSetProfile", FnWlanSetProfile),
+            delete_profile: load!("WlanDeleteProfile", FnWlanDeleteProfile),
         })
     })
     .as_ref()
+}
+
+fn pick_primary_interface(infos: &[WlanInterfaceInfo]) -> &WlanInterfaceInfo {
+    infos
+        .iter()
+        .find(|i| i.state == 1)
+        .or_else(|| infos.iter().find(|i| i.state != 0))
+        .unwrap_or(&infos[0])
 }
 
 // Dynamic powrprof.dll for Power Mode
@@ -288,7 +304,7 @@ fn refresh_wifi_internal(state: &Arc<Mutex<SystemState>>, include_networks: bool
         let mut enabled = false;
         let mut current_ssid = String::new();
         let mut current_signal = 0u32;
-        let mut nets_out = Vec::new();
+        let mut nets_out: Vec<WifiNetworkInfo> = Vec::new();
         let mut saved_names = Vec::new();
 
         if (api.enum_if)(client, std::ptr::null_mut(), &mut if_list) == 0 && !if_list.is_null() {
@@ -296,7 +312,7 @@ fn refresh_wifi_internal(state: &Arc<Mutex<SystemState>>, include_networks: bool
             if count > 0 {
                 avail = true;
                 let infos = std::slice::from_raw_parts((*if_list).interface_info.as_ptr(), count);
-                let first = &infos[0];
+                let first = pick_primary_interface(infos);
                 enabled = first.state != 0;
 
                 if include_networks {
@@ -305,16 +321,26 @@ fn refresh_wifi_internal(state: &Arc<Mutex<SystemState>>, include_networks: bool
                 let saved_set: HashSet<&str> = saved_names.iter().map(|s| s.as_str()).collect();
 
                 let mut net_list: *mut WlanAvailableNetworkList = std::ptr::null_mut();
-                if (api.avail_nets)(client, &first.interface_guid, 0, std::ptr::null_mut(), &mut net_list) == 0
-                    && !net_list.is_null()
-                {
+                let mut net_rc =
+                    (api.avail_nets)(client, &first.interface_guid, 2, std::ptr::null_mut(), &mut net_list);
+                if net_rc != 0 || net_list.is_null() {
+                    net_list = std::ptr::null_mut();
+                    net_rc = (api.avail_nets)(
+                        client,
+                        &first.interface_guid,
+                        0,
+                        std::ptr::null_mut(),
+                        &mut net_list,
+                    );
+                }
+                if net_rc == 0 && !net_list.is_null() {
                     let ncount = (*net_list).number_of_items as usize;
                     let nets = std::slice::from_raw_parts((*net_list).network.as_ptr(), ncount);
-                    let mut seen = HashSet::new();
+                    let mut idx_by_ssid: HashMap<String, usize> = HashMap::new();
                     for n in nets {
                         let slen = (n.dot11_ssid.ssid_length as usize).min(32);
                         let ssid = String::from_utf8_lossy(&n.dot11_ssid.ssid[..slen]).to_string();
-                        if ssid.is_empty() || !seen.insert(ssid.clone()) {
+                        if ssid.is_empty() {
                             continue;
                         }
                         let is_conn = (n.flags & 0x1) != 0;
@@ -326,20 +352,40 @@ fn refresh_wifi_internal(state: &Arc<Mutex<SystemState>>, include_networks: bool
                         let prof = String::from_utf16_lossy(&n.profile_name[..plen]);
                         if is_conn {
                             current_ssid = ssid.clone();
-                            current_signal = n.wlan_signal_quality;
+                            current_signal = current_signal.max(n.wlan_signal_quality);
                         }
                         if include_networks {
-                            let is_saved = !prof.is_empty()
+                            let is_saved_entry = !prof.is_empty()
                                 || saved_set.contains(ssid.as_str())
                                 || (!prof.is_empty() && saved_set.contains(prof.as_str()));
-                            nets_out.push(WifiNetworkInfo {
-                                ssid,
-                                signal: n.wlan_signal_quality,
-                                secured: n.security_enabled != 0,
-                                connected: is_conn,
-                                is_saved,
-                                profile_name: prof,
-                            });
+                            if let Some(&existing_idx) = idx_by_ssid.get(&ssid) {
+                                let entry = &mut nets_out[existing_idx];
+                                entry.signal = entry.signal.max(n.wlan_signal_quality);
+                                entry.connected |= is_conn;
+                                entry.secured |= n.security_enabled != 0;
+                                entry.is_saved |= is_saved_entry;
+                                if entry.profile_name.is_empty() && !prof.is_empty() {
+                                    entry.profile_name = prof;
+                                }
+                                if entry.auth_algo == 0 && n.dot11_default_auth_algorithm != 0 {
+                                    entry.auth_algo = n.dot11_default_auth_algorithm;
+                                }
+                                if entry.cipher_algo == 0 && n.dot11_default_cipher_algorithm != 0 {
+                                    entry.cipher_algo = n.dot11_default_cipher_algorithm;
+                                }
+                            } else {
+                                idx_by_ssid.insert(ssid.clone(), nets_out.len());
+                                nets_out.push(WifiNetworkInfo {
+                                    ssid,
+                                    signal: n.wlan_signal_quality,
+                                    secured: n.security_enabled != 0,
+                                    connected: is_conn,
+                                    is_saved: is_saved_entry,
+                                    profile_name: prof,
+                                    auth_algo: n.dot11_default_auth_algorithm,
+                                    cipher_algo: n.dot11_default_cipher_algorithm,
+                                });
+                            }
                         }
                     }
                     (api.free_mem)(net_list as *mut _);
@@ -394,36 +440,272 @@ fn refresh_wifi_internal(state: &Arc<Mutex<SystemState>>, include_networks: bool
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WifiConnectOutcome {
+    Initiated { created_profile: Option<String> },
+    NeedsPassword,
+    NeedsEnterpriseSettings,
+    Failed(WifiConnectError),
+}
+
+pub fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn ssid_to_hex(ssid: &str) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(ssid.len() * 2);
+    for b in ssid.as_bytes() {
+        let _ = write!(hex, "{:02X}", b);
+    }
+    hex
+}
+
+pub fn validate_wifi_passphrase(auth_algo: u32, _cipher_algo: u32, pass: &str) -> bool {
+    let len = pass.len();
+    if auth_algo == 2 {
+        // WEP: 5 or 13 ASCII chars, or 10 or 26 hex digits
+        len == 5
+            || len == 13
+            || ((len == 10 || len == 26) && pass.bytes().all(|b| b.is_ascii_hexdigit()))
+    } else {
+        // WPA/WPA2/WPA3-PSK/SAE: 8..=63 ASCII chars (or 64 hex PSK for WPA2)
+        (8..=63).contains(&len) || (len == 64 && pass.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+}
+
+pub fn build_wlan_profile_xml(
+    ssid: &str,
+    auth_algo: u32,
+    cipher_algo: u32,
+    password: Option<&str>,
+    auto_connect: bool,
+) -> String {
+    let esc_ssid = xml_escape(ssid);
+    let hex_ssid = ssid_to_hex(ssid);
+    let conn_mode = if auto_connect { "auto" } else { "manual" };
+
+    let security_xml = if let Some(pass) = password {
+        let esc_pass = xml_escape(pass);
+        let enc = if cipher_algo == 2 { "TKIP" } else { "AES" };
+        match auth_algo {
+            9 => format!(
+                "\t\t<security>\r\n\
+                 \t\t\t<authEncryption>\r\n\
+                 \t\t\t\t<authentication>WPA3SAE</authentication>\r\n\
+                 \t\t\t\t<encryption>AES</encryption>\r\n\
+                 \t\t\t\t<useOneX>false</useOneX>\r\n\
+                 \t\t\t\t<transitionMode xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v4\">true</transitionMode>\r\n\
+                 \t\t\t</authEncryption>\r\n\
+                 \t\t\t<sharedKey>\r\n\
+                 \t\t\t\t<keyType>passPhrase</keyType>\r\n\
+                 \t\t\t\t<protected>false</protected>\r\n\
+                 \t\t\t\t<keyMaterial>{esc_pass}</keyMaterial>\r\n\
+                 \t\t\t</sharedKey>\r\n\
+                 \t\t</security>"
+            ),
+            4 => format!(
+                "\t\t<security>\r\n\
+                 \t\t\t<authEncryption>\r\n\
+                 \t\t\t\t<authentication>WPAPSK</authentication>\r\n\
+                 \t\t\t\t<encryption>{enc}</encryption>\r\n\
+                 \t\t\t\t<useOneX>false</useOneX>\r\n\
+                 \t\t\t</authEncryption>\r\n\
+                 \t\t\t<sharedKey>\r\n\
+                 \t\t\t\t<keyType>passPhrase</keyType>\r\n\
+                 \t\t\t\t<protected>false</protected>\r\n\
+                 \t\t\t\t<keyMaterial>{esc_pass}</keyMaterial>\r\n\
+                 \t\t\t</sharedKey>\r\n\
+                 \t\t</security>"
+            ),
+            2 => format!(
+                "\t\t<security>\r\n\
+                 \t\t\t<authEncryption>\r\n\
+                 \t\t\t\t<authentication>shared</authentication>\r\n\
+                 \t\t\t\t<encryption>WEP</encryption>\r\n\
+                 \t\t\t\t<useOneX>false</useOneX>\r\n\
+                 \t\t\t</authEncryption>\r\n\
+                 \t\t\t<sharedKey>\r\n\
+                 \t\t\t\t<keyType>networkKey</keyType>\r\n\
+                 \t\t\t\t<protected>false</protected>\r\n\
+                 \t\t\t\t<keyMaterial>{esc_pass}</keyMaterial>\r\n\
+                 \t\t\t</sharedKey>\r\n\
+                 \t\t</security>"
+            ),
+            _ => format!(
+                "\t\t<security>\r\n\
+                 \t\t\t<authEncryption>\r\n\
+                 \t\t\t\t<authentication>WPA2PSK</authentication>\r\n\
+                 \t\t\t\t<encryption>{enc}</encryption>\r\n\
+                 \t\t\t\t<useOneX>false</useOneX>\r\n\
+                 \t\t\t</authEncryption>\r\n\
+                 \t\t\t<sharedKey>\r\n\
+                 \t\t\t\t<keyType>passPhrase</keyType>\r\n\
+                 \t\t\t\t<protected>false</protected>\r\n\
+                 \t\t\t\t<keyMaterial>{esc_pass}</keyMaterial>\r\n\
+                 \t\t\t</sharedKey>\r\n\
+                 \t\t</security>"
+            ),
+        }
+    } else {
+        "\t\t<security>\r\n\
+         \t\t\t<authEncryption>\r\n\
+         \t\t\t\t<authentication>open</authentication>\r\n\
+         \t\t\t\t<encryption>none</encryption>\r\n\
+         \t\t\t\t<useOneX>false</useOneX>\r\n\
+         \t\t\t</authEncryption>\r\n\
+         \t\t</security>"
+            .to_string()
+    };
+
+    format!(
+        "<?xml version=\"1.0\"?>\r\n\
+         <WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">\r\n\
+         \t<name>{esc_ssid}</name>\r\n\
+         \t<SSIDConfig>\r\n\
+         \t\t<SSID>\r\n\
+         \t\t\t<hex>{hex_ssid}</hex>\r\n\
+         \t\t\t<name>{esc_ssid}</name>\r\n\
+         \t\t</SSID>\r\n\
+         \t</SSIDConfig>\r\n\
+         \t<connectionType>ESS</connectionType>\r\n\
+         \t<connectionMode>{conn_mode}</connectionMode>\r\n\
+         \t<MSM>\r\n\
+         {security_xml}\r\n\
+         \t</MSM>\r\n\
+         </WLANProfile>\r\n"
+    )
+}
+
+unsafe fn set_profile_with_fallback(
+    api: &WlanApi,
+    client: HANDLE,
+    iface_guid: &GUID,
+    xml: &str,
+) -> u32 {
+    let Some(set_fn) = api.set_profile else {
+        return 127; // ERROR_PROC_NOT_FOUND
+    };
+    let xml_wide = to_wide(xml);
+    let mut reason = 0u32;
+    let mut rc = set_fn(
+        client,
+        iface_guid,
+        0,
+        PCWSTR(xml_wide.as_ptr()),
+        PCWSTR::null(),
+        1,
+        std::ptr::null_mut(),
+        &mut reason,
+    );
+    if rc == 5 {
+        // Non-elevated token: retry as per-user WLAN profile.
+        rc = set_fn(
+            client,
+            iface_guid,
+            WLAN_PROFILE_USER,
+            PCWSTR(xml_wide.as_ptr()),
+            PCWSTR::null(),
+            1,
+            std::ptr::null_mut(),
+            &mut reason,
+        );
+    }
+    rc
+}
+
+unsafe fn connect_profile_name(
+    api: &WlanApi,
+    client: HANDLE,
+    iface_guid: &GUID,
+    prof_name: &str,
+) -> u32 {
+    let wide = to_wide(prof_name);
+    let mut params = WlanConnectionParameters {
+        wlan_connection_mode: 0,
+        str_profile: PCWSTR(wide.as_ptr()),
+        dot11_ssid: std::ptr::null(),
+        desired_bssid_list: std::ptr::null(),
+        dot11_bss_type: 1, // infrastructure
+        flags: 0,
+    };
+    let rc = (api.connect)(client, iface_guid, &params, std::ptr::null_mut());
+    if rc != 0 {
+        params.dot11_bss_type = 3; // any
+        return (api.connect)(client, iface_guid, &params, std::ptr::null_mut());
+    }
+    rc
+}
+
 pub fn connect_ssid(ssid: &str) -> bool {
+    matches!(
+        connect_ssid_with_password(ssid, None, true),
+        WifiConnectOutcome::Initiated { .. }
+    )
+}
+
+pub fn connect_ssid_with_password(
+    ssid: &str,
+    password: Option<&str>,
+    auto_connect: bool,
+) -> WifiConnectOutcome {
     let Some(api) = wlan_api() else {
-        return false;
+        return WifiConnectOutcome::Failed(WifiConnectError::SystemError(126));
     };
     unsafe {
         let mut ver = 0u32;
         let mut client = HANDLE::default();
-        if (api.open)(2, std::ptr::null_mut(), &mut ver, &mut client) != 0 {
-            return false;
+        let open_rc = (api.open)(2, std::ptr::null_mut(), &mut ver, &mut client);
+        if open_rc != 0 {
+            return WifiConnectOutcome::Failed(WifiConnectError::SystemError(open_rc));
         }
-        let mut initiated = false;
+
+        let mut outcome = WifiConnectOutcome::Failed(WifiConnectError::SystemError(1168));
         let mut if_list: *mut WlanInterfaceInfoList = std::ptr::null_mut();
-        if (api.enum_if)(client, std::ptr::null_mut(), &mut if_list) == 0 && !if_list.is_null() {
+        let enum_rc = (api.enum_if)(client, std::ptr::null_mut(), &mut if_list);
+        if enum_rc == 0 && !if_list.is_null() {
             let count = (*if_list).number_of_items as usize;
             if count > 0 {
-                let first = &(*if_list).interface_info[0];
+                let infos = std::slice::from_raw_parts((*if_list).interface_info.as_ptr(), count);
+                let first = pick_primary_interface(infos);
                 let saved = read_saved_profiles(api, client, &first.interface_guid);
 
                 let mut matched_profile: Option<String> = None;
-                let mut open_ssid: Option<Dot11Ssid> = None;
+                let mut raw_ssid: Option<Dot11Ssid> = None;
+                let mut secured = false;
+                let mut auth_algo = 0u32;
+                let mut cipher_algo = 0u32;
 
                 let mut net_list: *mut WlanAvailableNetworkList = std::ptr::null_mut();
-                if (api.avail_nets)(client, &first.interface_guid, 0, std::ptr::null_mut(), &mut net_list) == 0
-                    && !net_list.is_null()
-                {
+                let mut net_rc =
+                    (api.avail_nets)(client, &first.interface_guid, 2, std::ptr::null_mut(), &mut net_list);
+                if net_rc != 0 || net_list.is_null() {
+                    net_list = std::ptr::null_mut();
+                    net_rc = (api.avail_nets)(
+                        client,
+                        &first.interface_guid,
+                        0,
+                        std::ptr::null_mut(),
+                        &mut net_list,
+                    );
+                }
+                if net_rc == 0 && !net_list.is_null() {
                     let ncount = (*net_list).number_of_items as usize;
                     let nets = std::slice::from_raw_parts((*net_list).network.as_ptr(), ncount);
                     for n in nets {
                         let slen = (n.dot11_ssid.ssid_length as usize).min(32);
-                        let net_ssid = String::from_utf8_lossy(&n.dot11_ssid.ssid[..slen]).to_string();
+                        let net_ssid = String::from_utf8_lossy(&n.dot11_ssid.ssid[..slen]);
                         let plen = n
                             .profile_name
                             .iter()
@@ -431,14 +713,21 @@ pub fn connect_ssid(ssid: &str) -> bool {
                             .unwrap_or(n.profile_name.len());
                         let prof = String::from_utf16_lossy(&n.profile_name[..plen]);
                         if net_ssid == ssid || (!prof.is_empty() && prof == ssid) {
-                            if !prof.is_empty() {
+                            if matched_profile.is_none() && !prof.is_empty() {
                                 matched_profile = Some(prof);
-                                break;
-                            } else if n.security_enabled == 0 && open_ssid.is_none() {
-                                open_ssid = Some(Dot11Ssid {
+                            }
+                            if raw_ssid.is_none() {
+                                raw_ssid = Some(Dot11Ssid {
                                     ssid_length: n.dot11_ssid.ssid_length,
                                     ssid: n.dot11_ssid.ssid,
                                 });
+                            }
+                            secured |= n.security_enabled != 0;
+                            if auth_algo == 0 {
+                                auth_algo = n.dot11_default_auth_algorithm;
+                            }
+                            if cipher_algo == 0 {
+                                cipher_algo = n.dot11_default_cipher_algorithm;
                             }
                         }
                     }
@@ -446,38 +735,159 @@ pub fn connect_ssid(ssid: &str) -> bool {
                 }
 
                 if matched_profile.is_none() {
-                    if let Some(p) = saved.into_iter().find(|p| p == ssid) {
-                        matched_profile = Some(p);
-                    }
+                    matched_profile = saved
+                        .iter()
+                        .find(|p| p.as_str() == ssid)
+                        .or_else(|| saved.iter().find(|p| p.eq_ignore_ascii_case(ssid)))
+                        .cloned();
                 }
 
-                if let Some(prof_name) = matched_profile {
-                    let wide = to_wide(&prof_name);
-                    let params = WlanConnectionParameters {
-                        wlan_connection_mode: 0, // wlan_connection_mode_profile
-                        str_profile: PCWSTR(wide.as_ptr()),
-                        dot11_ssid: std::ptr::null(),
-                        desired_bssid_list: std::ptr::null(),
-                        dot11_bss_type: 1, // dot11_BSS_type_infrastructure
-                        flags: 0,
+                if let Some(prof_name) = matched_profile.filter(|_| password.is_none()) {
+                    let rc = connect_profile_name(api, client, &first.interface_guid, &prof_name);
+                    outcome = if rc == 0 {
+                        WifiConnectOutcome::Initiated {
+                            created_profile: None,
+                        }
+                    } else {
+                        WifiConnectOutcome::Failed(WifiConnectError::SystemError(rc))
                     };
-                    initiated = (api.connect)(client, &first.interface_guid, &params, std::ptr::null_mut()) == 0;
-                } else if let Some(raw_ssid) = open_ssid {
-                    let params = WlanConnectionParameters {
-                        wlan_connection_mode: 3, // wlan_connection_mode_discovery_unsecure
-                        str_profile: PCWSTR::null(),
-                        dot11_ssid: &raw_ssid,
-                        desired_bssid_list: std::ptr::null(),
-                        dot11_bss_type: 1,
-                        flags: 0,
-                    };
-                    initiated = (api.connect)(client, &first.interface_guid, &params, std::ptr::null_mut()) == 0;
+                } else if password.is_none() && (!secured || auth_algo == 1 || auth_algo == 10) {
+                    let mut rc = 1168u32;
+                    if let Some(dot11) = raw_ssid.as_ref() {
+                        let params = WlanConnectionParameters {
+                            wlan_connection_mode: 3, // wlan_connection_mode_discovery_unsecure
+                            str_profile: PCWSTR::null(),
+                            dot11_ssid: dot11,
+                            desired_bssid_list: std::ptr::null(),
+                            dot11_bss_type: 1,
+                            flags: 0,
+                        };
+                        rc = (api.connect)(client, &first.interface_guid, &params, std::ptr::null_mut());
+                    }
+                    if rc == 0 {
+                        outcome = WifiConnectOutcome::Initiated {
+                            created_profile: None,
+                        };
+                    } else {
+                        let xml = build_wlan_profile_xml(ssid, 1, 1, None, auto_connect);
+                        let set_rc =
+                            set_profile_with_fallback(api, client, &first.interface_guid, &xml);
+                        if set_rc == 0 {
+                            let c_rc =
+                                connect_profile_name(api, client, &first.interface_guid, ssid);
+                            outcome = if c_rc == 0 {
+                                WifiConnectOutcome::Initiated {
+                                    created_profile: Some(ssid.to_string()),
+                                }
+                            } else {
+                                WifiConnectOutcome::Failed(WifiConnectError::SystemError(c_rc))
+                            };
+                        } else {
+                            outcome = WifiConnectOutcome::Failed(WifiConnectError::SystemError(
+                                if rc != 1168 { rc } else { set_rc },
+                            ));
+                        }
+                    }
+                } else if matches!(auth_algo, 3 | 6 | 8 | 11) {
+                    outcome = WifiConnectOutcome::NeedsEnterpriseSettings;
+                } else if let Some(pass) = password {
+                    if !validate_wifi_passphrase(auth_algo, cipher_algo, pass) {
+                        outcome =
+                            WifiConnectOutcome::Failed(WifiConnectError::InvalidPasswordLength);
+                    } else {
+                        let xml = build_wlan_profile_xml(
+                            ssid,
+                            auth_algo,
+                            cipher_algo,
+                            Some(pass),
+                            auto_connect,
+                        );
+                        let mut set_rc =
+                            set_profile_with_fallback(api, client, &first.interface_guid, &xml);
+                        if set_rc != 0 && auth_algo == 9 {
+                            // Some drivers/OS builds reject WPA3SAE transition XML via WlanSetProfile -> retry WPA2PSK.
+                            let fallback_xml = build_wlan_profile_xml(
+                                ssid,
+                                7,
+                                4,
+                                Some(pass),
+                                auto_connect,
+                            );
+                            set_rc = set_profile_with_fallback(
+                                api,
+                                client,
+                                &first.interface_guid,
+                                &fallback_xml,
+                            );
+                        }
+                        if set_rc == 0 {
+                            let c_rc =
+                                connect_profile_name(api, client, &first.interface_guid, ssid);
+                            if c_rc == 0 {
+                                outcome = WifiConnectOutcome::Initiated {
+                                    created_profile: Some(ssid.to_string()),
+                                };
+                            } else {
+                                if let Some(del_fn) = api.delete_profile {
+                                    let pw = to_wide(ssid);
+                                    let _ = del_fn(
+                                        client,
+                                        &first.interface_guid,
+                                        PCWSTR(pw.as_ptr()),
+                                        std::ptr::null_mut(),
+                                    );
+                                }
+                                outcome =
+                                    WifiConnectOutcome::Failed(WifiConnectError::SystemError(c_rc));
+                            }
+                        } else {
+                            outcome =
+                                WifiConnectOutcome::Failed(WifiConnectError::SystemError(set_rc));
+                        }
+                    }
+                } else {
+                    outcome = WifiConnectOutcome::NeedsPassword;
                 }
+            }
+            (api.free_mem)(if_list as *mut _);
+        } else {
+            outcome = WifiConnectOutcome::Failed(WifiConnectError::SystemError(enum_rc));
+        }
+        let _ = (api.close)(client, std::ptr::null_mut());
+        outcome
+    }
+}
+
+pub fn delete_profile(profile_name: &str) {
+    let Some(api) = wlan_api() else {
+        return;
+    };
+    let Some(del_fn) = api.delete_profile else {
+        return;
+    };
+    unsafe {
+        let mut ver = 0u32;
+        let mut client = HANDLE::default();
+        if (api.open)(2, std::ptr::null_mut(), &mut ver, &mut client) != 0 {
+            return;
+        }
+        let mut if_list: *mut WlanInterfaceInfoList = std::ptr::null_mut();
+        if (api.enum_if)(client, std::ptr::null_mut(), &mut if_list) == 0 && !if_list.is_null() {
+            let count = (*if_list).number_of_items as usize;
+            if count > 0 {
+                let infos = std::slice::from_raw_parts((*if_list).interface_info.as_ptr(), count);
+                let first = pick_primary_interface(infos);
+                let wide = to_wide(profile_name);
+                let _ = del_fn(
+                    client,
+                    &first.interface_guid,
+                    PCWSTR(wide.as_ptr()),
+                    std::ptr::null_mut(),
+                );
             }
             (api.free_mem)(if_list as *mut _);
         }
         let _ = (api.close)(client, std::ptr::null_mut());
-        initiated
     }
 }
 
@@ -495,7 +905,8 @@ pub fn disconnect() {
         if (api.enum_if)(client, std::ptr::null_mut(), &mut if_list) == 0 && !if_list.is_null() {
             let count = (*if_list).number_of_items as usize;
             if count > 0 {
-                let first = &(*if_list).interface_info[0];
+                let infos = std::slice::from_raw_parts((*if_list).interface_info.as_ptr(), count);
+                let first = pick_primary_interface(infos);
                 let _ = (api.disconnect)(client, &first.interface_guid, std::ptr::null_mut());
             }
             (api.free_mem)(if_list as *mut _);
@@ -575,3 +986,40 @@ pub fn cycle_power_mode(state: &Arc<Mutex<SystemState>>) {
 
 #[allow(dead_code)]
 const _KEEP_HWND: Option<HWND> = None;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wlan_profile_xml_encodes_wpa2_wpa3_open_and_escapes_special_chars() {
+        let xml_wpa3 = build_wlan_profile_xml("Free&AP<1>", 9, 4, Some("p@ss&<key>"), true);
+        assert!(xml_wpa3.contains("<name>Free&amp;AP&lt;1&gt;</name>"));
+        assert!(xml_wpa3.contains("<hex>467265652641503C313E</hex>"));
+        assert!(xml_wpa3.contains("<authentication>WPA3SAE</authentication>"));
+        assert!(xml_wpa3.contains("transitionMode"));
+        assert!(xml_wpa3.contains("<keyMaterial>p@ss&amp;&lt;key&gt;</keyMaterial>"));
+        assert!(xml_wpa3.contains("<connectionMode>auto</connectionMode>"));
+
+        let xml_wpa2 = build_wlan_profile_xml("Office", 7, 4, Some("12345678"), false);
+        assert!(xml_wpa2.contains("<authentication>WPA2PSK</authentication>"));
+        assert!(xml_wpa2.contains("<connectionMode>manual</connectionMode>"));
+
+        let xml_open = build_wlan_profile_xml("GuestWifi", 1, 1, None, false);
+        assert!(xml_open.contains("<authentication>open</authentication>"));
+        assert!(!xml_open.contains("<sharedKey>"));
+    }
+
+    #[test]
+    fn validate_wifi_passphrase_checks_wpa_and_wep_bounds() {
+        assert!(!validate_wifi_passphrase(7, 4, "short"));
+        assert!(validate_wifi_passphrase(7, 4, "12345678"));
+        assert!(validate_wifi_passphrase(9, 4, &"a".repeat(63)));
+        assert!(!validate_wifi_passphrase(9, 4, &"z".repeat(64)));
+        assert!(validate_wifi_passphrase(7, 4, &"A".repeat(64)));
+
+        assert!(validate_wifi_passphrase(2, 1, "12345"));
+        assert!(validate_wifi_passphrase(2, 1, "0123456789"));
+        assert!(!validate_wifi_passphrase(2, 1, "123"));
+    }
+}

@@ -79,9 +79,67 @@ pub enum TaskbarOverflowMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SysMonitorLayout {
-    TwoRow,
-    SingleLine,
-    Minimal,
+    #[serde(alias = "two_row")]
+    Labels,
+    Curves,
+    #[serde(alias = "single_line")]
+    Capsules,
+    #[serde(alias = "minimal")]
+    Figures,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SysMonitorMetric {
+    Cpu,
+    CpuPower,
+    CpuTemp,
+    CpuClock,
+    Gpu,
+    GpuPower,
+    GpuTemp,
+    GpuVram,
+    GpuClock,
+    GpuFan,
+    Memory,
+    MemoryUsed,
+    Disk,
+    DiskActive,
+    Network,
+    Battery,
+    Uptime,
+}
+
+impl SysMonitorMetric {
+    pub const ALL: &'static [Self] = &[
+        Self::Cpu,
+        Self::CpuPower,
+        Self::CpuTemp,
+        Self::CpuClock,
+        Self::Gpu,
+        Self::GpuPower,
+        Self::GpuTemp,
+        Self::GpuVram,
+        Self::GpuClock,
+        Self::GpuFan,
+        Self::Memory,
+        Self::MemoryUsed,
+        Self::Disk,
+        Self::DiskActive,
+        Self::Network,
+        Self::Battery,
+        Self::Uptime,
+    ];
+}
+
+pub fn default_sys_monitor_metrics() -> Vec<SysMonitorMetric> {
+    vec![
+        SysMonitorMetric::Cpu,
+        SysMonitorMetric::CpuPower,
+        SysMonitorMetric::Gpu,
+        SysMonitorMetric::GpuPower,
+        SysMonitorMetric::Network,
+    ]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,6 +412,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_sys_monitor_high_threshold() -> u8 {
+    80
+}
+
 fn default_update_proxy() -> String {
     "https://gh-proxy.com/".to_string()
 }
@@ -472,12 +534,16 @@ pub struct Config {
     pub run_as_admin: bool,
     pub show_sys_monitor: bool,
     pub sys_monitor_scope: ComponentScope,
-    pub sys_monitor_show_cpu: bool,
-    pub sys_monitor_show_gpu: bool,
-    pub sys_monitor_show_mem: bool,
-    pub sys_monitor_show_net: bool,
+    #[serde(default = "default_sys_monitor_metrics")]
+    pub sys_monitor_metrics: Vec<SysMonitorMetric>,
     pub sys_monitor_layout: SysMonitorLayout,
     pub sys_monitor_colored: bool,
+    #[serde(default = "default_true")]
+    pub sys_monitor_high_alert: bool,
+    #[serde(default = "default_sys_monitor_high_threshold")]
+    pub sys_monitor_high_threshold: u8,
+    #[serde(default)]
+    pub sys_monitor_net_bits: bool,
     pub sys_monitor_interval_ms: u32,
     pub autostart: bool,
     pub dnd_enabled: bool,
@@ -604,12 +670,12 @@ impl Default for Config {
             run_as_admin: true,
             show_sys_monitor: false,
             sys_monitor_scope: ComponentScope::PrimaryOnly,
-            sys_monitor_show_cpu: true,
-            sys_monitor_show_gpu: true,
-            sys_monitor_show_mem: true,
-            sys_monitor_show_net: true,
-            sys_monitor_layout: SysMonitorLayout::TwoRow,
+            sys_monitor_metrics: default_sys_monitor_metrics(),
+            sys_monitor_layout: SysMonitorLayout::Figures,
             sys_monitor_colored: true,
+            sys_monitor_high_alert: true,
+            sys_monitor_high_threshold: default_sys_monitor_high_threshold(),
+            sys_monitor_net_bits: false,
             sys_monitor_interval_ms: 1000,
             autostart: false,
             dnd_enabled: false,
@@ -909,6 +975,9 @@ impl Config {
         self.auto_hide_show_delay_ms = self.auto_hide_show_delay_ms.clamp(0, 500);
         self.auto_hide_hide_delay_ms = self.auto_hide_hide_delay_ms.clamp(150, 1500);
         self.sys_monitor_interval_ms = self.sys_monitor_interval_ms.clamp(500, 5000);
+        self.sys_monitor_high_threshold = self.sys_monitor_high_threshold.clamp(60, 95);
+        let mut seen_mon = std::collections::HashSet::new();
+        self.sys_monitor_metrics.retain(|m| seen_mon.insert(*m));
         let mut seen_excl = std::collections::HashSet::new();
         self.auto_hide_excluded_apps = self
             .auto_hide_excluded_apps
@@ -1074,12 +1143,12 @@ impl Config {
             && self.run_as_admin == other.run_as_admin
             && self.show_sys_monitor == other.show_sys_monitor
             && self.sys_monitor_scope == other.sys_monitor_scope
-            && self.sys_monitor_show_cpu == other.sys_monitor_show_cpu
-            && self.sys_monitor_show_gpu == other.sys_monitor_show_gpu
-            && self.sys_monitor_show_mem == other.sys_monitor_show_mem
-            && self.sys_monitor_show_net == other.sys_monitor_show_net
+            && self.sys_monitor_metrics == other.sys_monitor_metrics
             && self.sys_monitor_layout == other.sys_monitor_layout
             && self.sys_monitor_colored == other.sys_monitor_colored
+            && self.sys_monitor_high_alert == other.sys_monitor_high_alert
+            && self.sys_monitor_high_threshold == other.sys_monitor_high_threshold
+            && self.sys_monitor_net_bits == other.sys_monitor_net_bits
             && self.sys_monitor_interval_ms == other.sys_monitor_interval_ms
             && self.autostart == other.autostart
             && self.dnd_enabled == other.dnd_enabled
@@ -1192,13 +1261,50 @@ mod tests {
         assert_eq!(cfg.bar_height, 52);
         assert!((cfg.icon_size - 32.0).abs() < 0.01);
         assert!((cfg.max_zoom_scale - 1.70).abs() < 0.01);
-        assert!(cfg.sys_monitor_show_cpu && cfg.sys_monitor_show_mem && cfg.sys_monitor_show_net);
-        cfg.sys_monitor_layout = SysMonitorLayout::Minimal;
+        assert!(cfg.sys_monitor_metrics.contains(&SysMonitorMetric::Cpu));
+        assert!(cfg.sys_monitor_metrics.contains(&SysMonitorMetric::Gpu));
+        assert!(cfg.sys_monitor_metrics.contains(&SysMonitorMetric::Network));
+        cfg.sys_monitor_layout = SysMonitorLayout::Curves;
         cfg.sys_monitor_colored = false;
         cfg.sys_monitor_interval_ms = 120;
+        cfg.sys_monitor_high_threshold = 99;
+        cfg.sys_monitor_metrics = vec![
+            SysMonitorMetric::Cpu,
+            SysMonitorMetric::Cpu,
+            SysMonitorMetric::Memory,
+        ];
         let clean = cfg.sanitized();
         assert_eq!(clean.sys_monitor_interval_ms, 500);
-        assert_eq!(clean.sys_monitor_layout, SysMonitorLayout::Minimal);
+        assert_eq!(clean.sys_monitor_high_threshold, 95);
+        assert_eq!(clean.sys_monitor_layout, SysMonitorLayout::Curves);
+        assert_eq!(
+            clean.sys_monitor_metrics,
+            vec![SysMonitorMetric::Cpu, SysMonitorMetric::Memory]
+        );
+    }
+
+    #[test]
+    fn sys_monitor_legacy_layout_aliases_deserialize_cleanly() {
+        #[derive(Deserialize)]
+        struct Wrap {
+            sys_monitor_layout: SysMonitorLayout,
+        }
+        let a: Wrap = toml::from_str("sys_monitor_layout = \"two_row\"").unwrap();
+        let b: Wrap = toml::from_str("sys_monitor_layout = \"single_line\"").unwrap();
+        let c: Wrap = toml::from_str("sys_monitor_layout = \"minimal\"").unwrap();
+        assert_eq!(a.sys_monitor_layout, SysMonitorLayout::Labels);
+        assert_eq!(b.sys_monitor_layout, SysMonitorLayout::Capsules);
+        assert_eq!(c.sys_monitor_layout, SysMonitorLayout::Figures);
+
+        let full = toml::from_str::<Config>(
+            "sys_monitor_layout = \"two_row\"\nsys_monitor_high_threshold = 75\nsys_monitor_net_bits = true\n",
+        )
+        .unwrap()
+        .sanitized();
+        assert_eq!(full.sys_monitor_layout, SysMonitorLayout::Labels);
+        assert_eq!(full.sys_monitor_high_threshold, 75);
+        assert!(full.sys_monitor_net_bits);
+        assert_eq!(full.sys_monitor_metrics, default_sys_monitor_metrics());
     }
 
     #[test]

@@ -41,8 +41,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{
     BackdropMaterial, BarEdge, BarStyle, CalendarMonthMode, ComponentScope, Config, DockAnimPreset,
     GlassTintPreset, HotkeyBinding, HotkeyConfig, IconAlign, LanguagePref, MiddleClickAction,
-    MultiMonitorMode, QuickTileKind, SolidColorPreset, SysMonitorLayout, TaskbarOverflowMode,
-    ThemeMode, TrayOverflowLayout, UpdateChannel, UpdateRoute, WindowAnimStyle, WindowScope,
+    MultiMonitorMode, QuickTileKind, SolidColorPreset, SysMonitorLayout, SysMonitorMetric,
+    TaskbarOverflowMode, ThemeMode, TrayOverflowLayout, UpdateChannel, UpdateRoute,
+    WindowAnimStyle, WindowScope,
 };
 use crate::flyouts::calendar::draw_analog_clock;
 use crate::i18n::{strings, Lang, Strings};
@@ -73,12 +74,17 @@ use crate::render::{
     create_fluentbar_app_hicon, draw_bitmap, draw_dnd_bell_zz, draw_drag_grip,
     draw_fluent_nav_indicator, draw_fluent_slider, draw_fluent_toggle, draw_glass_surface,
     draw_polyline, draw_soft_shadow, draw_text, draw_wallpaper_cover,
-    draw_wallpaper_crop_rounded, draw_win11_search_icon, draw_win11_start_emblem, fill_rect,
-    fill_round_rect, load_wallpaper_d2d_bitmap, load_wallpaper_preview_triple,
-    query_monitor_wallpaper_info, stroke_round_rect, ControlVisualState, DCompSurface, HitRect,
-    RenderEngine, Rgba, ThemePalette, WallpaperSnapshot, WallpaperSource,
+    draw_wallpaper_crop_rounded, draw_win11_search_icon, draw_win11_start_emblem, fill_circle,
+    fill_rect, fill_round_rect, load_wallpaper_d2d_bitmap, load_wallpaper_preview_triple,
+    query_monitor_wallpaper_info, stroke_circle, stroke_round_rect, ControlVisualState,
+    DCompSurface, HitRect, RenderEngine, Rgba, ThemePalette, WallpaperSnapshot, WallpaperSource,
 };
-use crate::taskbar::window::{draw_sys_monitor_capsule, format_clock_string};
+use crate::taskbar::monitor::{
+    compute_monitor_width, draw_monitor_strip_fitted, metric_chip_label, metric_live_short,
+    ordered_ui_groups, preview_sample_state, reorder_ui_group, toggle_metric_grouped,
+    ui_group_subtitle, ui_group_title, MonitorColors,
+};
+use crate::taskbar::window::format_clock_string;
 use crate::taskbar::{
     compute_dock_slots, compute_target_scales, eval_hover_bounce_wave, IconCache,
 };
@@ -147,7 +153,6 @@ enum ComboId {
     CalendarMonthMode,
     WinScope,
     OverflowMode,
-    MonitorLayout,
     MonitorInterval,
     UpdateChannel,
     UpdateRoute,
@@ -354,11 +359,11 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Monitor,
         icon: "\u{E9D9}",
-        title_zh: "任务栏性能监控（CPU / GPU / 内存 / 网速）",
-        title_en: "Performance Monitor (CPU / GPU / RAM / Net)",
-        desc_zh: "在任务栏展示实时硬件占用胶囊，配置排版与刷新间隔",
-        desc_en: "Live CPU, GPU, memory & network capsule layout and interval",
-        keywords: "monitor cpu gpu mem ram net fps 监控 性能 硬件 网速 内存",
+        title_zh: "任务栏性能监控（样式 / 指标排序 / 功耗与曲线）",
+        title_en: "Performance Monitor (Styles, Order & Curves)",
+        desc_zh: "支持两行并列 / 实时曲线 / 圆角胶囊 / 大字数值与 17 项硬件指标拖拽排序",
+        desc_en: "Labels, Curves, Capsules & Figures styles with drag-reordered metrics and amber alerts",
+        keywords: "monitor cpu gpu power temp vram fan mem ram disk net uptime curve figure capsule alert 监控 性能 硬件 功耗 温度 频率 显存 风扇 网速 内存 磁盘 曲线 胶囊 大字 预警",
         scroll_bottom: false,
     },
     SettingsSearchEntry {
@@ -578,11 +583,11 @@ enum SettingAct {
     ToggleBarIme,
     ToggleBarNotif,
     ToggleSysMonitor,
-    ToggleMonitorCpu,
-    ToggleMonitorGpu,
-    ToggleMonitorMem,
-    ToggleMonitorNet,
+    ToggleMonitorMetric(SysMonitorMetric),
     ToggleMonitorColored,
+    ToggleMonitorHighAlert,
+    SetMonitorHighThreshold(u8),
+    SetMonitorNetBits(bool),
     MonitorLayout(SysMonitorLayout),
     MonitorInterval(u32),
     ToggleDndSetting,
@@ -814,6 +819,7 @@ impl FluentColors {
 enum ReorderListKind {
     Ime,
     QuickTiles,
+    MonitorMetrics,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1011,11 +1017,7 @@ pub struct SettingsWindow {
     open_combo_popup_rect: Option<HitRect>,
     open_combo_trigger_rect: Option<HitRect>,
     popup_hit_start: Option<usize>,
-    live_cpu: u8,
-    live_gpu: u8,
-    live_mem: u8,
-    live_net_dn: u64,
-    live_net_up: u64,
+    live_sys: SystemState,
     navigation_layout: NavigationLayout,
     navigation_resize: Option<NavigationResize>,
     nav_divider_hovered: bool,
@@ -1185,11 +1187,7 @@ impl SettingsWindow {
                 open_combo_popup_rect: None,
                 open_combo_trigger_rect: None,
                 popup_hit_start: None,
-                live_cpu: 0,
-                live_gpu: 0,
-                live_mem: 0,
-                live_net_dn: 0,
-                live_net_up: 0,
+                live_sys: SystemState::default(),
                 navigation_layout: NavigationLayout::default(),
                 navigation_resize: None,
                 nav_divider_hovered: false,
@@ -1268,12 +1266,8 @@ impl SettingsWindow {
         changed
     }
 
-    pub fn set_live_telemetry(&mut self, cpu: u8, gpu: u8, mem: u8, net_dn: u64, net_up: u64) {
-        self.live_cpu = cpu;
-        self.live_gpu = gpu;
-        self.live_mem = mem;
-        self.live_net_dn = net_dn;
-        self.live_net_up = net_up;
+    pub fn set_live_system_state(&mut self, sys: SystemState) {
+        self.live_sys = sys;
     }
 
     pub fn sync_external_saved(&mut self, saved: &Config) {
@@ -1291,6 +1285,9 @@ impl SettingsWindow {
             base.start_pinned_customized = saved.start_pinned_customized;
             base.quick_tiles = saved.quick_tiles.clone();
             base.bar_style = saved.bar_style;
+            base.show_sys_monitor = saved.show_sys_monitor;
+            base.sys_monitor_metrics = saved.sys_monitor_metrics.clone();
+            base.sys_monitor_layout = saved.sys_monitor_layout;
             base.hide_native_taskbar = saved.hide_native_taskbar;
         }
     }
@@ -2466,14 +2463,7 @@ impl SettingsWindow {
         let running_exes = self.running_exes.clone();
         let taskbar_drawings = self.taskbar_drawings.clone();
         let open_combo = self.open_combo;
-        let live_sys = SystemState {
-            sys_cpu_pct: self.live_cpu,
-            sys_gpu_pct: self.live_gpu,
-            sys_mem_pct: self.live_mem,
-            sys_net_down_bps: self.live_net_dn,
-            sys_net_up_bps: self.live_net_up,
-            ..SystemState::default()
-        };
+        let live_sys = self.live_sys.clone();
         let mut pending_combo: Option<OpenComboMenu> = None;
         let reorder_drag = self.reorder_drag;
         self.reorder_list_meta = None;
@@ -6197,84 +6187,10 @@ impl SettingsWindow {
             }
 
             SettingsTab::Monitor => {
-                // Live Inline Preview Card (renders the exact same capsule as the taskbar)
-                let cap_h = 40.0;
-                let cap_w = crate::taskbar::window::compute_sys_monitor_width(cfg);
-                let stack_preview = w < cap_w.max(120.0) + 200.0;
-                let preview_h = if stack_preview { 114.0 } else { 78.0 };
-                Self::draw_fluent_card(dc, x, *y, w, preview_h, fc);
-                let txt_w = if stack_preview {
-                    (w - 32.0).max(60.0)
-                } else {
-                    (w - cap_w.max(140.0) - 40.0).max(100.0)
-                };
-                draw_text(
-                    dc,
-                    s.mon_preview_title,
-                    &engine.fonts.body_bold_left,
-                    x + 16.0,
-                    *y + 12.0,
-                    txt_w,
-                    20.0,
-                    fc.ink_primary,
-                );
-                let desc_fmt = if lang == Lang::ZhCn {
-                    format!("当前宽度 {} px · 刷新 {} ms", cap_w.round() as i32, cfg.sys_monitor_interval_ms)
-                } else {
-                    format!("Width {} px · Refresh {} ms", cap_w.round() as i32, cfg.sys_monitor_interval_ms)
-                };
-                draw_text(
-                    dc,
-                    &desc_fmt,
-                    &engine.fonts.caption_left,
-                    x + 16.0,
-                    *y + 36.0,
-                    txt_w,
-                    18.0,
-                    fc.ink_secondary,
-                );
-                if cap_w > 0.0 {
-                    let cx = if stack_preview {
-                        (x + ((w - cap_w) * 0.5).max(16.0)).min(x + w - 16.0)
-                    } else {
-                        x + w - cap_w - 16.0
-                    };
-                    let cy_cap = if stack_preview {
-                        *y + 62.0
-                    } else {
-                        *y + (preview_h - cap_h) * 0.5
-                    };
-                    draw_sys_monitor_capsule(
-                        dc,
-                        pal,
-                        engine,
-                        cfg,
-                        live_sys,
-                        cx,
-                        cy_cap,
-                        cap_h,
-                        false,
-                    );
-                } else {
-                    let none_lbl = if lang == Lang::ZhCn { "未选择监控项" } else { "No items" };
-                    let (nx, ny_lbl, nw) = if stack_preview {
-                        (x + 16.0, *y + 68.0, (w - 32.0).max(60.0))
-                    } else {
-                        (x + w - 150.0, *y + 24.0, 134.0)
-                    };
-                    draw_text(
-                        dc,
-                        none_lbl,
-                        &engine.fonts.caption_center,
-                        nx,
-                        ny_lbl,
-                        nw,
-                        28.0,
-                        fc.ink_secondary,
-                    );
-                }
-                *y += preview_h + 10.0;
-
+                // 1. Master Enable Card + Live Status Summary
+                let bar_h = cfg.bar_height as f32;
+                let cap_h = bar_h.clamp(38.0, 48.0);
+                let cap_w = compute_monitor_width(cfg, cap_h, lang);
                 Self::draw_card_toggle(
                     hits,
                     clip,
@@ -6293,6 +6209,465 @@ impl SettingsWindow {
                     cfg.show_sys_monitor,
                     SettingAct::ToggleSysMonitor,
                 );
+
+                // 2. Four Visual Style Preview Cards (Argus-style 2x2 or 4-across)
+                let preview_sys = preview_sample_state(&live_sys);
+                let preview_dark = cfg.is_dark();
+                let styles = [
+                    (SysMonitorLayout::Labels, s.mon_layout_labels),
+                    (SysMonitorLayout::Curves, s.mon_layout_curves),
+                    (SysMonitorLayout::Capsules, s.mon_layout_capsules),
+                    (SysMonitorLayout::Figures, s.mon_layout_figures),
+                ];
+                let cols_n = if w >= 660.0 { 4 } else { 2 };
+                let rows_n = if cols_n == 4 { 1 } else { 2 };
+                let s_gap = 8.0f32;
+                let style_card_w = ((w - 28.0 - s_gap * (cols_n - 1) as f32) / cols_n as f32).max(110.0);
+                let style_card_h = 72.0f32;
+                let styles_box_h = 56.0 + rows_n as f32 * style_card_h + (rows_n - 1) as f32 * s_gap + 12.0;
+                Self::draw_fluent_card(dc, x, *y, w, styles_box_h, fc);
+                draw_text(
+                    dc,
+                    s.mon_layout,
+                    &engine.fonts.body_bold_left,
+                    x + 16.0,
+                    *y + 12.0,
+                    (w - 32.0).max(80.0),
+                    20.0,
+                    fc.ink_primary,
+                );
+                let strip_info = if lang == Lang::ZhCn {
+                    format!(
+                        "当前已选 {} 项 · 任务栏实宽 {} px · 点击卡片切换并实时预览",
+                        cfg.sys_monitor_metrics.len(),
+                        cap_w.round() as i32
+                    )
+                } else {
+                    format!(
+                        "{} active · Taskbar width {} px · Click any style card to preview & switch",
+                        cfg.sys_monitor_metrics.len(),
+                        cap_w.round() as i32
+                    )
+                };
+                draw_text(
+                    dc,
+                    &strip_info,
+                    &engine.fonts.caption_left,
+                    x + 16.0,
+                    *y + 33.0,
+                    (w - 32.0).max(80.0),
+                    16.0,
+                    fc.ink_secondary,
+                );
+
+                let mut preview_cfg = cfg.clone();
+                if preview_cfg.sys_monitor_metrics.is_empty() {
+                    preview_cfg.sys_monitor_metrics = crate::config::default_sys_monitor_metrics();
+                } else if cols_n == 2 && preview_cfg.sys_monitor_metrics.len() > 3 {
+                    preview_cfg.sys_monitor_metrics.truncate(3);
+                }
+
+                let grid_y = *y + 54.0;
+                let strip_bg = if preview_dark {
+                    Rgba::new(22, 24, 30, 0.92)
+                } else {
+                    Rgba::new(236, 240, 246, 0.95)
+                };
+                for (i, (st_kind, st_name)) in styles.iter().enumerate() {
+                    let c_idx = i % cols_n;
+                    let r_idx = i / cols_n;
+                    let sx = x + 14.0 + c_idx as f32 * (style_card_w + s_gap);
+                    let sy = grid_y + r_idx as f32 * (style_card_h + s_gap);
+                    let rr = HitRect::new(sx, sy, style_card_w, style_card_h);
+                    let vis_st = Self::item_state(hits.len(), hovered, pressed, false);
+                    let is_on = cfg.sys_monitor_layout == *st_kind;
+
+                    let card_bg = if is_on {
+                        fc.accent.with_alpha(if vis_st == ControlVisualState::Pressed { 0.16 } else { 0.10 })
+                    } else if vis_st == ControlVisualState::Pressed {
+                        fc.card_hover
+                    } else if vis_st == ControlVisualState::Hover {
+                        fc.ctrl_bg
+                    } else {
+                        fc.card_bg
+                    };
+                    let card_border = if is_on {
+                        fc.accent
+                    } else if vis_st == ControlVisualState::Hover {
+                        fc.ctrl_border
+                    } else {
+                        fc.ctrl_border.with_alpha((fc.ctrl_border.a * 0.75).max(0.05))
+                    };
+                    fill_round_rect(dc, rr.x, rr.y, rr.w, rr.h, 7.0, card_bg);
+                    stroke_round_rect(
+                        dc,
+                        rr.x + 0.5,
+                        rr.y + 0.5,
+                        rr.w - 1.0,
+                        rr.h - 1.0,
+                        7.0,
+                        if is_on { 1.5 } else { 1.0 },
+                        card_border,
+                    );
+
+                    // Fitted miniature live taskbar preview inside each style card
+                    let pv_x = sx + 6.0;
+                    let pv_y = sy + 5.0;
+                    let pv_w = (style_card_w - 12.0).max(40.0);
+                    let pv_h = 40.0;
+                    let pv_border = if preview_dark {
+                        Rgba::new(255, 255, 255, 0.06)
+                    } else {
+                        Rgba::new(0, 0, 0, 0.05)
+                    };
+                    fill_round_rect(dc, pv_x, pv_y, pv_w, pv_h, 5.0, strip_bg);
+                    stroke_round_rect(
+                        dc,
+                        pv_x + 0.5,
+                        pv_y + 0.5,
+                        pv_w - 1.0,
+                        pv_h - 1.0,
+                        5.0,
+                        1.0,
+                        pv_border,
+                    );
+                    preview_cfg.sys_monitor_layout = *st_kind;
+                    draw_monitor_strip_fitted(
+                        dc,
+                        engine,
+                        &preview_cfg,
+                        &preview_sys,
+                        lang,
+                        pv_x,
+                        pv_y,
+                        pv_w,
+                        pv_h,
+                        preview_dark,
+                    );
+
+                    // Bottom label + radio indicator
+                    let bot_y = sy + style_card_h - 21.0;
+                    let dot_x = sx + 14.0;
+                    let dot_y = bot_y + 8.0;
+                    if is_on {
+                        fill_circle(dc, dot_x, dot_y, 4.8, fc.accent);
+                        fill_circle(dc, dot_x, dot_y, 2.0, pal.accent_text);
+                    } else {
+                        stroke_circle(
+                            dc,
+                            dot_x,
+                            dot_y,
+                            4.5,
+                            1.25,
+                            fc.ink_secondary.with_alpha(0.42),
+                        );
+                    }
+                    draw_text(
+                        dc,
+                        st_name,
+                        if is_on { &engine.fonts.caption_bold_left } else { &engine.fonts.caption_left },
+                        sx + 24.0,
+                        bot_y,
+                        style_card_w - 30.0,
+                        18.0,
+                        if is_on { fc.ink_primary } else { fc.ink_secondary },
+                    );
+                    Self::push_scroll_hit(hits, clip, rr, SettingAct::MonitorLayout(*st_kind), false);
+                }
+                *y += styles_box_h + 10.0;
+
+                // 3. Compact 6-Device Group × Clickable Metric Chip Matrix (drag left handle to reorder groups)
+                let groups = ordered_ui_groups(&cfg.sys_monitor_metrics);
+                let group_cnt = groups.len();
+                let row_h = 68.0f32;
+                let row_pitch = 74.0f32;
+                let card_h = 62.0 + group_cnt as f32 * row_pitch + 4.0;
+                Self::draw_fluent_card(dc, x, *y, w, card_h, fc);
+                draw_text(
+                    dc,
+                    s.mon_metrics_title,
+                    &engine.fonts.body_bold_left,
+                    x + 16.0,
+                    *y + 12.0,
+                    (w - 32.0).max(40.0),
+                    20.0,
+                    fc.ink_primary,
+                );
+                let matrix_desc = if lang == Lang::ZhCn {
+                    "同设备指标自动归组展示：右侧直接点选芯片开关，拖动左侧抓手调整设备大类顺序"
+                } else {
+                    "Same-device metrics stay grouped: click chips to toggle, drag left grips to reorder groups"
+                };
+                draw_text(
+                    dc,
+                    matrix_desc,
+                    &engine.fonts.caption_left,
+                    x + 16.0,
+                    *y + 33.0,
+                    (w - 32.0).max(40.0),
+                    16.0,
+                    fc.ink_secondary,
+                );
+
+                let list_top_y = *y + 56.0;
+                let row_x = x + 14.0;
+                let row_w = (w - 28.0).max(160.0);
+                *reorder_list_meta = Some(ReorderListMeta {
+                    kind: ReorderListKind::MonitorMetrics,
+                    list_top_y,
+                    row_h,
+                    row_pitch,
+                    row_x,
+                    row_w,
+                    count: group_cnt,
+                });
+                let mcols = MonitorColors::for_backdrop(cfg.is_dark(), true);
+
+                let draw_group_row = |hits: &mut Vec<HitItem>,
+                                      idx: usize,
+                                      grp: crate::taskbar::monitor::MonitorUiGroup,
+                                      rr: HitRect,
+                                      is_dragged: bool,
+                                      suppress_hits: bool| {
+                    let grp_metrics = grp.metrics();
+                    let any_on = grp_metrics.iter().any(|m| cfg.sys_monitor_metrics.contains(m));
+                    let tone_col = mcols.tone_rgb(grp.tone());
+                    let row_bg = if is_dragged {
+                        fc.card_hover
+                    } else if any_on {
+                        fc.ctrl_bg
+                    } else {
+                        fc.card_bg
+                    };
+                    let row_border = if is_dragged {
+                        fc.accent
+                    } else {
+                        fc.ctrl_border
+                    };
+                    fill_round_rect(dc, rr.x, rr.y, rr.w, rr.h, 7.0, row_bg);
+                    stroke_round_rect(
+                        dc,
+                        rr.x + 0.5,
+                        rr.y + 0.5,
+                        rr.w - 1.0,
+                        rr.h - 1.0,
+                        7.0,
+                        if is_dragged { 1.5 } else { 1.0 },
+                        row_border,
+                    );
+
+                    // Left Drag Grip for the device group
+                    let r_grip = HitRect::new(rr.x + 2.0, rr.y, 24.0, rr.h);
+                    let grip_st = if suppress_hits {
+                        ControlVisualState::Rest
+                    } else {
+                        Self::item_state(hits.len(), hovered, pressed, false)
+                    };
+                    let grip_col = if is_dragged {
+                        fc.accent
+                    } else if grip_st != ControlVisualState::Rest {
+                        fc.ink_primary
+                    } else {
+                        fc.ink_secondary.with_alpha(0.55)
+                    };
+                    draw_drag_grip(dc, rr.x + 14.0, rr.y + rr.h * 0.5, grip_col);
+                    if !suppress_hits {
+                        Self::push_scroll_hit(
+                            hits,
+                            clip,
+                            r_grip,
+                            SettingAct::DragReorder(ReorderListKind::MonitorMetrics, idx),
+                            false,
+                        );
+                    }
+
+                    // Device Name + Subtitle Column
+                    let name_col_w: f32 = if rr.w >= 480.0 { 136.0 } else { 98.0 };
+                    let title_x = rr.x + 30.0;
+                    fill_circle(dc, title_x + 4.0, rr.y + 24.0, 4.0, tone_col);
+                    draw_text(
+                        dc,
+                        ui_group_title(grp, lang),
+                        &engine.fonts.body_bold_left,
+                        title_x + 13.0,
+                        rr.y + 14.0,
+                        (name_col_w - 16.0).max(40.0),
+                        20.0,
+                        fc.ink_primary,
+                    );
+                    let sub = ui_group_subtitle(grp, &live_sys, lang);
+                    if !sub.is_empty() {
+                        draw_text(
+                            dc,
+                            &sub,
+                            &engine.fonts.caption_left,
+                            title_x + 13.0,
+                            rr.y + 35.0,
+                            (name_col_w - 16.0).max(40.0),
+                            16.0,
+                            fc.ink_secondary,
+                        );
+                    }
+
+                    // Right 3-Column Clickable Metric Chips Grid
+                    let chips_x = rr.x + 28.0 + name_col_w;
+                    let chips_avail_w = (rr.x + rr.w - 10.0 - chips_x).max(120.0);
+                    let chip_cols = 3usize;
+                    let c_gap = 6.0f32;
+                    let chip_w = ((chips_avail_w - c_gap * (chip_cols - 1) as f32) / chip_cols as f32).max(52.0);
+                    let chip_h = 26.0f32;
+                    let chip_rows = (grp_metrics.len() + chip_cols - 1) / chip_cols;
+                    let grid_total_h = chip_rows as f32 * chip_h + chip_rows.saturating_sub(1) as f32 * 5.0;
+                    let grid_top_y = rr.y + (rr.h - grid_total_h) * 0.5;
+
+                    for (mi, &mk) in grp_metrics.iter().enumerate() {
+                        let mc = mi % chip_cols;
+                        let mr = mi / chip_cols;
+                        let cx = chips_x + mc as f32 * (chip_w + c_gap);
+                        let cy = grid_top_y + mr as f32 * (chip_h + 5.0);
+                        let cr = HitRect::new(cx, cy, chip_w, chip_h);
+                        let on = cfg.sys_monitor_metrics.contains(&mk);
+                        let vis_c = if suppress_hits {
+                            ControlVisualState::Rest
+                        } else {
+                            Self::item_state(hits.len(), hovered, pressed, false)
+                        };
+                        let c_bg = if on {
+                            tone_col.with_alpha(if vis_c == ControlVisualState::Pressed {
+                                0.28
+                            } else if vis_c == ControlVisualState::Hover {
+                                0.23
+                            } else {
+                                0.16
+                            })
+                        } else if vis_c == ControlVisualState::Pressed {
+                            fc.card_hover
+                        } else if vis_c == ControlVisualState::Hover {
+                            fc.ctrl_bg
+                        } else {
+                            fc.card_bg
+                        };
+                        let c_border = if on {
+                            tone_col.with_alpha(0.80)
+                        } else if vis_c == ControlVisualState::Hover {
+                            fc.ctrl_border
+                        } else {
+                            fc.ctrl_border.with_alpha(0.55)
+                        };
+                        fill_round_rect(dc, cr.x, cr.y, cr.w, cr.h, 5.5, c_bg);
+                        stroke_round_rect(
+                            dc,
+                            cr.x + 0.5,
+                            cr.y + 0.5,
+                            cr.w - 1.0,
+                            cr.h - 1.0,
+                            5.5,
+                            1.0,
+                            c_border,
+                        );
+                        // Small check dot on left
+                        let chk_x = cr.x + 9.0;
+                        let chk_y = cr.y + cr.h * 0.5;
+                        if on {
+                            fill_circle(dc, chk_x, chk_y, 3.5, tone_col);
+                        } else {
+                            fill_circle(dc, chk_x, chk_y, 3.0, fc.ink_secondary.with_alpha(0.28));
+                        }
+                        let live_v = metric_live_short(mk, &live_sys, cfg, lang);
+                        let show_val = chip_w >= 88.0 && live_v != "—" && grp_metrics.len() > 1;
+                        let lbl_w = if show_val {
+                            (chip_w - 52.0).max(24.0)
+                        } else {
+                            (chip_w - 22.0).max(24.0)
+                        };
+                        draw_text(
+                            dc,
+                            metric_chip_label(mk, lang),
+                            if on { &engine.fonts.caption_bold_left } else { &engine.fonts.caption_left },
+                            cr.x + 17.0,
+                            cr.y,
+                            lbl_w,
+                            cr.h,
+                            if on { fc.ink_primary } else { fc.ink_secondary },
+                        );
+                        if show_val {
+                            draw_text(
+                                dc,
+                                &live_v,
+                                &engine.fonts.caption,
+                                cr.x + chip_w - 46.0,
+                                cr.y,
+                                40.0,
+                                cr.h,
+                                if on { tone_col } else { fc.ink_secondary.with_alpha(0.65) },
+                            );
+                        }
+                        if !suppress_hits {
+                            Self::push_scroll_hit(
+                                hits,
+                                clip,
+                                cr,
+                                SettingAct::ToggleMonitorMetric(mk),
+                                false,
+                            );
+                        }
+                    }
+                };
+
+                let active_drag = reorder_drag.filter(|d| {
+                    d.kind == ReorderListKind::MonitorMetrics
+                        && d.from_idx < group_cnt
+                        && d.count == group_cnt
+                });
+                if let Some(drag) = active_drag {
+                    let slot_y = list_top_y + drag.target_idx as f32 * row_pitch;
+                    fill_round_rect(
+                        dc,
+                        row_x,
+                        slot_y,
+                        row_w,
+                        row_h,
+                        7.0,
+                        fc.accent.with_alpha(0.08),
+                    );
+                    stroke_round_rect(
+                        dc,
+                        row_x + 0.75,
+                        slot_y + 0.75,
+                        row_w - 1.5,
+                        row_h - 1.5,
+                        7.0,
+                        1.5,
+                        fc.accent.with_alpha(0.55),
+                    );
+                    for (idx, &grp) in groups.iter().enumerate() {
+                        if idx == drag.from_idx {
+                            continue;
+                        }
+                        let visual_idx = Self::reorder_visual_slot(idx, drag.from_idx, drag.target_idx);
+                        let ry = list_top_y + visual_idx as f32 * row_pitch;
+                        draw_group_row(hits, idx, grp, HitRect::new(row_x, ry, row_w, row_h), false, true);
+                    }
+                    let grp = groups[drag.from_idx];
+                    let max_drag_y = list_top_y + (group_cnt.saturating_sub(1) as f32) * row_pitch + 8.0;
+                    let drag_y = (drag.cursor_y - drag.grab_offset_y).clamp(list_top_y - 8.0, max_drag_y);
+                    draw_group_row(
+                        hits,
+                        drag.from_idx,
+                        grp,
+                        HitRect::new(row_x, drag_y, row_w, row_h),
+                        true,
+                        true,
+                    );
+                } else {
+                    for (idx, &grp) in groups.iter().enumerate() {
+                        let ry = list_top_y + idx as f32 * row_pitch;
+                        draw_group_row(hits, idx, grp, HitRect::new(row_x, ry, row_w, row_h), false, false);
+                    }
+                }
+                *y += card_h + 10.0;
+
+                // 4. Colors, High-Load Amber Alert, Network Units, Interval & Scope
                 Self::draw_card_toggle(
                     hits,
                     clip,
@@ -6305,11 +6680,11 @@ impl SettingsWindow {
                     x,
                     y,
                     w,
-                    "\u{E950}",
-                    s.mon_show_cpu,
-                    "",
-                    cfg.sys_monitor_show_cpu,
-                    SettingAct::ToggleMonitorCpu,
+                    "\u{E790}",
+                    s.mon_colored,
+                    s.desc_mon_colored,
+                    cfg.sys_monitor_colored,
+                    SettingAct::ToggleMonitorColored,
                 );
                 Self::draw_card_toggle(
                     hits,
@@ -6323,36 +6698,50 @@ impl SettingsWindow {
                     x,
                     y,
                     w,
-                    "\u{E7F4}",
-                    s.mon_show_gpu,
-                    "",
-                    cfg.sys_monitor_show_gpu,
-                    SettingAct::ToggleMonitorGpu,
+                    "\u{E7BA}",
+                    s.mon_high_alert,
+                    s.desc_mon_high_alert,
+                    cfg.sys_monitor_high_alert,
+                    SettingAct::ToggleMonitorHighAlert,
                 );
-                Self::draw_card_toggle(
+                if cfg.sys_monitor_high_alert {
+                    Self::draw_card_seg(
+                        hits,
+                        clip,
+                        engine,
+                        dc,
+                        fc,
+                        hovered,
+                        pressed,
+                        x,
+                        y,
+                        w,
+                        "\u{EC49}",
+                        s.mon_high_threshold,
+                        &[
+                            (
+                                "70%",
+                                cfg.sys_monitor_high_threshold == 70,
+                                SettingAct::SetMonitorHighThreshold(70),
+                            ),
+                            (
+                                "80%",
+                                cfg.sys_monitor_high_threshold == 80,
+                                SettingAct::SetMonitorHighThreshold(80),
+                            ),
+                            (
+                                "90%",
+                                cfg.sys_monitor_high_threshold == 90,
+                                SettingAct::SetMonitorHighThreshold(90),
+                            ),
+                        ],
+                    );
+                }
+                Self::draw_card_seg(
                     hits,
                     clip,
                     engine,
                     dc,
-                    pal,
-                    fc,
-                    hovered,
-                    pressed,
-                    x,
-                    y,
-                    w,
-                    "\u{E964}",
-                    s.mon_show_mem,
-                    "",
-                    cfg.sys_monitor_show_mem,
-                    SettingAct::ToggleMonitorMem,
-                );
-                Self::draw_card_toggle(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    pal,
                     fc,
                     hovered,
                     pressed,
@@ -6360,42 +6749,17 @@ impl SettingsWindow {
                     y,
                     w,
                     "\u{E968}",
-                    s.mon_show_net,
-                    "",
-                    cfg.sys_monitor_show_net,
-                    SettingAct::ToggleMonitorNet,
-                );
-                Self::draw_card_combo(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    fc,
-                    hovered,
-                    pressed,
-                    open_combo,
-                    pending_combo,
-                    x,
-                    y,
-                    w,
-                    "\u{E8A1}",
-                    s.mon_layout,
-                    ComboId::MonitorLayout,
+                    s.mon_net_unit,
                     &[
                         (
-                            s.mon_layout_two_row,
-                            cfg.sys_monitor_layout == SysMonitorLayout::TwoRow,
-                            SettingAct::MonitorLayout(SysMonitorLayout::TwoRow),
+                            s.mon_net_bytes,
+                            !cfg.sys_monitor_net_bits,
+                            SettingAct::SetMonitorNetBits(false),
                         ),
                         (
-                            s.mon_layout_single,
-                            cfg.sys_monitor_layout == SysMonitorLayout::SingleLine,
-                            SettingAct::MonitorLayout(SysMonitorLayout::SingleLine),
-                        ),
-                        (
-                            s.mon_layout_minimal,
-                            cfg.sys_monitor_layout == SysMonitorLayout::Minimal,
-                            SettingAct::MonitorLayout(SysMonitorLayout::Minimal),
+                            s.mon_net_bits,
+                            cfg.sys_monitor_net_bits,
+                            SettingAct::SetMonitorNetBits(true),
                         ),
                     ],
                 );
@@ -6422,24 +6786,6 @@ impl SettingsWindow {
                         ("3000 ms", cfg.sys_monitor_interval_ms == 3000, SettingAct::MonitorInterval(3000)),
                         ("5000 ms", cfg.sys_monitor_interval_ms == 5000, SettingAct::MonitorInterval(5000)),
                     ],
-                );
-                Self::draw_card_toggle(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    pal,
-                    fc,
-                    hovered,
-                    pressed,
-                    x,
-                    y,
-                    w,
-                    "\u{E790}",
-                    s.mon_colored,
-                    s.desc_mon_colored,
-                    cfg.sys_monitor_colored,
-                    SettingAct::ToggleMonitorColored,
                 );
                 Self::draw_card_seg(
                     hits,
@@ -13436,12 +13782,12 @@ impl SettingsWindow {
             }
             SettingsTab::Monitor => {
                 cfg.show_sys_monitor != def.show_sys_monitor
-                    || cfg.sys_monitor_show_cpu != def.sys_monitor_show_cpu
-                    || cfg.sys_monitor_show_gpu != def.sys_monitor_show_gpu
-                    || cfg.sys_monitor_show_mem != def.sys_monitor_show_mem
-                    || cfg.sys_monitor_show_net != def.sys_monitor_show_net
+                    || cfg.sys_monitor_metrics != def.sys_monitor_metrics
                     || cfg.sys_monitor_layout != def.sys_monitor_layout
                     || cfg.sys_monitor_colored != def.sys_monitor_colored
+                    || cfg.sys_monitor_high_alert != def.sys_monitor_high_alert
+                    || cfg.sys_monitor_high_threshold != def.sys_monitor_high_threshold
+                    || cfg.sys_monitor_net_bits != def.sys_monitor_net_bits
                     || cfg.sys_monitor_interval_ms != def.sys_monitor_interval_ms
                     || cfg.sys_monitor_scope != def.sys_monitor_scope
             }
@@ -13582,6 +13928,10 @@ impl SettingsWindow {
                         cfg.quick_tiles.insert(target_idx, moved);
                         changed = true;
                     }
+                }
+                ReorderListKind::MonitorMetrics => {
+                    reorder_ui_group(&mut cfg.sys_monitor_metrics, drag.from_idx, target_idx);
+                    changed = true;
                 }
             }
         }
@@ -14731,21 +15081,19 @@ impl SettingsWindow {
                             cfg.show_bar_notifications = !cfg.show_bar_notifications
                         }
                         SettingAct::ToggleSysMonitor => cfg.show_sys_monitor = !cfg.show_sys_monitor,
-                        SettingAct::ToggleMonitorCpu => {
-                            cfg.sys_monitor_show_cpu = !cfg.sys_monitor_show_cpu
-                        }
-                        SettingAct::ToggleMonitorGpu => {
-                            cfg.sys_monitor_show_gpu = !cfg.sys_monitor_show_gpu
-                        }
-                        SettingAct::ToggleMonitorMem => {
-                            cfg.sys_monitor_show_mem = !cfg.sys_monitor_show_mem
-                        }
-                        SettingAct::ToggleMonitorNet => {
-                            cfg.sys_monitor_show_net = !cfg.sys_monitor_show_net
+                        SettingAct::ToggleMonitorMetric(mk) => {
+                            toggle_metric_grouped(&mut cfg.sys_monitor_metrics, mk);
                         }
                         SettingAct::ToggleMonitorColored => {
                             cfg.sys_monitor_colored = !cfg.sys_monitor_colored
                         }
+                        SettingAct::ToggleMonitorHighAlert => {
+                            cfg.sys_monitor_high_alert = !cfg.sys_monitor_high_alert
+                        }
+                        SettingAct::SetMonitorHighThreshold(t) => {
+                            cfg.sys_monitor_high_threshold = t.clamp(60, 95)
+                        }
+                        SettingAct::SetMonitorNetBits(b) => cfg.sys_monitor_net_bits = b,
                         SettingAct::MonitorLayout(l) => cfg.sys_monitor_layout = l,
                         SettingAct::MonitorInterval(ms) => cfg.sys_monitor_interval_ms = ms,
                         SettingAct::ToggleDndSetting => cfg.dnd_enabled = !cfg.dnd_enabled,
@@ -15030,12 +15378,12 @@ impl SettingsWindow {
                                 }
                                 SettingsTab::Monitor => {
                                     cfg.show_sys_monitor = d.show_sys_monitor;
-                                    cfg.sys_monitor_show_cpu = d.sys_monitor_show_cpu;
-                                    cfg.sys_monitor_show_gpu = d.sys_monitor_show_gpu;
-                                    cfg.sys_monitor_show_mem = d.sys_monitor_show_mem;
-                                    cfg.sys_monitor_show_net = d.sys_monitor_show_net;
+                                    cfg.sys_monitor_metrics = d.sys_monitor_metrics;
                                     cfg.sys_monitor_layout = d.sys_monitor_layout;
                                     cfg.sys_monitor_colored = d.sys_monitor_colored;
+                                    cfg.sys_monitor_high_alert = d.sys_monitor_high_alert;
+                                    cfg.sys_monitor_high_threshold = d.sys_monitor_high_threshold;
+                                    cfg.sys_monitor_net_bits = d.sys_monitor_net_bits;
                                     cfg.sys_monitor_interval_ms = d.sys_monitor_interval_ms;
                                     cfg.sys_monitor_scope = d.sys_monitor_scope;
                                 }

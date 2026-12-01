@@ -2,8 +2,9 @@ pub mod audio;
 pub mod bluetooth;
 pub mod brightness;
 pub mod indexer;
-mod media;
+pub mod media;
 pub mod notifications;
+pub mod telemetry;
 pub mod updates;
 pub mod wifi;
 
@@ -12,12 +13,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::native::WM_APP_STATE_UPDATED;
+use telemetry::SysTelemetrySampler;
 
 #[derive(Debug, Clone)]
 pub struct AudioEndpointInfo {
@@ -69,6 +70,29 @@ pub struct WifiNetworkInfo {
     pub connected: bool,
     pub is_saved: bool,
     pub profile_name: String,
+    pub auth_algo: u32,
+    pub cipher_algo: u32,
+}
+
+impl WifiNetworkInfo {
+    /// 802.1X enterprise auth algorithms: WPA=3, WPA2=6, WPA3=8, WPA3-192=11.
+    pub fn is_enterprise(&self) -> bool {
+        matches!(self.auth_algo, 3 | 6 | 8 | 11)
+    }
+
+    /// True when the network needs a passphrase/key prompt before calling `WlanConnect`.
+    pub fn needs_password(&self) -> bool {
+        self.secured && !self.is_saved && self.auth_algo != 10 && !self.is_enterprise()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WifiConnectError {
+    PasswordRequired,
+    InvalidPasswordLength,
+    BadPasswordOrTimeout,
+    EnterpriseRequired,
+    SystemError(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +252,7 @@ pub struct SystemState {
     pub wifi_toggling: bool,
     pub wifi_busy_ssid: Option<String>,
     pub wifi_disconnecting: bool,
+    pub wifi_error: Option<(String, WifiConnectError)>,
 
     pub displays: Vec<MonitorBrightnessInfo>,
     pub media: MediaInfo,
@@ -241,6 +266,7 @@ pub struct SystemState {
     pub sys_mem_pct: u8,
     pub sys_net_down_bps: u64,
     pub sys_net_up_bps: u64,
+    pub telemetry: telemetry::TelemetrySnapshot,
 }
 
 #[derive(PartialEq, Eq)]
@@ -305,6 +331,7 @@ pub enum ServiceCmd {
     RefreshNotifications,
     SetTelemetryInterval(u32),
     SetTelemetryActive(bool),
+    SetTelemetryDemand(telemetry::TelemetryDemand),
     SetQuickSettingsOpen(bool),
     SetMasterVolume(f32),
     ToggleMute,
@@ -316,6 +343,11 @@ pub enum ServiceCmd {
     ScanWifi,
     ToggleWifiRadio(bool),
     ConnectWifi(String),
+    ConnectWifiWithPassword {
+        ssid: String,
+        password: String,
+        auto_connect: bool,
+    },
     DisconnectWifi,
     SetBrightness(String, u32),
     CyclePowerMode,
@@ -404,213 +436,6 @@ pub fn coalesce_slider_commands(cmd: ServiceCmd, rx: &mpsc::Receiver<ServiceCmd>
     cur
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct PdhFmtCounterValue {
-    c_status: u32,
-    _pad: u32,
-    double_val: f64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PdhFmtCounterValueItemW {
-    sz_name: *mut u16,
-    fmt_value: PdhFmtCounterValue,
-}
-
-type FnPdhOpenQueryW = unsafe extern "system" fn(*const u16, usize, *mut isize) -> i32;
-type FnPdhCloseQuery = unsafe extern "system" fn(isize) -> i32;
-type FnPdhAddEnglishCounterW = unsafe extern "system" fn(isize, *const u16, usize, *mut isize) -> i32;
-type FnPdhCollectQueryData = unsafe extern "system" fn(isize) -> i32;
-type FnPdhGetFormattedCounterArrayW =
-    unsafe extern "system" fn(isize, u32, *mut u32, *mut u32, *mut PdhFmtCounterValueItemW) -> i32;
-
-struct PdhSampler {
-    query: isize,
-    net_recv: isize,
-    net_sent: isize,
-    gpu_util: isize,
-    collect: FnPdhCollectQueryData,
-    get_array: FnPdhGetFormattedCounterArrayW,
-    close: FnPdhCloseQuery,
-}
-
-impl PdhSampler {
-    fn new() -> Option<Self> {
-        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        unsafe {
-            let name = crate::native::to_wide("pdh.dll");
-            let hmod = LoadLibraryW(windows::core::PCWSTR(name.as_ptr())).ok()?;
-            macro_rules! load {
-                ($sym:expr, $ty:ty) => {{
-                    let p = GetProcAddress(hmod, windows::core::PCSTR(concat!($sym, "\0").as_ptr()));
-                    p.map(|f| std::mem::transmute::<_, $ty>(f))
-                }};
-            }
-            let open_q = load!("PdhOpenQueryW", FnPdhOpenQueryW)?;
-            let close_q = load!("PdhCloseQuery", FnPdhCloseQuery)?;
-            let add_c = load!("PdhAddEnglishCounterW", FnPdhAddEnglishCounterW)?;
-            let collect = load!("PdhCollectQueryData", FnPdhCollectQueryData)?;
-            let get_array = load!("PdhGetFormattedCounterArrayW", FnPdhGetFormattedCounterArrayW)?;
-
-            let mut query = 0isize;
-            if open_q(std::ptr::null(), 0, &mut query) != 0 || query == 0 {
-                return None;
-            }
-            let mut net_recv = 0isize;
-            let mut net_sent = 0isize;
-            let mut gpu_util = 0isize;
-            let p_recv = crate::native::to_wide("\\Network Interface(*)\\Bytes Received/sec");
-            let p_sent = crate::native::to_wide("\\Network Interface(*)\\Bytes Sent/sec");
-            let p_gpu = crate::native::to_wide("\\GPU Engine(*)\\Utilization Percentage");
-            let _ = add_c(query, p_recv.as_ptr(), 0, &mut net_recv);
-            let _ = add_c(query, p_sent.as_ptr(), 0, &mut net_sent);
-            let _ = add_c(query, p_gpu.as_ptr(), 0, &mut gpu_util);
-            let _ = collect(query);
-            Some(Self {
-                query,
-                net_recv,
-                net_sent,
-                gpu_util,
-                collect,
-                get_array,
-                close: close_q,
-            })
-        }
-    }
-
-    fn read_sum(get_array: FnPdhGetFormattedCounterArrayW, counter: isize, skip_loopback: bool) -> f64 {
-        if counter == 0 {
-            return 0.0;
-        }
-        const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
-        const PDH_MORE_DATA: i32 = -2147481646; // 0x800007D2
-        unsafe {
-            let mut buf_sz = 0u32;
-            let mut item_cnt = 0u32;
-            let st = get_array(counter, PDH_FMT_DOUBLE, &mut buf_sz, &mut item_cnt, std::ptr::null_mut());
-            if st != PDH_MORE_DATA || buf_sz == 0 || buf_sz > 2 * 1024 * 1024 {
-                return 0.0;
-            }
-            let mut buf = vec![0u8; buf_sz as usize];
-            let items_ptr = buf.as_mut_ptr() as *mut PdhFmtCounterValueItemW;
-            if get_array(counter, PDH_FMT_DOUBLE, &mut buf_sz, &mut item_cnt, items_ptr) != 0 {
-                return 0.0;
-            }
-            let max_items = buf.len() / std::mem::size_of::<PdhFmtCounterValueItemW>();
-            let items = std::slice::from_raw_parts(items_ptr, (item_cnt as usize).min(max_items));
-            let mut sum = 0.0f64;
-            for it in items {
-                if it.fmt_value.c_status == 0 && it.fmt_value.double_val.is_finite() && it.fmt_value.double_val > 0.0 {
-                    if skip_loopback && !it.sz_name.is_null() {
-                        let mut len = 0usize;
-                        while len < 160 && *it.sz_name.add(len) != 0 {
-                            len += 1;
-                        }
-                        let name = String::from_utf16_lossy(std::slice::from_raw_parts(it.sz_name, len));
-                        if name.to_ascii_lowercase().contains("loopback") {
-                            continue;
-                        }
-                    }
-                    sum += it.fmt_value.double_val;
-                }
-            }
-            sum
-        }
-    }
-
-    fn sample(&self) -> (u8, u64, u64) {
-        unsafe {
-            if (self.collect)(self.query) != 0 {
-                return (0, 0, 0);
-            }
-            let down = Self::read_sum(self.get_array, self.net_recv, true).max(0.0) as u64;
-            let up = Self::read_sum(self.get_array, self.net_sent, true).max(0.0) as u64;
-            let gpu = Self::read_sum(self.get_array, self.gpu_util, false).clamp(0.0, 100.0).round() as u8;
-            (gpu, down, up)
-        }
-    }
-}
-
-impl Drop for PdhSampler {
-    fn drop(&mut self) {
-        unsafe {
-            if self.query != 0 {
-                let _ = (self.close)(self.query);
-            }
-        }
-    }
-}
-
-struct SysTelemetrySampler {
-    previous_cpu_times: Option<(u64, u64, u64)>,
-    pdh: Option<PdhSampler>,
-}
-
-impl SysTelemetrySampler {
-    fn ft_to_u64(ft: FILETIME) -> u64 {
-        ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
-    }
-
-    fn cpu_times() -> Option<(u64, u64, u64)> {
-        let mut idle = FILETIME::default();
-        let mut kernel = FILETIME::default();
-        let mut user = FILETIME::default();
-        unsafe {
-            GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).ok()?;
-        }
-        Some((Self::ft_to_u64(idle), Self::ft_to_u64(kernel), Self::ft_to_u64(user)))
-    }
-
-    fn new() -> Self {
-        Self {
-            previous_cpu_times: Self::cpu_times(),
-            pdh: PdhSampler::new(),
-        }
-    }
-
-    fn prime_after_pause(&mut self) {
-        self.previous_cpu_times = Self::cpu_times();
-        if let Some(pdh) = &self.pdh {
-            unsafe {
-                let _ = (pdh.collect)(pdh.query);
-            }
-        }
-    }
-
-    fn refresh(&mut self, state: &Arc<Mutex<SystemState>>) {
-        let cpu_pct = Self::cpu_times().and_then(|(idle, kernel, user)| {
-            let (prev_idle, prev_kernel, prev_user) =
-                self.previous_cpu_times.replace((idle, kernel, user))?;
-            let elapsed = kernel.saturating_sub(prev_kernel) + user.saturating_sub(prev_user);
-            let idle = idle.saturating_sub(prev_idle);
-            (elapsed > 0).then(|| {
-                ((elapsed.saturating_sub(idle) as f64 / elapsed as f64) * 100.0).round() as u8
-            })
-        }).unwrap_or(0);
-        let (gpu, down, up) = self.pdh.as_ref().map(|p| p.sample()).unwrap_or((0, 0, 0));
-        let mut mem_ex = windows::Win32::System::SystemInformation::MEMORYSTATUSEX {
-            dwLength: std::mem::size_of::<windows::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32,
-            ..Default::default()
-        };
-        let mem_pct = unsafe {
-            if windows::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut mem_ex).is_ok() {
-                mem_ex.dwMemoryLoad.min(100) as u8
-            } else {
-                0
-            }
-        };
-        if let Ok(mut g) = state.lock() {
-            g.sys_cpu_pct = cpu_pct;
-            g.sys_gpu_pct = gpu;
-            g.sys_mem_pct = mem_pct;
-            g.sys_net_down_bps = down;
-            g.sys_net_up_bps = up;
-        }
-    }
-}
-
 impl ServiceHub {
     pub fn start(notify_hwnd: Option<HWND>, telemetry_active: bool) -> Self {
         let state = Arc::new(Mutex::new(SystemState::default()));
@@ -682,7 +507,8 @@ impl ServiceHub {
 
                 let post_update = || post_update_hwnd(notify_bg.load(Ordering::Acquire));
                 let mut telemetry_active = telemetry_active;
-                let mut telemetry = telemetry_active.then(SysTelemetrySampler::new);
+                let mut telemetry_demand = telemetry::TelemetryDemand::default();
+                let mut telemetry = telemetry_active.then(|| SysTelemetrySampler::new(telemetry_demand));
 
                 // Initial progressive snapshot
                 audio::refresh(&state_bg);
@@ -833,12 +659,24 @@ impl ServiceHub {
                             ServiceCmd::SetTelemetryActive(active) => {
                                 if active && !telemetry_active {
                                     if let Some(sampler) = telemetry.as_mut() {
+                                        sampler.set_demand(telemetry_demand);
                                         sampler.prime_after_pause();
                                     } else {
-                                        telemetry = Some(SysTelemetrySampler::new());
+                                        telemetry = Some(SysTelemetrySampler::new(telemetry_demand));
                                     }
                                 }
                                 telemetry_active = active;
+                            }
+                            ServiceCmd::SetTelemetryDemand(next_demand) => {
+                                let expanded = next_demand.is_superset_expansion(&telemetry_demand);
+                                telemetry_demand = next_demand;
+                                if let Some(sampler) = telemetry.as_mut() {
+                                    sampler.set_demand(next_demand);
+                                    if telemetry_active && expanded {
+                                        sampler.refresh(&state_bg);
+                                        post_update();
+                                    }
+                                }
                             }
                             ServiceCmd::SetQuickSettingsOpen(open) => {
                                 let just_opened = open && !qs_open;
@@ -977,6 +815,7 @@ impl ServiceHub {
                                 if !already {
                                     if let Ok(mut g) = state_bg.lock() {
                                         g.wifi_scanning = true;
+                                        g.wifi_error = None;
                                     }
                                     post_update();
                                     let st_w = Arc::clone(&state_bg);
@@ -999,6 +838,7 @@ impl ServiceHub {
                                 if !already {
                                     if let Ok(mut g) = state_bg.lock() {
                                         g.wifi_toggling = true;
+                                        g.wifi_error = None;
                                     }
                                     post_update();
                                     let st_w = Arc::clone(&state_bg);
@@ -1022,47 +862,32 @@ impl ServiceHub {
                                 }
                             }
                             ServiceCmd::ConnectWifi(ssid) => {
-                                if let Ok(mut g) = state_bg.lock() {
-                                    g.wifi_busy_ssid = Some(ssid.clone());
-                                    g.wifi_disconnecting = false;
-                                }
-                                post_update();
-                                let st_w = Arc::clone(&state_bg);
-                                let nb_w = Arc::clone(&notify_bg);
-                                std::thread::spawn(move || {
-                                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                                    if !wifi::connect_ssid(&ssid) {
-                                        if let Ok(mut g) = st_w.lock() {
-                                            g.wifi_busy_ssid = None;
-                                        }
-                                        post_update_hwnd(nb_w.load(Ordering::Acquire));
-                                        crate::native::shell_open("ms-settings:network-wifi", None);
-                                    } else {
-                                        for _ in 0..8 {
-                                            std::thread::sleep(Duration::from_millis(500));
-                                            wifi::refresh(&st_w);
-                                            post_update_hwnd(nb_w.load(Ordering::Acquire));
-                                            let connected = st_w
-                                                .lock()
-                                                .map(|g| g.wifi_ssid == ssid)
-                                                .unwrap_or(false);
-                                            if connected {
-                                                break;
-                                            }
-                                        }
-                                        if let Ok(mut g) = st_w.lock() {
-                                            g.wifi_busy_ssid = None;
-                                        }
-                                        wifi::refresh(&st_w);
-                                        post_update_hwnd(nb_w.load(Ordering::Acquire));
-                                    }
-                                    CoUninitialize();
-                                });
+                                spawn_wifi_connect(
+                                    ssid,
+                                    None,
+                                    true,
+                                    Arc::clone(&state_bg),
+                                    Arc::clone(&notify_bg),
+                                );
+                            }
+                            ServiceCmd::ConnectWifiWithPassword {
+                                ssid,
+                                password,
+                                auto_connect,
+                            } => {
+                                spawn_wifi_connect(
+                                    ssid,
+                                    Some(password),
+                                    auto_connect,
+                                    Arc::clone(&state_bg),
+                                    Arc::clone(&notify_bg),
+                                );
                             }
                             ServiceCmd::DisconnectWifi => {
                                 if let Ok(mut g) = state_bg.lock() {
                                     g.wifi_disconnecting = true;
                                     g.wifi_busy_ssid = None;
+                                    g.wifi_error = None;
                                 }
                                 post_update();
                                 let st_w = Arc::clone(&state_bg);
@@ -1315,6 +1140,84 @@ impl Drop for ServiceHub {
             g.retain(|h| h.id != self.hub_id);
         }
     }
+}
+
+fn spawn_wifi_connect(
+    ssid: String,
+    password: Option<String>,
+    auto_connect: bool,
+    state_bg: Arc<Mutex<SystemState>>,
+    notify_bg: Arc<std::sync::atomic::AtomicIsize>,
+) {
+    if let Ok(mut g) = state_bg.lock() {
+        g.wifi_busy_ssid = Some(ssid.clone());
+        g.wifi_disconnecting = false;
+        g.wifi_error = None;
+    }
+    post_update_hwnd(notify_bg.load(Ordering::Acquire));
+
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let outcome = wifi::connect_ssid_with_password(&ssid, password.as_deref(), auto_connect);
+        match outcome {
+            wifi::WifiConnectOutcome::Initiated { created_profile } => {
+                let mut joined = false;
+                for _ in 0..16 {
+                    std::thread::sleep(Duration::from_millis(500));
+                    wifi::refresh(&state_bg);
+                    post_update_hwnd(notify_bg.load(Ordering::Acquire));
+                    if state_bg
+                        .lock()
+                        .map(|g| g.wifi_ssid == ssid)
+                        .unwrap_or(false)
+                    {
+                        joined = true;
+                        break;
+                    }
+                }
+                if !joined {
+                    if let Some(prof_name) = created_profile {
+                        wifi::delete_profile(&prof_name);
+                    }
+                    if let Ok(mut g) = state_bg.lock() {
+                        g.wifi_error = Some((ssid.clone(), WifiConnectError::BadPasswordOrTimeout));
+                    }
+                }
+                if let Ok(mut g) = state_bg.lock() {
+                    g.wifi_busy_ssid = None;
+                }
+                wifi::refresh(&state_bg);
+                post_update_hwnd(notify_bg.load(Ordering::Acquire));
+            }
+            wifi::WifiConnectOutcome::NeedsPassword => {
+                if let Ok(mut g) = state_bg.lock() {
+                    g.wifi_busy_ssid = None;
+                    g.wifi_error = Some((ssid, WifiConnectError::PasswordRequired));
+                }
+                post_update_hwnd(notify_bg.load(Ordering::Acquire));
+            }
+            wifi::WifiConnectOutcome::NeedsEnterpriseSettings => {
+                if let Ok(mut g) = state_bg.lock() {
+                    g.wifi_busy_ssid = None;
+                    g.wifi_error = Some((ssid, WifiConnectError::EnterpriseRequired));
+                }
+                post_update_hwnd(notify_bg.load(Ordering::Acquire));
+                crate::native::shell_open("ms-settings:network-wifi", None);
+            }
+            wifi::WifiConnectOutcome::Failed(err) => {
+                if let Ok(mut g) = state_bg.lock() {
+                    g.wifi_busy_ssid = None;
+                    g.wifi_error = Some((ssid, err));
+                }
+                post_update_hwnd(notify_bg.load(Ordering::Acquire));
+            }
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    });
 }
 
 pub(crate) fn compute_service_wait_timeout(

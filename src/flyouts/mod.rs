@@ -3,6 +3,7 @@ pub mod calendar;
 pub mod context_menu;
 pub mod ime_switcher;
 pub mod launcher;
+pub mod monitor_panel;
 pub mod notifications;
 pub mod quick_settings;
 pub mod start_menu;

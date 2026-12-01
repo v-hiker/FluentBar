@@ -43,6 +43,7 @@ use flyouts::context_menu::{
 };
 use flyouts::ime_switcher::ImeSwitcherFlyout;
 use flyouts::launcher::LauncherFlyout;
+use flyouts::monitor_panel::{MonitorPanelFlyout, MonitorPanelSideEffect};
 use flyouts::notifications::{NotifAction, NotificationFlyout};
 use flyouts::quick_settings::{QsSideEffect, QsTileOp, QuickSettingsFlyout};
 use flyouts::start_menu::{StartMenuFlyout, StartSideEffect};
@@ -116,6 +117,7 @@ struct AppRuntime {
     engine: Arc<RenderEngine>,
     hub: ServiceHub,
     telemetry_active: bool,
+    telemetry_demand: services::telemetry::TelemetryDemand,
     index: Arc<Mutex<IndexStore>>,
     taskbar: Box<TaskbarManager>,
     self_tray: Option<AppTrayIcon>,
@@ -127,6 +129,7 @@ struct AppRuntime {
     task_view: Option<TaskViewFlyout>,
     context_menu: ModernContextMenu,
     ime_switcher: ImeSwitcherFlyout,
+    monitor_panel: MonitorPanelFlyout,
     active_tsf_menu_btn: Option<TsfLangBarButton>,
     last_qs_open_sent: bool,
     settings_win: SettingsWindow,
@@ -216,14 +219,21 @@ impl AppRuntime {
     }
 
     fn sync_telemetry_sampling(&mut self) {
-        let active = (self.cfg.sys_monitor_show_cpu
-            || self.cfg.sys_monitor_show_gpu
-            || self.cfg.sys_monitor_show_mem
-            || self.cfg.sys_monitor_show_net)
-            && ((self.cfg.show_sys_monitor && self.taskbar.bars_active())
-                || (self.settings_win.visible
-                    && self.settings_win.active_tab() == SettingsTab::Monitor
-                    && !self.settings_win.is_minimized()));
+        let settings_mon_open = self.settings_win.visible
+            && self.settings_win.active_tab() == SettingsTab::Monitor
+            && !self.settings_win.is_minimized();
+        let panel_open = self.monitor_panel.host.visible;
+        let demand =
+            services::telemetry::TelemetryDemand::from_config(&self.cfg, settings_mon_open, panel_open);
+        if demand != self.telemetry_demand {
+            self.telemetry_demand = demand;
+            self.hub.send(ServiceCmd::SetTelemetryDemand(demand));
+        }
+        let active = (!self.cfg.sys_monitor_metrics.is_empty()
+            && self.cfg.show_sys_monitor
+            && self.taskbar.bars_active())
+            || settings_mon_open
+            || panel_open;
         if active != self.telemetry_active {
             self.telemetry_active = active;
             self.hub.send(ServiceCmd::SetTelemetryActive(active));
@@ -640,6 +650,7 @@ const TAG_START: usize = 4;
 const TAG_LAUNCH: usize = 5;
 const TAG_CTX: usize = 6;
 const TAG_IME_SWITCHER: usize = 7;
+const TAG_MON_PANEL: usize = 8;
 
 unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEvent) {
     let sys = app.hub.snapshot();
@@ -657,6 +668,7 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
         TAG_LAUNCH => app.launcher.host.hwnd,
         TAG_CTX => app.context_menu.host.hwnd,
         TAG_IME_SWITCHER => app.ime_switcher.host.hwnd,
+        TAG_MON_PANEL => app.monitor_panel.host.hwnd,
         _ => HWND::default(),
     };
     if is_deact && !popup_hwnd.0.is_null() {
@@ -860,6 +872,53 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
                 app.taskbar.refresh_ime_status();
             }
         }
+        TAG_MON_PANEL => {
+            let eff = app.monitor_panel.handle_event(ev, &app.engine, &app.cfg, &sys);
+            if is_deact && !app.monitor_panel.host.visible {
+                app.monitor_panel.host.mark_deactivated();
+            }
+            match eff {
+                MonitorPanelSideEffect::None => {}
+                MonitorPanelSideEffect::SetLayout(layout) => {
+                    if app.commit_persisted_field(|c| c.sys_monitor_layout = layout) {
+                        app.update_taskbar_config();
+                        app.monitor_panel.redraw_if_visible(&app.engine, &app.cfg, &sys);
+                        if app.settings_win.visible && !app.settings_win.is_minimized() {
+                            app.settings_win.render_and_present(&app.engine, &app.cfg);
+                        }
+                    }
+                }
+                MonitorPanelSideEffect::ToggleMetric(mk) => {
+                    if app.commit_persisted_field(|c| {
+                        taskbar::monitor::toggle_metric_grouped(&mut c.sys_monitor_metrics, mk);
+                    }) {
+                        app.update_taskbar_config();
+                        app.monitor_panel.redraw_if_visible(&app.engine, &app.cfg, &sys);
+                        if app.settings_win.visible && !app.settings_win.is_minimized() {
+                            app.settings_win.render_and_present(&app.engine, &app.cfg);
+                        }
+                    }
+                }
+                MonitorPanelSideEffect::OpenSettings => {
+                    app.monitor_panel.host.hide();
+                    app.open_settings_window(SettingsTab::Monitor);
+                }
+                MonitorPanelSideEffect::OpenTaskManager => {
+                    app.monitor_panel.host.hide();
+                    shell_open("taskmgr.exe", None);
+                }
+                MonitorPanelSideEffect::HideMonitor => {
+                    app.monitor_panel.host.hide();
+                    if app.commit_persisted_field(|c| c.show_sys_monitor = false) {
+                        app.update_taskbar_config();
+                        if app.settings_win.visible && !app.settings_win.is_minimized() {
+                            app.settings_win.render_and_present(&app.engine, &app.cfg);
+                        }
+                    }
+                }
+            }
+            app.sync_telemetry_sampling();
+        }
         _ => {}
     }
 
@@ -967,12 +1026,12 @@ unsafe fn handle_settings_event_inner(app: &mut AppRuntime, ev: SettingsEv) {
                 || app.cfg.show_disabled_imes != prev.show_disabled_imes
                 || app.cfg.show_bar_notifications != prev.show_bar_notifications
                 || app.cfg.show_sys_monitor != prev.show_sys_monitor
-                || app.cfg.sys_monitor_show_cpu != prev.sys_monitor_show_cpu
-                || app.cfg.sys_monitor_show_gpu != prev.sys_monitor_show_gpu
-                || app.cfg.sys_monitor_show_mem != prev.sys_monitor_show_mem
-                || app.cfg.sys_monitor_show_net != prev.sys_monitor_show_net
+                || app.cfg.sys_monitor_metrics != prev.sys_monitor_metrics
                 || app.cfg.sys_monitor_layout != prev.sys_monitor_layout
                 || app.cfg.sys_monitor_colored != prev.sys_monitor_colored
+                || app.cfg.sys_monitor_high_alert != prev.sys_monitor_high_alert
+                || app.cfg.sys_monitor_high_threshold != prev.sys_monitor_high_threshold
+                || app.cfg.sys_monitor_net_bits != prev.sys_monitor_net_bits
                 || app.cfg.sys_monitor_interval_ms != prev.sys_monitor_interval_ms
                 || app.cfg.dnd_enabled != prev.dnd_enabled
                 || app.cfg.multi_monitor_mode != prev.multi_monitor_mode
@@ -1032,13 +1091,7 @@ unsafe fn handle_settings_event_inner(app: &mut AppRuntime, ev: SettingsEv) {
                 app.taskbar.sync_dnd_enabled(app.cfg.dnd_enabled);
             }
             if app.settings_win.visible && app.settings_win.active_tab() == SettingsTab::Monitor {
-                app.settings_win.set_live_telemetry(
-                    sys.sys_cpu_pct,
-                    sys.sys_gpu_pct,
-                    sys.sys_mem_pct,
-                    sys.sys_net_down_bps,
-                    sys.sys_net_up_bps,
-                );
+                app.settings_win.set_live_system_state(sys.clone());
             }
             app.qs.redraw_if_visible(&app.engine, &app.cfg, &sys);
             app.calendar.tick_clock(&app.engine, &app.cfg);
@@ -1236,6 +1289,7 @@ impl AppRuntime {
             notif: self.notifications.host.visible,
             ctx: self.context_menu.host.visible,
             ime_switcher: self.ime_switcher.host.visible,
+            monitor_panel: self.monitor_panel.host.visible,
         });
     }
 
@@ -1252,6 +1306,7 @@ impl AppRuntime {
                     || fg == self.calendar.host.hwnd
                     || fg == self.notifications.host.hwnd
                     || fg == self.context_menu.host.hwnd
+                    || fg == self.monitor_panel.host.hwnd
                     || self.task_view.as_ref().is_some_and(|tv| tv.owns_hwnd(fg))
                     || self.taskbar.is_bar_chrome_hwnd(fg));
             let mut pt = POINT::default();
@@ -1296,6 +1351,9 @@ impl AppRuntime {
         if keep_tag != TAG_IME_SWITCHER {
             self.ime_switcher.cancel_and_hide();
         }
+        if keep_tag != TAG_MON_PANEL {
+            self.monitor_panel.host.hide();
+        }
         self.taskbar.ensure_host_overlay_below_anchor();
     }
 
@@ -1309,6 +1367,7 @@ impl AppRuntime {
         self.start_menu.host.hide();
         self.launcher.host.hide();
         self.ime_switcher.cancel_and_hide();
+        self.monitor_panel.host.hide();
         self.active_tsf_menu_btn = None;
         self.context_menu.host.hide();
         self.sync_open_flyouts_to_taskbar();
@@ -1438,6 +1497,14 @@ impl AppRuntime {
                 if self.commit_persisted_field(|c| c.bar_style = next_style) {
                     let eff_cfg = self.effective_taskbar_cfg();
                     self.taskbar.update_config(&eff_cfg);
+                }
+            }
+            ContextMenuAction::SetMonitorLayout(layout) => {
+                if self.commit_persisted_field(|c| c.sys_monitor_layout = layout) {
+                    self.update_taskbar_config();
+                    if self.settings_win.visible && !self.settings_win.is_minimized() {
+                        self.settings_win.render_and_present(&self.engine, &self.cfg);
+                    }
                 }
             }
             ContextMenuAction::RestartApp => {
@@ -1811,6 +1878,35 @@ impl AppRuntime {
             })
     }
 
+    fn toggle_monitor_panel(&mut self, anchor: POINT) {
+        let debounce = Duration::from_millis(350);
+        if self.monitor_panel.host.visible {
+            self.handoff_focus_to_summoned_bar_if_needed(self.monitor_panel.host.hwnd, Some(anchor));
+            self.monitor_panel.host.hide();
+            self.sync_open_flyouts_to_taskbar();
+            self.sync_telemetry_sampling();
+            return;
+        }
+        if self.monitor_panel.host.was_just_deactivated(debounce) {
+            self.monitor_panel.host.clear_deactivated();
+            self.sync_open_flyouts_to_taskbar();
+            return;
+        }
+        self.hide_all_flyouts_except(TAG_MON_PANEL);
+        let mon = Self::monitor_for_point(POINT {
+            x: anchor.x,
+            y: if self.cfg.bar_edge == BarEdge::Top {
+                anchor.y + 10
+            } else {
+                anchor.y - 10
+            },
+        });
+        let sys = self.hub.snapshot();
+        self.monitor_panel.show(&self.engine, &self.cfg, &sys, anchor, &mon);
+        self.sync_open_flyouts_to_taskbar();
+        self.sync_telemetry_sampling();
+    }
+
     fn toggle_qs(&mut self, anchor: POINT) {
         let debounce = Duration::from_millis(350);
         if self.qs.host.visible {
@@ -1966,18 +2062,13 @@ impl AppRuntime {
                 BarCommand::ToggleSearch(pt) => self.toggle_launcher(Some(pt)),
                 BarCommand::OpenTaskView(mon) => self.toggle_task_view(mon),
                 BarCommand::ToggleQuickSettings(pt) => self.toggle_qs(pt),
+                BarCommand::ToggleMonitorPanel(pt) => self.toggle_monitor_panel(pt),
                 BarCommand::ToggleCalendar(pt) => self.toggle_cal(pt),
                 BarCommand::ToggleNotifications(pt) => self.toggle_notif(pt),
                 BarCommand::OpenSettingsWindow => {
                     self.refresh_taskbar_drawing_counts();
                     let sys = self.hub.snapshot();
-                    self.settings_win.set_live_telemetry(
-                        sys.sys_cpu_pct,
-                        sys.sys_gpu_pct,
-                        sys.sys_mem_pct,
-                        sys.sys_net_down_bps,
-                        sys.sys_net_up_bps,
-                    );
+                    self.settings_win.set_live_system_state(sys);
                     self.settings_win.set_preview_apps(self.taskbar.preview_icon_sources());
                     self.settings_win.show(&self.engine, &self.cfg);
                 }
@@ -2981,6 +3072,8 @@ fn main() {
         .unwrap_or_else(|e| fatal_startup_error(&format!("Failed to create Context Menu: {e}")));
     let ime_switcher = ImeSwitcherFlyout::new(&engine, TAG_IME_SWITCHER, on_popup_event)
         .unwrap_or_else(|e| fatal_startup_error(&format!("Failed to create IME Switcher: {e}")));
+    let monitor_panel = MonitorPanelFlyout::new(&engine, TAG_MON_PANEL, on_popup_event)
+        .unwrap_or_else(|e| fatal_startup_error(&format!("Failed to create Monitor Panel: {e}")));
     if let Some(tv) = &mut task_view {
         tv.set_allowed_menu_hwnd(context_menu.host.hwnd);
         tv.bind_ptr();
@@ -3002,6 +3095,7 @@ fn main() {
         engine,
         hub,
         telemetry_active: false,
+        telemetry_demand: services::telemetry::TelemetryDemand::default(),
         index,
         taskbar,
         self_tray,
@@ -3013,6 +3107,7 @@ fn main() {
         task_view,
         context_menu,
         ime_switcher,
+        monitor_panel,
         active_tsf_menu_btn: None,
         last_qs_open_sent: false,
         settings_win,
@@ -3137,13 +3232,7 @@ fn main() {
                             let sys = app.hub.snapshot();
                             app.taskbar.update_system_state(sys.clone());
                             if app.settings_win.visible {
-                                app.settings_win.set_live_telemetry(
-                                    sys.sys_cpu_pct,
-                                    sys.sys_gpu_pct,
-                                    sys.sys_mem_pct,
-                                    sys.sys_net_down_bps,
-                                    sys.sys_net_up_bps,
-                                );
+                                app.settings_win.set_live_system_state(sys.clone());
                                 if app.settings_win.active_tab() == SettingsTab::Monitor
                                     && !app.settings_win.is_minimized()
                                 {
@@ -3151,6 +3240,7 @@ fn main() {
                                 }
                             }
                             app.qs.redraw_if_visible(&app.engine, &app.cfg, &sys);
+                            app.monitor_panel.redraw_if_visible(&app.engine, &app.cfg, &sys);
                             if app.notifications.host.visible {
                                 let idx = app.index.lock().map(|g| g.clone()).unwrap_or_default();
                                 app.notifications.redraw_if_visible(&app.engine, &app.cfg, &sys, &idx);

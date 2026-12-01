@@ -200,20 +200,20 @@ pub fn current_version_changelog(lang: Lang) -> (&'static str, &'static [&'stati
         (
             concat!("FluentBar v", env!("CARGO_PKG_VERSION"), " · 稳定版"),
             &[
-                "• 修复开始菜单确认重启或关机后无响应的问题。Windows 拒绝请求时会显示具体错误。",
-                "• 补齐开始按钮右键菜单的系统管理、终端、搜索和运行入口，并按用途分组。",
-                "• 在“关机或注销”子菜单中提供重启、关机、注销和锁屏，并按系统可用性显示睡眠与休眠。",
-                "• 双击下载的新版 EXE 时会比较正在运行的版本，并在需要时接替旧实例。",
+                "• 新增内置硬件性能监控栏（零内核驱动采集 CPU/GPU/内存/磁盘/网络，支持四套展示样式、右键不关闭快捷面板及分组拖拽设置）。",
+                "• 新增玻璃/磨砂模式实时背景亮度采集与水平分段对比度自适应，黑色壁纸或深色窗口下文字与图标自动清晰反色。",
+                "• 修复快捷控制中心点击未保存 Wi-Fi 跳转系统设置页的问题，新增原生内联密码输入（WPA3/WPA2/WPA/WEP）与错误提示。",
+                "• 优化遥测按需采样与零分配渲染热路径，并将「状态栏显示项」归入快捷控制页、拆出独立的「滚轮调节音量」开关。",
             ],
         )
     } else {
         (
             concat!("FluentBar v", env!("CARGO_PKG_VERSION"), " · Stable"),
             &[
-                "• Fixed unresponsive Restart and Shut down confirmations in Start. Windows errors are shown when a request fails.",
-                "• Added system management, Terminal, Search, and Run to the Start context menu and grouped related tools.",
-                "• Added a Shut down or sign out submenu, with sleep and hibernate shown when available.",
-                "• Opening a downloaded EXE compares it with the running version and replaces the older instance when needed.",
+                "• Added built-in taskbar performance monitor (zero-driver PDH/NVML CPU/GPU/RAM/Disk/Net telemetry, 4 visual styles, right-click quick panel, and grouped drag-to-reorder settings).",
+                "• Added real-time Glass/Acrylic backdrop luminance sampling with per-segment contrast adaptation on dark wallpapers and windows.",
+                "• Fixed Quick Settings Wi-Fi Connect opening Windows Settings; added native inline password entry (WPA3/WPA2/WPA/WEP) and error feedback.",
+                "• Added demand-driven telemetry polling, zero-allocation PDH buffer reuse, zero-clone monitor rendering, and a dedicated scroll-to-volume toggle.",
             ],
         )
     }
