@@ -67,6 +67,6 @@ cargo test --locked --target x86_64-pc-windows-gnu
 
 「设置 → 更新」默认从本仓库的 GitHub Releases 检查稳定版。
 
-首版为 `0.0.1`。下一版先将 `Cargo.toml` 和 `Cargo.lock` 中的项目版本递增到 `0.0.2`，之后依次使用 `0.0.3`、`0.0.4`。把版本与对应改动一起提交，再推送匹配的标签（例如 `v0.0.2`）。GitHub Actions 在 Windows 上测试和构建，将可执行文件及其 SHA-256 校验文件发布到 [GitHub Releases](https://github.com/v-hiker/FluentBar/releases)。
+首版为 `0.0.1`。下一版先将 `Cargo.toml` 和 `Cargo.lock` 中的项目版本递增到 `0.0.2`，之后依次使用 `0.0.3`、`0.0.4`。提交遵循 [Conventional Commits](https://www.conventionalcommits.org/) 规范（如 `feat(monitor): ...`、`fix(wifi): ...`、`perf(telemetry): ...`、`refactor:`、`docs:`、`ci:`、`chore:`，破坏性变更使用 `!:` 或 `BREAKING CHANGE:`），可在 [CHANGELOG.md](CHANGELOG.md) 中填写对应 `## [v0.0.x]` 说明（未手写时发布流水线也会自动按 `feat` / `fix` / `perf` 等提交类型归类生成）；把版本与对应改动一起提交，再推送匹配的标签（例如 `v0.0.2`），GitHub Actions 会在 Windows 上测试和构建，并将可执行文件、SHA-256 校验及完整变动说明一并发布到 [GitHub Releases](https://github.com/v-hiker/FluentBar/releases)。
 
 [Actions](https://github.com/v-hiker/FluentBar/actions) · [问题反馈](https://github.com/v-hiker/FluentBar/issues) · [MIT 许可证](LICENSE)

@@ -773,6 +773,47 @@ pub fn parse_github_release_json(body: &str, include_prerelease: bool) -> Option
     None
 }
 
+fn strip_markdown_inline(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            if let Some(close_br) = chars[i + 1..].iter().position(|&c| c == ']') {
+                let br_end = i + 1 + close_br;
+                if br_end + 1 < chars.len() && chars[br_end + 1] == '(' {
+                    if let Some(close_par) = chars[br_end + 2..].iter().position(|&c| c == ')') {
+                        let par_end = br_end + 2 + close_par;
+                        for &c in &chars[i + 1..br_end] {
+                            if c != '`' {
+                                out.push(c);
+                            }
+                        }
+                        i = par_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
+            i += 2;
+            continue;
+        }
+        if chars[i] == '`' {
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let cleaned = out.trim();
+    if let Some(stripped) = cleaned.strip_suffix(" ()") {
+        stripped.trim().to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
 pub fn format_release_notes_preview(body: &str, max_lines: usize) -> Vec<String> {
     let mut lines = Vec::new();
     for raw in body.lines() {
@@ -780,18 +821,27 @@ pub fn format_release_notes_preview(body: &str, max_lines: usize) -> Vec<String>
             break;
         }
         let t = raw.trim();
-        if t.is_empty() {
+        if t.is_empty()
+            || t.starts_with("```")
+            || t == "---"
+            || t == "***"
+            || t == "___"
+        {
             continue;
         }
-        let cleaned = t
-            .trim_start_matches('#')
-            .trim()
-            .trim_start_matches(['-', '*', '•'])
-            .trim();
-        if cleaned.is_empty() {
+        let plain = strip_markdown_inline(
+            t.trim_start_matches('#')
+                .trim()
+                .trim_start_matches(['-', '*', '•'])
+                .trim(),
+        );
+        if plain.is_empty()
+            || plain.starts_with("Full Changelog:")
+            || plain.starts_with("完整变更对比：")
+        {
             continue;
         }
-        lines.push(format!("• {cleaned}"));
+        lines.push(format!("• {plain}"));
     }
     lines
 }
@@ -2947,5 +2997,28 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), old_bytes);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn release_notes_preview_cleans_conventional_markdown_and_skips_footer() {
+        let body = "\
+### ✨ Features
+- **wifi**: inline password input box ([`288e4e0`](https://github.com/v-hiker/FluentBar/commit/288e4e0))
+
+---
+### 🐛 Bug Fixes
+- **monitor**: fix light theme chip contrast
+
+**Full Changelog**: https://github.com/v-hiker/FluentBar/compare/v0.0.2...v0.0.3";
+        let preview = format_release_notes_preview(body, 6);
+        assert_eq!(
+            preview,
+            vec![
+                "• ✨ Features",
+                "• wifi: inline password input box (288e4e0)",
+                "• 🐛 Bug Fixes",
+                "• monitor: fix light theme chip contrast",
+            ]
+        );
     }
 }

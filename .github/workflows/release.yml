@@ -27,6 +27,13 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout built release commit
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.build.outputs.source_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Download release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -50,10 +57,22 @@ jobs:
             throw 'Release executable SHA-256 does not match the checksum asset.'
           }
 
+      - name: Generate release notes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/build-release-notes.ps1 `
+            -Tag $env:GITHUB_REF_NAME `
+            -Repository $env:GITHUB_REPOSITORY `
+            -ChecksumPath 'release-assets/FluentBar.exe.sha256' `
+            -OutputPath 'release-notes.md'
+
       - name: Publish release with both assets
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $assets = @('release-assets/FluentBar.exe', 'release-assets/FluentBar.exe.sha256')
-          gh release create $env:GITHUB_REF_NAME @assets --repo $env:GITHUB_REPOSITORY --verify-tag --title "FluentBar $env:GITHUB_REF_NAME" --generate-notes
+          gh release create $env:GITHUB_REF_NAME @assets --repo $env:GITHUB_REPOSITORY --verify-tag --title "FluentBar $env:GITHUB_REF_NAME" --notes-file 'release-notes.md'
