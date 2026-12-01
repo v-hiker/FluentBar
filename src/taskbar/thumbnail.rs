@@ -5,8 +5,11 @@ use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Geometry, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS1_NONE,
-    D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT,
+    ID2D1DeviceContext, ID2D1Geometry, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmSetWindowAttribute,
@@ -24,9 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SetCursor, SetTimer, SetWindowPos,
     ShowWindow, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SW_HIDE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{BackdropMaterial, BarEdge};
@@ -34,12 +37,14 @@ use crate::native::{
     apply_window_material, enter_wndproc_lock, force_activate_window, to_wide, try_enter_wndproc_lock,
 };
 use crate::render::{
-    draw_bitmap, draw_flyout_surface, draw_text, fill_rect, fill_round_rect, DCompSurface, HitRect,
-    RenderEngine, Rgba, ThemePalette,
+    draw_bitmap, draw_flyout_surface, draw_text, draw_text_layout, fill_rect, fill_round_rect,
+    DCompSurface, HitRect, RenderEngine, Rgba, ThemePalette,
 };
 use crate::taskbar::{close_hwnd, IconCache, LiveWindow};
 
 pub const WM_APP_THUMB_CLOSED_WIN: u32 = WM_APP + 23;
+pub const WM_APP_THUMB_MOUSE_LEAVE: u32 = WM_APP + 48;
+pub const WM_APP_THUMB_RCLICK: u32 = WM_APP + 49;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const THUMB_PEEK_TIMER_ID: usize = 7101;
 const PEEK_ENTER_DELAY_MS: u32 = 400;
@@ -295,6 +300,39 @@ pub struct ThumbnailPopup {
     peek_active_type: u32,
     peek_pending_hwnd: Option<isize>,
     peek_gen: u64,
+    pending_rclick: Option<(isize, POINT)>,
+}
+
+fn draw_trimmed_caption(
+    engine: &RenderEngine,
+    dc: &ID2D1DeviceContext,
+    text: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: Rgba,
+) {
+    if text.is_empty() || w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    let wide = to_wide(text);
+    let len = wide.len().saturating_sub(1);
+    let layout = unsafe { engine.dwrite_factory.CreateTextLayout(&wide[..len], &engine.fonts.caption, w, h).ok() };
+    if let Some(layout) = layout {
+        unsafe {
+            if let Ok(sign) = engine.dwrite_factory.CreateEllipsisTrimmingSign(&engine.fonts.caption) {
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                };
+                let _ = layout.SetTrimming(&trimming, &sign);
+            }
+        }
+        draw_text_layout(dc, &layout, x, y, color);
+    } else {
+        draw_text(dc, text, &engine.fonts.caption, x, y, w, h, color);
+    }
 }
 
 static THUMB_ACTIVE_PTR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -377,6 +415,7 @@ impl ThumbnailPopup {
                 peek_active_type: 1,
                 peek_pending_hwnd: None,
                 peek_gen: 0,
+                pending_rclick: None,
             })
         }
     }
@@ -588,10 +627,10 @@ impl ThumbnailPopup {
                     bottom: icon_y + 15.0,
                 };
                 draw_bitmap(dc, &bmp, dst);
-                draw_text(
+                draw_trimmed_caption(
+                    engine,
                     dc,
                     &slot.title,
-                    &engine.fonts.caption,
                     icon_x + 21.0,
                     title_y,
                     (text_right - (icon_x + 21.0)).max(24.0),
@@ -599,10 +638,10 @@ impl ThumbnailPopup {
                     pal.text_primary,
                 );
             } else {
-                draw_text(
+                draw_trimmed_caption(
+                    engine,
                     dc,
                     &slot.title,
-                    &engine.fonts.caption,
                     icon_x,
                     title_y,
                     (text_right - icon_x).max(24.0),
@@ -1141,6 +1180,44 @@ impl ThumbnailPopup {
         }
     }
 
+    pub fn take_pending_rclick(&mut self) -> Option<(isize, POINT)> {
+        self.pending_rclick.take()
+    }
+
+    pub fn screen_rect(&self) -> Option<RECT> {
+        if !self.visible {
+            return None;
+        }
+        let mut rc = RECT::default();
+        unsafe { GetWindowRect(self.hwnd, &mut rc).ok().map(|()| rc) }
+    }
+
+    pub fn handle_rclick(&mut self, x: f32, y: f32) {
+        if self.scrollbar_metrics().is_some() && x >= self.total_w_log - 14.0 {
+            return;
+        }
+        let cy = if self.list_mode { y + self.scroll_y } else { y };
+        if y < 0.0 || y > self.total_h_log {
+            return;
+        }
+        let Some(i) = self.slots.iter().position(|s| s.card_rect.contains(x, cy)) else {
+            return;
+        };
+        let hwnd = self.slots[i].hwnd;
+        if hwnd == 0 {
+            return;
+        }
+        self.end_peek_now();
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+            self.pending_rclick = Some((hwnd, pt));
+            if !self.notify_hwnd.0.is_null() {
+                let _ = PostMessageW(self.notify_hwnd, WM_APP_THUMB_RCLICK, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     pub fn contains_screen_pt(&self, pt: POINT) -> bool {
         self.contains_or_near_screen_pt(pt, 0)
     }
@@ -1262,14 +1339,17 @@ unsafe extern "system" fn thumb_wndproc(
         } else if msg == WM_MOUSELEAVE {
             pop.end_peek_now();
             pop.pressed_target = None;
+            pop.hovered_idx = None;
+            pop.hovered_close = None;
+            let _ = pop.redraw_cards();
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             if !pop.contains_screen_pt(pt) {
-                pop.hide();
-            } else {
-                pop.hovered_idx = None;
-                pop.hovered_close = None;
-                let _ = pop.redraw_cards();
+                if !pop.notify_hwnd.0.is_null() {
+                    let _ = PostMessageW(pop.notify_hwnd, WM_APP_THUMB_MOUSE_LEAVE, WPARAM(0), LPARAM(0));
+                } else {
+                    pop.hide();
+                }
             }
             return LRESULT(0);
         } else if msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED {
@@ -1282,6 +1362,11 @@ unsafe extern "system" fn thumb_wndproc(
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / sc;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / sc;
             pop.handle_click(x, y);
+            return LRESULT(0);
+        } else if msg == WM_RBUTTONUP {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / sc;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / sc;
+            pop.handle_rclick(x, y);
             return LRESULT(0);
         } else if msg == WM_MBUTTONUP {
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / sc;

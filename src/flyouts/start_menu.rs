@@ -97,6 +97,7 @@ pub struct StartMenuFlyout {
     hits: Vec<(HitRect, StartAction)>,
     right_hits: Vec<(HitRect, RightTarget)>,
     pinned_tile_rects: Vec<(HitRect, usize)>,
+    pinned_viewport_y: (f32, f32),
     drag_src: Option<usize>,
     drag_origin: (f32, f32),
     drag_cur: (f32, f32),
@@ -118,6 +119,24 @@ pub fn reorder_pinned_items(items: &mut Vec<StartShortcut>, from: usize, to: usi
     let item = items.remove(from);
     items.insert(to, item);
     true
+}
+
+pub(crate) fn compute_drag_edge_scroll_delta(cursor_y: f32, top: f32, bottom: f32) -> f32 {
+    const EDGE_ZONE: f32 = 36.0;
+    const MIN_STEP: f32 = 4.0;
+    const MAX_STEP: f32 = 14.0;
+    if bottom - top <= EDGE_ZONE * 1.5 {
+        return 0.0;
+    }
+    if cursor_y < top + EDGE_ZONE {
+        let t = ((top + EDGE_ZONE - cursor_y) / EDGE_ZONE).clamp(0.0, 1.0);
+        -(MIN_STEP + (MAX_STEP - MIN_STEP) * t)
+    } else if cursor_y > bottom - EDGE_ZONE {
+        let t = ((cursor_y - (bottom - EDGE_ZONE)) / EDGE_ZONE).clamp(0.0, 1.0);
+        MIN_STEP + (MAX_STEP - MIN_STEP) * t
+    } else {
+        0.0
+    }
 }
 
 pub fn compute_start_menu_layout_ex(
@@ -225,6 +244,7 @@ impl StartMenuFlyout {
             hits: Vec::new(),
             right_hits: Vec::new(),
             pinned_tile_rects: Vec::new(),
+            pinned_viewport_y: (0.0, 0.0),
             drag_src: None,
             drag_origin: (0.0, 0.0),
             drag_cur: (0.0, 0.0),
@@ -265,9 +285,11 @@ impl StartMenuFlyout {
         self.scroll_y = 0.0;
         self.max_scroll = 0.0;
         self.hovered = None;
+        self.pinned_viewport_y = (0.0, 0.0);
         self.drag_src = None;
         self.drag_active = false;
         self.drag_target = None;
+        self.host.set_refresh_timer_interval(None);
         self.search_hovered = false;
         self.search_focused = true;
         self.caret_visible = true;
@@ -620,6 +642,7 @@ impl StartMenuFlyout {
                 };
                 let content_top = y;
                 let clip_bottom = pinned_bottom;
+                self.pinned_viewport_y = (content_top, clip_bottom);
                 let view_h = (clip_bottom - content_top).max(1.0);
                 let tile_row_h = if cfg.start_menu_layout == StartMenuLayout::Compact {
                     86.0
@@ -1296,6 +1319,27 @@ impl StartMenuFlyout {
         None
     }
 
+    fn update_drag_target_for_point(&mut self, x: f32, y: f32) {
+        let Some(src) = self.drag_src else {
+            self.drag_target = None;
+            return;
+        };
+        self.drag_target = self
+            .pinned_tile_rects
+            .iter()
+            .min_by(|(ra, _), (rb, _)| {
+                let ca_x = ra.x + ra.w * 0.5;
+                let ca_y = ra.y + ra.h * 0.5;
+                let cb_x = rb.x + rb.w * 0.5;
+                let cb_y = rb.y + rb.h * 0.5;
+                let da = (ca_x - x).powi(2) + (ca_y - y).powi(2);
+                let db = (cb_x - x).powi(2) + (cb_y - y).powi(2);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(_, ti)| *ti)
+            .filter(|&ti| ti != src);
+    }
+
     pub fn handle_event(
         &mut self,
         ev: PopupEvent,
@@ -1328,8 +1372,30 @@ impl StartMenuFlyout {
                 self.search_presented_ok = false;
                 self.presented_search_results.clear();
                 self.presented_search_visible = 0;
+                self.drag_src = None;
+                self.drag_active = false;
+                self.drag_target = None;
+                self.host.set_refresh_timer_interval(None);
                 self.host.stop_caret_blink();
                 self.host.hide();
+            }
+            PopupEvent::RefreshTick => {
+                if self.drag_active && self.max_scroll > 0.5 && self.query.is_empty() && !self.show_all {
+                    let (top, bottom) = self.pinned_viewport_y;
+                    let delta = compute_drag_edge_scroll_delta(self.drag_cur.1, top, bottom);
+                    if delta.abs() > 0.01 {
+                        let next = (self.scroll_y + delta).clamp(0.0, self.max_scroll);
+                        if (next - self.scroll_y).abs() > 0.01 {
+                            self.scroll_y = next;
+                            self.render(engine, cfg, index, pinned);
+                            self.update_drag_target_for_point(self.drag_cur.0, self.drag_cur.1);
+                            self.render(engine, cfg, index, pinned);
+                            self.present_after_render(engine, cfg, index, pinned, false, false);
+                        }
+                    }
+                } else {
+                    self.host.set_refresh_timer_interval(None);
+                }
             }
             PopupEvent::KeyDown(vk) => {
                 if vk == VK_ESCAPE.0 {
@@ -1416,10 +1482,15 @@ impl StartMenuFlyout {
                     let step = if delta > 0 { -56.0 } else { 56.0 };
                     self.scroll_y = (self.scroll_y + step).clamp(0.0, self.max_scroll);
                     self.render(engine, cfg, index, pinned);
+                    if self.drag_active {
+                        self.update_drag_target_for_point(self.drag_cur.0, self.drag_cur.1);
+                        self.render(engine, cfg, index, pinned);
+                    }
                     self.present_after_render(engine, cfg, index, pinned, false, false);
                 }
             }
             PopupEvent::Down(x, y) => {
+                self.host.set_refresh_timer_interval(None);
                 self.drag_src = None;
                 self.drag_active = false;
                 self.drag_target = None;
@@ -1432,29 +1503,19 @@ impl StartMenuFlyout {
                 }
             }
             PopupEvent::Move(x, y) => {
-                if let Some(src) = self.drag_src {
+                if self.drag_src.is_some() {
                     self.drag_cur = (x, y);
                     let dx = x - self.drag_origin.0;
                     let dy = y - self.drag_origin.1;
                     if !self.drag_active && (dx * dx + dy * dy) >= 64.0 {
                         self.drag_active = true;
                         self.hovered = None;
+                        if self.max_scroll > 0.5 {
+                            self.host.set_refresh_timer_interval(Some(20));
+                        }
                     }
                     if self.drag_active {
-                        self.drag_target = self
-                            .pinned_tile_rects
-                            .iter()
-                            .min_by(|(ra, _), (rb, _)| {
-                                let ca_x = ra.x + ra.w * 0.5;
-                                let ca_y = ra.y + ra.h * 0.5;
-                                let cb_x = rb.x + rb.w * 0.5;
-                                let cb_y = rb.y + rb.h * 0.5;
-                                let da = (ca_x - x).powi(2) + (ca_y - y).powi(2);
-                                let db = (cb_x - x).powi(2) + (cb_y - y).powi(2);
-                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                            })
-                            .map(|(_, ti)| *ti)
-                            .filter(|&ti| ti != src);
+                        self.update_drag_target_for_point(x, y);
                         self.host.set_cursor(PopupCursor::Hand);
                         self.render(engine, cfg, index, pinned);
                         self.present_after_render(engine, cfg, index, pinned, false, false);
@@ -1480,6 +1541,7 @@ impl StartMenuFlyout {
             }
             PopupEvent::Leave | PopupEvent::Cancel => {
                 self.host.set_cursor(PopupCursor::Arrow);
+                self.host.set_refresh_timer_interval(None);
                 let drag_was = self.drag_active || self.drag_src.is_some();
                 self.drag_src = None;
                 self.drag_active = false;
@@ -1667,6 +1729,7 @@ impl StartMenuFlyout {
                 }
             }
             PopupEvent::Up(x, y) => {
+                self.host.set_refresh_timer_interval(None);
                 if self.drag_active {
                     let src = self.drag_src.take();
                     let tgt = self.drag_target.take();
@@ -1805,7 +1868,6 @@ impl StartMenuFlyout {
                     }
                 }
             }
-            _ => {}
         }
         StartSideEffect::None
     }
@@ -2001,5 +2063,13 @@ mod tests {
         assert_eq!(items[1].name, "A");
         assert_eq!(items[2].name, "B");
         assert!(!reorder_pinned_items(&mut items, 1, 1));
+    }
+
+    #[test]
+    fn drag_edge_scroll_delta_triggers_near_viewport_edges_only() {
+        assert!(compute_drag_edge_scroll_delta(124.0, 120.0, 420.0) < 0.0);
+        assert_eq!(compute_drag_edge_scroll_delta(260.0, 120.0, 420.0), 0.0);
+        assert!(compute_drag_edge_scroll_delta(412.0, 120.0, 420.0) > 0.0);
+        assert_eq!(compute_drag_edge_scroll_delta(125.0, 120.0, 150.0), 0.0);
     }
 }

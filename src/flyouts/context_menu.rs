@@ -348,6 +348,8 @@ pub struct ModernContextMenu {
     sub_viewport_h: i32,
     sub_aim_anchor: Option<(f32, f32)>,
     sub_aim_until: Option<Instant>,
+    sub_pending_hover_hit: Option<usize>,
+    sub_pending_close_at: Option<Instant>,
     icons: IconCache,
     surface_gen: u64,
     sub_surface_gen: u64,
@@ -391,6 +393,8 @@ impl ModernContextMenu {
             sub_viewport_h: 160,
             sub_aim_anchor: None,
             sub_aim_until: None,
+            sub_pending_hover_hit: None,
+            sub_pending_close_at: None,
             icons: IconCache::new(),
             surface_gen: 0,
             sub_surface_gen: 0,
@@ -651,13 +655,12 @@ impl ModernContextMenu {
         let Some(req) = self.req.as_ref() else {
             return;
         };
-        let active_hit = self.selected_idx.or(self.hovered).or_else(|| {
-            if self.sub_host.visible {
-                self.sub_parent_hit_idx
-            } else {
-                None
-            }
-        });
+        let submenu_parent_hit = if self.sub_host.visible {
+            self.sub_parent_hit_idx
+        } else {
+            None
+        };
+        let active_hit = self.selected_idx.or(self.hovered).or(submenu_parent_hit);
         Self::draw_menu_surface(
             &mut self.host,
             &mut self.icons,
@@ -671,6 +674,7 @@ impl ModernContextMenu {
             &mut self.hits,
             active_hit,
             self.pressed,
+            submenu_parent_hit,
             engine,
             cfg,
         );
@@ -694,6 +698,7 @@ impl ModernContextMenu {
             &mut self.sub_hits,
             active_hit,
             self.sub_pressed,
+            None,
             engine,
             cfg,
         );
@@ -713,6 +718,7 @@ impl ModernContextMenu {
         hits: &mut Vec<(HitRect, usize, bool)>,
         active_hit: Option<usize>,
         pressed_hit: Option<usize>,
+        submenu_parent_hit: Option<usize>,
         engine: &RenderEngine,
         cfg: &Config,
     ) {
@@ -897,7 +903,7 @@ impl ModernContextMenu {
                                 pal.card_active.with_alpha(0.55)
                             };
                             fill_round_rect(dc, r.x, r.y, r.w, r.h, 6.0, bg);
-                        } else if is_hot {
+                        } else if is_hot || (!disabled && submenu_parent_hit == Some(hit_idx)) {
                             let bg = if *danger {
                                 pal.danger.with_alpha(0.16)
                             } else {
@@ -1163,6 +1169,9 @@ impl ModernContextMenu {
                 if self.sub_host.visible && nh == self.sub_parent_hit_idx {
                     self.sub_aim_anchor = Some((x, y));
                     self.sub_aim_until = Some(Instant::now() + Duration::from_millis(360));
+                    self.sub_pending_hover_hit = None;
+                    self.sub_pending_close_at = None;
+                    self.host.set_refresh_timer_interval(None);
                 }
                 if nh != self.hovered {
                     if let Some(hi) = nh {
@@ -1171,6 +1180,9 @@ impl ModernContextMenu {
                             ..
                         }) = self.entry_at_hit(hi).cloned()
                         {
+                            self.sub_pending_hover_hit = None;
+                            self.sub_pending_close_at = None;
+                            self.host.set_refresh_timer_interval(None);
                             if !self.self_test_hidden && self.sub_parent_hit_idx != Some(hi) {
                                 let _ = self.open_floating_submenu(hi, &items, engine, cfg);
                             }
@@ -1191,6 +1203,12 @@ impl ModernContextMenu {
                                 point_in_submenu_aim_triangle((x, y), a, edge_x, edge_y0, edge_y1)
                             }) && self.sub_aim_until.is_some_and(|u| Instant::now() <= u);
                             if in_aim {
+                                if self.sub_pending_hover_hit != Some(hi) {
+                                    self.sub_pending_hover_hit = Some(hi);
+                                    self.sub_pending_close_at =
+                                        Some(Instant::now() + Duration::from_millis(300));
+                                    self.host.set_refresh_timer_interval(Some(50));
+                                }
                                 return ContextMenuSideEffect::None;
                             }
                             self.close_submenu();
@@ -1202,6 +1220,35 @@ impl ModernContextMenu {
                     self.selected_idx = None;
                     self.redraw(engine, cfg);
                     self.present_after_redraw(engine, cfg);
+                }
+                ContextMenuSideEffect::None
+            }
+            PopupEvent::RefreshTick => {
+                if !self.sub_items.is_empty() && (self.sub_host.visible || self.self_test_hidden) {
+                    if let Some(deadline) = self.sub_pending_close_at {
+                        if Instant::now() >= deadline {
+                            if cursor_in_hwnd(self.sub_host.hwnd) {
+                                self.sub_pending_hover_hit = None;
+                                self.sub_pending_close_at = None;
+                                self.host.set_refresh_timer_interval(None);
+                            } else {
+                                let next_hit = self.sub_pending_hover_hit.take();
+                                self.close_submenu();
+                                self.hovered = next_hit;
+                                self.selected_idx = None;
+                                self.redraw(engine, cfg);
+                                if !self.self_test_hidden {
+                                    self.present_after_redraw(engine, cfg);
+                                }
+                            }
+                        }
+                    } else {
+                        self.host.set_refresh_timer_interval(None);
+                    }
+                } else {
+                    self.sub_pending_hover_hit = None;
+                    self.sub_pending_close_at = None;
+                    self.host.set_refresh_timer_interval(None);
                 }
                 ContextMenuSideEffect::None
             }
@@ -1294,6 +1341,9 @@ impl ModernContextMenu {
         self.sub_parent_hit_idx = None;
         self.sub_aim_anchor = None;
         self.sub_aim_until = None;
+        self.sub_pending_hover_hit = None;
+        self.sub_pending_close_at = None;
+        self.host.set_refresh_timer_interval(None);
         self.sub_hits.clear();
         self.sub_hovered = None;
         self.sub_pressed = None;
@@ -1450,6 +1500,9 @@ impl ModernContextMenu {
             PopupEvent::Move(x, y) => {
                 self.sub_aim_anchor = None;
                 self.sub_aim_until = None;
+                self.sub_pending_hover_hit = None;
+                self.sub_pending_close_at = None;
+                self.host.set_refresh_timer_interval(None);
                 let nh = self.sub_hits.iter().position(|(r, _, _)| r.contains(x, y));
                 let clickable = nh.is_some_and(|hi| {
                     let Some((_, item_idx, _)) = self.sub_hits.get(hi) else {
@@ -2073,5 +2126,65 @@ mod tests {
         let _ = menu.handle_event(PopupEvent::Move(menu.viewport_w as f32 - 2.0, row_y), &engine, &cfg);
         assert_eq!(menu.sub_parent_hit_idx, Some(0));
         assert!(!menu.sub_items.is_empty());
+    }
+
+    #[test]
+    fn stalled_hover_on_other_row_closes_submenu_on_refresh_tick() {
+        let Ok(engine) = crate::render::RenderEngine::new() else {
+            return;
+        };
+        let engine = std::sync::Arc::new(engine);
+        let cfg = Config::default();
+        unsafe fn nop_cb(_: usize, _: PopupEvent) {}
+        let mut menu = ModernContextMenu::new(&engine, 1, 2, nop_cb).expect("menu");
+        menu.self_test_hidden = true;
+        let mon = MonitorDesc {
+            handle: 0,
+            bounds: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            dpi: 96,
+            is_primary: true,
+            device_name: "DISPLAY1".into(),
+            refresh_hz: 60,
+        };
+        menu.last_mon = Some(mon.clone());
+        menu.req = Some(ContextMenuRequest {
+            anchor: POINT { x: 200, y: 200 },
+            align_bottom: false,
+            items: vec![
+                ContextMenuEntry::Item {
+                    label: "More".into(),
+                    icon: MenuIcon::Glyph("\u{E712}"),
+                    danger: false,
+                    checked: false,
+                    action: ContextMenuAction::OpenSubmenu(vec![ContextMenuEntry::Item {
+                        label: "Properties".into(),
+                        icon: MenuIcon::Glyph("\u{E946}"),
+                        danger: false,
+                        checked: false,
+                        action: ContextMenuAction::ShowProperties(PathBuf::from("C:\\Windows\\notepad.exe")),
+                    }]),
+                },
+                ContextMenuEntry::Item {
+                    label: "Other".into(),
+                    icon: MenuIcon::Glyph("\u{E737}"),
+                    danger: false,
+                    checked: false,
+                    action: ContextMenuAction::Noop,
+                },
+            ],
+        });
+        menu.render(&engine, &cfg, &mon);
+        assert!(menu.open_floating_submenu(0, &[ContextMenuEntry::Item {
+            label: "Properties".into(),
+            icon: MenuIcon::Glyph("\u{E946}"),
+            danger: false,
+            checked: false,
+            action: ContextMenuAction::ShowProperties(PathBuf::from("C:\\Windows\\notepad.exe")),
+        }], &engine, &cfg));
+        menu.sub_pending_hover_hit = Some(1);
+        menu.sub_pending_close_at = Some(Instant::now() - Duration::from_millis(10));
+        let _ = menu.handle_event(PopupEvent::RefreshTick, &engine, &cfg);
+        assert!(menu.sub_items.is_empty());
+        assert_eq!(menu.hovered, Some(1));
     }
 }

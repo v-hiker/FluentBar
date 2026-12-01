@@ -5,7 +5,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_ESCAPE, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
     GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
@@ -32,6 +34,7 @@ use crate::render::{
 use crate::taskbar::{IconCache, TaskbarEntry};
 
 pub const WM_APP_APP_OVERFLOW_ACTION: u32 = WM_APP + 22;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const APP_OVERFLOW_ANIM_TIMER: usize = 1;
 
 const MAX_COLS: usize = 8;
@@ -72,6 +75,7 @@ pub struct AppOverflowPopup {
     hit_items: Vec<(HitRect, TaskbarEntry)>,
     hovered: Option<usize>,
     pressed: Option<usize>,
+    tracking_mouse: bool,
     pop_spring: Spring,
     last_frame: Instant,
     anim_timer_running: bool,
@@ -142,6 +146,7 @@ impl AppOverflowPopup {
                 hit_items: Vec::new(),
                 hovered: None,
                 pressed: None,
+                tracking_mouse: false,
                 pop_spring: Spring::pop(1.0),
                 last_frame: Instant::now(),
                 anim_timer_running: false,
@@ -515,10 +520,12 @@ impl AppOverflowPopup {
 
     pub fn hide(&mut self) {
         self.stop_anim_timer();
+        self.tracking_mouse = false;
         if self.visible {
             self.visible = false;
             self.owner_bar_idx = None;
             self.hovered = None;
+            self.pressed = None;
             let _lock = enter_wndproc_lock(&APP_OVERFLOW_LOCK);
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -637,11 +644,29 @@ unsafe extern "system" fn app_overflow_wndproc(
                 }
             }
             WM_MOUSEMOVE => {
+                if !pop.tracking_mouse {
+                    pop.tracking_mouse = true;
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
                 let x = (lparam.0 & 0xFFFF) as i16 as f32 / sc;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / sc;
                 let nh = pop.hit_items.iter().position(|(r, _)| r.contains(x, y));
                 if nh != pop.hovered {
                     pop.hovered = nh;
+                    pop.redraw(false, false);
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE => {
+                pop.tracking_mouse = false;
+                let had_state = pop.hovered.take().is_some() || pop.pressed.take().is_some();
+                if had_state && pop.visible {
                     pop.redraw(false, false);
                 }
                 return LRESULT(0);

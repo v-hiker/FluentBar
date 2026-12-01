@@ -107,7 +107,7 @@ pub struct PopupHost {
     last_mat_sig: Option<(bool, BackdropMaterial, bool)>,
     last_placed_rect: Option<(i32, i32, i32, i32)>,
     recover_retries: u8,
-    refresh_timer_running: bool,
+    refresh_timer_ms: Option<u32>,
     pub pending_show: Option<(bool, bool)>,
 }
 
@@ -186,7 +186,7 @@ impl PopupHost {
                 last_mat_sig: Some((true, BackdropMaterial::Mica, true)),
                 last_placed_rect: None,
                 recover_retries: 0,
-                refresh_timer_running: false,
+                refresh_timer_ms: None,
                 pending_show: None,
             })
         }
@@ -611,18 +611,27 @@ impl PopupHost {
         }
     }
 
-    pub fn set_refresh_timer(&mut self, enabled: bool) {
-        if enabled == self.refresh_timer_running {
+    pub fn set_refresh_timer_interval(&mut self, interval_ms: Option<u32>) {
+        if interval_ms == self.refresh_timer_ms {
             return;
         }
         unsafe {
-            if enabled {
-                self.refresh_timer_running = SetTimer(self.hwnd, POP_REFRESH_TIMER, 1000, None) != 0;
-            } else {
-                let _ = KillTimer(self.hwnd, POP_REFRESH_TIMER);
-                self.refresh_timer_running = false;
+            match interval_ms {
+                Some(ms) => {
+                    let clamped = ms.max(10);
+                    let ok = SetTimer(self.hwnd, POP_REFRESH_TIMER, clamped, None) != 0;
+                    self.refresh_timer_ms = ok.then_some(interval_ms).flatten();
+                }
+                None => {
+                    let _ = KillTimer(self.hwnd, POP_REFRESH_TIMER);
+                    self.refresh_timer_ms = None;
+                }
             }
         }
+    }
+
+    pub fn set_refresh_timer(&mut self, enabled: bool) {
+        self.set_refresh_timer_interval(enabled.then_some(1000));
     }
 
     pub fn hide(&mut self) {
