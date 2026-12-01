@@ -3773,6 +3773,21 @@ pub fn shell_open_folder(folder: &Path) {
 }
 
 pub fn shell_reveal_in_file_manager(path: &Path) {
+    if path.is_dir() {
+        shell_open_folder(path);
+        return;
+    }
+    if detect_file_manager_override().is_none() && path.exists() {
+        let arg = format!("/select,\"{}\"", path.to_string_lossy());
+        if is_current_process_elevated()
+            && shell_exec_via_explorer("explorer.exe", Some(&arg), None, None)
+        {
+            return;
+        }
+        if try_shell_open_raw("explorer.exe", Some(&arg)) {
+            return;
+        }
+    }
     if let Some(parent) = path.parent() {
         if parent.is_dir() {
             shell_open_folder(parent);
@@ -3780,6 +3795,191 @@ pub fn shell_reveal_in_file_manager(path: &Path) {
         }
     }
     shell_open(&path.to_string_lossy(), None);
+}
+
+pub fn shell_run_as_admin(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("appsfolder:") {
+        return shell_activate_aumid(trimmed);
+    }
+    let op = to_wide("runas");
+    let file = to_wide(trimmed);
+    let dir = Path::new(trimmed)
+        .parent()
+        .filter(|p| p.is_dir())
+        .map(|p| to_wide(&p.to_string_lossy()));
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let res = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(op.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            dir.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            SW_SHOWNORMAL,
+        );
+        (res.0 as isize) > 32
+    }
+}
+
+pub fn shell_show_properties(path: &Path) -> bool {
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW};
+    let path_str = path.to_string_lossy();
+    if path_str.trim().is_empty() {
+        return false;
+    }
+    let verb = to_wide("properties");
+    let file = to_wide(path_str.as_ref());
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com_guard = ComStaGuard(com_hr.is_ok());
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut sei).is_ok()
+    }
+}
+
+pub fn shell_activate_aumid(aumid_or_prefixed: &str) -> bool {
+    use windows::Win32::System::Com::CLSCTX_LOCAL_SERVER;
+    use windows::Win32::UI::Shell::{
+        ApplicationActivationManager, IApplicationActivationManager, AO_NONE,
+    };
+    let aumid = aumid_or_prefixed
+        .trim()
+        .strip_prefix("appsfolder:")
+        .unwrap_or(aumid_or_prefixed.trim());
+    if aumid.is_empty() {
+        return false;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com_guard = ComStaGuard(com_hr.is_ok());
+        if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
+            &ApplicationActivationManager,
+            None,
+            CLSCTX_LOCAL_SERVER,
+        ) {
+            let aumid_w = to_wide(aumid);
+            if mgr
+                .ActivateApplication(PCWSTR(aumid_w.as_ptr()), PCWSTR::null(), AO_NONE)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+    let arg = format!("shell:AppsFolder\\{aumid}");
+    shell_open_deelevated("explorer.exe", Some(&arg))
+}
+
+pub fn launch_app_or_shortcut(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("appsfolder:") {
+        return shell_activate_aumid(trimmed);
+    }
+    shell_open_deelevated(trimmed, None)
+}
+
+fn current_user_sid_string() -> Option<String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return None;
+        }
+        let mut buf = [0u8; std::mem::size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize];
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            buf.len() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_pw = PWSTR::null();
+        if ConvertSidToStringSidW(tu.User.Sid, &mut sid_pw).is_err() || sid_pw.0.is_null() {
+            return None;
+        }
+        let s = sid_pw.to_string().ok();
+        let _ = LocalFree(HLOCAL(sid_pw.0.cast()));
+        s
+    }
+}
+
+pub fn find_user_account_picture_path() -> Option<PathBuf> {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    if let Some(sid) = current_user_sid_string() {
+        let subkey = format!(
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AccountPicture\\Users\\{sid}"
+        );
+        let sub_w = to_wide(&subkey);
+        unsafe {
+            let mut hkey = windows::Win32::System::Registry::HKEY::default();
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey)
+                .is_ok()
+            {
+                for val_name in ["Image96", "Image192", "Image208", "Image48", "Image40"] {
+                    let vn_w = to_wide(val_name);
+                    let mut buf = [0u16; 520];
+                    let mut bytes = (buf.len() * 2) as u32;
+                    if RegGetValueW(
+                        hkey,
+                        None,
+                        PCWSTR(vn_w.as_ptr()),
+                        RRF_RT_REG_SZ,
+                        None,
+                        Some(buf.as_mut_ptr().cast()),
+                        Some(&mut bytes),
+                    )
+                    .is_ok()
+                    {
+                        let n = (bytes as usize / 2).saturating_sub(1).min(buf.len());
+                        let p = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+                        if p.is_file() {
+                            let _ = RegCloseKey(hkey);
+                            return Some(p);
+                        }
+                    }
+                }
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    }
+    if let Some(pd) = std::env::var_os("ProgramData").map(PathBuf::from) {
+        let dir = pd.join("Microsoft").join("User Account Pictures");
+        for file in ["user-192.png", "user-48.png", "user.png"] {
+            let p = dir.join(file);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 fn send_key_combo(keys: &[VIRTUAL_KEY]) {
@@ -4124,7 +4324,12 @@ fn is_autostart_task_registered() -> bool {
         .unwrap_or(false)
 }
 
-fn write_autostart_run_key(exe: &Path) -> Result<(), String> {
+pub fn autostart_supports_elevated_task() -> bool {
+    crate::services::install::inspect_current_exe_security()
+        == crate::services::install::PathSecurity::Protected
+}
+
+fn write_autostart_run_key(exe: &Path, force_standard_user: bool) -> Result<(), String> {
     let sub = to_wide(AUTOSTART_RUN_SUBKEY);
     let val = to_wide("FluentBar");
     unsafe {
@@ -4138,7 +4343,11 @@ fn write_autostart_run_key(exe: &Path) -> Result<(), String> {
         )
         .ok()
         .map_err(|e| format!("RegOpenKeyExW: {e}"))?;
-        let cmd = format!("\"{}\" --autostart", exe.display());
+        let cmd = if force_standard_user {
+            format!("\"{}\" --autostart --standard-user", exe.display())
+        } else {
+            format!("\"{}\" --autostart", exe.display())
+        };
         let wide = to_wide(&cmd);
         let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
         let res = RegSetValueExW(hkey, PCWSTR(val.as_ptr()), 0, REG_SZ, Some(bytes))
@@ -4196,7 +4405,8 @@ fn has_legacy_run_autostart() -> Result<bool, String> {
 pub fn set_autostart_registry(enabled: bool) -> Result<(), String> {
     if enabled {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        if is_current_process_elevated() {
+        let protected_dir = autostart_supports_elevated_task();
+        if is_current_process_elevated() && protected_dir {
             let cmd = format!("\"{}\" --autostart", exe.display());
             if let Ok(out) = run_schtasks(&[
                 "/Create",
@@ -4216,7 +4426,11 @@ pub fn set_autostart_registry(enabled: bool) -> Result<(), String> {
                 }
             }
         }
-        write_autostart_run_key(&exe)
+        // Never leave a HIGHEST scheduled task pointing to a user-writable folder.
+        if is_autostart_task_registered() {
+            let _ = run_schtasks(&["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"]);
+        }
+        write_autostart_run_key(&exe, !protected_dir)
     } else {
         if is_autostart_task_registered() {
             let _ = run_schtasks(&["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"]);
@@ -4226,11 +4440,24 @@ pub fn set_autostart_registry(enabled: bool) -> Result<(), String> {
 }
 
 pub fn migrate_autostart_to_scheduled_task_if_needed() {
-    if !is_current_process_elevated() || is_autostart_task_registered() {
+    if !is_current_process_elevated()
+        || !autostart_supports_elevated_task()
+        || is_autostart_task_registered()
+    {
         return;
     }
     if has_legacy_run_autostart().unwrap_or(false) {
         let _ = set_autostart_registry(true);
+    }
+}
+
+/// Refreshes the autostart target to the current executable when autostart is already enabled.
+pub fn refresh_autostart_target_if_enabled() -> Result<bool, String> {
+    if try_is_autostart_enabled().unwrap_or(false) {
+        set_autostart_registry(true)?;
+        Ok(true)
+    } else {
+        Ok(false)
     }
 }
 

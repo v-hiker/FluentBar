@@ -82,9 +82,66 @@ fn winsqlite() -> Option<&'static WinSqlite> {
     .as_ref()
 }
 
-static DISMISSED_IDS: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
-static HISTORY_STORE: OnceLock<Mutex<Vec<NotificationItem>>> = OnceLock::new();
 const MAX_HISTORY_ITEMS: usize = 300;
+const MAX_STORED_DISMISSED_IDS: usize = 2048;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClearWatermark {
+    pub max_id: i64,
+    pub max_arrival_time: i64,
+}
+
+impl ClearWatermark {
+    pub fn advance(&mut self, id: i64, arrival_time: i64) {
+        if id > self.max_id {
+            self.max_id = id;
+        }
+        if arrival_time > self.max_arrival_time {
+            self.max_arrival_time = arrival_time;
+        }
+    }
+
+    pub fn advance_from_items<'a>(&mut self, items: impl IntoIterator<Item = &'a NotificationItem>) {
+        for item in items {
+            self.advance(item.id, item.arrival_time);
+        }
+    }
+
+    pub fn covers(&self, item: &NotificationItem) -> bool {
+        if self.max_id <= 0 && self.max_arrival_time <= 0 {
+            return false;
+        }
+        if item.id > 0 && self.max_id > 0 {
+            if item.id > self.max_id {
+                return false;
+            }
+            if self.max_arrival_time > 0 && item.arrival_time > self.max_arrival_time {
+                return false;
+            }
+            return true;
+        }
+        self.max_arrival_time > 0
+            && item.arrival_time > 0
+            && item.arrival_time <= self.max_arrival_time
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DismissedState {
+    pub ids: HashSet<i64>,
+    pub clear_all_watermark: ClearWatermark,
+    pub history_clear_watermark: ClearWatermark,
+    pub deleted_history_ids: HashSet<i64>,
+}
+
+#[derive(Debug, Default)]
+pub struct NotificationRuntime {
+    pub dismissed: DismissedState,
+    pub history: Vec<NotificationItem>,
+}
+
+static NOTIF_RUNTIME: OnceLock<Mutex<NotificationRuntime>> = OnceLock::new();
+static NOTIF_MUTATION_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct NotificationHistoryFile {
@@ -109,20 +166,53 @@ pub fn sort_notification_history(items: &mut [NotificationItem]) {
     });
 }
 
-pub fn merge_notification_history(
+fn collect_read_history_by_id(items: &[NotificationItem]) -> HashMap<i64, i64> {
+    let mut map = HashMap::new();
+    for cur in items {
+        if cur.read && cur.id != 0 {
+            map.entry(cur.id)
+                .and_modify(|prev: &mut i64| {
+                    if cur.arrival_time > *prev {
+                        *prev = cur.arrival_time;
+                    }
+                })
+                .or_insert(cur.arrival_time);
+        }
+    }
+    map
+}
+
+fn is_item_dismissed(
+    item: &NotificationItem,
+    dismissed: &DismissedState,
+    read_history_by_id: &HashMap<i64, i64>,
+) -> bool {
+    if dismissed.ids.contains(&item.id) || dismissed.clear_all_watermark.covers(item) {
+        return true;
+    }
+    read_history_by_id
+        .get(&item.id)
+        .is_some_and(|&hist_arr| hist_arr <= 0 || item.arrival_time <= 0 || item.arrival_time <= hist_arr)
+}
+
+pub fn merge_notification_history_with_state(
     existing: &[NotificationItem],
     live: &[NotificationItem],
-    dismissed: &HashSet<i64>,
+    dismissed: &DismissedState,
     max_items: usize,
 ) -> Vec<NotificationItem> {
     let mut out = existing.to_vec();
+    let read_history_by_id = collect_read_history_by_id(existing);
     let mut live_ids = HashSet::with_capacity(live.len());
     for item in live {
         live_ids.insert(item.id);
-        let is_read = dismissed.contains(&item.id);
+        let is_read = is_item_dismissed(item, dismissed, &read_history_by_id);
         let found = out.iter_mut().find(|cur| {
             if item.id != 0 && cur.id != 0 {
                 cur.id == item.id
+                    && (cur.arrival_time == 0
+                        || item.arrival_time == 0
+                        || cur.arrival_time == item.arrival_time)
             } else {
                 cur.raw_app_id == item.raw_app_id
                     && cur.arrival_time == item.arrival_time
@@ -146,6 +236,11 @@ pub fn merge_notification_history(
             cur.inline_image = item.inline_image.clone();
             cur.read = is_read || cur.read;
         } else {
+            if (item.id != 0 && dismissed.deleted_history_ids.contains(&item.id))
+                || dismissed.history_clear_watermark.covers(item)
+            {
+                continue;
+            }
             let mut inserted = item.clone();
             inserted.read = is_read;
             inserted.pinned = false;
@@ -183,6 +278,19 @@ pub fn merge_notification_history(
     out
 }
 
+pub fn merge_notification_history(
+    existing: &[NotificationItem],
+    live: &[NotificationItem],
+    dismissed: &HashSet<i64>,
+    max_items: usize,
+) -> Vec<NotificationItem> {
+    let state = DismissedState {
+        ids: dismissed.clone(),
+        ..Default::default()
+    };
+    merge_notification_history_with_state(existing, live, &state, max_items)
+}
+
 pub fn notification_matches_query(item: &NotificationItem, query: &str) -> bool {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
@@ -218,26 +326,12 @@ fn save_notification_history(items: &[NotificationItem]) {
     }
 }
 
-fn history_store() -> &'static Mutex<Vec<NotificationItem>> {
-    HISTORY_STORE.get_or_init(|| {
-        let mut items = fs::read_to_string(history_store_path())
-            .ok()
-            .and_then(|s| toml::from_str::<NotificationHistoryFile>(&s).ok())
-            .map(|f| f.items)
-            .unwrap_or_default();
-        sort_notification_history(&mut items);
-        Mutex::new(items)
-    })
-}
-
 fn dismissed_store_path() -> PathBuf {
     crate::config::Config::config_dir().join("dismissed_notifications.txt")
 }
 
 pub fn parse_dismissed_ids(text: &str) -> HashSet<i64> {
-    text.lines()
-        .filter_map(|line| line.trim().parse::<i64>().ok())
-        .collect()
+    parse_dismissed_state(text).ids
 }
 
 pub fn format_dismissed_ids(ids: &HashSet<i64>) -> String {
@@ -248,6 +342,100 @@ pub fn format_dismissed_ids(ids: &HashSet<i64>) -> String {
         out.push_str(&format!("{id}\n"));
     }
     out
+}
+
+pub fn parse_dismissed_state(text: &str) -> DismissedState {
+    let mut state = DismissedState::default();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("clear_all_max_id=") {
+            if let Ok(id) = v.trim().parse::<i64>() {
+                state.clear_all_watermark.max_id = id;
+            }
+        } else if let Some(v) = line.strip_prefix("clear_all_max_arrival=") {
+            if let Ok(ts) = v.trim().parse::<i64>() {
+                state.clear_all_watermark.max_arrival_time = ts;
+            }
+        } else if let Some(v) = line.strip_prefix("history_clear_max_id=") {
+            if let Ok(id) = v.trim().parse::<i64>() {
+                state.history_clear_watermark.max_id = id;
+            }
+        } else if let Some(v) = line.strip_prefix("history_clear_max_arrival=") {
+            if let Ok(ts) = v.trim().parse::<i64>() {
+                state.history_clear_watermark.max_arrival_time = ts;
+            }
+        } else if let Some(v) = line.strip_prefix("deleted_history=") {
+            if let Ok(id) = v.trim().parse::<i64>() {
+                state.deleted_history_ids.insert(id);
+            }
+        } else if let Ok(id) = line.parse::<i64>() {
+            state.ids.insert(id);
+        }
+    }
+    state
+}
+
+pub fn format_dismissed_state(state: &DismissedState) -> String {
+    let mut out = String::new();
+    if state.clear_all_watermark.max_id > 0 {
+        out.push_str(&format!(
+            "clear_all_max_id={}\n",
+            state.clear_all_watermark.max_id
+        ));
+    }
+    if state.clear_all_watermark.max_arrival_time > 0 {
+        out.push_str(&format!(
+            "clear_all_max_arrival={}\n",
+            state.clear_all_watermark.max_arrival_time
+        ));
+    }
+    if state.history_clear_watermark.max_id > 0 {
+        out.push_str(&format!(
+            "history_clear_max_id={}\n",
+            state.history_clear_watermark.max_id
+        ));
+    }
+    if state.history_clear_watermark.max_arrival_time > 0 {
+        out.push_str(&format!(
+            "history_clear_max_arrival={}\n",
+            state.history_clear_watermark.max_arrival_time
+        ));
+    }
+    let mut deleted: Vec<i64> = state.deleted_history_ids.iter().copied().collect();
+    deleted.sort_unstable();
+    for id in deleted {
+        out.push_str(&format!("deleted_history={id}\n"));
+    }
+    out.push_str(&format_dismissed_ids(&state.ids));
+    out
+}
+
+fn cap_id_set_to_largest(set: &mut HashSet<i64>, max_len: usize) {
+    if set.len() > max_len {
+        let mut sorted: Vec<i64> = set.iter().copied().collect();
+        sorted.sort_unstable();
+        let keep_from = sorted.len() - max_len;
+        *set = sorted[keep_from..].iter().copied().collect();
+    }
+}
+
+pub fn prune_dismissed_state(state: &mut DismissedState) -> bool {
+    let before_ids = state.ids.len();
+    let before_deleted = state.deleted_history_ids.len();
+    if state.clear_all_watermark.max_id > 0 {
+        let wm = state.clear_all_watermark.max_id;
+        state.ids.retain(|id| *id > wm);
+    }
+    if state.history_clear_watermark.max_id > 0 {
+        let wm = state.history_clear_watermark.max_id;
+        state.deleted_history_ids.retain(|id| *id > wm);
+    }
+    cap_id_set_to_largest(&mut state.ids, MAX_STORED_DISMISSED_IDS);
+    cap_id_set_to_largest(&mut state.deleted_history_ids, MAX_STORED_DISMISSED_IDS);
+    state.ids.len() != before_ids || state.deleted_history_ids.len() != before_deleted
 }
 
 pub fn prune_dismissed_ids(dismissed: &mut HashSet<i64>, live_ids: &HashSet<i64>) -> bool {
@@ -275,12 +463,12 @@ pub fn prune_dismissed_ids(dismissed: &mut HashSet<i64>, live_ids: &HashSet<i64>
     dismissed.len() != before
 }
 
-fn save_dismissed_ids(ids: &HashSet<i64>) {
+fn save_dismissed_state(state: &DismissedState) {
     let path = dismissed_store_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let body = format_dismissed_ids(ids);
+    let body = format_dismissed_state(state);
     let tmp = path.with_extension("txt.tmp");
     if fs::write(&tmp, body.as_bytes()).is_ok() {
         if fs::rename(&tmp, &path).is_err() {
@@ -295,13 +483,133 @@ fn save_dismissed_ids(ids: &HashSet<i64>) {
     }
 }
 
-fn dismissed_set() -> &'static Mutex<HashSet<i64>> {
-    DISMISSED_IDS.get_or_init(|| {
-        let loaded = fs::read_to_string(dismissed_store_path())
-            .map(|s| parse_dismissed_ids(&s))
+fn notif_runtime() -> &'static Mutex<NotificationRuntime> {
+    NOTIF_RUNTIME.get_or_init(|| {
+        let dismissed = fs::read_to_string(dismissed_store_path())
+            .map(|s| parse_dismissed_state(&s))
             .unwrap_or_default();
-        Mutex::new(loaded)
+        let mut history = fs::read_to_string(history_store_path())
+            .ok()
+            .and_then(|s| toml::from_str::<NotificationHistoryFile>(&s).ok())
+            .map(|f| f.items)
+            .unwrap_or_default();
+        sort_notification_history(&mut history);
+        Mutex::new(NotificationRuntime { dismissed, history })
     })
+}
+
+impl NotificationRuntime {
+    pub fn apply_refresh(
+        &mut self,
+        raw: &[NotificationItem],
+    ) -> (Vec<NotificationItem>, Vec<NotificationItem>, bool, bool) {
+        let dismissed_changed = prune_dismissed_state(&mut self.dismissed);
+        let read_history_by_id = collect_read_history_by_id(&self.history);
+        let before_fp = history_fingerprint(&self.history);
+        let merged =
+            merge_notification_history_with_state(&self.history, raw, &self.dismissed, MAX_HISTORY_ITEMS);
+        let history_changed =
+            history_fingerprint(&merged) != before_fp || merged.len() != self.history.len();
+        self.history = merged;
+
+        let pinned_ids: HashSet<i64> = self
+            .history
+            .iter()
+            .filter(|n| n.pinned)
+            .map(|n| n.id)
+            .collect();
+        let filtered: Vec<NotificationItem> = raw
+            .iter()
+            .filter(|n| !is_item_dismissed(n, &self.dismissed, &read_history_by_id))
+            .cloned()
+            .map(|mut n| {
+                n.read = false;
+                n.pinned = pinned_ids.contains(&n.id);
+                n
+            })
+            .collect();
+        (filtered, self.history.clone(), dismissed_changed, history_changed)
+    }
+
+    pub fn apply_dismiss(&mut self, id: i64) {
+        self.dismissed.ids.insert(id);
+        let _ = prune_dismissed_state(&mut self.dismissed);
+        for n in &mut self.history {
+            if n.id == id {
+                n.read = true;
+            }
+        }
+    }
+
+    pub fn apply_dismiss_app(&mut self, raw_app_id: &str, current_unread: &[NotificationItem]) {
+        for n in current_unread.iter().filter(|n| n.raw_app_id == raw_app_id) {
+            self.dismissed.ids.insert(n.id);
+        }
+        for n in &mut self.history {
+            if n.raw_app_id == raw_app_id {
+                self.dismissed.ids.insert(n.id);
+                n.read = true;
+            }
+        }
+        let _ = prune_dismissed_state(&mut self.dismissed);
+    }
+
+    pub fn apply_clear_all(&mut self, current_unread: &[NotificationItem]) {
+        self.dismissed
+            .clear_all_watermark
+            .advance_from_items(current_unread.iter());
+        self.dismissed
+            .clear_all_watermark
+            .advance_from_items(self.history.iter());
+        for n in current_unread {
+            if !self.dismissed.clear_all_watermark.covers(n) {
+                self.dismissed.ids.insert(n.id);
+            }
+        }
+        let _ = prune_dismissed_state(&mut self.dismissed);
+        for n in &mut self.history {
+            n.read = true;
+        }
+    }
+
+    pub fn apply_delete_history(&mut self, id: i64) {
+        if id != 0 {
+            self.dismissed.deleted_history_ids.insert(id);
+            let _ = prune_dismissed_state(&mut self.dismissed);
+        }
+        self.history.retain(|n| n.id != id);
+    }
+
+    pub fn apply_clear_history(&mut self, current_unread: &[NotificationItem]) {
+        self.dismissed
+            .history_clear_watermark
+            .advance_from_items(current_unread.iter());
+        self.dismissed
+            .history_clear_watermark
+            .advance_from_items(self.history.iter());
+        let _ = prune_dismissed_state(&mut self.dismissed);
+        self.history.retain(|n| n.pinned);
+    }
+
+    pub fn apply_toggle_pin(&mut self, id: i64) -> Option<bool> {
+        let mut new_pin = None;
+        if let Some(item) = self.history.iter_mut().find(|n| n.id == id) {
+            item.pinned = !item.pinned;
+            new_pin = Some(item.pinned);
+        }
+        sort_notification_history(&mut self.history);
+        new_pin
+    }
+
+    pub fn apply_set_pin(&mut self, id: i64, pinned: bool) -> bool {
+        let mut exists = false;
+        if let Some(item) = self.history.iter_mut().find(|n| n.id == id) {
+            item.pinned = pinned;
+            exists = true;
+        }
+        sort_notification_history(&mut self.history);
+        exists
+    }
 }
 
 fn wpn_db_path() -> Option<PathBuf> {
@@ -352,9 +660,9 @@ fn read_wpn_meta_key(db_src: &Path) -> Option<WpnDbMetaKey> {
     ))
 }
 
-pub fn read_windows_notifications() -> Vec<NotificationItem> {
+pub fn read_windows_notifications_checked() -> Option<Vec<NotificationItem>> {
     let Some(db_src) = wpn_db_path() else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     static WPN_DB_CACHE: OnceLock<Mutex<Option<(WpnDbMetaKey, Vec<NotificationItem>)>>> =
         OnceLock::new();
@@ -364,20 +672,20 @@ pub fn read_windows_notifications() -> Vec<NotificationItem> {
         if let Ok(guard) = cache.lock() {
             if let Some((ref prev_k, ref cached_items)) = *guard {
                 if prev_k == k {
-                    return cached_items.clone();
+                    return Some(cached_items.clone());
                 }
             }
         }
     }
     let Some(sql) = winsqlite() else {
-        return Vec::new();
+        return Some(Vec::new());
     };
 
     let snap_dir = std::env::temp_dir().join("FluentBar");
     let _ = fs::create_dir_all(&snap_dir);
     let snap_db = snap_dir.join("wpn_snap.db");
     if fs::copy(&db_src, &snap_db).is_err() {
-        return Vec::new();
+        return None;
     }
     for ext in ["-wal", "-shm"] {
         let src_aux = PathBuf::from(format!("{}{}", db_src.display(), ext));
@@ -390,28 +698,30 @@ pub fn read_windows_notifications() -> Vec<NotificationItem> {
     }
 
     let Ok(c_path) = CString::new(snap_db.to_string_lossy().as_bytes()) else {
-        return Vec::new();
+        return None;
     };
 
     let mut items = Vec::new();
+    let mut query_ok = false;
     unsafe {
         let mut db: *mut c_void = std::ptr::null_mut();
         if (sql.open_v2)(c_path.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null()) != SQLITE_OK
             || db.is_null()
         {
-            return Vec::new();
+            return None;
         }
 
         const TOAST_QUERY: &CStr = c"SELECT n.Id, COALESCE(h.PrimaryId, 'Windows'), n.Payload, n.ArrivalTime, COALESCE(h.HandlerType, ''), COALESCE(n.Tag, ''), COALESCE(n.\"Group\", '') \
              FROM Notification n \
              LEFT JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
              WHERE n.Type = 'toast' \
-             ORDER BY n.ArrivalTime DESC LIMIT 48";
+             ORDER BY n.ArrivalTime DESC LIMIT 128";
 
         let mut stmt: *mut c_void = std::ptr::null_mut();
         if (sql.prepare_v2)(db, TOAST_QUERY.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == SQLITE_OK
             && !stmt.is_null()
         {
+            query_ok = true;
             let col_str = |stmt: *mut c_void, col: c_int, default: &str| -> String {
                 let p = (sql.col_text)(stmt, col);
                 if !p.is_null() {
@@ -464,233 +774,272 @@ pub fn read_windows_notifications() -> Vec<NotificationItem> {
         }
         (sql.close_v2)(db);
     }
+    if !query_ok {
+        return None;
+    }
     if let Some(k) = meta_now {
         let cache = WPN_DB_CACHE.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = cache.lock() {
             *guard = Some((k, items.clone()));
         }
     }
-    items
+    Some(items)
+}
+
+pub fn read_windows_notifications() -> Vec<NotificationItem> {
+    read_windows_notifications_checked().unwrap_or_default()
 }
 
 pub fn refresh(state: &Arc<Mutex<SystemState>>) {
-    let raw = read_windows_notifications();
-    let live_ids: HashSet<i64> = raw.iter().map(|n| n.id).collect();
-    let dismissed = if let Ok(mut set) = dismissed_set().lock() {
-        if !live_ids.is_empty() && prune_dismissed_ids(&mut set, &live_ids) {
-            save_dismissed_ids(&set);
-        }
-        set.clone()
-    } else {
-        HashSet::new()
+    let Some(raw) = read_windows_notifications_checked() else {
+        return;
     };
-    let (hist_snapshot, pinned_ids) = if let Ok(mut hist) = history_store().lock() {
-        let before_fp = history_fingerprint(&hist);
-        let merged = merge_notification_history(&hist, &raw, &dismissed, MAX_HISTORY_ITEMS);
-        let changed = history_fingerprint(&merged) != before_fp || merged.len() != hist.len();
-        *hist = merged;
-        if changed {
-            save_notification_history(&hist);
-        }
-        let pins: HashSet<i64> = hist.iter().filter(|n| n.pinned).map(|n| n.id).collect();
-        (hist.clone(), pins)
-    } else {
-        (Vec::new(), HashSet::new())
-    };
-    let filtered: Vec<NotificationItem> = raw
-        .into_iter()
-        .filter(|n| !dismissed.contains(&n.id))
-        .map(|mut n| {
-            n.read = false;
-            n.pinned = pinned_ids.contains(&n.id);
-            n
-        })
-        .collect();
-    if let Ok(mut g) = state.lock() {
-        g.unread_notifications = filtered.len();
-        g.notifications = filtered;
-        g.notification_history = hist_snapshot;
-    }
-}
-
-fn mark_history_read(mut predicate: impl FnMut(&NotificationItem) -> bool) -> Option<Vec<NotificationItem>> {
-    if let Ok(mut hist) = history_store().lock() {
-        let mut changed = false;
-        for n in hist.iter_mut() {
-            if predicate(n) && !n.read {
-                n.read = true;
-                changed = true;
+    let gen_before = NOTIF_MUTATION_GEN.load(Ordering::Acquire);
+    let (filtered, hist_snapshot, dismissed_snapshot, history_changed) =
+        if let Ok(mut rt) = notif_runtime().lock() {
+            let (filtered, hist, dis_changed, hist_changed) = rt.apply_refresh(&raw);
+            let dis_snap = if dis_changed {
+                Some(rt.dismissed.clone())
+            } else {
+                None
+            };
+            (filtered, hist, dis_snap, hist_changed)
+        } else {
+            return;
+        };
+    if NOTIF_MUTATION_GEN.load(Ordering::Acquire) == gen_before {
+        if let Ok(mut g) = state.lock() {
+            if NOTIF_MUTATION_GEN.load(Ordering::Acquire) == gen_before {
+                g.unread_notifications = filtered.len();
+                g.notifications = filtered;
+                g.notification_history = hist_snapshot.clone();
             }
         }
-        if changed {
-            return Some(hist.clone());
-        }
     }
-    None
+    if let Some(dis) = dismissed_snapshot {
+        save_dismissed_state(&dis);
+    }
+    if history_changed {
+        save_notification_history(&hist_snapshot);
+    }
 }
 
 pub fn dismiss_in_memory(state: &Arc<Mutex<SystemState>>, id: i64) {
-    if let Ok(mut set) = dismissed_set().lock() {
-        set.insert(id);
-    }
-    let _ = mark_history_read(|n| n.id == id);
+    NOTIF_MUTATION_GEN.fetch_add(1, Ordering::AcqRel);
+    let hist_snap = if let Ok(mut rt) = notif_runtime().lock() {
+        rt.apply_dismiss(id);
+        Some(rt.history.clone())
+    } else {
+        None
+    };
     if let Ok(mut g) = state.lock() {
         g.notifications.retain(|n| n.id != id);
         g.unread_notifications = g.notifications.len();
-        for n in &mut g.notification_history {
-            if n.id == id {
-                n.read = true;
+        if let Some(hist) = hist_snap {
+            g.notification_history = hist;
+        } else {
+            for n in &mut g.notification_history {
+                if n.id == id {
+                    n.read = true;
+                }
             }
         }
     }
 }
 
 pub fn dismiss(state: &Arc<Mutex<SystemState>>, id: i64) {
-    let snapshot = if let Ok(mut set) = dismissed_set().lock() {
-        set.insert(id);
-        Some(set.clone())
+    NOTIF_MUTATION_GEN.fetch_add(1, Ordering::AcqRel);
+    let (dis_snap, hist_snap) = if let Ok(mut rt) = notif_runtime().lock() {
+        rt.apply_dismiss(id);
+        (rt.dismissed.clone(), rt.history.clone())
     } else {
-        None
+        return;
     };
-    if let Some(set) = snapshot {
-        save_dismissed_ids(&set);
-    }
-    if let Some(hist) = mark_history_read(|n| n.id == id) {
-        save_notification_history(&hist);
-    }
     if let Ok(mut g) = state.lock() {
         g.notifications.retain(|n| n.id != id);
         g.unread_notifications = g.notifications.len();
-        for n in &mut g.notification_history {
-            if n.id == id {
-                n.read = true;
+        g.notification_history = hist_snap.clone();
+    }
+    save_dismissed_state(&dis_snap);
+    save_notification_history(&hist_snap);
+}
+
+pub fn dismiss_app_in_memory(state: &Arc<Mutex<SystemState>>, raw_app_id: &str) {
+    NOTIF_MUTATION_GEN.fetch_add(1, Ordering::AcqRel);
+    let current_unread = state
+        .lock()
+        .map(|g| g.notifications.clone())
+        .unwrap_or_default();
+    let hist_snap = if let Ok(mut rt) = notif_runtime().lock() {
+        rt.apply_dismiss_app(raw_app_id, &current_unread);
+        Some(rt.history.clone())
+    } else {
+        None
+    };
+    if let Ok(mut g) = state.lock() {
+        g.notifications.retain(|n| n.raw_app_id != raw_app_id);
+        g.unread_notifications = g.notifications.len();
+        if let Some(hist) = hist_snap {
+            g.notification_history = hist;
+        } else {
+            for n in &mut g.notification_history {
+                if n.raw_app_id == raw_app_id {
+                    n.read = true;
+                }
             }
         }
     }
 }
 
 pub fn dismiss_app(state: &Arc<Mutex<SystemState>>, raw_app_id: &str) {
-    let mut snapshot = None;
+    NOTIF_MUTATION_GEN.fetch_add(1, Ordering::AcqRel);
+    let current_unread = state
+        .lock()
+        .map(|g| g.notifications.clone())
+        .unwrap_or_default();
+    let (dis_snap, hist_snap) = if let Ok(mut rt) = notif_runtime().lock() {
+        rt.apply_dismiss_app(raw_app_id, &current_unread);
+        (rt.dismissed.clone(), rt.history.clone())
+    } else {
+        return;
+    };
     if let Ok(mut g) = state.lock() {
-        if let Ok(mut set) = dismissed_set().lock() {
-            for n in g.notifications.iter().filter(|n| n.raw_app_id == raw_app_id) {
-                set.insert(n.id);
-            }
-            snapshot = Some(set.clone());
-        }
         g.notifications.retain(|n| n.raw_app_id != raw_app_id);
         g.unread_notifications = g.notifications.len();
-        for n in &mut g.notification_history {
-            if n.raw_app_id == raw_app_id {
+        g.notification_history = hist_snap.clone();
+    }
+    save_dismissed_state(&dis_snap);
+    save_notification_history(&hist_snap);
+}
+
+pub fn clear_all_in_memory(state: &Arc<Mutex<SystemState>>) {
+    NOTIF_MUTATION_GEN.fetch_add(1, Ordering::AcqRel);
+    let current_unread = state
+        .lock()
+        .map(|g| g.notifications.clone())
+        .unwrap_or_default();
+    let hist_snap = if let Ok(mut rt) = notif_runtime().lock() {
+        rt.apply_clear_all(&current_unread);
+        Some(rt.history.clone())
+    } else {
+        None
+    };
+    if let Ok(mut g) = state.lock() {
+        g.notifications.clear();
+        g.unread_notifications = 0;
+        if let Some(hist) = hist_snap {
+            g.notification_history = hist;
+        } else {
+            for n in &mut g.notification_history {
                 n.read = true;
             }
         }
     }
-    if let Some(set) = snapshot {
-        save_dismissed_ids(&set);
-    }
-    if let Some(hist) = mark_history_read(|n| n.raw_app_id == raw_app_id) {
-        save_notification_history(&hist);
-    }
 }
 
 pub fn clear_all(state: &Arc<Mutex<SystemState>>) {
-    let mut snapshot = None;
+    NOTIF_MUTATION_GEN.fetch_add(1, Ordering::AcqRel);
+    let current_unread = state
+        .lock()
+        .map(|g| g.notifications.clone())
+        .unwrap_or_default();
+    let (dis_snap, hist_snap) = if let Ok(mut rt) = notif_runtime().lock() {
+        rt.apply_clear_all(&current_unread);
+        (rt.dismissed.clone(), rt.history.clone())
+    } else {
+        return;
+    };
     if let Ok(mut g) = state.lock() {
-        if let Ok(mut set) = dismissed_set().lock() {
-            for n in &g.notifications {
-                set.insert(n.id);
-            }
-            snapshot = Some(set.clone());
-        }
         g.notifications.clear();
         g.unread_notifications = 0;
-        for n in &mut g.notification_history {
-            n.read = true;
-        }
+        g.notification_history = hist_snap.clone();
     }
-    if let Some(set) = snapshot {
-        save_dismissed_ids(&set);
-    }
-    if let Some(hist) = mark_history_read(|_| true) {
-        save_notification_history(&hist);
-    }
+    save_dismissed_state(&dis_snap);
+    save_notification_history(&hist_snap);
 }
 
 pub fn delete_history_in_memory(state: &Arc<Mutex<SystemState>>, id: i64) {
-    if let Ok(mut hist) = history_store().lock() {
-        hist.retain(|n| n.id != id);
-    }
+    NOTIF_MUTATION_GEN.fetch_add(1, Ordering::AcqRel);
+    let hist_snap = if let Ok(mut rt) = notif_runtime().lock() {
+        rt.apply_delete_history(id);
+        Some(rt.history.clone())
+    } else {
+        None
+    };
     if let Ok(mut g) = state.lock() {
-        g.notification_history.retain(|n| n.id != id);
+        if let Some(hist) = hist_snap {
+            g.notification_history = hist;
+        } else {
+            g.notification_history.retain(|n| n.id != id);
+        }
     }
 }
 
 pub fn delete_history_item(state: &Arc<Mutex<SystemState>>, id: i64) {
-    let snap = if let Ok(mut hist) = history_store().lock() {
-        let before = hist.len();
-        hist.retain(|n| n.id != id);
-        if hist.len() != before {
-            Some(hist.clone())
-        } else {
-            None
-        }
+    NOTIF_MUTATION_GEN.fetch_add(1, Ordering::AcqRel);
+    let (dis_snap, hist_snap) = if let Ok(mut rt) = notif_runtime().lock() {
+        rt.apply_delete_history(id);
+        (rt.dismissed.clone(), rt.history.clone())
     } else {
-        None
+        return;
     };
-    if let Some(items) = snap {
-        save_notification_history(&items);
-    }
     if let Ok(mut g) = state.lock() {
-        g.notification_history.retain(|n| n.id != id);
+        g.notification_history = hist_snap.clone();
     }
+    save_dismissed_state(&dis_snap);
+    save_notification_history(&hist_snap);
 }
 
 pub fn clear_history_in_memory(state: &Arc<Mutex<SystemState>>) {
-    if let Ok(mut hist) = history_store().lock() {
-        hist.retain(|n| n.pinned);
-    }
+    NOTIF_MUTATION_GEN.fetch_add(1, Ordering::AcqRel);
+    let current_unread = state
+        .lock()
+        .map(|g| g.notifications.clone())
+        .unwrap_or_default();
+    let hist_snap = if let Ok(mut rt) = notif_runtime().lock() {
+        rt.apply_clear_history(&current_unread);
+        Some(rt.history.clone())
+    } else {
+        None
+    };
     if let Ok(mut g) = state.lock() {
-        g.notification_history.retain(|n| n.pinned);
+        if let Some(hist) = hist_snap {
+            g.notification_history = hist;
+        } else {
+            g.notification_history.retain(|n| n.pinned);
+        }
     }
 }
 
 pub fn clear_history(state: &Arc<Mutex<SystemState>>) {
-    let snap = if let Ok(mut hist) = history_store().lock() {
-        let before = hist.len();
-        hist.retain(|n| n.pinned);
-        if hist.len() != before {
-            Some(hist.clone())
-        } else {
-            None
-        }
+    NOTIF_MUTATION_GEN.fetch_add(1, Ordering::AcqRel);
+    let current_unread = state
+        .lock()
+        .map(|g| g.notifications.clone())
+        .unwrap_or_default();
+    let (dis_snap, hist_snap) = if let Ok(mut rt) = notif_runtime().lock() {
+        rt.apply_clear_history(&current_unread);
+        (rt.dismissed.clone(), rt.history.clone())
     } else {
-        None
+        return;
     };
-    if let Some(items) = snap {
-        save_notification_history(&items);
-    }
     if let Ok(mut g) = state.lock() {
-        g.notification_history.retain(|n| n.pinned);
+        g.notification_history = hist_snap.clone();
     }
+    save_dismissed_state(&dis_snap);
+    save_notification_history(&hist_snap);
 }
 
-pub fn toggle_pin_in_memory(state: &Arc<Mutex<SystemState>>, id: i64) {
-    let mut new_pin = None;
-    let snap = if let Ok(mut hist) = history_store().lock() {
-        if let Some(item) = hist.iter_mut().find(|n| n.id == id) {
-            item.pinned = !item.pinned;
-            new_pin = Some(item.pinned);
-        }
-        sort_notification_history(&mut hist);
-        hist.clone()
+pub fn toggle_pin_in_memory(state: &Arc<Mutex<SystemState>>, id: i64) -> Option<bool> {
+    NOTIF_MUTATION_GEN.fetch_add(1, Ordering::AcqRel);
+    let (new_pin, hist_snap) = if let Ok(mut rt) = notif_runtime().lock() {
+        let p = rt.apply_toggle_pin(id);
+        (p, rt.history.clone())
     } else {
-        Vec::new()
+        return None;
     };
     if let Ok(mut g) = state.lock() {
-        if !snap.is_empty() {
-            g.notification_history = snap;
-        }
+        g.notification_history = hist_snap;
         if let Some(p) = new_pin {
             for n in &mut g.notifications {
                 if n.id == id {
@@ -699,38 +1048,48 @@ pub fn toggle_pin_in_memory(state: &Arc<Mutex<SystemState>>, id: i64) {
             }
         }
     }
+    new_pin
 }
 
-pub fn toggle_pin(state: &Arc<Mutex<SystemState>>, id: i64) {
-    let mut new_pin = None;
-    let snap = if let Ok(mut hist) = history_store().lock() {
-        let mut changed = false;
-        if let Some(item) = hist.iter_mut().find(|n| n.id == id) {
-            item.pinned = !item.pinned;
-            new_pin = Some(item.pinned);
-            changed = true;
-        }
-        sort_notification_history(&mut hist);
-        if changed {
-            Some(hist.clone())
-        } else {
-            None
-        }
+pub fn set_pin(state: &Arc<Mutex<SystemState>>, id: i64, pinned: bool) {
+    NOTIF_MUTATION_GEN.fetch_add(1, Ordering::AcqRel);
+    let (exists, hist_snap) = if let Ok(mut rt) = notif_runtime().lock() {
+        let ex = rt.apply_set_pin(id, pinned);
+        (ex, rt.history.clone())
     } else {
-        None
+        return;
     };
-    if let Some(items) = snap {
-        save_notification_history(&items);
+    if exists {
         if let Ok(mut g) = state.lock() {
-            g.notification_history = items;
-            if let Some(p) = new_pin {
-                for n in &mut g.notifications {
-                    if n.id == id {
-                        n.pinned = p;
-                    }
+            g.notification_history = hist_snap.clone();
+            for n in &mut g.notifications {
+                if n.id == id {
+                    n.pinned = pinned;
                 }
             }
         }
+        save_notification_history(&hist_snap);
+    }
+}
+
+pub fn toggle_pin(state: &Arc<Mutex<SystemState>>, id: i64) {
+    NOTIF_MUTATION_GEN.fetch_add(1, Ordering::AcqRel);
+    let (new_pin, hist_snap) = if let Ok(mut rt) = notif_runtime().lock() {
+        let p = rt.apply_toggle_pin(id);
+        (p, rt.history.clone())
+    } else {
+        return;
+    };
+    if let Some(p) = new_pin {
+        if let Ok(mut g) = state.lock() {
+            g.notification_history = hist_snap.clone();
+            for n in &mut g.notifications {
+                if n.id == id {
+                    n.pinned = p;
+                }
+            }
+        }
+        save_notification_history(&hist_snap);
     }
 }
 
@@ -3815,5 +4174,173 @@ mod tests {
         assert_ne!(k_base, build_wpn_meta_key(1024, t0, 8192, t0));
         assert_ne!(k_base, build_wpn_meta_key(1024, t0, 4096, t1));
         assert_ne!(k_base, build_wpn_meta_key(2048, t0, 4096, t0));
+    }
+
+    fn make_test_notif(id: i64, arrival_time: i64, app_id: &str) -> NotificationItem {
+        NotificationItem {
+            id,
+            raw_app_id: app_id.to_string(),
+            app_name: app_id.to_string(),
+            title: format!("Title {id}"),
+            body: format!("Body {id}"),
+            arrival_time,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn clear_all_watermark_prevents_resurrection_when_new_notification_arrives_and_window_shifts() {
+        let mut rt = NotificationRuntime::default();
+        // 60 live rows in WPN; top-48 slice is 5013..=5060
+        let all_toasts: Vec<NotificationItem> = (5001..=5060)
+            .rev()
+            .map(|id| make_test_notif(id, 1_000_000 + id * 100, "electron.app.Antigravity"))
+            .collect();
+        let initial_window = all_toasts[..48].to_vec();
+        let (unread, hist, _, _) = rt.apply_refresh(&initial_window);
+        assert_eq!(unread.len(), 48);
+        assert_eq!(hist.len(), 48);
+
+        rt.apply_clear_all(&unread);
+        assert_eq!(rt.dismissed.clear_all_watermark.max_id, 5060);
+        assert!(rt.history.iter().all(|n| n.read));
+
+        // Newer toasts (5055..=5060) expire/get removed while 5061 arrives,
+        // shifting older rows (5001..=5012) into the live window.
+        let mut next_window = vec![make_test_notif(5061, 1_000_000 + 5061 * 100, "QQ")];
+        next_window.extend(
+            (5001..=5054)
+                .rev()
+                .map(|id| make_test_notif(id, 1_000_000 + id * 100, "electron.app.Antigravity")),
+        );
+
+        let (next_unread, next_hist, _, _) = rt.apply_refresh(&next_window);
+        assert_eq!(next_unread.len(), 1);
+        assert_eq!(next_unread[0].id, 5061);
+        for old_id in 5001..=5060 {
+            if let Some(h) = next_hist.iter().find(|n| n.id == old_id) {
+                assert!(h.read, "previously cleared notification {old_id} must remain read");
+            }
+        }
+    }
+
+    #[test]
+    fn dismissed_state_round_trip_and_legacy_file_compatibility() {
+        let legacy = "5114\n5125\n";
+        let parsed_legacy = parse_dismissed_state(legacy);
+        assert_eq!(
+            parsed_legacy.ids,
+            [5114, 5125].into_iter().collect::<HashSet<i64>>()
+        );
+        assert_eq!(parsed_legacy.clear_all_watermark, ClearWatermark::default());
+
+        let mut rt = NotificationRuntime::default();
+        let initial = vec![
+            make_test_notif(5441, 2_000_441, "Antigravity"),
+            make_test_notif(5440, 2_000_440, "QQ"),
+        ];
+        let (unread, _, _, _) = rt.apply_refresh(&initial);
+        assert_eq!(unread.len(), 2);
+
+        rt.apply_clear_all(&unread);
+        rt.apply_dismiss(5443);
+        rt.dismissed.history_clear_watermark.advance(5430, 2_000_430);
+        rt.apply_delete_history(5441);
+
+        let serialized = format_dismissed_state(&rt.dismissed);
+        let legacy_ids = parse_dismissed_ids(&serialized);
+        assert!(legacy_ids.contains(&5443));
+        assert!(!legacy_ids.contains(&5441));
+
+        // Simulate app restart loading serialized dismissed_notifications.txt + persisted history
+        let mut restarted = NotificationRuntime {
+            dismissed: parse_dismissed_state(&serialized),
+            history: rt.history.clone(),
+        };
+        let after_restart_live = vec![
+            make_test_notif(5444, 2_000_444, "Codex"),
+            make_test_notif(5443, 2_000_443, "QQ"),
+            make_test_notif(5441, 2_000_441, "Antigravity"),
+            make_test_notif(5440, 2_000_440, "QQ"),
+        ];
+        let (restarted_unread, _, _, _) = restarted.apply_refresh(&after_restart_live);
+        assert_eq!(restarted_unread.len(), 1);
+        assert_eq!(restarted_unread[0].id, 5444);
+    }
+
+    #[test]
+    fn clear_all_watermark_allows_new_toasts_after_db_reset_or_clock_rollback() {
+        let mut rt = NotificationRuntime::default();
+        let initial = vec![make_test_notif(5441, 2_000_500, "Antigravity")];
+        let (unread, _, _, _) = rt.apply_refresh(&initial);
+        rt.apply_clear_all(&unread);
+
+        // 1) Clock rollback: higher ID (5442) with earlier timestamp -> NOT covered (unread)
+        // 2) WPN DB recreated or toast replaced: lower/same ID with strictly newer arrival -> NOT covered (unread)
+        let edge_live = vec![
+            make_test_notif(5442, 1_999_000, "QQ"),
+            make_test_notif(12, 2_000_900, "Codex"),
+            make_test_notif(5441, 2_000_500, "Antigravity"),
+        ];
+        let (next_unread, _, _, _) = rt.apply_refresh(&edge_live);
+        let unread_ids: HashSet<i64> = next_unread.iter().map(|n| n.id).collect();
+        assert_eq!(unread_ids, [5442, 12].into_iter().collect());
+    }
+
+    #[test]
+    fn read_history_heals_missing_dismissed_id_without_resurrection() {
+        let mut rt = NotificationRuntime {
+            dismissed: DismissedState::default(),
+            history: vec![NotificationItem {
+                read: true,
+                ..make_test_notif(5122, 1_500_000, "OpenAI.Codex")
+            }],
+        };
+        let live = vec![
+            make_test_notif(5442, 2_000_000, "Antigravity"),
+            make_test_notif(5122, 1_500_000, "OpenAI.Codex"),
+        ];
+        let (unread, hist, _, _) = rt.apply_refresh(&live);
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].id, 5442);
+        let h5122 = hist.iter().find(|n| n.id == 5122).unwrap();
+        assert!(h5122.read);
+    }
+
+    #[test]
+    fn clear_history_and_delete_history_do_not_repopulate_from_live_db() {
+        let mut rt = NotificationRuntime::default();
+        let live = vec![
+            make_test_notif(6003, 3_000_003, "Antigravity"),
+            make_test_notif(6002, 3_000_002, "QQ"),
+            make_test_notif(6001, 3_000_001, "Codex"),
+        ];
+        let (unread, _, _, _) = rt.apply_refresh(&live);
+        assert!(rt.apply_toggle_pin(6002).unwrap());
+
+        rt.apply_delete_history(6003);
+        let (_, hist_after_del, _, _) = rt.apply_refresh(&live);
+        assert!(hist_after_del.iter().all(|n| n.id != 6003));
+
+        rt.apply_clear_history(&unread);
+        assert_eq!(rt.history.len(), 1);
+        assert_eq!(rt.history[0].id, 6002);
+
+        let mut next_live = live.clone();
+        next_live.insert(0, make_test_notif(6004, 3_000_004, "QQ"));
+        let (_, hist_after_clear, _, _) = rt.apply_refresh(&next_live);
+        let hist_ids: HashSet<i64> = hist_after_clear.iter().map(|n| n.id).collect();
+        assert_eq!(hist_ids, [6002, 6004].into_iter().collect());
+    }
+
+    #[test]
+    fn toggle_pin_and_set_pin_preserve_pinned_state() {
+        let mut rt = NotificationRuntime::default();
+        let live = vec![make_test_notif(7001, 4_000_001, "Codex")];
+        rt.apply_refresh(&live);
+        let pinned = rt.apply_toggle_pin(7001).expect("item exists");
+        assert!(pinned);
+        assert!(rt.apply_set_pin(7001, pinned));
+        assert!(rt.history[0].pinned);
     }
 }

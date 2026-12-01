@@ -314,6 +314,87 @@ impl PopupHost {
         }
     }
 
+    pub fn compute_floating_submenu_pos(
+        parent_x: i32,
+        parent_w: i32,
+        row_screen_y: i32,
+        sub_w: i32,
+        sub_h: i32,
+        gap_px: i32,
+        pad_px: i32,
+        wa: RECT,
+    ) -> Option<POINT> {
+        let rx = parent_x + parent_w + gap_px;
+        let lx = parent_x - gap_px - sub_w;
+        let x = if rx + sub_w <= wa.right - pad_px {
+            rx
+        } else if lx >= wa.left + pad_px {
+            lx
+        } else {
+            return None;
+        };
+        let min_y = wa.top + pad_px;
+        let max_y = (wa.bottom - sub_h - pad_px).max(min_y);
+        Some(POINT {
+            x,
+            y: row_screen_y.clamp(min_y, max_y),
+        })
+    }
+
+    pub fn set_size_and_place_submenu(
+        &mut self,
+        w_log: i32,
+        h_log: i32,
+        parent_host: &PopupHost,
+        row_top_log: f32,
+        mon: &MonitorDesc,
+        cfg: &Config,
+    ) -> bool {
+        let scale = mon.scale();
+        let w = ((w_log as f32) * scale).round() as i32;
+        let h = ((h_log as f32) * scale).round() as i32;
+        let gap = (2.0 * scale).round() as i32;
+        let pad = (4.0 * scale).round() as i32;
+        let row_screen_y = parent_host.y + ((row_top_log - 6.0) * scale).round() as i32;
+        let wa = mon.work_area();
+        let Some(pos) = Self::compute_floating_submenu_pos(
+            parent_host.x,
+            parent_host.width,
+            row_screen_y,
+            w,
+            h,
+            gap,
+            pad,
+            wa,
+        ) else {
+            return false;
+        };
+        self.scale = scale;
+        self.refresh_hz = mon.refresh_hz;
+        self.width = w;
+        self.height = h;
+        let _ = self.surface.resize(w, h);
+        self.x = pos.x;
+        self.y = pos.y;
+        self.slide_dir = if pos.x >= parent_host.x { -1.0 } else { 1.0 };
+        self.anchor_rel_x = if pos.x >= parent_host.x { 0.08 } else { 0.92 };
+        unsafe {
+            let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                self.hwnd,
+                GWLP_USERDATA,
+            ) as *mut HostUserData;
+            if !ptr.is_null() {
+                (*ptr).scale = self.scale;
+            }
+        }
+        let mat_sig = (cfg.is_dark(), cfg.material, true);
+        if self.last_mat_sig != Some(mat_sig) {
+            apply_window_material(self.hwnd, mat_sig.0, mat_sig.1, mat_sig.2);
+            self.last_mat_sig = Some(mat_sig);
+        }
+        true
+    }
+
     pub fn begin_draw(&mut self) {
         let w = self.width.max(1);
         let h = self.height.max(1);

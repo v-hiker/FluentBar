@@ -427,7 +427,7 @@ impl AppRuntime {
                     }
                 })
                 .and_then(|bytes| {
-                    services::updates::validate_pe_executable_bytes(&bytes)?;
+                    services::updates::validate_update_payload_bytes(&bytes, true)?;
                     if let Some(exp) = expected_sha256 {
                         if !services::updates::sha256_hex(&bytes).eq_ignore_ascii_case(exp) {
                             return Err(if lang == Lang::ZhCn {
@@ -454,7 +454,20 @@ impl AppRuntime {
                 );
                 return;
             }
-            if native::launch_installer_same_privilege(source_path, "/P /UPDATE") {
+            let mode_flag = if self.session == TaskbarSession::Preview {
+                "--keep-native"
+            } else {
+                "--replace-native"
+            };
+            let priv_flag = if native::is_current_process_elevated() {
+                ""
+            } else {
+                " --standard-user"
+            };
+            let installer_args = format!(
+                "/P /UPDATE /R /ARGS=\"--updated --background {mode_flag}{priv_flag}\""
+            );
+            if native::launch_installer_same_privilege(source_path, &installer_args) {
                 std::mem::forget(apply_guard);
                 self.request_restore_and_exit();
             } else {
@@ -651,6 +664,7 @@ const TAG_LAUNCH: usize = 5;
 const TAG_CTX: usize = 6;
 const TAG_IME_SWITCHER: usize = 7;
 const TAG_MON_PANEL: usize = 8;
+const TAG_CTX_SUB: usize = 9;
 
 unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEvent) {
     let sys = app.hub.snapshot();
@@ -667,11 +681,18 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
         TAG_START => app.start_menu.host.hwnd,
         TAG_LAUNCH => app.launcher.host.hwnd,
         TAG_CTX => app.context_menu.host.hwnd,
+        TAG_CTX_SUB => app.context_menu.sub_host.hwnd,
         TAG_IME_SWITCHER => app.ime_switcher.host.hwnd,
         TAG_MON_PANEL => app.monitor_panel.host.hwnd,
         _ => HWND::default(),
     };
-    if is_deact && !popup_hwnd.0.is_null() {
+    let switching_ctx_sibling = (tag == TAG_CTX
+        && app.context_menu.sub_host.visible
+        && cursor_inside_hwnd(app.context_menu.sub_host.hwnd))
+        || (tag == TAG_CTX_SUB
+            && app.context_menu.host.visible
+            && cursor_inside_hwnd(app.context_menu.host.hwnd));
+    if is_deact && !popup_hwnd.0.is_null() && !switching_ctx_sibling {
         let _ = app.handoff_focus_to_bar_under_cursor(popup_hwnd);
     } else if is_escape && !popup_hwnd.0.is_null() {
         app.handoff_focus_to_summoned_bar_if_needed(popup_hwnd, None);
@@ -738,7 +759,7 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
         TAG_CAL => {
             if is_deact {
                 let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-                if app.context_menu.host.visible || fg == app.context_menu.host.hwnd {
+                if app.context_menu.is_visible() || app.context_menu.owns_hwnd(fg) {
                     return;
                 }
             }
@@ -756,7 +777,7 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
         TAG_NOTIF => {
             if is_deact {
                 let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-                if app.context_menu.host.visible || fg == app.context_menu.host.hwnd {
+                if app.context_menu.is_visible() || app.context_menu.owns_hwnd(fg) {
                     return;
                 }
             }
@@ -792,7 +813,7 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
         TAG_START => {
             if is_deact {
                 let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-                if app.context_menu.host.visible || fg == app.context_menu.host.hwnd {
+                if app.context_menu.is_visible() || app.context_menu.owns_hwnd(fg) {
                     return;
                 }
             }
@@ -835,9 +856,13 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
                 app.launcher.host.mark_deactivated();
             }
         }
-        TAG_CTX => {
-            let eff = app.context_menu.handle_event(ev, &app.engine, &app.cfg);
-            if is_deact && !app.context_menu.host.visible {
+        TAG_CTX | TAG_CTX_SUB => {
+            let eff = if tag == TAG_CTX_SUB {
+                app.context_menu.handle_sub_event(ev, &app.engine, &app.cfg)
+            } else {
+                app.context_menu.handle_event(ev, &app.engine, &app.cfg)
+            };
+            if is_deact && !app.context_menu.is_visible() {
                 app.context_menu.host.mark_deactivated();
             }
             match eff {
@@ -1005,6 +1030,10 @@ unsafe fn handle_settings_event_inner(app: &mut AppRuntime, ev: SettingsEv) {
                 || hide_native_changed
                 || app.cfg.clock_time_format != prev.clock_time_format
                 || app.cfg.clock_date_format != prev.clock_date_format
+                || app.cfg.clock_show_date != prev.clock_show_date
+                || app.cfg.clock_single_line != prev.clock_single_line
+                || app.cfg.calendar_panel_layout != prev.calendar_panel_layout
+                || app.cfg.calendar_show_clock_header != prev.calendar_show_clock_header
                 || app.cfg.calendar_show_analog_clock != prev.calendar_show_analog_clock
                 || app.cfg.calendar_week_start != prev.calendar_week_start
                 || app.cfg.calendar_month_mode != prev.calendar_month_mode
@@ -1012,6 +1041,16 @@ unsafe fn handle_settings_event_inner(app: &mut AppRuntime, ev: SettingsEv) {
                 || app.cfg.calendar_highlight_weekends != prev.calendar_highlight_weekends
                 || app.cfg.calendar_show_holidays != prev.calendar_show_holidays
                 || app.cfg.calendar_show_lunar != prev.calendar_show_lunar
+                || app.cfg.notif_badge_style != prev.notif_badge_style
+                || app.cfg.notif_panel_width != prev.notif_panel_width
+                || app.cfg.notif_group_by_app != prev.notif_group_by_app
+                || app.cfg.notif_expand_groups_default != prev.notif_expand_groups_default
+                || app.cfg.notif_show_images != prev.notif_show_images
+                || app.cfg.start_menu_layout != prev.start_menu_layout
+                || app.cfg.start_pinned_cols != prev.start_pinned_cols
+                || app.cfg.start_pinned_rows != prev.start_pinned_rows
+                || app.cfg.start_show_recent != prev.start_show_recent
+                || app.cfg.start_show_footer_folders != prev.start_show_footer_folders
                 || app.cfg.show_bar_search != prev.show_bar_search
                 || app.cfg.show_bar_task_view != prev.show_bar_task_view
                 || app.cfg.task_view_scope != prev.task_view_scope
@@ -1095,9 +1134,18 @@ unsafe fn handle_settings_event_inner(app: &mut AppRuntime, ev: SettingsEv) {
             }
             app.qs.redraw_if_visible(&app.engine, &app.cfg, &sys);
             app.calendar.tick_clock(&app.engine, &app.cfg);
+            if app.calendar.host.visible {
+                app.calendar.render(&app.engine, &app.cfg);
+                let _ = app.calendar.host.try_present_and_show(false, false);
+            }
             if app.notifications.host.visible {
                 let idx = app.index.lock().map(|g| g.clone()).unwrap_or_default();
                 app.notifications.redraw_if_visible(&app.engine, &app.cfg, &sys, &idx);
+            }
+            if app.start_menu.host.visible {
+                let idx = app.index.lock().map(|g| g.clone()).unwrap_or_default();
+                app.start_menu.render(&app.engine, &app.cfg, &idx, &app.taskbar.pinned);
+                app.start_menu.present_after_render(&app.engine, &app.cfg, &idx, &app.taskbar.pinned, false, false);
             }
             app.last_applied_cfg = app.cfg.clone();
         }
@@ -1287,7 +1335,7 @@ impl AppRuntime {
             qs: qs_open,
             cal: self.calendar.host.visible,
             notif: self.notifications.host.visible,
-            ctx: self.context_menu.host.visible,
+            ctx: self.context_menu.is_visible(),
             ime_switcher: self.ime_switcher.host.visible,
             monitor_panel: self.monitor_panel.host.visible,
         });
@@ -1305,7 +1353,7 @@ impl AppRuntime {
                     || fg == self.qs.host.hwnd
                     || fg == self.calendar.host.hwnd
                     || fg == self.notifications.host.hwnd
-                    || fg == self.context_menu.host.hwnd
+                    || self.context_menu.owns_hwnd(fg)
                     || fg == self.monitor_panel.host.hwnd
                     || self.task_view.as_ref().is_some_and(|tv| tv.owns_hwnd(fg))
                     || self.taskbar.is_bar_chrome_hwnd(fg));
@@ -1344,8 +1392,8 @@ impl AppRuntime {
         if keep_tag != TAG_LAUNCH {
             self.launcher.host.hide();
         }
-        if keep_tag != TAG_CTX {
-            self.context_menu.host.hide();
+        if keep_tag != TAG_CTX && keep_tag != TAG_CTX_SUB {
+            self.context_menu.hide_all();
             self.active_tsf_menu_btn = None;
         }
         if keep_tag != TAG_IME_SWITCHER {
@@ -1369,7 +1417,7 @@ impl AppRuntime {
         self.ime_switcher.cancel_and_hide();
         self.monitor_panel.host.hide();
         self.active_tsf_menu_btn = None;
-        self.context_menu.host.hide();
+        self.context_menu.hide_all();
         self.sync_open_flyouts_to_taskbar();
     }
 
@@ -1560,7 +1608,7 @@ impl AppRuntime {
                 let _ = set_ime_profile_enabled(&profile, enable);
                 self.update_taskbar_config();
                 if let Some(req) = self.taskbar.build_ime_menu_request(anchor, align_bottom) {
-                    if self.context_menu.host.visible {
+                    if self.context_menu.is_visible() {
                         self.context_menu.update_items_in_place(&self.engine, &self.cfg, req);
                     } else {
                         self.show_context_menu(req);
@@ -1595,7 +1643,7 @@ impl AppRuntime {
             }
             ContextMenuAction::StartLaunch(path) => {
                 self.hide_all_flyouts_except(0);
-                shell_open(&path.to_string_lossy(), None);
+                let _ = native::launch_app_or_shortcut(&path.to_string_lossy());
             }
             ContextMenuAction::StartRevealFolder(path) => {
                 self.hide_all_flyouts_except(0);
@@ -1645,32 +1693,6 @@ impl AppRuntime {
                     if self.start_menu.host.visible {
                         self.start_menu.render(&self.engine, &self.cfg, &idx, &self.taskbar.pinned);
                         self.start_menu.present_after_render(&self.engine, &self.cfg, &idx, &self.taskbar.pinned, false, false);
-                    }
-                }
-            }
-            ContextMenuAction::StartMove(path, dir) => {
-                let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
-                let mut list = self
-                    .start_menu
-                    .effective_pinned(&self.persisted_cfg, &idx, &self.taskbar.pinned);
-                if let Some(i) = list.iter().position(|x| x.path.eq_ignore_ascii_case(&path)) {
-                    let dst = i as i32 + dir;
-                    if dst >= 0 && (dst as usize) < list.len() {
-                        list.swap(i, dst as usize);
-                        self.commit_persisted_field_and_sync(
-                            |c| {
-                                c.start_pinned_customized = true;
-                                c.start_pinned_items = list;
-                            },
-                            |src, dst| {
-                                dst.start_pinned_customized = src.start_pinned_customized;
-                                dst.start_pinned_items = src.start_pinned_items.clone();
-                            },
-                        );
-                        if self.start_menu.host.visible {
-                            self.start_menu.render(&self.engine, &self.cfg, &idx, &self.taskbar.pinned);
-                            self.start_menu.present_after_render(&self.engine, &self.cfg, &idx, &self.taskbar.pinned, false, false);
-                        }
                     }
                 }
             }
@@ -1760,6 +1782,155 @@ impl AppRuntime {
                     native::force_activate_window(self.calendar.host.hwnd);
                 }
             }
+            ContextMenuAction::RunAsAdmin(target) => {
+                self.hide_all_flyouts_except(0);
+                let _ = native::shell_run_as_admin(&target);
+            }
+            ContextMenuAction::ShowProperties(path) => {
+                self.hide_all_flyouts_except(0);
+                let _ = native::shell_show_properties(&path);
+            }
+            ContextMenuAction::StartMoveToTop(path) => {
+                let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+                let mut list = self
+                    .start_menu
+                    .effective_pinned(&self.persisted_cfg, &idx, &self.taskbar.pinned);
+                if let Some(i) = list.iter().position(|x| x.path.eq_ignore_ascii_case(&path)) {
+                    if flyouts::start_menu::reorder_pinned_items(&mut list, i, 0) {
+                        self.persist_and_refresh_start_pinned(list, &idx);
+                    }
+                }
+            }
+            ContextMenuAction::StartPinToTaskbar(name, path) => {
+                let exe = taskbar::resolve_pin_exe_path(&name, &path.to_string_lossy());
+                if taskbar::pin_app_to_taskbar(&name, &exe) {
+                    self.taskbar.pinned = taskbar::scan_pinned_apps(&self.cfg.pinned_order);
+                    self.taskbar.refresh_entries();
+                    self.taskbar.render_all();
+                    let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+                    if self.start_menu.host.visible {
+                        self.start_menu.render(&self.engine, &self.cfg, &idx, &self.taskbar.pinned);
+                        self.start_menu.present_after_render(&self.engine, &self.cfg, &idx, &self.taskbar.pinned, false, false);
+                    }
+                }
+            }
+            ContextMenuAction::StartUnpinFromTaskbar(_name, lnk_path) => {
+                if taskbar::unpin_app_from_taskbar(&lnk_path) {
+                    self.taskbar.pinned = taskbar::scan_pinned_apps(&self.cfg.pinned_order);
+                    self.taskbar.refresh_entries();
+                    self.taskbar.render_all();
+                    let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+                    if self.start_menu.host.visible {
+                        self.start_menu.render(&self.engine, &self.cfg, &idx, &self.taskbar.pinned);
+                        self.start_menu.present_after_render(&self.engine, &self.cfg, &idx, &self.taskbar.pinned, false, false);
+                    }
+                }
+            }
+            ContextMenuAction::TaskbarPinToStart(entry) => {
+                let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+                let mut list = self
+                    .start_menu
+                    .effective_pinned(&self.persisted_cfg, &idx, &self.taskbar.pinned);
+                let raw_path = entry
+                    .pinned
+                    .as_ref()
+                    .filter(|p| p.lnk_path.exists())
+                    .map(|p| p.lnk_path.to_string_lossy().to_string())
+                    .or_else(|| {
+                        entry
+                            .pinned
+                            .as_ref()
+                            .filter(|p| !p.target_exe.is_empty())
+                            .map(|p| p.target_exe.clone())
+                    })
+                    .or_else(|| {
+                        entry
+                            .windows
+                            .iter()
+                            .find(|w| !w.exe_path.is_empty())
+                            .map(|w| w.exe_path.clone())
+                    })
+                    .unwrap_or_else(|| entry.icon_source.clone());
+                if !raw_path.is_empty()
+                    && !list.iter().any(|x| {
+                        x.path.replace('/', "\\").eq_ignore_ascii_case(&raw_path.replace('/', "\\"))
+                            || x.name.eq_ignore_ascii_case(&entry.label)
+                    })
+                {
+                    list.push(config::StartShortcut {
+                        name: entry.label,
+                        path: raw_path,
+                    });
+                    self.persist_and_refresh_start_pinned(list, &idx);
+                }
+            }
+            ContextMenuAction::TaskbarUnpinFromStart(entry) => {
+                let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+                let mut list = self
+                    .start_menu
+                    .effective_pinned(&self.persisted_cfg, &idx, &self.taskbar.pinned);
+                let exe = entry
+                    .pinned
+                    .as_ref()
+                    .map(|p| p.target_exe.replace('/', "\\"))
+                    .or_else(|| {
+                        entry
+                            .windows
+                            .iter()
+                            .find(|w| !w.exe_path.is_empty())
+                            .map(|w| w.exe_path.replace('/', "\\"))
+                    })
+                    .unwrap_or_default();
+                let before = list.len();
+                list.retain(|item| {
+                    let ip = item.path.replace('/', "\\");
+                    !((!exe.is_empty() && ip.eq_ignore_ascii_case(&exe))
+                        || (!entry.icon_source.is_empty()
+                            && ip.eq_ignore_ascii_case(&entry.icon_source))
+                        || item.name.eq_ignore_ascii_case(&entry.label))
+                });
+                if list.len() != before {
+                    self.persist_and_refresh_start_pinned(list, &idx);
+                }
+            }
+            ContextMenuAction::WindowMinimize(hwnd) => {
+                taskbar::minimize_hwnd(hwnd);
+            }
+            ContextMenuAction::WindowMaximizeOrRestore(hwnd) => {
+                taskbar::maximize_or_restore_hwnd(hwnd);
+            }
+            ContextMenuAction::OpenAppUninstall(_aumid) => {
+                self.hide_all_flyouts_except(0);
+                let _ = native::shell_open_uri_deelevated("ms-settings:appsfeatures");
+            }
+        }
+    }
+
+    fn persist_and_refresh_start_pinned(
+        &mut self,
+        list: Vec<config::StartShortcut>,
+        idx: &services::indexer::IndexStore,
+    ) {
+        self.commit_persisted_field_and_sync(
+            |c| {
+                c.start_pinned_customized = true;
+                c.start_pinned_items = list;
+            },
+            |src, dst| {
+                dst.start_pinned_customized = src.start_pinned_customized;
+                dst.start_pinned_items = src.start_pinned_items.clone();
+            },
+        );
+        if self.start_menu.host.visible {
+            self.start_menu.render(&self.engine, &self.cfg, idx, &self.taskbar.pinned);
+            self.start_menu.present_after_render(
+                &self.engine,
+                &self.cfg,
+                idx,
+                &self.taskbar.pinned,
+                false,
+                false,
+            );
         }
     }
 
@@ -2353,10 +2524,12 @@ fn run_self_test() -> i32 {
 
     let engine = RenderEngine::new();
     println!("2. GPU Direct3D11 + Direct2D + DirectComposition init: ok={}", engine.is_ok());
-    let Ok(ref eng) = engine else {
+    let Ok(eng_val) = engine else {
         eprintln!("2. GPU Direct3D11 + Direct2D + DirectComposition init FAILED");
         return 1;
     };
+    let eng_arc = std::sync::Arc::new(eng_val);
+    let eng: &RenderEngine = &eng_arc;
 
     let monitors = enumerate_monitors();
     println!("3. Monitors detected: {}", monitors.len());
@@ -2472,7 +2645,8 @@ fn run_self_test() -> i32 {
         .first()
         .cloned()
         .unwrap_or_else(|| AppRuntime::monitor_for_point(POINT { x: 0, y: 0 }));
-    let mut test_menu = ModernContextMenu::new(eng, TAG_CTX, on_popup_event).expect("Context menu init");
+    let mut test_menu =
+        ModernContextMenu::new(eng, TAG_CTX, TAG_CTX_SUB, on_popup_event).expect("Context menu init");
     if !test_menu.self_test_exercise(eng, &cfg, &mon0) {
         eprintln!("13. Context menu & re-entrancy safety FAILED");
         hub.shutdown();
@@ -2629,6 +2803,13 @@ fn run_self_test() -> i32 {
         }
     }
 
+    if !crate::taskbar::win_anim::WindowAnimator::self_test_render_styles(&eng_arc) {
+        eprintln!("15. WindowAnimator GPU render FAILED");
+        hub.shutdown();
+        return 1;
+    }
+    println!("15. WindowAnimator GPU render (Genie/Suck trapezoid + Scale bicubic): ok=true");
+
     hub.shutdown();
     println!("=== Self-Test PASSED ===");
     0
@@ -2761,6 +2942,80 @@ fn main() {
         let code = run_self_test();
         unsafe { CoUninitialize() };
         std::process::exit(code);
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--compare-version") {
+        let installed = args.get(pos + 1).map(|s| s.trim()).unwrap_or("");
+        let code = if installed.is_empty() {
+            3
+        } else {
+            match services::updates::compare_semver(services::updates::CURRENT_VERSION, installed) {
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+                std::cmp::Ordering::Less => 2,
+            }
+        };
+        unsafe { CoUninitialize() };
+        std::process::exit(code);
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--check-install-dir") {
+        let dir = args.get(pos + 1).map(|s| s.trim()).unwrap_or("");
+        let code = if dir.is_empty() {
+            1
+        } else {
+            match services::install::inspect_dir_security(std::path::Path::new(dir)) {
+                services::install::PathSecurity::Protected => 0,
+                services::install::PathSecurity::Unprotected(reason) => {
+                    eprintln!("[FluentBar] Unprotected install directory ({dir}): {reason}");
+                    2
+                }
+            }
+        };
+        unsafe { CoUninitialize() };
+        std::process::exit(code);
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--prepare-install-dir") {
+        let dir = args.get(pos + 1).map(|s| s.trim()).unwrap_or("");
+        let code = if dir.is_empty() {
+            1
+        } else if let Err(err) = services::install::prepare_protected_install_dir(std::path::Path::new(dir)) {
+            eprintln!("[FluentBar] Failed to prepare install directory ({dir}): {err}");
+            1
+        } else {
+            0
+        };
+        unsafe { CoUninitialize() };
+        std::process::exit(code);
+    }
+    if args.iter().any(|a| a == "--refresh-autostart") {
+        let _ = native::refresh_autostart_target_if_enabled();
+        unsafe { CoUninitialize() };
+        std::process::exit(0);
+    }
+    if args.iter().any(|a| a == "--remove-autostart") {
+        let _ = native::set_autostart_registry(false);
+        unsafe { CoUninitialize() };
+        std::process::exit(0);
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--launch-installed") {
+        let forwarded: Vec<String> = args.iter().skip(pos + 1).cloned().collect();
+        let cfg = Config::load();
+        let wants_standard = forwarded.iter().any(|a| a == "--standard-user") || !cfg.run_as_admin;
+        let ok = if wants_standard {
+            let mut flags = forwarded.clone();
+            if !flags.iter().any(|a| a == "--no-elevate-sync") {
+                flags.push("--no-elevate-sync".to_string());
+            }
+            if !flags.iter().any(|a| a == "--standard-user") {
+                flags.push("--standard-user".to_string());
+            }
+            native::restart_as_standard_user_with_flags(&flags.join(" "))
+        } else if let Ok(exe) = std::env::current_exe() {
+            std::process::Command::new(exe).args(&forwarded).spawn().is_ok()
+        } else {
+            false
+        };
+        unsafe { CoUninitialize() };
+        std::process::exit(if ok { 0 } else { 1 });
     }
 
     struct SingleInstanceMutex(HANDLE);
@@ -3006,6 +3261,7 @@ fn main() {
         cfg.autostart = actual;
     }
     if native::is_current_process_elevated() && !downloaded_update_child {
+        services::install::sync_installed_registry_version_if_needed();
         if !cfg.run_as_admin {
             cfg.run_as_admin = true;
             let _ = cfg.save();
@@ -3068,7 +3324,7 @@ fn main() {
     let launcher = LauncherFlyout::new(&engine, TAG_LAUNCH, on_popup_event)
         .unwrap_or_else(|e| fatal_startup_error(&format!("Failed to create Launcher flyout: {e}")));
     let mut task_view = TaskViewFlyout::new(Arc::clone(&engine), main_hwnd);
-    let context_menu = ModernContextMenu::new(&engine, TAG_CTX, on_popup_event)
+    let context_menu = ModernContextMenu::new(&engine, TAG_CTX, TAG_CTX_SUB, on_popup_event)
         .unwrap_or_else(|e| fatal_startup_error(&format!("Failed to create Context Menu: {e}")));
     let ime_switcher = ImeSwitcherFlyout::new(&engine, TAG_IME_SWITCHER, on_popup_event)
         .unwrap_or_else(|e| fatal_startup_error(&format!("Failed to create IME Switcher: {e}")));

@@ -20,7 +20,7 @@ use windows::Win32::System::Registry::{
     REG_MULTI_SZ, REG_SZ,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, INFINITE, SetEvent,
+    CreateEventW, GetCurrentProcessId, GetCurrentThreadId, INFINITE, SetEvent,
 };
 use windows::Win32::UI::Input::Ime::{ImmGetDefaultIMEWnd, ImmIsIME};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -30,15 +30,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{ExtractIconExW, SHLoadIndirectString};
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_InputProcessorProfiles, CLSID_TF_LangBarMgr,
+    CLSID_TF_InputProcessorProfiles, CLSID_TF_LangBarMgr, CLSID_TF_ThreadMgr,
     GUID_LBI_INPUTMODE,
     GUID_TFCAT_TIP_KEYBOARD, ITfInputProcessorProfileMgr, ITfInputProcessorProfiles,
     ITfLangBarItem, ITfLangBarItemBitmapButton, ITfLangBarItemButton, ITfLangBarItemMgr,
-    ITfLangBarMgr, ITfMenu, ITfMenu_Vtbl, TF_INPUTPROCESSORPROFILE, TF_LANGBARITEMINFO,
-    TF_LBI_CLK_LEFT, TF_LBI_CLK_RIGHT, TF_LBI_STATUS_DISABLED, TF_LBI_STATUS_HIDDEN,
-    TF_LBI_STYLE_BTN_BUTTON, TF_LBI_STYLE_BTN_MENU, TF_LBI_STYLE_TEXTCOLORICON,
-    TF_LBMENUF_CHECKED, TF_LBMENUF_GRAYED, TF_LBMENUF_RADIOCHECKED, TF_LBMENUF_SEPARATOR,
-    TF_LBMENUF_SUBMENU,
+    ITfLangBarMgr, ITfMenu, ITfMenu_Vtbl, ITfThreadMgr, TF_INPUTPROCESSORPROFILE,
+    TF_LANGBARITEMINFO, TF_LBI_CLK_LEFT, TF_LBI_CLK_RIGHT, TF_LBI_STATUS_DISABLED,
+    TF_LBI_STATUS_HIDDEN, TF_LBI_STYLE_BTN_BUTTON, TF_LBI_STYLE_BTN_MENU,
+    TF_LBI_STYLE_TEXTCOLORICON, TF_LBMENUF_CHECKED, TF_LBMENUF_GRAYED,
+    TF_LBMENUF_RADIOCHECKED, TF_LBMENUF_SEPARATOR, TF_LBMENUF_SUBMENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu,
@@ -2527,7 +2527,9 @@ unsafe fn collect_candidate_langbar_tids(extra_tid: u32) -> Vec<(u32, u32)> {
     tids
 }
 
-unsafe fn collect_candidate_langbar_buttons(extra_tid: u32) -> Vec<(TF_LANGBARITEMINFO, TsfLangBarButton, u32)> {
+unsafe fn collect_candidate_langbar_buttons(
+    extra_tid: u32,
+) -> Vec<(TF_LANGBARITEMINFO, TsfLangBarButton, u32, u32)> {
     let active_clsid = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
         &CLSID_TF_InputProcessorProfiles,
         None,
@@ -2541,14 +2543,77 @@ unsafe fn collect_candidate_langbar_buttons(extra_tid: u32) -> Vec<(TF_LANGBARIT
             .map(|_| active.clsid)
     });
 
-    let Ok(lbm) = CoCreateInstance::<_, ITfLangBarMgr>(&CLSID_TF_LangBarMgr, None, CLSCTX_INPROC_SERVER) else {
+    let Ok(lbm) =
+        CoCreateInstance::<_, ITfLangBarMgr>(&CLSID_TF_LangBarMgr, None, CLSCTX_INPROC_SERVER)
+    else {
         return Vec::new();
     };
 
-    let mut items: Vec<(TF_LANGBARITEMINFO, TsfLangBarButton, u32)> = Vec::new();
-    let scan_mgr = |mgr: &ITfLangBarItemMgr,
-                    owner_pid: u32,
-                    items: &mut Vec<(TF_LANGBARITEMINFO, TsfLangBarButton, u32)>| {
+    let mut items: Vec<(TF_LANGBARITEMINFO, TsfLangBarButton, u32, u32)> = Vec::new();
+    let mut seen_keys: HashSet<(u32, [u8; 16], [u8; 16])> = HashSet::new();
+
+    fn guid_key(g: &GUID) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b[0..4].copy_from_slice(&g.data1.to_le_bytes());
+        b[4..6].copy_from_slice(&g.data2.to_le_bytes());
+        b[6..8].copy_from_slice(&g.data3.to_le_bytes());
+        b[8..16].copy_from_slice(&g.data4);
+        b
+    }
+
+    unsafe fn push_item(
+        item: ITfLangBarItem,
+        owner_pid: u32,
+        tid_rank: u32,
+        seen_keys: &mut HashSet<(u32, [u8; 16], [u8; 16])>,
+        items: &mut Vec<(TF_LANGBARITEMINFO, TsfLangBarButton, u32, u32)>,
+    ) {
+        let mut info = TF_LANGBARITEMINFO::default();
+        if item.GetInfo(&mut info).is_ok() {
+            if info.clsidService == GUID_MS_SYSTEM_LANGBAR
+                || info.clsidService == GUID_MS_LANGBAR_HELP
+            {
+                return;
+            }
+            let status = item.GetStatus().unwrap_or(0);
+            if (status & TF_LBI_STATUS_DISABLED) != 0
+                || ((status & TF_LBI_STATUS_HIDDEN) != 0 && info.guidItem != GUID_LBI_INPUTMODE)
+            {
+                return;
+            }
+            let key = (
+                owner_pid,
+                guid_key(&info.clsidService),
+                guid_key(&info.guidItem),
+            );
+            if !seen_keys.insert(key) {
+                return;
+            }
+            let btn_opt = item
+                .cast::<ITfLangBarItemButton>()
+                .map(TsfLangBarButton::Button)
+                .or_else(|_| {
+                    item.cast::<ITfLangBarItemBitmapButton>()
+                        .map(TsfLangBarButton::BitmapButton)
+                });
+            if let Ok(btn) = btn_opt {
+                items.push((info, btn, owner_pid, tid_rank));
+            }
+        }
+    }
+
+    unsafe fn scan_mgr(
+        mgr: &ITfLangBarItemMgr,
+        owner_pid: u32,
+        tid_rank: u32,
+        seen_keys: &mut HashSet<(u32, [u8; 16], [u8; 16])>,
+        items: &mut Vec<(TF_LANGBARITEMINFO, TsfLangBarButton, u32, u32)>,
+    ) {
+        // Query GUID_LBI_INPUTMODE directly first: several modern Chinese TIPs register it
+        // in TSF without exposing it through EnumItems().
+        if let Ok(input_mode) = mgr.GetItem(&GUID_LBI_INPUTMODE) {
+            push_item(input_mode, owner_pid, tid_rank, seen_keys, items);
+        }
         let Ok(enumerator) = mgr.EnumItems() else {
             return;
         };
@@ -2556,80 +2621,92 @@ unsafe fn collect_candidate_langbar_buttons(extra_tid: u32) -> Vec<(TF_LANGBARIT
         let mut fetched = 0u32;
         while enumerator.Next(&mut buf, &mut fetched).is_ok() && fetched > 0 {
             for item in buf.iter_mut().take(fetched as usize).filter_map(|x| x.take()) {
-                let mut info = TF_LANGBARITEMINFO::default();
-                if item.GetInfo(&mut info).is_ok() {
-                    if info.clsidService == GUID_MS_SYSTEM_LANGBAR
-                        || info.clsidService == GUID_MS_LANGBAR_HELP
-                    {
-                        continue;
-                    }
-                    let status = item.GetStatus().unwrap_or(0);
-                    if (status & TF_LBI_STATUS_DISABLED) != 0
-                        || ((status & TF_LBI_STATUS_HIDDEN) != 0 && info.guidItem != GUID_LBI_INPUTMODE)
-                    {
-                        continue;
-                    }
-                    let btn_opt = item
-                        .cast::<ITfLangBarItemButton>()
-                        .map(TsfLangBarButton::Button)
-                        .or_else(|_| {
-                            item.cast::<ITfLangBarItemBitmapButton>()
-                                .map(TsfLangBarButton::BitmapButton)
-                        });
-                    if let Ok(btn) = btn_opt {
-                        items.push((info, btn, owner_pid));
-                    }
-                }
+                push_item(item, owner_pid, tid_rank, seen_keys, items);
             }
             fetched = 0;
         }
-    };
+    }
 
-    for (tid, owner_pid) in collect_candidate_langbar_tids(extra_tid) {
+    let mut tids_with_items = 0usize;
+    for (tid_rank, (tid, owner_pid)) in collect_candidate_langbar_tids(extra_tid)
+        .into_iter()
+        .enumerate()
+    {
         let mut imgr: Option<ITfLangBarItemMgr> = None;
         let mut out_tid = 0u32;
-        if lbm.GetThreadLangBarItemMgr(tid, &mut imgr, &mut out_tid).is_ok() {
+        if lbm
+            .GetThreadLangBarItemMgr(tid, &mut imgr, &mut out_tid)
+            .is_ok()
+        {
             if let Some(mgr) = imgr {
-                scan_mgr(&mgr, owner_pid, &mut items);
-                if items.iter().any(|(info, _, _)| {
-                    info.guidItem == GUID_LBI_INPUTMODE
-                        || active_clsid.is_some_and(|c| c != GUID::zeroed() && info.clsidService == c)
-                }) {
-                    break;
+                let before = items.len();
+                scan_mgr(&mgr, owner_pid, tid_rank as u32, &mut seen_keys, &mut items);
+                if items.len() > before {
+                    tids_with_items += 1;
+                    let found_exact = items[before..].iter().any(|(info, _, _, _)| {
+                        info.guidItem == GUID_LBI_INPUTMODE
+                            && active_clsid
+                                .is_some_and(|c| c != GUID::zeroed() && info.clsidService == c)
+                    });
+                    if found_exact || tids_with_items >= 4 {
+                        break;
+                    }
                 }
             }
         }
     }
+
     if items.is_empty() {
-        if let Ok(self_mgr) =
-            CoCreateInstance::<_, ITfLangBarItemMgr>(&CLSID_TF_LangBarMgr, None, CLSCTX_INPROC_SERVER)
+        let self_pid = GetCurrentProcessId();
+        let self_tid = GetCurrentThreadId();
+        let mut imgr: Option<ITfLangBarItemMgr> = None;
+        let mut out_tid = 0u32;
+        if lbm
+            .GetThreadLangBarItemMgr(self_tid, &mut imgr, &mut out_tid)
+            .is_ok()
         {
-            scan_mgr(&self_mgr, 0, &mut items);
+            if let Some(mgr) = imgr {
+                scan_mgr(&mgr, self_pid, 100, &mut seen_keys, &mut items);
+            }
+        }
+        if items.is_empty() {
+            if let Ok(tm) = CoCreateInstance::<_, ITfThreadMgr>(
+                &CLSID_TF_ThreadMgr,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) {
+                if let Ok(mgr) = tm.cast::<ITfLangBarItemMgr>() {
+                    scan_mgr(&mgr, self_pid, 101, &mut seen_keys, &mut items);
+                }
+            }
         }
     }
 
-    items.sort_by_key(|(info, _, _)| {
-        let prio_guid = if info.guidItem == GUID_LBI_INPUTMODE {
+    items.sort_by_key(|(info, _, _, tid_rank)| {
+        let matches_active = active_clsid
+            .is_some_and(|c| c != GUID::zeroed() && info.clsidService == c);
+        let is_input_mode = info.guidItem == GUID_LBI_INPUTMODE;
+        let prio_exact = if matches_active && is_input_mode {
             0
-        } else if active_clsid.is_some_and(|c| c != GUID::zeroed() && info.clsidService == c) {
+        } else if matches_active {
             1
-        } else {
+        } else if is_input_mode {
             2
+        } else {
+            3
         };
         let prio_style = if (info.dwStyle & TF_LBI_STYLE_BTN_MENU) != 0 {
             0
         } else {
             1
         };
-        (prio_guid, prio_style)
+        (prio_exact, *tid_rank, prio_style)
     });
     items
 }
 
-pub fn should_try_tsf_right_onclick_first(dw_style: u32, is_input_mode: bool) -> bool {
-    (dw_style & TF_LBI_STYLE_BTN_BUTTON) != 0
-        || (dw_style & TF_LBI_STYLE_BTN_MENU) == 0
-        || is_input_mode
+pub fn should_try_tsf_right_onclick_first(dw_style: u32, _is_input_mode: bool) -> bool {
+    (dw_style & TF_LBI_STYLE_BTN_BUTTON) != 0 || (dw_style & TF_LBI_STYLE_BTN_MENU) == 0
 }
 
 #[allow(dead_code)]
@@ -2717,6 +2794,7 @@ pub fn try_native_tsf_right_click(
     click_pt: POINT,
     is_top: bool,
     last_external_fg_tid: u32,
+    restore_fg_hwnd: Option<HWND>,
 ) -> TsfRightClickOutcome {
     unsafe {
         let items = collect_candidate_langbar_buttons(last_external_fg_tid);
@@ -2724,14 +2802,27 @@ pub fn try_native_tsf_right_click(
             return TsfRightClickOutcome::NotHandled;
         }
 
-        for (info, btn, owner_pid) in &items {
+        let restore_ext_focus_if_matching = |owner_pid: u32| {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            if owner_pid != 0 {
+                let _ = AllowSetForegroundWindow(owner_pid);
+            }
+            if let Some(ext) = restore_fg_hwnd {
+                if !ext.0.is_null() && IsWindow(ext).as_bool() && IsWindowVisible(ext).as_bool() {
+                    let mut ext_pid = 0u32;
+                    GetWindowThreadProcessId(ext, Some(&mut ext_pid));
+                    if owner_pid == 0 || ext_pid == owner_pid {
+                        let _ = SetForegroundWindow(ext);
+                    }
+                }
+            }
+        };
+
+        for (info, btn, owner_pid, _) in &items {
             let try_click_first =
                 should_try_tsf_right_onclick_first(info.dwStyle, info.guidItem == GUID_LBI_INPUTMODE);
             if try_click_first {
-                let _ = AllowSetForegroundWindow(ASFW_ANY);
-                if *owner_pid != 0 {
-                    let _ = AllowSetForegroundWindow(*owner_pid);
-                }
+                restore_ext_focus_if_matching(*owner_pid);
                 if btn.on_click_hr(true, click_pt, &icon_rect) == S_OK {
                     return TsfRightClickOutcome::HandledNative;
                 }
@@ -2774,6 +2865,7 @@ pub fn try_native_tsf_right_click(
                     drop(itf_menu);
                     tf_menu_release(raw as *mut c_void);
                     if cmd != 0 {
+                        restore_ext_focus_if_matching(*owner_pid);
                         let _ = btn.on_menu_select(cmd);
                     }
                     return TsfRightClickOutcome::HandledNative;
@@ -2784,10 +2876,7 @@ pub fn try_native_tsf_right_click(
             }
 
             if !try_click_first {
-                let _ = AllowSetForegroundWindow(ASFW_ANY);
-                if *owner_pid != 0 {
-                    let _ = AllowSetForegroundWindow(*owner_pid);
-                }
+                restore_ext_focus_if_matching(*owner_pid);
                 if btn.on_click_hr(true, click_pt, &icon_rect) == S_OK {
                     return TsfRightClickOutcome::HandledNative;
                 }
@@ -2808,7 +2897,7 @@ pub fn try_native_tsf_click(
     right_click: bool,
 ) -> bool {
     if right_click {
-        match try_native_tsf_right_click(hwnd, icon_rect, anchor_pt, is_top, 0) {
+        match try_native_tsf_right_click(hwnd, icon_rect, anchor_pt, is_top, 0, None) {
             TsfRightClickOutcome::ModernMenu { button, .. } => {
                 button.on_click(true, anchor_pt, &icon_rect)
             }
@@ -3465,7 +3554,7 @@ mod tests {
     }
 
     #[test]
-    fn tsf_right_click_prefers_onclick_for_buttons_and_inputmode_before_init_menu() {
+    fn tsf_right_click_prefers_onclick_for_buttons_and_init_menu_for_pure_menus() {
         const TF_LBI_STYLE_SHOWNINTRAY: u32 = 0x0002;
         // Doubao uses TF_LBI_STYLE_BTN_MENU | TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_SHOWNINTRAY (0x30002)
         // on GUID_LBI_INPUTMODE to show its custom Acrylic icon menu in OnClick(TF_LBI_CLK_RIGHT).
@@ -3474,8 +3563,9 @@ mod tests {
             true
         ));
         assert!(should_try_tsf_right_onclick_first(TF_LBI_STYLE_BTN_BUTTON, true));
-        assert!(should_try_tsf_right_onclick_first(TF_LBI_STYLE_BTN_MENU, true));
-        // Non-inputmode pure dropdown menu item should go straight to InitMenu first.
+        // Pure dropdown menu items (even GUID_LBI_INPUTMODE) go straight to InitMenu first
+        // so a no-op OnClick returning S_OK cannot swallow their context menu.
+        assert!(!should_try_tsf_right_onclick_first(TF_LBI_STYLE_BTN_MENU, true));
         assert!(!should_try_tsf_right_onclick_first(TF_LBI_STYLE_BTN_MENU, false));
     }
 

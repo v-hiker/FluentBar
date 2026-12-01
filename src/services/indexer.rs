@@ -24,10 +24,20 @@ pub struct SearchEntry {
     pub initial: char,
 }
 
+#[derive(Debug, Clone)]
+pub struct RecentEntry {
+    pub name: String,
+    pub subtitle: String,
+    pub path: PathBuf,
+    pub is_app: bool,
+    pub modified_secs: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct IndexStore {
     pub apps: Vec<SearchEntry>,
     pub files: Vec<SearchEntry>,
+    pub recent: Vec<RecentEntry>,
 }
 
 /// Maps the first character of an application name to an A–Z / # index letter,
@@ -103,8 +113,10 @@ impl IndexStore {
             .name("fluentbar-indexer".into())
             .spawn(move || {
                 let apps = scan_start_menu_apps();
+                let recent = scan_recent_items(12);
                 if let Ok(mut g) = bg.lock() {
                     g.apps = apps;
+                    g.recent = recent;
                 }
                 if raw != 0 {
                     unsafe {
@@ -157,12 +169,155 @@ pub fn scan_start_menu_apps() -> Vec<SearchEntry> {
     for root in roots {
         collect_apps_recursive(&root, &mut out, &mut seen, 0);
     }
+    collect_appsfolder_uwp_apps(&mut out, &mut seen);
     out.sort_by(|a, b| {
         let key_a = if a.initial == '#' { '~' } else { a.initial };
         let key_b = if b.initial == '#' { '~' } else { b.initial };
         key_a.cmp(&key_b).then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     out
+}
+
+fn collect_appsfolder_uwp_apps(out: &mut Vec<SearchEntry>, seen: &mut HashSet<String>) {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT,
+        SHCreateItemInKnownFolder, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    };
+
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let folder: windows::core::Result<IShellItem> =
+            SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, PCWSTR::null());
+        if let Ok(folder_item) = folder {
+            if let Ok(enum_items) = folder_item.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) {
+                let mut batch: [Option<IShellItem>; 16] = Default::default();
+                let mut fetched = 0u32;
+                while enum_items.Next(&mut batch, Some(&mut fetched)).is_ok() && fetched > 0 {
+                    for slot in batch.iter_mut().take(fetched as usize) {
+                        let Some(item) = slot.take() else { continue };
+                        let disp = item
+                            .GetDisplayName(SIGDN_NORMALDISPLAY)
+                            .ok()
+                            .and_then(|pw| {
+                                let s = pw.to_string().ok();
+                                CoTaskMemFree(Some(pw.0.cast()));
+                                s
+                            });
+                        let parsing = item
+                            .GetDisplayName(SIGDN_PARENTRELATIVEPARSING)
+                            .ok()
+                            .and_then(|pw| {
+                                let s = pw.to_string().ok();
+                                CoTaskMemFree(Some(pw.0.cast()));
+                                s
+                            });
+                        let (Some(name_raw), Some(aumid_raw)) = (disp, parsing) else {
+                            continue;
+                        };
+                        let name = name_raw.trim().to_string();
+                        let aumid = aumid_raw.trim().to_string();
+                        if name.is_empty()
+                            || aumid.is_empty()
+                            || name.to_ascii_lowercase().contains("uninstall")
+                            || name.contains("卸载")
+                        {
+                            continue;
+                        }
+                        // Only add packaged UWP/MSIX entries (`!`) or missing Start entries not already seen
+                        let is_uwp = aumid.contains('!');
+                        let key = name.to_lowercase();
+                        if !is_uwp && seen.contains(&key) {
+                            continue;
+                        }
+                        if !seen.insert(key) {
+                            continue;
+                        }
+                        let initial = pinyin_initial(&name);
+                        out.push(SearchEntry {
+                            name,
+                            subtitle: if is_uwp {
+                                "Windows App".to_string()
+                            } else {
+                                aumid.clone()
+                            },
+                            path: PathBuf::from(format!("appsfolder:{aumid}")),
+                            kind: EntryKind::App,
+                            initial,
+                        });
+                    }
+                    fetched = 0;
+                }
+            }
+        }
+        if com_ok {
+            CoUninitialize();
+        }
+    }
+}
+
+pub fn scan_recent_items(limit: usize) -> Vec<RecentEntry> {
+    let Some(ad) = std::env::var_os("APPDATA").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let recent_dir = ad.join("Microsoft").join("Windows").join("Recent");
+    let Ok(entries) = fs::read_dir(&recent_dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<RecentEntry> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "lnk" {
+            continue;
+        }
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if stem.is_empty() || stem.starts_with('.') {
+            continue;
+        }
+        let key = stem.to_lowercase();
+        if !seen_names.insert(key) {
+            continue;
+        }
+        let modified_secs = ent
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let subtitle = if let Some((_, file_ext)) = stem.rsplit_once('.') {
+            format!("{} · {}", file_ext.to_ascii_uppercase(), "最近打开")
+        } else {
+            "最近打开的文件夹或项目".to_string()
+        };
+        items.push(RecentEntry {
+            name: stem,
+            subtitle,
+            path: p,
+            is_app: false,
+            modified_secs,
+        });
+    }
+    items.sort_by(|a, b| b.modified_secs.cmp(&a.modified_secs));
+    items.truncate(limit);
+    items
 }
 
 fn collect_apps_recursive(dir: &Path, out: &mut Vec<SearchEntry>, seen: &mut HashSet<String>, depth: usize) {

@@ -39,11 +39,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    BackdropMaterial, BarEdge, BarStyle, CalendarMonthMode, ComponentScope, Config, DockAnimPreset,
-    GlassTintPreset, HotkeyBinding, HotkeyConfig, IconAlign, LanguagePref, MiddleClickAction,
-    MultiMonitorMode, QuickTileKind, SolidColorPreset, SysMonitorLayout, SysMonitorMetric,
-    TaskbarOverflowMode, ThemeMode, TrayOverflowLayout, UpdateChannel, UpdateRoute,
-    WindowAnimStyle, WindowScope,
+    BackdropMaterial, BarEdge, BarStyle, CalendarMonthMode, CalendarPanelLayout, ComponentScope,
+    Config, DockAnimPreset, GlassTintPreset, HotkeyBinding, HotkeyConfig, IconAlign, LanguagePref,
+    MiddleClickAction, MultiMonitorMode, NotifBadgeStyle, QuickTileKind, SolidColorPreset,
+    StartMenuLayout, SysMonitorLayout, SysMonitorMetric, TaskbarOverflowMode, ThemeMode,
+    TrayOverflowLayout, UpdateChannel, UpdateRoute, WindowAnimStyle, WindowScope,
 };
 use crate::flyouts::calendar::draw_analog_clock;
 use crate::i18n::{strings, Lang, Strings};
@@ -54,12 +54,13 @@ use crate::native::{
     WM_APP_UPDATE_READY,
 };
 use crate::services::indexer::pinyin_initial;
+use crate::services::install::{current_install_status, InstallKind, PathSecurity};
 use crate::services::updates::{
     build_download_url, cancel_update_download, current_version_changelog, format_byte_size,
-    format_release_notes_preview, github_repo_urls_full, is_allowed_external_url, mit_license_text,
-    proxy_display_name, resolve_update_repo, restore_pending_update, start_github_update_check,
-    start_in_app_update_download, third_party_notices_text, UpdateStatus, CURRENT_VERSION,
-    PROXY_PRESETS,
+    format_release_notes_preview, github_repo_urls_full, is_allowed_external_url,
+    is_installer_asset_name, mit_license_text, proxy_display_name, resolve_update_repo,
+    restore_pending_update, start_github_update_check, start_in_app_update_download,
+    third_party_notices_text, UpdateStatus, CURRENT_VERSION, PROXY_PRESETS,
 };
 use crate::services::SystemState;
 use crate::taskbar::ime::{
@@ -260,10 +261,10 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         tab: SettingsTab::Taskbar,
         icon: "\u{E945}",
         title_zh: "窗口最小化动画（macOS 神奇效果 / 缩放）",
-        title_en: "Window Minimize Animation (Genie / Suck)",
-        desc_zh: "选择神奇效果、吸入效果、缩放或淡入淡出窗口动画",
-        desc_en: "Pick MacGenie, MacSuck, DockScale or FluentFade",
-        keywords: "genie suck window anim minimize 动画 神奇 吸入 最小化",
+        title_en: "Window Minimize Animation (Genie / Scale / Suck)",
+        desc_zh: "选择系统原生、macOS 神奇 / 缩放 / 吸入效果或极速无动画",
+        desc_en: "Pick Native, MacGenie, MacScale, MacSuck or Instant",
+        keywords: "genie suck scale window anim minimize 动画 神奇 缩放 吸入 最小化",
         scroll_bottom: true,
     },
     SettingsSearchEntry {
@@ -289,11 +290,11 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::StartMenu,
         icon: "\u{E71D}",
-        title_zh: "开始菜单固定网格行列数",
-        title_en: "Start Menu Grid Columns & Rows",
-        desc_zh: "调整自研开始菜单固定区域列数与行数",
-        desc_en: "Customize columns and rows in Start menu pinned grid",
-        keywords: "start menu grid cols rows 开始 网格 行数 列数",
+        title_zh: "开始菜单排版、最近使用、固定网格与底栏入口",
+        title_en: "Start Menu Layout, Recent Items & Pinned Grid",
+        desc_zh: "切换紧凑/标准/大屏排版、最近使用区、底栏文件夹以及固定列数行数",
+        desc_en: "Configure Start menu size, Recent items, footer shortcuts and grid",
+        keywords: "start menu layout compact standard spacious recent grid cols rows 开始 排版 最近使用 网格 行数 列数 底栏",
         scroll_bottom: false,
     },
     SettingsSearchEntry {
@@ -339,21 +340,21 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Clock,
         icon: "\u{E823}",
-        title_zh: "时间日期格式、指针表盘、农历与节假日",
-        title_en: "Clock Format, Analog Dial, Lunar & Holidays",
-        desc_zh: "自定义秒数/星期格式、周起始日、月历排布与老黄历显示",
-        desc_en: "Customize clock format, analog dial, week start and calendar",
-        keywords: "clock date time analog calendar lunar holiday 时间 日期 表盘 日历 农历 黄历 节假日",
+        title_zh: "时钟单行排版、日期格式、日历尺寸与表盘农历",
+        title_en: "Clock Layout, Calendar Size, Analog Dial & Lunar",
+        desc_zh: "自定义时间日期是否显示与单行排版、日历面板尺寸与表盘",
+        desc_en: "Customize single-line clock, date toggle, calendar size and analog dial",
+        keywords: "clock date time single line calendar layout compact expanded header analog lunar 时间 日期 单行 表盘 日历 排版 紧凑 农历",
         scroll_bottom: false,
     },
     SettingsSearchEntry {
         tab: SettingsTab::Notifications,
         icon: "\u{EA8F}",
-        title_zh: "勿扰模式与通知中心开关",
-        title_en: "Do Not Disturb & Notifications",
-        desc_zh: "开启勿扰模式静音横幅或显示/隐藏任务栏通知铃铛",
-        desc_en: "Toggle Do Not Disturb mode and taskbar notification icon",
-        keywords: "notification dnd do not disturb 通知 勿扰",
+        title_zh: "勿扰模式、通知角标样式、面板宽度与分组",
+        title_en: "Do Not Disturb, Notification Badge, Width & Grouping",
+        desc_zh: "配置任务栏通知角标样式、面板宽度、按应用聚合与预览图片开关",
+        desc_en: "Configure taskbar badge style, panel width, app grouping and card images",
+        keywords: "notification dnd badge dot width group image 通知 勿扰 角标 圆点 宽度 分组 聚合 图片",
         scroll_bottom: false,
     },
     SettingsSearchEntry {
@@ -565,6 +566,19 @@ enum SettingAct {
     ToggleCustomStart,
     StartCols(usize),
     StartRows(usize),
+    StartMenuLayoutMode(StartMenuLayout),
+    ToggleStartShowRecent,
+    ToggleStartShowFooterFolders,
+    NotifBadgeStyleMode(NotifBadgeStyle),
+    NotifPanelWidth,
+    ResetNotifPanelWidth,
+    ToggleNotifGroupByApp,
+    ToggleNotifExpandGroupsDefault,
+    ToggleNotifShowImages,
+    ToggleClockShowDate,
+    ToggleClockSingleLine,
+    CalendarPanelLayoutMode(CalendarPanelLayout),
+    ToggleCalendarClockHeader,
     ClockTimeFmt(String),
     ClockDateFmt(String),
     ToggleCalendarAnalogClock,
@@ -2138,11 +2152,11 @@ impl SettingsWindow {
                 } else {
                     SWP_NOACTIVATE
                 };
-                if self.visible {
+                if self.visible && !activate {
                     flags |= SWP_NOZORDER;
                 }
                 swp_ok = SetWindowPos(self.hwnd, HWND_NOTOPMOST, self.pos_x, self.pos_y, w, h, flags).is_ok();
-            } else if !self.visible {
+            } else if !self.visible || activate {
                 swp_ok = SetWindowPos(
                     self.hwnd,
                     HWND_NOTOPMOST,
@@ -5053,19 +5067,14 @@ impl SettingsWindow {
                             SettingAct::WinAnim(WindowAnimStyle::MacGenie),
                         ),
                         (
-                            s.win_anim_mac_suck,
-                            cfg.window_anim_style == WindowAnimStyle::MacSuck,
-                            SettingAct::WinAnim(WindowAnimStyle::MacSuck),
-                        ),
-                        (
                             s.win_anim_scale,
                             cfg.window_anim_style == WindowAnimStyle::DockScale,
                             SettingAct::WinAnim(WindowAnimStyle::DockScale),
                         ),
                         (
-                            s.win_anim_fade,
-                            cfg.window_anim_style == WindowAnimStyle::FluentFade,
-                            SettingAct::WinAnim(WindowAnimStyle::FluentFade),
+                            s.win_anim_mac_suck,
+                            cfg.window_anim_style == WindowAnimStyle::MacSuck,
+                            SettingAct::WinAnim(WindowAnimStyle::MacSuck),
                         ),
                         (
                             s.win_anim_none,
@@ -5245,6 +5254,105 @@ impl SettingsWindow {
                         ("3", cfg.start_pinned_rows == 3, SettingAct::StartRows(3)),
                         ("4", cfg.start_pinned_rows == 4, SettingAct::StartRows(4)),
                     ],
+                );
+                *y += 6.0;
+                draw_text(
+                    dc,
+                    s.grp_start_appearance,
+                    &engine.fonts.body_bold_left,
+                    x,
+                    *y + 2.0,
+                    w,
+                    22.0,
+                    fc.ink_primary,
+                );
+                *y += 28.0;
+                Self::draw_card_seg(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{E740}",
+                    s.sec_start_layout,
+                    &[
+                        (
+                            s.start_layout_compact,
+                            cfg.start_menu_layout == StartMenuLayout::Compact,
+                            SettingAct::StartMenuLayoutMode(StartMenuLayout::Compact),
+                        ),
+                        (
+                            s.start_layout_standard,
+                            cfg.start_menu_layout == StartMenuLayout::Standard,
+                            SettingAct::StartMenuLayoutMode(StartMenuLayout::Standard),
+                        ),
+                        (
+                            s.start_layout_spacious,
+                            cfg.start_menu_layout == StartMenuLayout::Spacious,
+                            SettingAct::StartMenuLayoutMode(StartMenuLayout::Spacious),
+                        ),
+                    ],
+                );
+                *y += 6.0;
+                draw_text(
+                    dc,
+                    s.grp_start_content,
+                    &engine.fonts.body_bold_left,
+                    x,
+                    *y + 2.0,
+                    w,
+                    22.0,
+                    fc.ink_primary,
+                );
+                *y += 28.0;
+                Self::draw_card_toggle(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    pal,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{E81C}",
+                    s.sec_start_show_recent,
+                    if lang == Lang::ZhCn {
+                        "在开始菜单下半区显示最近打开的文件与项目（无广告）"
+                    } else {
+                        "Display recently opened items in the lower section (ad-free)"
+                    },
+                    cfg.start_show_recent,
+                    SettingAct::ToggleStartShowRecent,
+                );
+                Self::draw_card_toggle(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    pal,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{E8B7}",
+                    s.sec_start_show_footer_folders,
+                    if lang == Lang::ZhCn {
+                        "在开始菜单底部右侧显示下载、文档与桌面快捷入口"
+                    } else {
+                        "Show Downloads, Documents, and Desktop shortcuts next to Power"
+                    },
+                    cfg.start_show_footer_folders,
+                    SettingAct::ToggleStartShowFooterFolders,
                 );
             }
 
@@ -5905,26 +6013,50 @@ impl SettingsWindow {
                     1.0,
                     fc.ctrl_border,
                 );
-                draw_text(
-                    dc,
-                    &live_t,
-                    &engine.fonts.body_bold_center,
-                    sample_box.x + 6.0,
-                    sample_box.y + 5.0,
-                    sample_box.w - 12.0,
-                    20.0,
-                    fc.ink_primary,
-                );
-                draw_text(
-                    dc,
-                    &live_d,
-                    &engine.fonts.caption_center,
-                    sample_box.x + 6.0,
-                    sample_box.y + 26.0,
-                    sample_box.w - 12.0,
-                    16.0,
-                    fc.ink_secondary,
-                );
+                if !cfg.clock_show_date || live_d.is_empty() {
+                    draw_text(
+                        dc,
+                        &live_t,
+                        &engine.fonts.body_bold_center,
+                        sample_box.x + 6.0,
+                        sample_box.y,
+                        sample_box.w - 12.0,
+                        sample_box.h,
+                        fc.ink_primary,
+                    );
+                } else if cfg.clock_single_line {
+                    draw_text(
+                        dc,
+                        &format!("{live_t}  {live_d}"),
+                        &engine.fonts.body_bold_center,
+                        sample_box.x + 6.0,
+                        sample_box.y,
+                        sample_box.w - 12.0,
+                        sample_box.h,
+                        fc.ink_primary,
+                    );
+                } else {
+                    draw_text(
+                        dc,
+                        &live_t,
+                        &engine.fonts.body_bold_center,
+                        sample_box.x + 6.0,
+                        sample_box.y + 5.0,
+                        sample_box.w - 12.0,
+                        20.0,
+                        fc.ink_primary,
+                    );
+                    draw_text(
+                        dc,
+                        &live_d,
+                        &engine.fonts.caption_center,
+                        sample_box.x + 6.0,
+                        sample_box.y + 26.0,
+                        sample_box.w - 12.0,
+                        16.0,
+                        fc.ink_secondary,
+                    );
+                }
                 *y += preview_h + 10.0;
 
                 let mut time_opts: Vec<(&str, bool, SettingAct)> = vec![
@@ -6011,6 +6143,50 @@ impl SettingsWindow {
                     ComboId::ClockDateFmt,
                     &date_opts,
                 );
+                Self::draw_card_toggle(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    pal,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{E787}",
+                    s.sec_clock_show_date,
+                    if lang == Lang::ZhCn {
+                        "在任务栏时钟下方或旁边显示当前日期"
+                    } else {
+                        "Display date alongside or beneath the taskbar time"
+                    },
+                    cfg.clock_show_date,
+                    SettingAct::ToggleClockShowDate,
+                );
+                Self::draw_card_toggle(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    pal,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{E8FD}",
+                    s.sec_clock_single_line,
+                    if lang == Lang::ZhCn {
+                        "将时间和日期合并显示在同一行，节省纵向空间"
+                    } else {
+                        "Display time and date on a single compact line"
+                    },
+                    cfg.clock_single_line,
+                    SettingAct::ToggleClockSingleLine,
+                );
 
                 *y += 8.0;
                 draw_text(
@@ -6024,6 +6200,60 @@ impl SettingsWindow {
                     fc.ink_primary,
                 );
                 *y += 28.0;
+
+                Self::draw_card_seg(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{E740}",
+                    s.sec_calendar_layout,
+                    &[
+                        (
+                            s.cal_layout_compact,
+                            cfg.calendar_panel_layout == CalendarPanelLayout::Compact,
+                            SettingAct::CalendarPanelLayoutMode(CalendarPanelLayout::Compact),
+                        ),
+                        (
+                            s.cal_layout_standard,
+                            cfg.calendar_panel_layout == CalendarPanelLayout::Standard,
+                            SettingAct::CalendarPanelLayoutMode(CalendarPanelLayout::Standard),
+                        ),
+                        (
+                            s.cal_layout_expanded,
+                            cfg.calendar_panel_layout == CalendarPanelLayout::Expanded,
+                            SettingAct::CalendarPanelLayoutMode(CalendarPanelLayout::Expanded),
+                        ),
+                    ],
+                );
+                Self::draw_card_toggle(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    pal,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{E823}",
+                    s.sec_calendar_show_clock_header,
+                    if lang == Lang::ZhCn {
+                        "在日历弹窗顶部展示大号实时数字时钟"
+                    } else {
+                        "Show the large digital clock header above the calendar"
+                    },
+                    cfg.calendar_show_clock_header,
+                    SettingAct::ToggleCalendarClockHeader,
+                );
 
                 Self::draw_card_toggle(
                     hits,
@@ -7478,6 +7708,150 @@ impl SettingsWindow {
                     fc.ink_secondary,
                 );
                 *y += 68.0;
+
+                draw_text(
+                    dc,
+                    s.grp_notif_badge,
+                    &engine.fonts.body_bold_left,
+                    x,
+                    *y + 2.0,
+                    w,
+                    22.0,
+                    fc.ink_primary,
+                );
+                *y += 28.0;
+                Self::draw_card_seg(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{EA8F}",
+                    s.sec_notif_badge_style,
+                    &[
+                        (
+                            s.notif_badge_count,
+                            cfg.notif_badge_style == NotifBadgeStyle::Count,
+                            SettingAct::NotifBadgeStyleMode(NotifBadgeStyle::Count),
+                        ),
+                        (
+                            s.notif_badge_dot,
+                            cfg.notif_badge_style == NotifBadgeStyle::Dot,
+                            SettingAct::NotifBadgeStyleMode(NotifBadgeStyle::Dot),
+                        ),
+                        (
+                            s.notif_badge_hidden,
+                            cfg.notif_badge_style == NotifBadgeStyle::Hidden,
+                            SettingAct::NotifBadgeStyleMode(NotifBadgeStyle::Hidden),
+                        ),
+                    ],
+                );
+
+                *y += 6.0;
+                draw_text(
+                    dc,
+                    s.grp_notif_layout,
+                    &engine.fonts.body_bold_left,
+                    x,
+                    *y + 2.0,
+                    w,
+                    22.0,
+                    fc.ink_primary,
+                );
+                *y += 28.0;
+                Self::draw_card_slider(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    pal,
+                    fc,
+                    hovered,
+                    pressed,
+                    dragging_slider,
+                    x,
+                    y,
+                    w,
+                    s.sec_notif_panel_width,
+                    &format!("{} px", cfg.notif_panel_width),
+                    ((cfg.notif_panel_width - 340) as f32 / 180.0).clamp(0.0, 1.0),
+                    cfg.notif_panel_width != def_cfg.notif_panel_width,
+                    SettingAct::NotifPanelWidth,
+                    SettingAct::ResetNotifPanelWidth,
+                );
+                Self::draw_card_toggle(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    pal,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{E8FD}",
+                    s.sec_notif_group_by_app,
+                    if lang == Lang::ZhCn {
+                        "将同一个应用的未读通知折叠聚合为一组"
+                    } else {
+                        "Group unread notifications from the same app together"
+                    },
+                    cfg.notif_group_by_app,
+                    SettingAct::ToggleNotifGroupByApp,
+                );
+                if cfg.notif_group_by_app {
+                    Self::draw_card_toggle(
+                        hits,
+                        clip,
+                        engine,
+                        dc,
+                        pal,
+                        fc,
+                        hovered,
+                        pressed,
+                        x,
+                        y,
+                        w,
+                        "\u{E70D}",
+                        s.sec_notif_expand_groups,
+                        if lang == Lang::ZhCn {
+                            "打开通知中心时默认展开应用分组内全部条目"
+                        } else {
+                            "Show all notifications inside each app group automatically"
+                        },
+                        cfg.notif_expand_groups_default,
+                        SettingAct::ToggleNotifExpandGroupsDefault,
+                    );
+                }
+                Self::draw_card_toggle(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    pal,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{EB9F}",
+                    s.sec_notif_show_images,
+                    if lang == Lang::ZhCn {
+                        "在通知卡片中展示应用推送的横幅大图和内嵌图片"
+                    } else {
+                        "Display hero and inline preview images inside notification cards"
+                    },
+                    cfg.notif_show_images,
+                    SettingAct::ToggleNotifShowImages,
+                );
             }
 
             SettingsTab::Interaction => {
@@ -9145,6 +9519,14 @@ impl SettingsWindow {
                         SettingAct::ToggleHideNative,
                     );
                 }
+                let install_st = current_install_status();
+                let autostart_desc = if install_st.security == PathSecurity::Protected {
+                    s.desc_autostart
+                } else if lang == Lang::ZhCn {
+                    "当前位于普通用户可写目录，为防提权风险仅启用标准用户自启；请使用安装版安装到 Program Files 以开启免 UAC 管理员自启。"
+                } else {
+                    "Running from a user-writable folder; autostart uses standard user privileges for safety. Use the installer (Program Files) for seamless admin autostart."
+                };
                 Self::draw_card_toggle(
                     hits,
                     clip,
@@ -9159,7 +9541,7 @@ impl SettingsWindow {
                     w,
                     "\u{E7E8}",
                     s.sec_autostart,
-                    s.desc_autostart,
+                    autostart_desc,
                     cfg.autostart,
                     SettingAct::ToggleAutostart,
                 );
@@ -9294,10 +9676,21 @@ impl SettingsWindow {
             .unwrap_or_else(|| "Unknown".to_string());
         let repo_disp = resolve_update_repo(&cfg.github_repo);
         let cfg_dir = Config::config_dir();
+        let install_st = current_install_status();
+        let install_mode = match install_st.kind {
+            InstallKind::Installed => "Installed",
+            InstallKind::Portable => "Portable",
+        };
+        let install_sec = match install_st.security {
+            PathSecurity::Protected => "protected",
+            PathSecurity::Unprotected(_) => "unprotected",
+        };
         format!(
-            "FluentBar v{} ({})\nOS: Windows {}.{} Build {}\nPrivilege: {}\nDisplays: {} ({})\nMaterial: {:?} | Theme: {:?}\nGitHub: {}\nConfig: {}",
+            "FluentBar v{} ({})\nInstall: {} ({})\nOS: Windows {}.{} Build {}\nPrivilege: {}\nDisplays: {} ({})\nMaterial: {:?} | Theme: {:?}\nGitHub: {}\nConfig: {}",
             CURRENT_VERSION,
             std::env::consts::ARCH,
+            install_mode,
+            install_sec,
             os_ver.major,
             os_ver.minor,
             os_ver.build,
@@ -9331,14 +9724,21 @@ impl SettingsWindow {
         y: &mut f32,
         w: f32,
     ) {
+        let install_st = current_install_status();
+        let kind_lbl = match (install_st.kind, lang) {
+            (InstallKind::Installed, Lang::ZhCn) => "安装版",
+            (InstallKind::Portable, Lang::ZhCn) => "便携版",
+            (InstallKind::Installed, _) => "Installed",
+            (InstallKind::Portable, _) => "Portable",
+        };
         let ch_lbl = match cfg.update_channel {
             UpdateChannel::Stable => s.upd_channel_stable,
             UpdateChannel::Beta => s.upd_channel_beta,
         };
         let line1 = if lang == Lang::ZhCn {
-            format!("当前版本 {CURRENT_VERSION} · {ch_lbl}")
+            format!("当前版本 {CURRENT_VERSION} · {kind_lbl} · {ch_lbl}")
         } else {
-            format!("Current version {CURRENT_VERSION} · {ch_lbl}")
+            format!("Current version {CURRENT_VERSION} · {kind_lbl} · {ch_lbl}")
         };
         let mut progress_ratio: Option<f32> = None;
         let (st_title, line2, btn_lbl, btn_act, primary_accent, is_err) = match update_status {
@@ -9460,18 +9860,40 @@ impl SettingsWindow {
                 size,
                 source,
                 ..
-            } => (
-                format!("{} · {}", s.upd_status_ready, info.tag_name),
-                if lang == Lang::ZhCn {
-                    format!("已完成校验（{} · {source}），重启即可应用更新（无需额外管理员确认）。", format_byte_size(*size))
+            } => {
+                let is_inst = is_installer_asset_name(&info.asset_name);
+                let msg = if is_inst {
+                    if lang == Lang::ZhCn {
+                        format!(
+                            "已完成 SHA-256 校验（{} · {source}），重启后将通过安装程序原地升级并自动恢复运行。",
+                            format_byte_size(*size)
+                        )
+                    } else {
+                        format!(
+                            "SHA-256 verified ({} · {source}); restart to upgrade in place via the installer.",
+                            format_byte_size(*size)
+                        )
+                    }
+                } else if lang == Lang::ZhCn {
+                    format!(
+                        "已完成 SHA-256 校验（{} · {source}），重启即可替换并启动新版本。",
+                        format_byte_size(*size)
+                    )
                 } else {
-                    format!("Verified ({} · {source}); ready to replace & relaunch without extra UAC.", format_byte_size(*size))
-                },
-                s.upd_btn_restart_install,
-                Some(SettingAct::InstallStagedUpdate),
-                true,
-                false,
-            ),
+                    format!(
+                        "SHA-256 verified ({} · {source}); ready to replace & relaunch.",
+                        format_byte_size(*size)
+                    )
+                };
+                (
+                    format!("{} · {}", s.upd_status_ready, info.tag_name),
+                    msg,
+                    s.upd_btn_restart_install,
+                    Some(SettingAct::InstallStagedUpdate),
+                    true,
+                    false,
+                )
+            }
             UpdateStatus::Installing { version } => (
                 format!("{} · {version}", s.upd_status_installing),
                 if lang == Lang::ZhCn {
@@ -9621,6 +10043,40 @@ impl SettingsWindow {
             Self::push_scroll_hit(hits, clip, r_cta, act, false);
         }
         *y += st_card_h + 8.0;
+
+        if install_st.kind == InstallKind::Portable {
+            let releases_url = github_repo_urls_full(&cfg.github_repo).3;
+            Self::draw_card_action(
+                hits,
+                clip,
+                engine,
+                dc,
+                fc,
+                hovered,
+                pressed,
+                x,
+                y,
+                w,
+                "\u{E896}",
+                if lang == Lang::ZhCn {
+                    "当前正在运行便携版"
+                } else {
+                    "Running portable edition"
+                },
+                if lang == Lang::ZhCn {
+                    "建议使用安装版安装到 Program Files，以获得目录写保护、开始菜单快捷方式、标准卸载入口与安装程序自动升级。"
+                } else {
+                    "The installer is recommended for Program Files protection, Start Menu shortcut, standard uninstall, and installer-based updates."
+                },
+                if lang == Lang::ZhCn {
+                    "获取安装版"
+                } else {
+                    "Get Installer"
+                },
+                fc.accent,
+                SettingAct::OpenExternalUrl(releases_url),
+            );
+        }
 
         // Release Notes Card when a newer release is found / downloading / ready
         let offered_info = match update_status {
@@ -13748,6 +14204,9 @@ impl SettingsWindow {
                     || cfg.show_bar_task_view != def.show_bar_task_view
                     || cfg.start_pinned_cols != def.start_pinned_cols
                     || cfg.start_pinned_rows != def.start_pinned_rows
+                    || cfg.start_menu_layout != def.start_menu_layout
+                    || cfg.start_show_recent != def.start_show_recent
+                    || cfg.start_show_footer_folders != def.start_show_footer_folders
             }
             SettingsTab::Tray => {
                 (cfg.tray_outer_gap - def.tray_outer_gap).abs() > 0.2
@@ -13768,6 +14227,10 @@ impl SettingsWindow {
             SettingsTab::Clock => {
                 cfg.clock_time_format != def.clock_time_format
                     || cfg.clock_date_format != def.clock_date_format
+                    || cfg.clock_show_date != def.clock_show_date
+                    || cfg.clock_single_line != def.clock_single_line
+                    || cfg.calendar_panel_layout != def.calendar_panel_layout
+                    || cfg.calendar_show_clock_header != def.calendar_show_clock_header
                     || cfg.calendar_show_analog_clock != def.calendar_show_analog_clock
                     || cfg.calendar_week_start != def.calendar_week_start
                     || cfg.calendar_month_mode != def.calendar_month_mode
@@ -13779,6 +14242,11 @@ impl SettingsWindow {
             SettingsTab::Notifications => {
                 cfg.show_bar_notifications != def.show_bar_notifications
                     || cfg.dnd_enabled != def.dnd_enabled
+                    || cfg.notif_badge_style != def.notif_badge_style
+                    || cfg.notif_panel_width != def.notif_panel_width
+                    || cfg.notif_group_by_app != def.notif_group_by_app
+                    || cfg.notif_expand_groups_default != def.notif_expand_groups_default
+                    || cfg.notif_show_images != def.notif_show_images
             }
             SettingsTab::Monitor => {
                 cfg.show_sys_monitor != def.show_sys_monitor
@@ -15027,6 +15495,33 @@ impl SettingsWindow {
                         }
                         SettingAct::StartCols(c) => cfg.start_pinned_cols = c,
                         SettingAct::StartRows(r) => cfg.start_pinned_rows = r,
+                        SettingAct::StartMenuLayoutMode(m) => cfg.start_menu_layout = m,
+                        SettingAct::ToggleStartShowRecent => {
+                            cfg.start_show_recent = !cfg.start_show_recent
+                        }
+                        SettingAct::ToggleStartShowFooterFolders => {
+                            cfg.start_show_footer_folders = !cfg.start_show_footer_folders
+                        }
+                        SettingAct::NotifBadgeStyleMode(m) => cfg.notif_badge_style = m,
+                        SettingAct::ToggleNotifGroupByApp => {
+                            cfg.notif_group_by_app = !cfg.notif_group_by_app
+                        }
+                        SettingAct::ToggleNotifExpandGroupsDefault => {
+                            cfg.notif_expand_groups_default = !cfg.notif_expand_groups_default
+                        }
+                        SettingAct::ToggleNotifShowImages => {
+                            cfg.notif_show_images = !cfg.notif_show_images
+                        }
+                        SettingAct::ToggleClockShowDate => {
+                            cfg.clock_show_date = !cfg.clock_show_date
+                        }
+                        SettingAct::ToggleClockSingleLine => {
+                            cfg.clock_single_line = !cfg.clock_single_line
+                        }
+                        SettingAct::CalendarPanelLayoutMode(m) => cfg.calendar_panel_layout = m,
+                        SettingAct::ToggleCalendarClockHeader => {
+                            cfg.calendar_show_clock_header = !cfg.calendar_show_clock_header
+                        }
                         SettingAct::ClockTimeFmt(fmt) => {
                             cfg.show_clock_seconds = fmt.contains("ss");
                             cfg.clock_time_format = fmt;
@@ -15343,6 +15838,9 @@ impl SettingsWindow {
                                     cfg.show_bar_task_view = d.show_bar_task_view;
                                     cfg.start_pinned_cols = d.start_pinned_cols;
                                     cfg.start_pinned_rows = d.start_pinned_rows;
+                                    cfg.start_menu_layout = d.start_menu_layout;
+                                    cfg.start_show_recent = d.start_show_recent;
+                                    cfg.start_show_footer_folders = d.start_show_footer_folders;
                                 }
                                 SettingsTab::Tray => {
                                     cfg.tray_outer_gap = d.tray_outer_gap;
@@ -15364,6 +15862,10 @@ impl SettingsWindow {
                                     cfg.clock_time_format = d.clock_time_format;
                                     cfg.clock_date_format = d.clock_date_format;
                                     cfg.show_clock_seconds = d.show_clock_seconds;
+                                    cfg.clock_show_date = d.clock_show_date;
+                                    cfg.clock_single_line = d.clock_single_line;
+                                    cfg.calendar_panel_layout = d.calendar_panel_layout;
+                                    cfg.calendar_show_clock_header = d.calendar_show_clock_header;
                                     cfg.calendar_show_analog_clock = d.calendar_show_analog_clock;
                                     cfg.calendar_week_start = d.calendar_week_start;
                                     cfg.calendar_month_mode = d.calendar_month_mode;
@@ -15375,6 +15877,11 @@ impl SettingsWindow {
                                 SettingsTab::Notifications => {
                                     cfg.show_bar_notifications = d.show_bar_notifications;
                                     cfg.dnd_enabled = d.dnd_enabled;
+                                    cfg.notif_badge_style = d.notif_badge_style;
+                                    cfg.notif_panel_width = d.notif_panel_width;
+                                    cfg.notif_group_by_app = d.notif_group_by_app;
+                                    cfg.notif_expand_groups_default = d.notif_expand_groups_default;
+                                    cfg.notif_show_images = d.notif_show_images;
                                 }
                                 SettingsTab::Monitor => {
                                     cfg.show_sys_monitor = d.show_sys_monitor;
@@ -15472,6 +15979,10 @@ impl SettingsWindow {
                         SettingAct::ResetTrayOverflowCount => {
                             cfg.tray_overflow_fixed_count =
                                 Config::default_for_current_system().tray_overflow_fixed_count
+                        }
+                        SettingAct::ResetNotifPanelWidth => {
+                            cfg.notif_panel_width =
+                                Config::default_for_current_system().notif_panel_width
                         }
                         SettingAct::ResetDockRadius => {
                             cfg.dock_corner_radius = Config::default_for_current_system().dock_corner_radius
@@ -15718,6 +16229,7 @@ impl SettingsWindow {
                         | SettingAct::TrayOuterGap
                         | SettingAct::TrayInnerGap
                         | SettingAct::TrayOverflowCount
+                        | SettingAct::NotifPanelWidth
                         | SettingAct::DockRadius
                         | SettingAct::DockMargin
                         | SettingAct::DockPadding
@@ -15798,6 +16310,11 @@ impl SettingsWindow {
                 cfg.tray_overflow_fixed_count =
                     (2.0 + frac.clamp(0.0, 1.0) * 8.0).round().clamp(2.0, 10.0) as u8;
                 self.active_dim_hint = Some(s.sec_tray_overflow_count);
+            }
+            SettingAct::NotifPanelWidth => {
+                cfg.notif_panel_width =
+                    (340.0 + frac.clamp(0.0, 1.0) * 180.0).round().clamp(340.0, 520.0) as i32;
+                self.active_dim_hint = Some(s.sec_notif_panel_width);
             }
             SettingAct::DockRadius => {
                 cfg.dock_corner_radius = (6.0 + frac * 30.0).round();

@@ -181,9 +181,9 @@ impl DockAnimPreset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowAnimStyle {
+    #[serde(alias = "fluent_fade")]
     Native,
     DockScale,
-    FluentFade,
     MacGenie,
     MacSuck,
     None,
@@ -195,6 +195,33 @@ pub enum TrayOverflowLayout {
     #[default]
     FixedColumns,
     FixedRows,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StartMenuLayout {
+    Compact,
+    #[default]
+    Standard,
+    Spacious,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifBadgeStyle {
+    #[default]
+    Count,
+    Dot,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarPanelLayout {
+    Compact,
+    #[default]
+    Standard,
+    Expanded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -470,13 +497,25 @@ pub struct Config {
     pub custom_search: bool,
     pub custom_task_view: bool,
     pub start_all_apps_grid: bool,
+    pub start_menu_layout: StartMenuLayout,
     pub start_pinned_cols: usize,
     pub start_pinned_rows: usize,
+    pub start_show_recent: bool,
+    pub start_show_footer_folders: bool,
     pub start_pinned_items: Vec<StartShortcut>,
     pub start_pinned_customized: bool,
+    pub notif_badge_style: NotifBadgeStyle,
+    pub notif_panel_width: i32,
+    pub notif_group_by_app: bool,
+    pub notif_expand_groups_default: bool,
+    pub notif_show_images: bool,
     pub show_clock_seconds: bool,
+    pub clock_show_date: bool,
+    pub clock_single_line: bool,
     pub clock_time_format: String,
     pub clock_date_format: String,
+    pub calendar_panel_layout: CalendarPanelLayout,
+    pub calendar_show_clock_header: bool,
     pub calendar_show_analog_clock: bool,
     pub calendar_week_start: u8,
     pub calendar_month_mode: CalendarMonthMode,
@@ -611,13 +650,25 @@ impl Default for Config {
             custom_search: true,
             custom_task_view: true,
             start_all_apps_grid: true,
+            start_menu_layout: StartMenuLayout::Standard,
             start_pinned_cols: 5,
             start_pinned_rows: 3,
+            start_show_recent: true,
+            start_show_footer_folders: true,
             start_pinned_items: Vec::new(),
             start_pinned_customized: false,
+            notif_badge_style: NotifBadgeStyle::Count,
+            notif_panel_width: 408,
+            notif_group_by_app: true,
+            notif_expand_groups_default: false,
+            notif_show_images: true,
             show_clock_seconds: true,
+            clock_show_date: true,
+            clock_single_line: false,
             clock_time_format: "HH:mm:ss".to_string(),
             clock_date_format: "yyyy/MM/dd".to_string(),
+            calendar_panel_layout: CalendarPanelLayout::Standard,
+            calendar_show_clock_header: true,
             calendar_show_analog_clock: false,
             calendar_week_start: 1,
             calendar_month_mode: CalendarMonthMode::FullWeek,
@@ -993,6 +1044,11 @@ impl Config {
         self.hover_bounce_height = cf(self.hover_bounce_height, def.hover_bounce_height, 1.0, 10.0);
         self.start_pinned_cols = self.start_pinned_cols.clamp(4, 6);
         self.start_pinned_rows = self.start_pinned_rows.clamp(2, 4);
+        self.notif_panel_width = if self.notif_panel_width <= 0 {
+            def.notif_panel_width
+        } else {
+            self.notif_panel_width.clamp(340, 520)
+        };
         self.calendar_week_start %= 7;
         self.host_third_party_plugins = true;
         if self.clock_time_format.trim().is_empty() {
@@ -1088,13 +1144,25 @@ impl Config {
             && self.custom_search == other.custom_search
             && self.custom_task_view == other.custom_task_view
             && self.start_all_apps_grid == other.start_all_apps_grid
+            && self.start_menu_layout == other.start_menu_layout
             && self.start_pinned_cols == other.start_pinned_cols
             && self.start_pinned_rows == other.start_pinned_rows
+            && self.start_show_recent == other.start_show_recent
+            && self.start_show_footer_folders == other.start_show_footer_folders
             && self.start_pinned_items == other.start_pinned_items
             && self.start_pinned_customized == other.start_pinned_customized
+            && self.notif_badge_style == other.notif_badge_style
+            && self.notif_panel_width == other.notif_panel_width
+            && self.notif_group_by_app == other.notif_group_by_app
+            && self.notif_expand_groups_default == other.notif_expand_groups_default
+            && self.notif_show_images == other.notif_show_images
             && self.show_clock_seconds == other.show_clock_seconds
+            && self.clock_show_date == other.clock_show_date
+            && self.clock_single_line == other.clock_single_line
             && self.clock_time_format == other.clock_time_format
             && self.clock_date_format == other.clock_date_format
+            && self.calendar_panel_layout == other.calendar_panel_layout
+            && self.calendar_show_clock_header == other.calendar_show_clock_header
             && self.calendar_show_analog_clock == other.calendar_show_analog_clock
             && self.calendar_week_start == other.calendar_week_start
             && self.calendar_month_mode == other.calendar_month_mode
@@ -1196,6 +1264,12 @@ mod tests {
         cfg.icon_size = 99.0;
         cfg.spring_response = 0.01;
         cfg.spring_bounce = 2.0;
+        cfg.start_menu_layout = StartMenuLayout::Spacious;
+        cfg.start_show_recent = false;
+        cfg.notif_badge_style = NotifBadgeStyle::Dot;
+        cfg.notif_panel_width = 999;
+        cfg.clock_single_line = true;
+        cfg.calendar_panel_layout = CalendarPanelLayout::Expanded;
 
         let dir = std::env::temp_dir().join("fluentbar_test_cfg_v3");
         let path = dir.join("config.toml");
@@ -1208,6 +1282,12 @@ mod tests {
         assert!((loaded.icon_size - 44.0).abs() < 0.001);
         assert!((loaded.spring_response - 0.10).abs() < 0.001);
         assert!((loaded.spring_bounce - 0.45).abs() < 0.001);
+        assert_eq!(loaded.start_menu_layout, StartMenuLayout::Spacious);
+        assert!(!loaded.start_show_recent);
+        assert_eq!(loaded.notif_badge_style, NotifBadgeStyle::Dot);
+        assert_eq!(loaded.notif_panel_width, 520);
+        assert!(loaded.clock_single_line);
+        assert_eq!(loaded.calendar_panel_layout, CalendarPanelLayout::Expanded);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1373,13 +1453,13 @@ mod tests {
         assert!((rec_nan.max_zoom_scale - Config::default().max_zoom_scale).abs() < 1e-4);
 
         // Legacy TOML missing newer fields loads cleanly with Mica & MacGenie defaults
-        let legacy_toml = "bar_height = 50\nshow_bar_search = false\n";
+        let legacy_toml = "bar_height = 50\nshow_bar_search = false\nwindow_anim_style = \"fluent_fade\"\n";
         fs::write(&path, legacy_toml).unwrap();
         let rec_legacy = Config::load_from(&path);
         assert_eq!(rec_legacy.bar_height, 50);
         assert!(!rec_legacy.show_bar_search);
         assert_eq!(rec_legacy.material, BackdropMaterial::Mica);
-        assert_eq!(rec_legacy.window_anim_style, WindowAnimStyle::MacGenie);
+        assert_eq!(rec_legacy.window_anim_style, WindowAnimStyle::Native);
         assert_eq!(rec_legacy.tray_overflow_layout, TrayOverflowLayout::FixedColumns);
         assert_eq!(rec_legacy.tray_overflow_fixed_count, 5);
         assert!(!rec_legacy.tray_overflow_scrollable);

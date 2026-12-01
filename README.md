@@ -4,15 +4,19 @@ FluentBar 是面向 Windows 11 的任务栏替代应用，提供应用切换、�
 
 ## 下载和运行
 
-Windows 11 x64 便携版，下载后双击运行。
+Windows 11 x64 提供安装版（推荐）与便携版，共用 `%APPDATA%\FluentBar\config.toml` 配置：
 
-- [下载最新版 FluentBar.exe](https://github.com/v-hiker/FluentBar/releases/latest/download/FluentBar.exe)
-- [下载 SHA-256 校验文件](https://github.com/v-hiker/FluentBar/releases/latest/download/FluentBar.exe.sha256)
+| 版本 | 文件 | 特点 |
+| --- | --- | --- |
+| **安装版（推荐）** | [FluentBar-x64-setup.exe](https://github.com/v-hiker/FluentBar/releases/latest/download/FluentBar-x64-setup.exe) | 安装至 `C:\Program Files\FluentBar`（受管理员写保护），带开始菜单快捷方式、系统「已安装的应用」卸载入口（自动还原原生任务栏）及应用内安装器原地升级 |
+| **便携版** | [FluentBar.exe](https://github.com/v-hiker/FluentBar/releases/latest/download/FluentBar.exe) | 单文件免安装运行；放在用户可写目录时，开机自启将限定为标准用户权限以避免提权风险 |
+
+- [下载校验汇总 SHA256SUMS.txt](https://github.com/v-hiker/FluentBar/releases/latest/download/SHA256SUMS.txt)
 - [所有版本和更新说明](https://github.com/v-hiker/FluentBar/releases)
 
 首次运行默认接管任务栏。右键点击托盘中的 FluentBar 图标，可以打开「FluentBar 设置」。启动时可能出现 Windows 管理员权限确认，标准权限也可通过命令行启动。
 
-FluentBar 正在运行时，可以直接双击另存的新版 EXE。它会先比较版本，需要升级时更新正在使用的副本，并在后台重新启动 FluentBar。
+使用便携版时，FluentBar 正在运行也可直接双击另存的新版 `FluentBar.exe`，它会比较版本并自动覆盖正在使用的副本后重启。应用内更新与本地更新均强制校验 SHA-256。
 
 ## 界面截图
 
@@ -61,7 +65,13 @@ cargo build --locked --release --target x86_64-pc-windows-gnu
 cargo test --locked --target x86_64-pc-windows-gnu
 ```
 
-可执行文件位于 `target\x86_64-pc-windows-gnu\release\fluentbar.exe`。
+可执行文件位于 `target\x86_64-pc-windows-gnu\release\fluentbar.exe`。如需同时构建 NSIS 安装包（需安装 NSIS，可运行 `./scripts/install-nsis.ps1`）：
+
+```powershell
+./scripts/build-installer.ps1
+```
+
+安装包将生成到 `dist\FluentBar-x64-setup.exe`。
 
 ## 版本与许可
 

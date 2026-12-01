@@ -1829,6 +1829,45 @@ pub fn close_hwnd(hwnd: isize) {
     }
 }
 
+pub fn is_hwnd_maximized(hwnd: isize) -> bool {
+    unsafe {
+        let h = HWND(hwnd as *mut _);
+        IsWindow(h).as_bool() && windows::Win32::UI::WindowsAndMessaging::IsZoomed(h).as_bool()
+    }
+}
+
+pub fn is_hwnd_minimized(hwnd: isize) -> bool {
+    unsafe {
+        let h = HWND(hwnd as *mut _);
+        IsWindow(h).as_bool() && IsIconic(h).as_bool()
+    }
+}
+
+pub fn minimize_hwnd(hwnd: isize) {
+    unsafe {
+        let h = HWND(hwnd as *mut _);
+        if IsWindow(h).as_bool() {
+            let _ = ShowWindow(h, windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE);
+        }
+    }
+}
+
+pub fn maximize_or_restore_hwnd(hwnd: isize) {
+    unsafe {
+        let h = HWND(hwnd as *mut _);
+        if IsWindow(h).as_bool() {
+            if IsIconic(h).as_bool()
+                || windows::Win32::UI::WindowsAndMessaging::IsZoomed(h).as_bool()
+            {
+                let _ = ShowWindow(h, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(h, windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE);
+            }
+            crate::native::force_activate_window(h);
+        }
+    }
+}
+
 pub(crate) fn collect_app_match_tokens(raw_app_id: &str, app_name: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     fn push_tok(tokens: &mut Vec<String>, s: &str) {

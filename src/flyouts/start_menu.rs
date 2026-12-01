@@ -15,7 +15,7 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-use crate::config::{Config, StartShortcut};
+use crate::config::{Config, StartMenuLayout, StartShortcut};
 use crate::flyouts::context_menu::{
     ContextMenuAction, ContextMenuEntry, ContextMenuRequest, MenuIcon,
 };
@@ -23,13 +23,13 @@ use crate::flyouts::{PopupCursor, PopupEvent, PopupHost};
 use crate::i18n::{strings, Lang};
 use crate::native::power::PowerAction;
 use crate::native::{
-    detect_file_manager_override, is_file_explorer_shortcut_path, shell_open_deelevated,
-    shell_open_folder, to_wide, MonitorDesc,
+    detect_file_manager_override, find_user_account_picture_path, is_file_explorer_shortcut_path,
+    launch_app_or_shortcut, shell_open_folder, to_wide, MonitorDesc,
 };
 use crate::render::{
-    brush, draw_bitmap, draw_flyout_surface, draw_soft_shadow, draw_text, draw_text_clipped,
-    draw_tooltip_bubble, draw_win11_search_icon, fill_rect, fill_round_rect, stroke_round_rect,
-    HitRect, RenderEngine, Rgba, ThemePalette,
+    brush, draw_bitmap, draw_bitmap_rounded, draw_flyout_surface, draw_soft_shadow, draw_text,
+    draw_text_clipped, draw_tooltip_bubble, draw_win11_search_icon, fill_rect, fill_round_rect,
+    load_wallpaper_d2d_bitmap, stroke_round_rect, HitRect, RenderEngine, Rgba, ThemePalette,
 };
 use crate::services::indexer::{eval_math, EntryKind, IndexStore, SearchEntry};
 use crate::taskbar::{IconCache, PinnedApp};
@@ -56,6 +56,7 @@ enum StartAction {
 enum RightTarget {
     PinnedTile(usize, String, PathBuf),
     AllApp(String, PathBuf),
+    RecentItem(String, PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,6 +78,7 @@ pub struct StartMenuFlyout {
     pub host: PopupHost,
     icons: IconCache,
     surface_gen: u64,
+    user_avatar: Option<Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>>,
     query: String,
     search_selected: usize,
     search_scroll: usize,
@@ -94,6 +96,12 @@ pub struct StartMenuFlyout {
     max_scroll: f32,
     hits: Vec<(HitRect, StartAction)>,
     right_hits: Vec<(HitRect, RightTarget)>,
+    pinned_tile_rects: Vec<(HitRect, usize)>,
+    drag_src: Option<usize>,
+    drag_origin: (f32, f32),
+    drag_cur: (f32, f32),
+    drag_active: bool,
+    drag_target: Option<usize>,
     hovered: Option<usize>,
     search_rect: HitRect,
     search_hovered: bool,
@@ -101,6 +109,63 @@ pub struct StartMenuFlyout {
     caret_visible: bool,
     last_anchor: POINT,
     last_mon: Option<MonitorDesc>,
+}
+
+pub fn reorder_pinned_items(items: &mut Vec<StartShortcut>, from: usize, to: usize) -> bool {
+    if from == to || from >= items.len() || to >= items.len() {
+        return false;
+    }
+    let item = items.remove(from);
+    items.insert(to, item);
+    true
+}
+
+pub fn compute_start_menu_layout_ex(
+    cfg: &Config,
+    has_recent: bool,
+    show_all: bool,
+    mon: Option<&MonitorDesc>,
+) -> (i32, i32, usize, usize, f32) {
+    let pref_cols = cfg.start_pinned_cols.clamp(4, 6);
+    let rows = cfg.start_pinned_rows.clamp(2, 4);
+    let pref_w = match cfg.start_menu_layout {
+        StartMenuLayout::Compact => if pref_cols >= 6 { 600 } else { 560 },
+        StartMenuLayout::Standard => 640,
+        StartMenuLayout::Spacious => 688,
+    };
+    let show_recent = cfg.start_show_recent && !show_all;
+    let raw_recent_h: f32 = if show_recent {
+        if has_recent { 174.0 } else { 70.0 }
+    } else {
+        0.0
+    };
+    let row_h = if cfg.start_menu_layout == StartMenuLayout::Compact {
+        86usize
+    } else {
+        92usize
+    };
+    let pref_h = if show_all {
+        match cfg.start_menu_layout {
+            StartMenuLayout::Compact => 560,
+            StartMenuLayout::Standard => 640,
+            StartMenuLayout::Spacious => 688,
+        }
+    } else {
+        (188 + rows * row_h + raw_recent_h as usize).clamp(430, 740) as i32
+    };
+    let (w, h) = if let Some(m) = mon {
+        PopupHost::compute_clamped_viewport(pref_w, pref_h, m)
+    } else {
+        (pref_w, pref_h)
+    };
+    let max_fit_cols = (((w as f32 - 56.0) / 84.0).floor() as usize).clamp(3, 6);
+    let cols = pref_cols.min(max_fit_cols);
+    let recent_h = if show_recent && h >= 420 {
+        raw_recent_h.min((h as f32 * 0.30).max(70.0))
+    } else {
+        0.0
+    };
+    (w, h, cols, rows, recent_h)
 }
 
 fn clip_hit_y(r: HitRect, top: f32, bot: f32) -> Option<HitRect> {
@@ -113,6 +178,7 @@ fn clip_hit_y(r: HitRect, top: f32, bot: f32) -> Option<HitRect> {
     }
 }
 
+#[cfg(test)]
 fn compute_start_menu_layout(
     pref_cols: usize,
     pref_rows: usize,
@@ -135,11 +201,12 @@ fn compute_start_menu_layout(
 
 impl StartMenuFlyout {
     pub fn new(engine: &RenderEngine, tag: usize, cb: unsafe fn(usize, PopupEvent)) -> windows::core::Result<Self> {
-        let host = PopupHost::new(engine, "FluentBarStartMenu", 560, 560, tag, cb)?;
+        let host = PopupHost::new(engine, "FluentBarStartMenu", 640, 640, tag, cb)?;
         Ok(Self {
             host,
             icons: IconCache::new(),
             surface_gen: 0,
+            user_avatar: None,
             query: String::new(),
             search_selected: 0,
             search_scroll: 0,
@@ -157,6 +224,12 @@ impl StartMenuFlyout {
             max_scroll: 0.0,
             hits: Vec::new(),
             right_hits: Vec::new(),
+            pinned_tile_rects: Vec::new(),
+            drag_src: None,
+            drag_origin: (0.0, 0.0),
+            drag_cur: (0.0, 0.0),
+            drag_active: false,
+            drag_target: None,
             hovered: None,
             search_rect: HitRect::new(0.0, 0.0, 0.0, 0.0),
             search_hovered: false,
@@ -192,6 +265,9 @@ impl StartMenuFlyout {
         self.scroll_y = 0.0;
         self.max_scroll = 0.0;
         self.hovered = None;
+        self.drag_src = None;
+        self.drag_active = false;
+        self.drag_target = None;
         self.search_hovered = false;
         self.search_focused = true;
         self.caret_visible = true;
@@ -258,9 +334,9 @@ impl StartMenuFlyout {
     }
 
     pub fn render(&mut self, engine: &RenderEngine, cfg: &Config, index: &IndexStore, pinned: &[PinnedApp]) {
-        let (w, h, cols, _rows) = compute_start_menu_layout(
-            cfg.start_pinned_cols,
-            cfg.start_pinned_rows,
+        let (w, h, cols, _rows, recent_h) = compute_start_menu_layout_ex(
+            cfg,
+            !index.recent.is_empty(),
             self.show_all,
             self.last_mon.as_ref(),
         );
@@ -272,48 +348,56 @@ impl StartMenuFlyout {
         let s = strings(Lang::resolve(cfg.language));
         self.hits.clear();
         self.right_hits.clear();
+        self.pinned_tile_rects.clear();
 
         if self.host.surface.device_generation != self.surface_gen {
             self.surface_gen = self.host.surface.device_generation;
             self.icons.clear();
+            self.user_avatar = None;
         }
         self.host.begin_draw();
         let dc = &self.host.surface.dc;
         let wf = w as f32;
         let hf = h as f32;
+        let side_pad = match cfg.start_menu_layout {
+            StartMenuLayout::Compact => 24.0,
+            StartMenuLayout::Standard => 32.0,
+            StartMenuLayout::Spacious => 36.0,
+        };
 
         draw_flyout_surface(dc, wf, hf, pal.flyout_tint, &pal, cfg.material);
 
-        // Windows 11 Search Pill (scales compactly on ultra-short viewports)
+        // Windows 11 Search Pill (translucent capsule, subtle 1px border)
         let compact_y = hf < 280.0;
-        let sr_y = if compact_y { 10.0 } else { 22.0 };
+        let sr_y = if compact_y { 10.0 } else { 24.0 };
         let sr_h = if compact_y { 28.0 } else { 36.0 };
-        let sr = HitRect::new(24.0, sr_y, wf - 48.0, sr_h);
+        let sr = HitRect::new(side_pad, sr_y, wf - side_pad * 2.0, sr_h);
         self.search_rect = sr;
         let dark = cfg.is_dark();
         let search_bg = if self.search_focused {
             if dark {
-                Rgba::new(30, 35, 44, 0.96)
+                Rgba::new(255, 255, 255, 0.10)
             } else {
-                Rgba::new(255, 255, 255, 0.96)
+                Rgba::new(255, 255, 255, 0.84)
             }
         } else if self.search_hovered {
-            pal.card_hover
+            if dark {
+                Rgba::new(255, 255, 255, 0.08)
+            } else {
+                Rgba::new(255, 255, 255, 0.72)
+            }
+        } else if dark {
+            Rgba::new(255, 255, 255, 0.055)
         } else {
-            pal.card_bg
+            Rgba::new(255, 255, 255, 0.62)
         };
         let search_border = if self.search_focused {
-            Rgba::new(
-                ((pal.accent.r as f32 * 0.65) + if dark { 255.0 } else { 0.0 } * 0.35) as u8,
-                ((pal.accent.g as f32 * 0.65) + if dark { 255.0 } else { 0.0 } * 0.35) as u8,
-                ((pal.accent.b as f32 * 0.65) + if dark { 255.0 } else { 0.0 } * 0.35) as u8,
-                if self.search_hovered { 0.72 } else { 0.56 },
-            )
+            pal.accent.with_alpha(if self.search_hovered { 0.68 } else { 0.52 })
         } else if self.search_hovered {
             if dark {
-                Rgba::new(255, 255, 255, 0.32)
+                Rgba::new(255, 255, 255, 0.24)
             } else {
-                Rgba::new(0, 0, 0, 0.24)
+                Rgba::new(0, 0, 0, 0.18)
             }
         } else {
             pal.border
@@ -329,15 +413,6 @@ impl StartMenuFlyout {
             if self.search_focused { 1.15 } else { 1.0 },
             search_border,
         );
-        if self.search_focused {
-            fill_round_rect(dc, sr.x + 18.0, sr.y + sr.h - 2.0, sr.w - 36.0, 2.0, 1.0, pal.accent);
-        } else if self.search_hovered {
-            let subtle_accent = Rgba {
-                a: (pal.accent.a * 0.45).clamp(0.1, 1.0),
-                ..pal.accent
-            };
-            fill_round_rect(dc, sr.x + 18.0, sr.y + sr.h - 2.0, sr.w - 36.0, 2.0, 1.0, subtle_accent);
-        }
         let search_icon_col = if !self.query.is_empty() || self.search_hovered || self.search_focused {
             pal.accent
         } else {
@@ -484,35 +559,33 @@ impl StartMenuFlyout {
         } else {
             self.search_results.clear();
             self.search_visible_count = 0;
-            // Section Header: Left bold title, Right bordered Win11 pill buttons
+            // Section Header: Left bold title, Right subtle Win11 pill buttons
             draw_text(
                 dc,
                 if self.show_all { s.all_apps } else { s.pinned_apps },
                 &engine.fonts.title_md,
-                28.0,
+                side_pad + 4.0,
                 y,
-                160.0,
+                180.0,
                 26.0,
                 pal.text_primary,
             );
 
-            let all_label = if self.show_all {
-                format!("<  {}", s.pinned_apps)
+            let btn_lbl = if self.show_all {
+                s.start_back_to_pinned
             } else {
-                format!("{}  >", s.all_apps)
+                s.start_show_all_apps
             };
-            let all_w = (engine.measure_text_width(&all_label, &engine.fonts.caption_bold, 160.0, 26.0) + 22.0)
-                .clamp(88.0, 132.0);
-            let r_all = HitRect::new(wf - 26.0 - all_w, y, all_w, 26.0);
+            let all_w = (engine.measure_text_width(btn_lbl, &engine.fonts.caption_bold, 120.0, 26.0) + 34.0)
+                .clamp(68.0, 124.0);
+            let r_all = HitRect::new(wf - side_pad - all_w, y, all_w, 26.0);
 
             if !self.show_all {
-                let add_w = (engine.measure_text_width(s.add_shortcut, &engine.fonts.caption_bold, 120.0, 26.0) + 18.0)
-                    .clamp(58.0, 84.0);
-                let r_add = HitRect::new(r_all.x - 8.0 - add_w, y, add_w, 26.0);
+                let r_add = HitRect::new(r_all.x - 8.0 - 28.0, y, 28.0, 26.0);
                 let hov_add = self.hovered == Some(self.hits.len());
-                fill_round_rect(dc, r_add.x, r_add.y, r_add.w, r_add.h, 5.0, if hov_add { pal.card_hover } else { pal.card_bg });
-                stroke_round_rect(dc, r_add.x + 0.5, r_add.y + 0.5, r_add.w - 1.0, r_add.h - 1.0, 5.0, 1.0, pal.border);
-                draw_text(dc, s.add_shortcut, &engine.fonts.caption_bold, r_add.x, r_add.y, r_add.w, r_add.h, pal.text_primary);
+                fill_round_rect(dc, r_add.x, r_add.y, r_add.w, r_add.h, 6.0, if hov_add { pal.card_hover } else { pal.card_bg });
+                stroke_round_rect(dc, r_add.x + 0.5, r_add.y + 0.5, r_add.w - 1.0, r_add.h - 1.0, 6.0, 1.0, pal.border);
+                draw_text(dc, "\u{E710}", &engine.fonts.icon_xs, r_add.x, r_add.y, r_add.w, r_add.h, pal.text_primary);
                 self.hits.push((r_add, StartAction::AddShortcut));
             } else {
                 let gl_lbl = if cfg.start_all_apps_grid { s.view_list } else { s.view_grid };
@@ -520,37 +593,55 @@ impl StartMenuFlyout {
                     .clamp(58.0, 84.0);
                 let r_gl = HitRect::new(r_all.x - 8.0 - gl_w, y, gl_w, 26.0);
                 let hov_gl = self.hovered == Some(self.hits.len());
-                fill_round_rect(dc, r_gl.x, r_gl.y, r_gl.w, r_gl.h, 5.0, if hov_gl { pal.card_hover } else { pal.card_bg });
-                stroke_round_rect(dc, r_gl.x + 0.5, r_gl.y + 0.5, r_gl.w - 1.0, r_gl.h - 1.0, 5.0, 1.0, pal.border);
+                fill_round_rect(dc, r_gl.x, r_gl.y, r_gl.w, r_gl.h, 6.0, if hov_gl { pal.card_hover } else { pal.card_bg });
+                stroke_round_rect(dc, r_gl.x + 0.5, r_gl.y + 0.5, r_gl.w - 1.0, r_gl.h - 1.0, 6.0, 1.0, pal.border);
                 draw_text(dc, gl_lbl, &engine.fonts.caption_bold, r_gl.x, r_gl.y, r_gl.w, r_gl.h, pal.text_primary);
                 self.hits.push((r_gl, StartAction::ToggleGridList));
             }
 
             let hov_all = self.hovered == Some(self.hits.len());
-            fill_round_rect(dc, r_all.x, r_all.y, r_all.w, r_all.h, 5.0, if hov_all { pal.card_hover } else { pal.card_bg });
-            stroke_round_rect(dc, r_all.x + 0.5, r_all.y + 0.5, r_all.w - 1.0, r_all.h - 1.0, 5.0, 1.0, pal.border);
-            draw_text(dc, &all_label, &engine.fonts.caption_bold, r_all.x, r_all.y, r_all.w, r_all.h, pal.text_primary);
+            fill_round_rect(dc, r_all.x, r_all.y, r_all.w, r_all.h, 6.0, if hov_all { pal.card_hover } else { pal.card_bg });
+            stroke_round_rect(dc, r_all.x + 0.5, r_all.y + 0.5, r_all.w - 1.0, r_all.h - 1.0, 6.0, 1.0, pal.border);
+            if self.show_all {
+                draw_text(dc, "\u{E76B}", &engine.fonts.icon_xs, r_all.x + 8.0, r_all.y, 12.0, r_all.h, pal.text_primary);
+                draw_text(dc, btn_lbl, &engine.fonts.caption_bold, r_all.x + 18.0, r_all.y, r_all.w - 24.0, r_all.h, pal.text_primary);
+            } else {
+                draw_text(dc, btn_lbl, &engine.fonts.caption_bold, r_all.x + 6.0, r_all.y, r_all.w - 24.0, r_all.h, pal.text_primary);
+                draw_text(dc, "\u{E76C}", &engine.fonts.icon_xs, r_all.x + r_all.w - 18.0, r_all.y, 12.0, r_all.h, pal.text_primary);
+            }
             self.hits.push((r_all, StartAction::ToggleAllApps));
             y += 38.0;
 
             if !self.show_all {
+                let pinned_bottom = if recent_h > 0.0 {
+                    (footer_top - recent_h - 8.0).max(y + 40.0)
+                } else {
+                    footer_top - 6.0
+                };
                 let content_top = y;
-                let clip_bottom = footer_top - 6.0;
+                let clip_bottom = pinned_bottom;
                 let view_h = (clip_bottom - content_top).max(1.0);
+                let tile_row_h = if cfg.start_menu_layout == StartMenuLayout::Compact {
+                    86.0
+                } else {
+                    92.0
+                };
+                let tile_box_h = tile_row_h - 6.0;
                 let tiles = self.effective_pinned(cfg, index, pinned);
                 let total_rows = (tiles.len() + cols - 1) / cols.max(1);
-                let total_h = total_rows as f32 * 90.0;
+                let total_h = total_rows as f32 * tile_row_h;
                 self.max_scroll = (total_h - view_h).max(0.0);
                 self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
 
                 let sb_pad = if self.max_scroll > 0.5 { 8.0 } else { 0.0 };
-                let cell_w = (wf - 48.0 - sb_pad) / cols as f32;
+                let cell_w = (wf - side_pad * 2.0 - sb_pad) / cols as f32;
+                let mut dragged_preview: Option<(String, String)> = None;
                 unsafe {
                     dc.PushAxisAlignedClip(
                         &D2D_RECT_F {
-                            left: 18.0,
+                            left: side_pad - 6.0,
                             top: content_top,
-                            right: wf - 18.0 - sb_pad,
+                            right: wf - side_pad + 6.0 - sb_pad,
                             bottom: clip_bottom,
                         },
                         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -560,16 +651,19 @@ impl StartMenuFlyout {
                 for (i, item) in tiles.into_iter().enumerate() {
                     let r = i / cols;
                     let c = i % cols;
-                    let ax = 24.0 + c as f32 * cell_w + 4.0;
-                    let ay = content_top + r as f32 * 90.0 - self.scroll_y;
-                    if ay + 84.0 < content_top || ay > clip_bottom {
+                    let ax = side_pad + c as f32 * cell_w + 4.0;
+                    let ay = content_top + r as f32 * tile_row_h - self.scroll_y;
+                    if ay + tile_box_h < content_top || ay > clip_bottom {
                         continue;
                     }
-                    let ar = HitRect::new(ax, ay, cell_w - 8.0, 84.0);
-                    let hov = self.hovered == Some(self.hits.len());
+                    let ar = HitRect::new(ax, ay, cell_w - 8.0, tile_box_h);
+                    self.pinned_tile_rects.push((ar, i));
+                    let hov = !self.drag_active && self.hovered == Some(self.hits.len());
+                    let is_drag_src = self.drag_active && self.drag_src == Some(i);
 
-                    // Clean Win11 Aesthetic: transparent at rest, rounded highlight plate + subtle border only on hover
-                    if hov {
+                    if is_drag_src {
+                        fill_round_rect(dc, ar.x, ar.y, ar.w, ar.h, 8.0, pal.card_bg);
+                    } else if hov {
                         fill_round_rect(dc, ar.x, ar.y, ar.w, ar.h, 8.0, pal.card_hover);
                         stroke_round_rect(dc, ar.x + 0.5, ar.y + 0.5, ar.w - 1.0, ar.h - 1.0, 8.0, 1.0, pal.border);
                     }
@@ -587,23 +681,36 @@ impl StartMenuFlyout {
                     } else {
                         item.name.as_str()
                     };
-
-                    if let Some(bmp) = self.icons.get_or_extract(dc, icon_src, icon_src, 0) {
-                        let ix = ar.x + (ar.w - 34.0) * 0.5;
-                        draw_bitmap(dc, &bmp, D2D_RECT_F { left: ix, top: ar.y + 10.0, right: ix + 34.0, bottom: ar.y + 44.0 });
+                    if is_drag_src {
+                        dragged_preview = Some((icon_src.to_string(), display_name.to_string()));
                     } else {
-                        draw_text(dc, "\u{E737}", &engine.fonts.icon_md, ar.x, ar.y + 10.0, ar.w, 34.0, pal.accent);
+                        let ico_sz = if cfg.start_menu_layout == StartMenuLayout::Compact { 34.0 } else { 36.0 };
+                        if let Some(bmp) = self.icons.get_or_extract(dc, icon_src, icon_src, 0) {
+                            let ix = ar.x + (ar.w - ico_sz) * 0.5;
+                            draw_bitmap(dc, &bmp, D2D_RECT_F { left: ix, top: ar.y + 10.0, right: ix + ico_sz, bottom: ar.y + 10.0 + ico_sz });
+                        } else {
+                            draw_text(dc, "\u{E737}", &engine.fonts.icon_md, ar.x, ar.y + 10.0, ar.w, ico_sz, pal.accent);
+                        }
+                        draw_text(
+                            dc,
+                            display_name,
+                            &engine.fonts.caption_center_wrap,
+                            ar.x + 4.0,
+                            ar.y + 12.0 + ico_sz,
+                            ar.w - 8.0,
+                            28.0,
+                            pal.text_primary,
+                        );
                     }
-                    draw_text(
-                        dc,
-                        display_name,
-                        &engine.fonts.caption_center_wrap,
-                        ar.x + 4.0,
-                        ar.y + 48.0,
-                        ar.w - 8.0,
-                        28.0,
-                        pal.text_primary,
-                    );
+
+                    if self.drag_active && self.drag_target == Some(i) {
+                        if let Some(src_idx) = self.drag_src {
+                            if src_idx != i {
+                                let bar_x = if i < src_idx { ar.x - 3.0 } else { ar.x + ar.w };
+                                fill_round_rect(dc, bar_x, ar.y + 10.0, 3.0, ar.h - 20.0, 1.5, pal.accent);
+                            }
+                        }
+                    }
                     let pb = PathBuf::from(&item.path);
                     if let Some(car) = clip_hit_y(ar, content_top, clip_bottom) {
                         self.right_hits.push((car, RightTarget::PinnedTile(i, item.name, pb.clone())));
@@ -618,7 +725,124 @@ impl StartMenuFlyout {
                     let min_bar_h = 24.0f32.min(max_bar_h);
                     let bar_h = ((view_h / total_h.max(1.0)) * view_h).clamp(min_bar_h, max_bar_h);
                     let bar_y = content_top + (self.scroll_y / self.max_scroll.max(1.0)) * (view_h - bar_h);
-                    fill_round_rect(dc, wf - 20.0, bar_y, 3.0, bar_h, 1.5, pal.pill_bg);
+                    fill_round_rect(dc, wf - side_pad + 6.0, bar_y, 3.0, bar_h, 1.5, pal.pill_bg);
+                }
+
+                // 2-Column Recent / Recommended Section (ad-free)
+                if recent_h > 0.0 {
+                    let rec_hdr_y = pinned_bottom + 6.0;
+                    draw_text(
+                        dc,
+                        s.start_recent_title,
+                        &engine.fonts.title_md,
+                        side_pad + 4.0,
+                        rec_hdr_y,
+                        220.0,
+                        24.0,
+                        pal.text_primary,
+                    );
+                    let rec_list_top = rec_hdr_y + 28.0;
+                    let rec_clip_bottom = (footer_top - 6.0).max(rec_list_top + 1.0);
+                    if index.recent.is_empty() {
+                        draw_text(
+                            dc,
+                            s.start_recent_empty,
+                            &engine.fonts.caption,
+                            side_pad + 4.0,
+                            rec_list_top,
+                            wf - side_pad * 2.0 - 8.0,
+                            (rec_clip_bottom - rec_list_top).min(30.0),
+                            pal.text_secondary,
+                        );
+                    } else {
+                        unsafe {
+                            dc.PushAxisAlignedClip(
+                                &D2D_RECT_F {
+                                    left: side_pad - 2.0,
+                                    top: rec_list_top,
+                                    right: wf - side_pad + 2.0,
+                                    bottom: rec_clip_bottom,
+                                },
+                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            );
+                        }
+                        let col_gap = 12.0;
+                        let rec_col_w = ((wf - side_pad * 2.0 - col_gap) * 0.5).max(80.0);
+                        let rec_row_h = 42.0;
+                        let rec_max_rows = (((rec_clip_bottom - rec_list_top) / 44.0).floor() as usize).clamp(1, 3);
+                        for (ri, rec) in index.recent.iter().take(rec_max_rows * 2).enumerate() {
+                            let rc = ri % 2;
+                            let rr = ri / 2;
+                            let rx = side_pad + rc as f32 * (rec_col_w + col_gap);
+                            let ry = rec_list_top + rr as f32 * 44.0;
+                            if ry + rec_row_h > rec_clip_bottom + 1.0 {
+                                continue;
+                            }
+                            let rect = HitRect::new(rx, ry, rec_col_w, rec_row_h);
+                            let hov = self.hovered == Some(self.hits.len());
+                            if hov {
+                                fill_round_rect(dc, rect.x, rect.y, rect.w, rect.h, 8.0, pal.card_hover);
+                                stroke_round_rect(dc, rect.x + 0.5, rect.y + 0.5, rect.w - 1.0, rect.h - 1.0, 8.0, 1.0, pal.border);
+                            }
+                            let p_str = rec.path.to_string_lossy().to_string();
+                            if let Some(bmp) = self.icons.get_or_extract(dc, &p_str, &p_str, 0) {
+                                draw_bitmap(
+                                    dc,
+                                    &bmp,
+                                    D2D_RECT_F {
+                                        left: rect.x + 8.0,
+                                        top: rect.y + 9.0,
+                                        right: rect.x + 32.0,
+                                        bottom: rect.y + 33.0,
+                                    },
+                                );
+                            } else {
+                                draw_text(dc, "\u{E8A5}", &engine.fonts.icon_md, rect.x + 6.0, rect.y, 28.0, rect.h, pal.accent);
+                            }
+                            draw_text_clipped(
+                                dc,
+                                &rec.name,
+                                &engine.fonts.body,
+                                rect.x + 40.0,
+                                rect.y + 4.0,
+                                rect.w - 48.0,
+                                18.0,
+                                pal.text_primary,
+                            );
+                            draw_text_clipped(
+                                dc,
+                                &rec.subtitle,
+                                &engine.fonts.caption_left,
+                                rect.x + 40.0,
+                                rect.y + 22.0,
+                                rect.w - 48.0,
+                                16.0,
+                                pal.text_secondary,
+                            );
+                            if let Some(car) = clip_hit_y(rect, rec_list_top, rec_clip_bottom) {
+                                self.right_hits.push((car, RightTarget::RecentItem(rec.name.clone(), rec.path.clone())));
+                                self.hits.push((car, StartAction::Launch(rec.path.clone())));
+                            }
+                        }
+                        unsafe {
+                            dc.PopAxisAlignedClip();
+                        }
+                    }
+                }
+
+                if let Some((icon_src, title)) = dragged_preview {
+                    let gw = (cell_w - 8.0).max(76.0);
+                    let gh = 78.0;
+                    let gx = (self.drag_cur.0 - gw * 0.5).clamp(8.0, wf - gw - 8.0);
+                    let gy = (self.drag_cur.1 - gh * 0.5).clamp(8.0, hf - gh - 8.0);
+                    draw_soft_shadow(dc, gx, gy + 2.0, gw, gh, 10.0, 0.25);
+                    fill_round_rect(dc, gx, gy, gw, gh, 10.0, pal.card_active);
+                    stroke_round_rect(dc, gx + 0.5, gy + 0.5, gw - 1.0, gh - 1.0, 10.0, 1.2, pal.accent);
+                    if let Some(bmp) = self.icons.get_or_extract(dc, &icon_src, &icon_src, 0) {
+                        let ix = gx + (gw - 34.0) * 0.5;
+                        draw_bitmap(dc, &bmp, D2D_RECT_F { left: ix, top: gy + 10.0, right: ix + 34.0, bottom: gy + 44.0 });
+                    }
+                    draw_text(dc, &title, &engine.fonts.caption_center_wrap, gx + 4.0, gy + 46.0, gw - 8.0, 26.0, pal.text_primary);
                 }
             } else if self.letter_overlay {
                 self.max_scroll = 0.0;
@@ -837,29 +1061,51 @@ impl StartMenuFlyout {
         draw_bottom_band(engine, dc, 1.0, footer_top, wf - 2.0, footer_h - 1.0, 11.0, pal.card_bg);
         fill_rect(dc, 1.0, footer_top, wf - 2.0, 1.0, pal.border);
 
-        // Left: Circular user badge + %USERNAME% label (scales cleanly for compact footer)
+        // Left: Real Windows user avatar + %USERNAME% label
+        if self.user_avatar.is_none() {
+            let bmp = find_user_account_picture_path()
+                .and_then(|p| load_wallpaper_d2d_bitmap(dc, &p.to_string_lossy(), 96, 96));
+            self.user_avatar = Some(bmp);
+        }
         let up = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"));
         let username = std::env::var("USERNAME").unwrap_or_else(|_| s.folder_user.to_string());
         let name_w = engine.measure_text_width(&username, &engine.fonts.body, 140.0, 28.0);
         let pwr_sz = (footer_h - 8.0).clamp(16.0, 34.0);
         let btn_sz = (footer_h - 8.0).clamp(16.0, 32.0);
         let btn_step = btn_sz + 4.0;
-        let quick_total_w = btn_step * 4.0;
-        let max_user_w = ((wf - 48.0 - pwr_sz - quick_total_w - 16.0).max(60.0)).min(186.0);
+        let util_count = if cfg.start_show_footer_folders { 4.0 } else { 1.0 };
+        let quick_total_w = btn_step * util_count;
+        let max_user_w = ((wf - side_pad * 2.0 - pwr_sz - quick_total_w - 20.0).max(60.0)).min(210.0);
         let user_h = (footer_h - 8.0).clamp(16.0, 36.0);
         let user_y = footer_top + ((footer_h - user_h) * 0.5).max(0.0);
-        let badge_sz = (user_h - 6.0).clamp(12.0, 28.0);
+        let badge_sz = (user_h - 6.0).clamp(14.0, 28.0);
         let user_pill_w = (8.0 + badge_sz + 8.0 + name_w + 10.0).clamp(60.0, max_user_w);
-        let r_user = HitRect::new(20.0, user_y, user_pill_w, user_h);
+        let r_user = HitRect::new(side_pad, user_y, user_pill_w, user_h);
         let hov_user = self.hovered == Some(self.hits.len());
         if hov_user {
             fill_round_rect(dc, r_user.x, r_user.y, r_user.w, r_user.h, 8.0, pal.card_hover);
         }
         let ux = r_user.x + 6.0;
         let uy = r_user.y + ((r_user.h - badge_sz) * 0.5).max(0.0);
-        fill_round_rect(dc, ux, uy, badge_sz, badge_sz, badge_sz * 0.5, pal.card_active);
-        stroke_round_rect(dc, ux + 0.5, uy + 0.5, (badge_sz - 1.0).max(1.0), (badge_sz - 1.0).max(1.0), badge_sz * 0.5, 1.0, pal.border);
-        draw_text(dc, "\u{E77B}", &engine.fonts.icon_sm, ux, uy, badge_sz, badge_sz, pal.text_primary);
+        if let Some(Some(bmp)) = &self.user_avatar {
+            draw_bitmap_rounded(
+                dc,
+                bmp,
+                D2D_RECT_F {
+                    left: ux,
+                    top: uy,
+                    right: ux + badge_sz,
+                    bottom: uy + badge_sz,
+                },
+                badge_sz * 0.5,
+                true,
+            );
+            stroke_round_rect(dc, ux + 0.5, uy + 0.5, (badge_sz - 1.0).max(1.0), (badge_sz - 1.0).max(1.0), badge_sz * 0.5, 1.0, pal.border);
+        } else {
+            fill_round_rect(dc, ux, uy, badge_sz, badge_sz, badge_sz * 0.5, pal.card_active);
+            stroke_round_rect(dc, ux + 0.5, uy + 0.5, (badge_sz - 1.0).max(1.0), (badge_sz - 1.0).max(1.0), badge_sz * 0.5, 1.0, pal.border);
+            draw_text(dc, "\u{E77B}", &engine.fonts.icon_sm, ux, uy, badge_sz, badge_sz, pal.text_primary);
+        }
         draw_text(
             dc,
             &username,
@@ -872,18 +1118,22 @@ impl StartMenuFlyout {
         );
         self.hits.push((r_user, StartAction::OpenFolder(up.clone())));
 
-        // Compact hover-only icon buttons: Settings, Downloads, Documents, Desktop
-        let quick_btns = [
-            ("\u{E713}", s.ctx_settings, StartAction::OpenSettings),
-            ("\u{E896}", s.folder_downloads, StartAction::OpenFolder(up.join("Downloads"))),
-            ("\u{E8A5}", s.folder_documents, StartAction::OpenFolder(up.join("Documents"))),
-            ("\u{E8FC}", s.folder_desktop, StartAction::OpenFolder(up.join("Desktop"))),
-        ];
+        // Right-aligned Power button (\u{E7E8}) + Quick utility / folder icon buttons
+        let pwr_y = footer_top + ((footer_h - pwr_sz) * 0.5).max(0.0);
+        let r_pwr = HitRect::new(wf - side_pad - pwr_sz, pwr_y, pwr_sz, pwr_sz);
         let mut hovered_tip: Option<(&'static str, HitRect)> = None;
-        let quick_start_x = r_user.x + r_user.w + 8.0;
         let btn_y = footer_top + ((footer_h - btn_sz) * 0.5).max(0.0);
-        for (bi, (glyph, tip, act)) in quick_btns.into_iter().enumerate() {
-            let fr = HitRect::new(quick_start_x + bi as f32 * btn_step, btn_y, btn_sz, btn_sz);
+        let mut quick_btns: Vec<(&'static str, &'static str, StartAction)> = Vec::new();
+        if cfg.start_show_footer_folders {
+            quick_btns.push(("\u{E8FC}", s.folder_desktop, StartAction::OpenFolder(up.join("Desktop"))));
+            quick_btns.push(("\u{E8A5}", s.folder_documents, StartAction::OpenFolder(up.join("Documents"))));
+            quick_btns.push(("\u{E896}", s.folder_downloads, StartAction::OpenFolder(up.join("Downloads"))));
+        }
+        quick_btns.push(("\u{E713}", s.ctx_settings, StartAction::OpenSettings));
+        let mut qx = r_pwr.x - 6.0 - btn_sz;
+        for (glyph, tip, act) in quick_btns.into_iter().rev() {
+            let fr = HitRect::new(qx, btn_y, btn_sz, btn_sz);
+            qx -= btn_step;
             let hov = self.hovered == Some(self.hits.len());
             if hov {
                 fill_round_rect(dc, fr.x, fr.y, fr.w, fr.h, 6.0, pal.card_hover);
@@ -901,10 +1151,6 @@ impl StartMenuFlyout {
             );
             self.hits.push((fr, act));
         }
-
-        // Right: Hover-only Power button (\u{E7E8})
-        let pwr_y = footer_top + ((footer_h - pwr_sz) * 0.5).max(0.0);
-        let r_pwr = HitRect::new(wf - 20.0 - pwr_sz, pwr_y, pwr_sz, pwr_sz);
         let hov_p = self.hovered == Some(self.hits.len()) || self.power_menu_open;
         if hov_p {
             fill_round_rect(
@@ -1146,7 +1392,7 @@ impl StartMenuFlyout {
                         if let Some(entry) = chosen {
                             self.host.stop_caret_blink();
                             self.host.hide();
-                            let _ = shell_open_deelevated(&entry.path.to_string_lossy(), None);
+                            let _ = launch_app_or_shortcut(&entry.path.to_string_lossy());
                         }
                     }
                 }
@@ -1173,7 +1419,48 @@ impl StartMenuFlyout {
                     self.present_after_render(engine, cfg, index, pinned, false, false);
                 }
             }
+            PopupEvent::Down(x, y) => {
+                self.drag_src = None;
+                self.drag_active = false;
+                self.drag_target = None;
+                if self.query.is_empty() && !self.show_all && !self.power_menu_open && self.power_confirm.is_none() {
+                    if let Some((_, idx)) = self.pinned_tile_rects.iter().find(|(r, _)| r.contains(x, y)) {
+                        self.drag_src = Some(*idx);
+                        self.drag_origin = (x, y);
+                        self.drag_cur = (x, y);
+                    }
+                }
+            }
             PopupEvent::Move(x, y) => {
+                if let Some(src) = self.drag_src {
+                    self.drag_cur = (x, y);
+                    let dx = x - self.drag_origin.0;
+                    let dy = y - self.drag_origin.1;
+                    if !self.drag_active && (dx * dx + dy * dy) >= 64.0 {
+                        self.drag_active = true;
+                        self.hovered = None;
+                    }
+                    if self.drag_active {
+                        self.drag_target = self
+                            .pinned_tile_rects
+                            .iter()
+                            .min_by(|(ra, _), (rb, _)| {
+                                let ca_x = ra.x + ra.w * 0.5;
+                                let ca_y = ra.y + ra.h * 0.5;
+                                let cb_x = rb.x + rb.w * 0.5;
+                                let cb_y = rb.y + rb.h * 0.5;
+                                let da = (ca_x - x).powi(2) + (ca_y - y).powi(2);
+                                let db = (cb_x - x).powi(2) + (cb_y - y).powi(2);
+                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .map(|(_, ti)| *ti)
+                            .filter(|&ti| ti != src);
+                        self.host.set_cursor(PopupCursor::Hand);
+                        self.render(engine, cfg, index, pinned);
+                        self.present_after_render(engine, cfg, index, pinned, false, false);
+                        return StartSideEffect::None;
+                    }
+                }
                 let nh = self.hits.iter().rposition(|(r, _)| r.contains(x, y));
                 let sh = self.search_rect.contains(x, y);
                 let cursor = if nh.is_some() {
@@ -1193,7 +1480,11 @@ impl StartMenuFlyout {
             }
             PopupEvent::Leave | PopupEvent::Cancel => {
                 self.host.set_cursor(PopupCursor::Arrow);
-                if self.hovered.is_some() || self.search_hovered {
+                let drag_was = self.drag_active || self.drag_src.is_some();
+                self.drag_src = None;
+                self.drag_active = false;
+                self.drag_target = None;
+                if self.hovered.is_some() || self.search_hovered || drag_was {
                     self.hovered = None;
                     self.search_hovered = false;
                     self.render(engine, cfg, index, pinned);
@@ -1208,62 +1499,140 @@ impl StartMenuFlyout {
                     unsafe {
                         let _ = GetCursorPos(&mut pt);
                     }
-                    let items = match target {
-                        RightTarget::PinnedTile(i, name, path) => {
-                            let path_str = path.to_string_lossy().to_string();
-                            let mut v = vec![
-                                ContextMenuEntry::Item {
-                                    label: name,
-                                    icon: MenuIcon::AppIcon {
-                                        key: path_str.clone(),
-                                        source_path: path_str.clone(),
-                                        hwnd: 0,
-                                    },
-                                    danger: false,
-                                    checked: false,
-                                    action: ContextMenuAction::StartLaunch(path.clone()),
-                                },
-                                ContextMenuEntry::Item {
-                                    label: s.ctx_open_folder.to_string(),
-                                    icon: MenuIcon::Glyph("\u{E8B7}"),
-                                    danger: false,
-                                    checked: false,
-                                    action: ContextMenuAction::StartRevealFolder(path),
-                                },
-                                ContextMenuEntry::Separator,
-                            ];
-                            if i > 0 && i < list.len() {
-                                v.push(ContextMenuEntry::Item {
-                                    label: s.ctx_move_left.to_string(),
-                                    icon: MenuIcon::Glyph("\u{E76B}"),
-                                    danger: false,
-                                    checked: false,
-                                    action: ContextMenuAction::StartMove(path_str.clone(), -1),
-                                });
-                            }
-                            if i + 1 < list.len() {
-                                v.push(ContextMenuEntry::Item {
-                                    label: s.ctx_move_right.to_string(),
-                                    icon: MenuIcon::Glyph("\u{E76C}"),
-                                    danger: false,
-                                    checked: false,
-                                    action: ContextMenuAction::StartMove(path_str.clone(), 1),
-                                });
-                            }
+                    let build_app_menu = |pin_index: Option<usize>, name: String, path: PathBuf| -> Vec<ContextMenuEntry> {
+                        let path_str = path.to_string_lossy().to_string();
+                        let is_appsfolder = path_str.starts_with("appsfolder:");
+                        let is_pinned_start = pin_index.is_some()
+                            || list.iter().any(|it| {
+                                it.path.replace('/', "\\").eq_ignore_ascii_case(&path_str.replace('/', "\\"))
+                                    || it.name.eq_ignore_ascii_case(&name)
+                            });
+                        let tb_pin = pinned.iter().find(|tb| {
+                            let te = tb.target_exe.replace('/', "\\");
+                            let lp = tb.lnk_path.to_string_lossy().replace('/', "\\");
+                            let norm = path_str.replace('/', "\\");
+                            (!te.is_empty() && te.eq_ignore_ascii_case(&norm))
+                                || lp.eq_ignore_ascii_case(&norm)
+                                || tb.name.eq_ignore_ascii_case(&name)
+                        });
+                        let mut v = vec![ContextMenuEntry::Item {
+                            label: name.clone(),
+                            icon: MenuIcon::AppIcon {
+                                key: path_str.clone(),
+                                source_path: path_str.clone(),
+                                hwnd: 0,
+                            },
+                            danger: false,
+                            checked: false,
+                            action: ContextMenuAction::StartLaunch(path.clone()),
+                        }];
+                        if !is_appsfolder {
+                            v.push(ContextMenuEntry::Item {
+                                label: s.ctx_run_as_admin.to_string(),
+                                icon: MenuIcon::Glyph("\u{E7EF}"),
+                                danger: false,
+                                checked: false,
+                                action: ContextMenuAction::RunAsAdmin(path_str.clone()),
+                            });
+                        }
+                        v.push(ContextMenuEntry::Separator);
+                        if is_pinned_start {
                             v.push(ContextMenuEntry::Item {
                                 label: s.ctx_unpin_start.to_string(),
                                 icon: MenuIcon::Glyph("\u{E77A}"),
                                 danger: false,
                                 checked: false,
-                                action: ContextMenuAction::StartUnpin(path_str),
+                                action: ContextMenuAction::StartUnpin(path_str.clone()),
                             });
-                            v
+                        } else {
+                            v.push(ContextMenuEntry::Item {
+                                label: s.ctx_pin_start.to_string(),
+                                icon: MenuIcon::Glyph("\u{E718}"),
+                                danger: false,
+                                checked: false,
+                                action: ContextMenuAction::StartPin(name.clone(), path.clone()),
+                            });
                         }
-                        RightTarget::AllApp(name, path) => {
+                        if let Some(tb) = tb_pin {
+                            v.push(ContextMenuEntry::Item {
+                                label: s.ctx_unpin_taskbar.to_string(),
+                                icon: MenuIcon::Glyph("\u{E77A}"),
+                                danger: false,
+                                checked: false,
+                                action: ContextMenuAction::StartUnpinFromTaskbar(name.clone(), tb.lnk_path.clone()),
+                            });
+                        } else {
+                            v.push(ContextMenuEntry::Item {
+                                label: s.ctx_pin_taskbar.to_string(),
+                                icon: MenuIcon::Glyph("\u{E718}"),
+                                danger: false,
+                                checked: false,
+                                action: ContextMenuAction::StartPinToTaskbar(name, path.clone()),
+                            });
+                        }
+                        if let Some(i) = pin_index {
+                            if i > 0 && i < list.len() {
+                                v.push(ContextMenuEntry::Separator);
+                                v.push(ContextMenuEntry::Item {
+                                    label: s.ctx_move_to_top.to_string(),
+                                    icon: MenuIcon::Glyph("\u{E74A}"),
+                                    danger: false,
+                                    checked: false,
+                                    action: ContextMenuAction::StartMoveToTop(path_str.clone()),
+                                });
+                            }
+                        }
+                        let mut more = vec![
+                            ContextMenuEntry::Item {
+                                label: s.start_back_to_pinned.to_string(),
+                                icon: MenuIcon::Glyph("\u{E72B}"),
+                                danger: false,
+                                checked: false,
+                                action: ContextMenuAction::SubmenuBack,
+                            },
+                            ContextMenuEntry::Separator,
+                        ];
+                        if !is_appsfolder {
+                            more.push(ContextMenuEntry::Item {
+                                label: s.ctx_open_folder.to_string(),
+                                icon: MenuIcon::Glyph("\u{E8DA}"),
+                                danger: false,
+                                checked: false,
+                                action: ContextMenuAction::StartRevealFolder(path.clone()),
+                            });
+                            more.push(ContextMenuEntry::Item {
+                                label: s.ctx_properties.to_string(),
+                                icon: MenuIcon::Glyph("\u{E946}"),
+                                danger: false,
+                                checked: false,
+                                action: ContextMenuAction::ShowProperties(path.clone()),
+                            });
+                        }
+                        let aumid = path_str.strip_prefix("appsfolder:").map(ToString::to_string);
+                        more.push(ContextMenuEntry::Item {
+                            label: s.ctx_app_uninstall.to_string(),
+                            icon: MenuIcon::Glyph("\u{E74D}"),
+                            danger: false,
+                            checked: false,
+                            action: ContextMenuAction::OpenAppUninstall(aumid),
+                        });
+                        v.push(ContextMenuEntry::Item {
+                            label: s.ctx_more.to_string(),
+                            icon: MenuIcon::Glyph("\u{E712}"),
+                            danger: false,
+                            checked: false,
+                            action: ContextMenuAction::OpenSubmenu(more),
+                        });
+                        v
+                    };
+                    let items = match target {
+                        RightTarget::PinnedTile(i, name, path) => build_app_menu(Some(i), name, path),
+                        RightTarget::AllApp(name, path) => build_app_menu(None, name, path),
+                        RightTarget::RecentItem(name, path) => {
                             let path_str = path.to_string_lossy().to_string();
                             vec![
                                 ContextMenuEntry::Item {
-                                    label: name.clone(),
+                                    label: name,
                                     icon: MenuIcon::AppIcon {
                                         key: path_str.clone(),
                                         source_path: path_str,
@@ -1275,18 +1644,17 @@ impl StartMenuFlyout {
                                 },
                                 ContextMenuEntry::Item {
                                     label: s.ctx_open_folder.to_string(),
-                                    icon: MenuIcon::Glyph("\u{E8B7}"),
+                                    icon: MenuIcon::Glyph("\u{E8DA}"),
                                     danger: false,
                                     checked: false,
                                     action: ContextMenuAction::StartRevealFolder(path.clone()),
                                 },
-                                ContextMenuEntry::Separator,
                                 ContextMenuEntry::Item {
-                                    label: s.ctx_pin_start.to_string(),
-                                    icon: MenuIcon::Glyph("\u{E718}"),
+                                    label: s.ctx_properties.to_string(),
+                                    icon: MenuIcon::Glyph("\u{E946}"),
                                     danger: false,
                                     checked: false,
-                                    action: ContextMenuAction::StartPin(name, path),
+                                    action: ContextMenuAction::ShowProperties(path),
                                 },
                             ]
                         }
@@ -1299,12 +1667,27 @@ impl StartMenuFlyout {
                 }
             }
             PopupEvent::Up(x, y) => {
+                if self.drag_active {
+                    let src = self.drag_src.take();
+                    let tgt = self.drag_target.take();
+                    self.drag_active = false;
+                    if let (Some(from), Some(to)) = (src, tgt) {
+                        let mut list = self.effective_pinned(cfg, index, pinned);
+                        if reorder_pinned_items(&mut list, from, to) {
+                            return StartSideEffect::PinnedItemsChanged(list);
+                        }
+                    }
+                    self.render(engine, cfg, index, pinned);
+                    self.present_after_render(engine, cfg, index, pinned, false, false);
+                    return StartSideEffect::None;
+                }
+                self.drag_src = None;
                 // Reverse iterate so topmost overlays (Power Menu Popover) receive hits first!
                 if let Some((_, act)) = self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).cloned() {
                     match act {
                         StartAction::Launch(p) => {
                             self.host.hide();
-                            let _ = shell_open_deelevated(&p.to_string_lossy(), None);
+                            let _ = launch_app_or_shortcut(&p.to_string_lossy());
                         }
                         StartAction::OpenFolder(p) => {
                             self.host.hide();
@@ -1593,5 +1976,30 @@ mod tests {
         };
         let _ = idx;
         assert!(tiles.is_empty());
+    }
+
+    #[test]
+    fn start_menu_layout_ex_and_pinned_drag_reorder_work() {
+        let mut cfg = Config::default();
+        let (w_std, h_std, _c, _r, rec_h) = compute_start_menu_layout_ex(&cfg, true, false, None);
+        assert_eq!(w_std, 640);
+        assert!(rec_h > 100.0);
+        cfg.start_menu_layout = StartMenuLayout::Compact;
+        cfg.start_show_recent = false;
+        let (w_cmp, h_cmp, _c, _r, rec_off) = compute_start_menu_layout_ex(&cfg, true, false, None);
+        assert_eq!(w_cmp, 560);
+        assert_eq!(rec_off, 0.0);
+        assert!(h_cmp < h_std);
+
+        let mut items = vec![
+            StartShortcut { name: "A".into(), path: "a.exe".into() },
+            StartShortcut { name: "B".into(), path: "b.exe".into() },
+            StartShortcut { name: "C".into(), path: "c.exe".into() },
+        ];
+        assert!(reorder_pinned_items(&mut items, 2, 0));
+        assert_eq!(items[0].name, "C");
+        assert_eq!(items[1].name, "A");
+        assert_eq!(items[2].name, "B");
+        assert!(!reorder_pinned_items(&mut items, 1, 1));
     }
 }

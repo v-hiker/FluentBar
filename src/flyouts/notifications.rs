@@ -23,7 +23,7 @@ use crate::services::indexer::IndexStore;
 use crate::services::notifications::{
     format_filetime_label, format_history_timestamp, notification_matches_query,
 };
-use crate::services::{NotificationItem, ServiceCmd, ServiceHub, SystemState};
+use crate::services::{NotificationItem, ServiceHub, SystemState};
 use crate::taskbar::IconCache;
 
 pub enum NotifAction {
@@ -66,6 +66,7 @@ pub struct NotificationFlyout {
     notif_images: HashMap<String, Option<(ID2D1Bitmap, f32, f32)>>,
     surface_gen: u64,
     expanded_apps: HashSet<String>,
+    collapsed_apps: HashSet<String>,
     tab: NotifTab,
     search_query: String,
     search_focused: bool,
@@ -94,6 +95,7 @@ impl NotificationFlyout {
             notif_images: HashMap::new(),
             surface_gen: 0,
             expanded_apps: HashSet::new(),
+            collapsed_apps: HashSet::new(),
             tab: NotifTab::Unread,
             search_query: String::new(),
             search_focused: false,
@@ -199,7 +201,7 @@ impl NotificationFlyout {
     }
 
     pub fn render(&mut self, engine: &RenderEngine, cfg: &Config, sys: &SystemState, index: &IndexStore) {
-        let w = 396i32;
+        let w = cfg.notif_panel_width.clamp(340, 520);
         if let Some((_, ts)) = self.copied_feedback {
             if ts.elapsed() >= Duration::from_millis(1400) {
                 self.copied_feedback = None;
@@ -523,15 +525,23 @@ impl NotificationFlyout {
         let measure_card = |cache: &mut HashMap<String, Option<(ID2D1Bitmap, f32, f32)>>,
                             item: &NotificationItem|
          -> CardMetrics {
-            let hero = get_notif_img(cache, &item.hero_image, 720, 360).map(|(bmp, bw, bh)| {
-                let hh = (body_w * (bh / bw)).clamp(78.0, 132.0);
-                (bmp, hh)
-            });
+            let hero = if cfg.notif_show_images {
+                get_notif_img(cache, &item.hero_image, 720, 360).map(|(bmp, bw, bh)| {
+                    let hh = (body_w * (bh / bw)).clamp(78.0, 132.0);
+                    (bmp, hh)
+                })
+            } else {
+                None
+            };
             let logo = get_notif_img(cache, &item.logo_image, 128, 128).map(|(bmp, _, _)| bmp);
-            let inline = get_notif_img(cache, &item.inline_image, 720, 360).map(|(bmp, bw, bh)| {
-                let ih = (body_w * (bh / bw)).clamp(60.0, 128.0);
-                (bmp, ih)
-            });
+            let inline = if cfg.notif_show_images {
+                get_notif_img(cache, &item.inline_image, 720, 360).map(|(bmp, bw, bh)| {
+                    let ih = (body_w * (bh / bw)).clamp(60.0, 128.0);
+                    (bmp, ih)
+                })
+            } else {
+                None
+            };
             let text_w = if logo.is_some() {
                 (body_w - 56.0).max(80.0)
             } else {
@@ -724,7 +734,72 @@ impl NotificationFlyout {
             }
         };
 
-        if self.tab == NotifTab::Unread {
+        if self.tab == NotifTab::Unread && !cfg.notif_group_by_app {
+            let mut fcards: Vec<(&NotificationItem, CardMetrics)> = Vec::with_capacity(unread_filtered.len());
+            let mut total_h = 0.0f32;
+            for item in unread_filtered {
+                let cm = measure_card(notif_images_cache, item);
+                total_h += cm.card_h + 6.0;
+                fcards.push((item, cm));
+            }
+            self.content_h = total_h.max(0.0);
+            let max_s = (self.content_h - self.last_view_h).max(0.0);
+            self.scroll_y = self.scroll_y.clamp(0.0, max_s);
+
+            unsafe {
+                dc.PushAxisAlignedClip(
+                    &D2D_RECT_F { left: 10.0, top: body_top, right: wf - 10.0, bottom: clip_bottom },
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+            }
+
+            let mut y = body_top - self.scroll_y;
+            for (item, cm) in fcards {
+                let card = HitRect::new(card_x, y, card_w, cm.card_h);
+                if card.y + card.h >= body_top && card.y <= clip_bottom {
+                    let hov_card = self.hovered_card == Some(item.id);
+                    fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, if hov_card { pal.card_hover } else { pal.card_bg });
+                    stroke_round_rect(dc, card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 8.0, 1.0, pal.border);
+                    if let Some(rcard) = clip_hit_y(card) {
+                        self.card_rects.push((rcard, item.clone(), false));
+                    }
+                    if let Some(p) = resolve_notif_icon_path(item, index) {
+                        let cache_k = format!("notif:{p}");
+                        if let Some(bmp) = self.icons.get_or_extract(dc, &cache_k, &p, 0) {
+                            draw_bitmap(
+                                dc,
+                                &bmp,
+                                D2D_RECT_F {
+                                    left: card.x + 12.0,
+                                    top: card.y + 8.0,
+                                    right: card.x + 28.0,
+                                    bottom: card.y + 24.0,
+                                },
+                            );
+                        } else {
+                            draw_text(dc, "\u{E737}", &engine.fonts.icon_xs, card.x + 11.0, card.y + 7.0, 18.0, 18.0, pal.accent);
+                        }
+                    } else {
+                        draw_text(dc, "\u{E737}", &engine.fonts.icon_xs, card.x + 11.0, card.y + 7.0, 18.0, 18.0, pal.accent);
+                    }
+                    let ts_lbl = format_filetime_label(item.arrival_time, lang);
+                    let meta = format!("{} · {}", item.app_name, ts_lbl);
+                    draw_text_clipped(
+                        dc,
+                        &meta,
+                        &engine.fonts.caption,
+                        card.x + 33.0,
+                        card.y + 7.0,
+                        (card.w - 116.0).max(60.0),
+                        18.0,
+                        pal.text_secondary,
+                    );
+                    draw_card_actions(&mut self.hits, &mut hover_tooltip, item, card, false, hov_card);
+                    draw_card_body(item, &cm, card, pal.text_primary);
+                }
+                y += cm.card_h + 6.0;
+            }
+        } else if self.tab == NotifTab::Unread {
             struct GroupLayout<'a> {
                 app_id: String,
                 list: Vec<&'a NotificationItem>,
@@ -738,7 +813,12 @@ impl NotificationFlyout {
                 let Some(list) = groups.remove(&app_id) else {
                     continue;
                 };
-                let expanded = force_expand || self.expanded_apps.contains(&app_id);
+                let expanded = force_expand
+                    || if cfg.notif_expand_groups_default {
+                        !self.collapsed_apps.contains(&app_id)
+                    } else {
+                        self.expanded_apps.contains(&app_id)
+                    };
                 let show_count = visible_group_card_count(list.len(), expanded);
                 let mut cards = Vec::with_capacity(show_count);
                 total_h += 30.0;
@@ -1252,16 +1332,35 @@ impl NotificationFlyout {
                             }
                         }
                         NotifHitAct::Dnd => return NotifAction::ToggleDnd,
-                        NotifHitAct::ClearAll => hub.send(ServiceCmd::ClearNotifications),
-                        NotifHitAct::ClearHistory => hub.clear_notification_history_now(),
+                        NotifHitAct::ClearAll => {
+                            hub.clear_notifications_now();
+                            self.scroll_y = 0.0;
+                            self.hovered = None;
+                            self.hovered_card = None;
+                            let fresh = hub.snapshot();
+                            self.redraw_if_visible(engine, cfg, &fresh, index);
+                        }
+                        NotifHitAct::ClearHistory => {
+                            hub.clear_notification_history_now();
+                            self.scroll_y = 0.0;
+                            self.hovered = None;
+                            self.hovered_card = None;
+                            let fresh = hub.snapshot();
+                            self.redraw_if_visible(engine, cfg, &fresh, index);
+                        }
                         NotifHitAct::OpenSystemSettings => {
                             self.host.hide();
                             shell_open("ms-settings:notifications", None);
                         }
-                        NotifHitAct::DismissItem(id) => hub.dismiss_notification_now(id),
+                        NotifHitAct::DismissItem(id) => {
+                            hub.dismiss_notification_now(id);
+                            let fresh = hub.snapshot();
+                            self.redraw_if_visible(engine, cfg, &fresh, index);
+                        }
                         NotifHitAct::DeleteHistoryItem(id) => {
                             hub.delete_history_notification_now(id);
-                            self.redraw_if_visible(engine, cfg, sys, &index);
+                            let fresh = hub.snapshot();
+                            self.redraw_if_visible(engine, cfg, &fresh, index);
                         }
                         NotifHitAct::CopyItem(id, txt) => {
                             if copy_text_to_clipboard(self.host.hwnd, &txt) {
@@ -1274,9 +1373,19 @@ impl NotificationFlyout {
                             let fresh = hub.snapshot();
                             self.redraw_if_visible(engine, cfg, &fresh, index);
                         }
-                        NotifHitAct::DismissGroup(app_id) => hub.send(ServiceCmd::DismissAppNotifications(app_id)),
+                        NotifHitAct::DismissGroup(app_id) => {
+                            hub.dismiss_app_notifications_now(app_id);
+                            self.hovered = None;
+                            self.hovered_card = None;
+                            let fresh = hub.snapshot();
+                            self.redraw_if_visible(engine, cfg, &fresh, index);
+                        }
                         NotifHitAct::ToggleExpand(app_id) => {
-                            if !self.expanded_apps.remove(&app_id) {
+                            if cfg.notif_expand_groups_default {
+                                if !self.collapsed_apps.remove(&app_id) {
+                                    self.collapsed_apps.insert(app_id);
+                                }
+                            } else if !self.expanded_apps.remove(&app_id) {
                                 self.expanded_apps.insert(app_id);
                             }
                             self.redraw_if_visible(engine, cfg, sys, index);

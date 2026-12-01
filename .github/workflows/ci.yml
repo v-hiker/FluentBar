@@ -80,6 +80,18 @@ jobs:
         shell: pwsh
         run: cargo "+$env:RUST_VERSION" build --locked --release --target $env:RUST_TARGET
 
+      - name: Install NSIS
+        shell: pwsh
+        run: ./scripts/install-nsis.ps1
+
+      - name: Build NSIS installer
+        shell: pwsh
+        run: ./scripts/build-installer.ps1 -ExePath "target/$env:RUST_TARGET/release/fluentbar.exe" -OutputPath "dist/FluentBar-x64-setup.exe"
+
+      - name: Verify installer silent install, upgrade, and uninstall
+        shell: pwsh
+        run: ./scripts/smoke-installer.ps1 -InstallerPath "dist/FluentBar-x64-setup.exe"
+
       - name: Verify double-click upgrade from v0.0.1
         if: inputs.release_tag != '' && inputs.release_tag != 'v0.0.1' && github.repository == 'v-hiker/FluentBar'
         shell: pwsh
@@ -91,17 +103,22 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $executable = Get-Item -LiteralPath "target/$env:RUST_TARGET/release/fluentbar.exe"
-          if ($executable.Length -eq 0) {
-            throw 'Release executable is empty.'
+          $installer = Get-Item -LiteralPath "dist/FluentBar-x64-setup.exe"
+          if ($executable.Length -eq 0 -or $installer.Length -eq 0) {
+            throw 'Release executable or installer is empty.'
           }
           $imports = objdump -p $executable.FullName
           if ($imports -match 'DLL Name:\s+(libgcc|libstdc\+\+|libwinpthread|libssp|libatomic|msys-)') {
             throw 'Release executable requires a MinGW runtime DLL.'
           }
           New-Item -ItemType Directory -Path 'release-assets' | Out-Null
+          Copy-Item -LiteralPath $installer.FullName -Destination 'release-assets/FluentBar-x64-setup.exe'
           Copy-Item -LiteralPath $executable.FullName -Destination 'release-assets/FluentBar.exe'
-          $checksum = (Get-FileHash -LiteralPath 'release-assets/FluentBar.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$checksum  FluentBar.exe" | Set-Content -LiteralPath 'release-assets/FluentBar.exe.sha256' -Encoding utf8NoBOM
+          $setupHash = (Get-FileHash -LiteralPath 'release-assets/FluentBar-x64-setup.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash -LiteralPath 'release-assets/FluentBar.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$setupHash  FluentBar-x64-setup.exe" | Set-Content -LiteralPath 'release-assets/FluentBar-x64-setup.exe.sha256' -Encoding utf8NoBOM
+          "$exeHash  FluentBar.exe" | Set-Content -LiteralPath 'release-assets/FluentBar.exe.sha256' -Encoding utf8NoBOM
+          @("$setupHash  FluentBar-x64-setup.exe", "$exeHash  FluentBar.exe") | Set-Content -LiteralPath 'release-assets/SHA256SUMS.txt' -Encoding utf8NoBOM
 
       - name: Store release assets
         if: inputs.release_tag != ''

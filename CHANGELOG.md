@@ -4,6 +4,23 @@ All notable changes to **FluentBar** are documented in this file following [Keep
 
 > Publishing workflow: when pushing a `v0.0.x` tag, GitHub Actions extracts the matching `## [v0.0.x]` section from this file as the Release notes; if no manual entry exists yet, commits since the previous tag are automatically parsed and grouped (`⚠️ Breaking Changes` / `✨ Features` / `🐛 Bug Fixes` / `⚡ Performance` / `♻️ Refactor` / `📝 Documentation` / `🔧 Build & CI` / `📦 Other Changes`).
 
+## [v0.0.4] - 2026-12-01
+
+### ✨ Features
+- **packaging**: add signed-ready NSIS x64 installer (`FluentBar-x64-setup.exe`) with ACL-hardened Program Files install, Start Menu shortcut, Apps & Features uninstaller (restoring the native taskbar), in-app installer updates, and privilege-safe portable autostart guards
+- **start-menu**: redesign Start Menu with configurable compact/standard/spacious Windows 11 proportions, real Windows account avatar, ad-free two-column Recent items, `FOLDERID_AppsFolder` UWP/MSIX indexing, and drag-to-reorder pinned tiles
+- **context-menu**: complete bidirectional Taskbar and Start Menu app context menus with floating hover side submenus (`More`), menu width clamping, and magnified taskbar icon zoom lock on right-click with overlap-free menu anchoring
+- **settings**: add layout, badge style, notification width/grouping/preview, and clock/calendar size & single-line customization options
+- **taskbar**: upgrade window minimize/restore warp/trapezoid animations and TSF language bar button discovery
+
+### 🐛 Bug Fixes
+- **notifications**: persist `ClearWatermark` across `LIMIT` windows and honor read history so cleared notifications never reappear when new toasts arrive
+- **context-menu**: keep the floating side submenu open across outer menu margins, diagonal pointer sweeps, and sibling pane clicks/focus transitions
+- **taskbar**: suppress continuous hover bounce during context-menu zoom locks and clear stale hover slots cleanly when pointers leave the bar
+
+### 🔧 Build & CI
+- **ci**: build, smoke-test, checksum (`SHA256SUMS.txt`), and publish both `FluentBar-x64-setup.exe` and `FluentBar.exe` on `v0.0.x` releases
+
 ## [v0.0.3] - 2026-12-01
 
 ### ✨ Features

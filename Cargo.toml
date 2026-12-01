@@ -1,6 +1,6 @@
 [package]
 name = "fluentbar"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2021"
 description = "Windows taskbar"
 license = "MIT"
@@ -81,6 +81,7 @@ windows = { version = "0.58", features = [
     "Win32_Devices_Properties",
     "Win32_Devices_Display",
     "Win32_Security",
+    "Win32_Security_Authorization",
 ] }
 
 [profile.release]

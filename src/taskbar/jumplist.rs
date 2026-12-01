@@ -1133,10 +1133,27 @@ fn collect_candidate_appids(entry: &TaskbarEntry, exe_path: &str) -> Vec<String>
         ("brave", "Brave"),
         ("vivaldi", "Vivaldi"),
         ("opera", "Opera"),
+        ("windowsterminal", "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"),
+        ("code", "Microsoft.VisualStudioCode"),
+        ("notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
     ] {
         if exe_stem == stem {
             push_unique_candidate(&mut candidates, root);
         }
+    }
+    if !exe_stem.is_empty() {
+        let elec = format!("electron.app.{exe_stem}");
+        push_unique_candidate(&mut candidates, &elec);
+    }
+    let clean_name: String = entry
+        .label
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if !clean_name.is_empty() {
+        let elec_name = format!("electron.app.{clean_name}");
+        push_unique_candidate(&mut candidates, &elec_name);
     }
 
     for norm_exe in normalize_exe_for_jumplist_hash(exe_path) {

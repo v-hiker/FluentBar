@@ -2,6 +2,7 @@ pub mod audio;
 pub mod bluetooth;
 pub mod brightness;
 pub mod indexer;
+pub mod install;
 pub mod media;
 pub mod notifications;
 pub mod telemetry;
@@ -282,6 +283,7 @@ struct ServiceMedSig {
     first_notif_id: i64,
     notif_hist_len: usize,
     notif_hist_pinned: usize,
+    notif_hist_read: usize,
 }
 
 fn service_med_sig(st: &SystemState) -> ServiceMedSig {
@@ -297,6 +299,7 @@ fn service_med_sig(st: &SystemState) -> ServiceMedSig {
         first_notif_id: st.notifications.first().map(|n| n.id).unwrap_or(0),
         notif_hist_len: st.notification_history.len(),
         notif_hist_pinned: st.notification_history.iter().filter(|n| n.pinned).count(),
+        notif_hist_read: st.notification_history.iter().filter(|n| n.read).count(),
     }
 }
 
@@ -362,6 +365,7 @@ pub enum ServiceCmd {
     DeleteHistoryNotification(i64),
     ClearNotificationHistory,
     TogglePinNotification(i64),
+    SetPinNotification(i64, bool),
     Shutdown,
 }
 
@@ -966,6 +970,10 @@ impl ServiceHub {
                                 notifications::toggle_pin(&state_bg, id);
                                 post_update();
                             }
+                            ServiceCmd::SetPinNotification(id, pinned) => {
+                                notifications::set_pin(&state_bg, id, pinned);
+                                post_update();
+                            }
                         }
                         },
                         Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -1077,6 +1085,16 @@ impl ServiceHub {
         self.send(ServiceCmd::DismissNotification(id));
     }
 
+    pub fn dismiss_app_notifications_now(&self, app_id: String) {
+        notifications::dismiss_app_in_memory(&self.state, &app_id);
+        self.send(ServiceCmd::DismissAppNotifications(app_id));
+    }
+
+    pub fn clear_notifications_now(&self) {
+        notifications::clear_all_in_memory(&self.state);
+        self.send(ServiceCmd::ClearNotifications);
+    }
+
     pub fn delete_history_notification_now(&self, id: i64) {
         notifications::delete_history_in_memory(&self.state, id);
         self.send(ServiceCmd::DeleteHistoryNotification(id));
@@ -1088,8 +1106,9 @@ impl ServiceHub {
     }
 
     pub fn toggle_pin_notification_now(&self, id: i64) {
-        notifications::toggle_pin_in_memory(&self.state, id);
-        self.send(ServiceCmd::TogglePinNotification(id));
+        if let Some(pinned) = notifications::toggle_pin_in_memory(&self.state, id) {
+            self.send(ServiceCmd::SetPinNotification(id, pinned));
+        }
     }
 
     pub fn snapshot(&self) -> SystemState {

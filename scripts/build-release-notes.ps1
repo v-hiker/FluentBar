@@ -303,14 +303,37 @@ if (-not $body) {
 }
 
 $footer = New-Object System.Collections.Generic.List[string]
+$footer.Add('### 📦 下载说明 / Downloads')
+$footer.Add('')
+$footer.Add('| 版本 | 文件 | 说明 |')
+$footer.Add('| --- | --- | --- |')
+$footer.Add('| **安装版（推荐）** | `FluentBar-x64-setup.exe` | 安装到 `Program Files`（受管理员权限保护），提供开始菜单快捷方式、标准卸载入口与应用内安装器更新 |')
+$footer.Add('| **便携版** | `FluentBar.exe` | 单文件直接运行，与安装版共用 `%APPDATA%\FluentBar\config.toml` 配置 |')
+
 if ($ChecksumPath) {
     $resolvedChecksum = Resolve-PsPath -Path $ChecksumPath
     if (Test-Path -LiteralPath $resolvedChecksum -PathType Leaf) {
-        $rawHash = ([System.IO.File]::ReadAllText($resolvedChecksum, [System.Text.Encoding]::UTF8)).Trim()
-        if ($rawHash) {
-            $hashToken = ($rawHash -split '\s+')[0].ToLowerInvariant()
+        $rawLines = [System.IO.File]::ReadAllLines($resolvedChecksum, [System.Text.Encoding]::UTF8)
+        $checksumItems = New-Object System.Collections.Generic.List[string]
+        foreach ($rawLine in $rawLines) {
+            $trimmed = $rawLine.Trim()
+            if (-not $trimmed) { continue }
+            if ($trimmed -match '^(?<hash>[0-9a-fA-F]{64})\s+\*?(?<file>.+)$') {
+                $hashToken = $Matches['hash'].ToLowerInvariant()
+                $fileToken = [System.IO.Path]::GetFileName($Matches['file'].Trim())
+                $checksumItems.Add("- ``$fileToken`` SHA-256: ``$hashToken``")
+            } elseif ($trimmed -match '^(?<hash>[0-9a-fA-F]{64})$') {
+                $hashToken = $Matches['hash'].ToLowerInvariant()
+                $fallbackName = [System.IO.Path]::GetFileName($resolvedChecksum) -replace '\.sha256$', ''
+                $checksumItems.Add("- ``$fallbackName`` SHA-256: ``$hashToken``")
+            }
+        }
+        if ($checksumItems.Count -gt 0) {
+            $footer.Add('')
             $footer.Add('### 🔐 Checksums')
-            $footer.Add("- ``FluentBar.exe`` SHA-256: ``$hashToken``")
+            foreach ($ci in $checksumItems) {
+                $footer.Add($ci)
+            }
         }
     }
 }

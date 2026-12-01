@@ -200,20 +200,20 @@ pub fn current_version_changelog(lang: Lang) -> (&'static str, &'static [&'stati
         (
             concat!("FluentBar v", env!("CARGO_PKG_VERSION"), " · 稳定版"),
             &[
-                "• 新增内置硬件性能监控栏（零内核驱动采集 CPU/GPU/内存/磁盘/网络，支持四套展示样式、右键不关闭快捷面板及分组拖拽设置）。",
-                "• 新增玻璃/磨砂模式实时背景亮度采集与水平分段对比度自适应，黑色壁纸或深色窗口下文字与图标自动清晰反色。",
-                "• 修复快捷控制中心点击未保存 Wi-Fi 跳转系统设置页的问题，新增原生内联密码输入（WPA3/WPA2/WPA/WEP）与错误提示。",
-                "• 优化遥测按需采样与零分配渲染热路径，并将「状态栏显示项」归入快捷控制页、拆出独立的「滚轮调节音量」开关。",
+                "• 新增 NSIS 标准安装版与安装目录 ACL 安全校验：默认安装至 Program Files（受管理员保护），提供开始菜单快捷方式、系统“已安装的应用”卸载入口（自动还原原生任务栏）及安装器原地升级；便携版在非保护目录下限制为标准权限自启。",
+                "• 开始菜单对齐 Windows 11 原版比例并支持视觉与内容升级：支持紧凑/标准/舒展三种尺寸、真实系统账户头像、无广告两列“最近使用”推荐区、UWP/MSIX 应用索引与固定磁贴拖拽重排。",
+                "• 补全任务栏与开始菜单双向应用右键菜单，新增悬停侧边展开“更多”二级子菜单、右键图标保持放大锁定并防遮挡避让，以及通知角标/面板宽度、开始菜单和日历排版设置。",
+                "• 修复通知“全部清除”后收到新通知复现的问题、解决多处窗口切换最小化/还原动效与 TSF 输入法状态采集细节，并消除二级子菜单移动失焦与图标持续跳动问题。",
             ],
         )
     } else {
         (
             concat!("FluentBar v", env!("CARGO_PKG_VERSION"), " · Stable"),
             &[
-                "• Added built-in taskbar performance monitor (zero-driver PDH/NVML CPU/GPU/RAM/Disk/Net telemetry, 4 visual styles, right-click quick panel, and grouped drag-to-reorder settings).",
-                "• Added real-time Glass/Acrylic backdrop luminance sampling with per-segment contrast adaptation on dark wallpapers and windows.",
-                "• Fixed Quick Settings Wi-Fi Connect opening Windows Settings; added native inline password entry (WPA3/WPA2/WPA/WEP) and error feedback.",
-                "• Added demand-driven telemetry polling, zero-allocation PDH buffer reuse, zero-clone monitor rendering, and a dedicated scroll-to-volume toggle.",
+                "• Added NSIS x64 installer and directory ACL hardening: installs to protected Program Files with Start Menu shortcut, standard Apps & Features uninstaller (restoring the native taskbar), and in-app installer updates; portable copies restrict autostart elevation in unprotected folders.",
+                "• Redesigned Start Menu with Windows 11 proportions, real Windows account avatar, ad-free Recent items, UWP/MSIX AppsFolder indexing, and drag-to-reorder pinned tiles.",
+                "• Completed bidirectional Taskbar/Start app context menus with floating hover submenus, magnified-icon zoom lock on right-click without menu overlap, and layout controls for Start Menu, Notifications, and Clock & Calendar.",
+                "• Fixed cleared notifications reappearing on new toasts, improved window minimize/restore warp animations and TSF IME detection, and resolved floating submenu dismissal and continuous icon hover bounce.",
             ],
         )
     }
@@ -534,60 +534,109 @@ fn asset_arch_matches_current(low: &str) -> i8 {
     }
 }
 
+fn line_mentions_asset_name(line: &str, target_name_low: &str) -> bool {
+    if target_name_low.is_empty() {
+        return false;
+    }
+    line.split(|c: char| c.is_whitespace() || matches!(c, '`' | ':' | '=' | '(' | ')' | '*' | ',' | '[' | ']'))
+        .any(|tok| {
+            let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+            let file_part = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+            file_part.eq_ignore_ascii_case(target_name_low)
+        })
+}
+
+fn line_mentions_other_artifact(line: &str, target_name_low: &str) -> bool {
+    line.split(|c: char| c.is_whitespace() || matches!(c, '`' | ':' | '=' | '(' | ')' | '*' | ',' | '[' | ']'))
+        .any(|tok| {
+            let clean = tok
+                .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+                .to_ascii_lowercase();
+            let file_part = clean.rsplit(['/', '\\']).next().unwrap_or(&clean);
+            (file_part.ends_with(".exe")
+                || file_part.ends_with(".msi")
+                || file_part.ends_with(".zip"))
+                && (target_name_low.is_empty() || file_part != target_name_low)
+        })
+}
+
+fn find_first_sha256_token(line: &str) -> Option<String> {
+    for part in line.split(|c: char| c.is_whitespace() || matches!(c, '`' | ':' | '=' | '(' | ')' | ',')) {
+        let clean = part.trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+        if clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(clean.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
 pub fn parse_sha256_from_text(text: &str, asset_name: &str) -> Option<String> {
     let target_name = asset_name.trim().to_ascii_lowercase();
     let extract_hex = |s: &str| -> Option<String> {
-        let tok: String = s
-            .trim()
+        let trimmed = s.trim();
+        let tok: String = trimmed
             .chars()
             .take_while(|c| c.is_ascii_hexdigit())
             .collect();
-        if tok.len() == 64 && s.trim()[tok.len()..].chars().next().is_none_or(|c| !c.is_ascii_hexdigit()) {
+        if tok.len() == 64 && trimmed[tok.len()..].chars().next().is_none_or(|c| !c.is_ascii_hexdigit()) {
             Some(tok.to_ascii_lowercase())
         } else {
             None
         }
     };
 
-    let mut single_hash: Option<String> = None;
-    let mut non_empty_lines = 0usize;
+    let mut unnamed_hash: Option<String> = None;
+    let mut unnamed_count = 0usize;
+    let mut saw_named_artifact = false;
+
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() {
             continue;
         }
-        non_empty_lines += 1;
-        if let Some(rest) = line.strip_prefix("SHA256:").or_else(|| line.strip_prefix("sha256:")) {
-            if let Some(h) = extract_hex(rest) {
+        if !target_name.is_empty() && line_mentions_asset_name(line, &target_name) {
+            if let Some(h) = find_first_sha256_token(line) {
                 return Some(h);
             }
         }
-        if line.contains("SHA256") || line.contains("sha256") {
-            for part in line.split(|c: char| c.is_whitespace() || matches!(c, '`' | ':' | '=' | '(' | ')')) {
-                if part.len() == 64 && part.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Some(part.to_ascii_lowercase());
-                }
-            }
+        if line_mentions_other_artifact(line, &target_name) {
+            saw_named_artifact = true;
+            continue;
         }
+
         if let Some(h) = extract_hex(line) {
             let rest = line[64..].trim().trim_start_matches('*').trim();
             if rest.is_empty() {
-                single_hash = Some(h);
-            } else if !target_name.is_empty() {
-                let file_part = rest.rsplit(['/', '\\']).next().unwrap_or(rest).to_ascii_lowercase();
-                if file_part == target_name {
-                    return Some(h);
+                unnamed_hash = Some(h);
+                unnamed_count += 1;
+            } else {
+                saw_named_artifact = true;
+                if !target_name.is_empty() {
+                    let file_part = rest.rsplit(['/', '\\']).next().unwrap_or(rest).to_ascii_lowercase();
+                    if file_part == target_name {
+                        return Some(h);
+                    }
                 }
+            }
+            continue;
+        }
+
+        let low = line.to_ascii_lowercase();
+        if low.contains("sha256") || low.contains("sha-256") {
+            if let Some(h) = find_first_sha256_token(line) {
+                unnamed_hash = Some(h);
+                unnamed_count += 1;
             }
         }
     }
-    if non_empty_lines == 1 {
-        return single_hash;
+
+    if !saw_named_artifact && unnamed_count == 1 {
+        return unnamed_hash;
     }
     None
 }
 
-fn parse_single_release_object(obj_src: &str) -> Option<(ReleaseInfo, bool)> {
+fn parse_single_release_object(obj_src: &str, prefer_installer: bool) -> Option<(ReleaseInfo, bool)> {
     let fields = extract_top_level_json_slices(obj_src);
     if fields.is_empty() {
         return None;
@@ -674,6 +723,14 @@ fn parse_single_release_object(obj_src: &str) -> Option<(ReleaseInfo, bool)> {
                         let rank = if low.ends_with(".exe") {
                             if arch < 0 {
                                 1
+                            } else if prefer_installer {
+                                if is_installer_asset_name(&low) {
+                                    if arch > 0 { 6 } else { 5 }
+                                } else if arch > 0 {
+                                    4
+                                } else {
+                                    3
+                                }
                             } else if is_installer_asset_name(&low) {
                                 3
                             } else if arch > 0 {
@@ -699,14 +756,22 @@ fn parse_single_release_object(obj_src: &str) -> Option<(ReleaseInfo, bool)> {
                 idx = end;
             }
             let asset_low = asset_name.to_ascii_lowercase();
+            let mut sums_checksum_url = String::new();
             for (cname, curl) in checksum_candidates {
                 let clow = cname.to_ascii_lowercase();
                 if !asset_low.is_empty() && clow == format!("{asset_low}.sha256") {
                     exact_checksum_url = curl;
                     break;
+                } else if clow == "sha256sums.txt" || clow == "checksums.txt" || clow.contains("sha256sums") {
+                    if sums_checksum_url.is_empty() {
+                        sums_checksum_url = curl;
+                    }
                 } else if generic_checksum_url.is_empty() {
                     generic_checksum_url = curl;
                 }
+            }
+            if exact_checksum_url.is_empty() && !sums_checksum_url.is_empty() {
+                exact_checksum_url = sums_checksum_url;
             }
         }
     }
@@ -737,10 +802,14 @@ fn parse_single_release_object(obj_src: &str) -> Option<(ReleaseInfo, bool)> {
 
 /// Parses either a single GitHub release JSON object (`/releases/latest`)
 /// or an array of releases (`/releases`), skipping drafts and (when `!include_prerelease`) prereleases.
-pub fn parse_github_release_json(body: &str, include_prerelease: bool) -> Option<ReleaseInfo> {
+pub fn parse_github_release_json_for_install(
+    body: &str,
+    include_prerelease: bool,
+    prefer_installer: bool,
+) -> Option<ReleaseInfo> {
     let trimmed = body.trim();
     if trimmed.starts_with('{') {
-        let (info, draft) = parse_single_release_object(trimmed)?;
+        let (info, draft) = parse_single_release_object(trimmed, prefer_installer)?;
         if draft || (!include_prerelease && info.prerelease) {
             return None;
         }
@@ -762,7 +831,7 @@ pub fn parse_github_release_json(body: &str, include_prerelease: bool) -> Option
                 break;
             }
             let end = find_matching_delim(trimmed, idx, b'{', b'}')?;
-            if let Some((info, draft)) = parse_single_release_object(&trimmed[idx..end]) {
+            if let Some((info, draft)) = parse_single_release_object(&trimmed[idx..end], prefer_installer) {
                 if !draft && (include_prerelease || !info.prerelease) {
                     return Some(info);
                 }
@@ -771,6 +840,11 @@ pub fn parse_github_release_json(body: &str, include_prerelease: bool) -> Option
         }
     }
     None
+}
+
+/// Parses GitHub release JSON preferring portable executables (legacy default).
+pub fn parse_github_release_json(body: &str, include_prerelease: bool) -> Option<ReleaseInfo> {
+    parse_github_release_json_for_install(body, include_prerelease, false)
 }
 
 fn strip_markdown_inline(input: &str) -> String {
@@ -1241,7 +1315,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hasher.finalize_hex()
 }
 
-pub fn validate_pe_header_bytes(bytes: &[u8]) -> Result<(), String> {
+fn validate_pe_header_inner(bytes: &[u8], allow_x86_installer: bool) -> Result<(), String> {
     if bytes.len() < 0x100 {
         return Err("File is too small to be a valid Windows executable".to_string());
     }
@@ -1262,24 +1336,35 @@ pub fn validate_pe_header_bytes(bytes: &[u8]) -> Result<(), String> {
     } else {
         0x8664u16
     };
-    if machine != expected_machine {
-        return Err(format!(
-            "Architecture mismatch (expected {expected_machine:#06x}, got {machine:#06x})"
-        ));
-    }
     let characteristics = u16::from_le_bytes([bytes[coff + 18], bytes[coff + 19]]);
     if (characteristics & 0x0002) == 0 || (characteristics & 0x2000) != 0 {
         return Err("File is a DLL or non-executable PE image".to_string());
     }
     let opt = coff + 20;
     let opt_magic = u16::from_le_bytes([bytes[opt], bytes[opt + 1]]);
-    if opt_magic != 0x020B {
-        return Err("Expected 64-bit PE32+ executable".to_string());
+    if machine == expected_machine && opt_magic == 0x020B {
+        return Ok(());
     }
-    Ok(())
+    if allow_x86_installer && machine == 0x014C && opt_magic == 0x010B {
+        return Ok(());
+    }
+    if machine != expected_machine {
+        return Err(format!(
+            "Architecture mismatch (expected {expected_machine:#06x}, got {machine:#06x})"
+        ));
+    }
+    Err("Expected 64-bit PE32+ executable".to_string())
 }
 
-pub fn validate_pe_executable_bytes(bytes: &[u8]) -> Result<(), String> {
+pub fn validate_pe_header_bytes(bytes: &[u8]) -> Result<(), String> {
+    validate_pe_header_inner(bytes, false)
+}
+
+pub fn validate_pe_installer_header_bytes(bytes: &[u8]) -> Result<(), String> {
+    validate_pe_header_inner(bytes, true)
+}
+
+pub fn validate_update_payload_bytes(bytes: &[u8], is_installer: bool) -> Result<(), String> {
     if bytes.len() < MIN_UPDATE_EXE_BYTES {
         return Err(format!(
             "Update package is unexpectedly small ({} bytes)",
@@ -1292,7 +1377,11 @@ pub fn validate_pe_executable_bytes(bytes: &[u8]) -> Result<(), String> {
             bytes.len()
         ));
     }
-    validate_pe_header_bytes(bytes)
+    validate_pe_header_inner(bytes, is_installer)
+}
+
+pub fn validate_pe_executable_bytes(bytes: &[u8]) -> Result<(), String> {
+    validate_update_payload_bytes(bytes, false)
 }
 
 fn sanitize_tag_for_filename(tag: &str) -> String {
@@ -1371,8 +1460,9 @@ pub fn restore_pending_update(channel: UpdateChannel) -> Option<UpdateStatus> {
             return None;
         }
     };
+    let is_installer = is_installer_asset_name(&pending.info.asset_name);
     if bytes.len() as u64 != pending.size
-        || validate_pe_executable_bytes(&bytes).is_err()
+        || validate_update_payload_bytes(&bytes, is_installer).is_err()
         || !sha256_hex(&bytes).eq_ignore_ascii_case(&pending.sha256)
     {
         clear_pending_files_in(&dir);
@@ -1770,9 +1860,23 @@ pub fn start_in_app_update_download(
                 return;
             }
 
+            let is_installer = is_installer_asset_name(&info.asset_name);
             let mut expected_sha = info.expected_sha256.clone();
             if expected_sha.is_none() && !info.checksum_asset_url.is_empty() {
-                for (cs_url, _) in build_download_candidates(&info.checksum_asset_url, route, &preferred_proxy) {
+                // Prefer direct GitHub checksums before falling back to configured proxy routes.
+                let mut cs_urls = build_download_candidates(
+                    &info.checksum_asset_url,
+                    UpdateRoute::Direct,
+                    &preferred_proxy,
+                );
+                if route != UpdateRoute::Direct {
+                    for (u, s) in build_download_candidates(&info.checksum_asset_url, route, &preferred_proxy) {
+                        if !cs_urls.iter().any(|(eu, _)| eu == &u) {
+                            cs_urls.push((u, s));
+                        }
+                    }
+                }
+                for (cs_url, _) in cs_urls {
                     if DOWNLOAD_CANCEL.load(AtomicOrdering::Acquire) {
                         break;
                     }
@@ -1784,6 +1888,23 @@ pub fn start_in_app_update_download(
                     }
                 }
             }
+
+            let Some(expected_sha) = expected_sha else {
+                if UPDATE_GEN.load(AtomicOrdering::Acquire) == gen {
+                    if let Ok(mut g) = shared.lock() {
+                        *g = UpdateStatus::Error {
+                            message: if lang == Lang::ZhCn {
+                                "无法获取该版本的 SHA-256 校验值，已拒绝下载安装以保障安全".to_string()
+                            } else {
+                                "Could not obtain SHA-256 checksum for this release; update aborted for safety".to_string()
+                            },
+                            checked_at: local_md_hm_now(),
+                        };
+                    }
+                    post_ready();
+                }
+                return;
+            };
 
             let mut succeeded: Option<(u64, String, String)> = None;
             let mut last_err = String::new();
@@ -1839,19 +1960,17 @@ pub fn start_in_app_update_download(
                             continue;
                         }
                         match std::fs::read(&part_path).map_err(|e| e.to_string()).and_then(|b| {
-                            validate_pe_executable_bytes(&b)?;
+                            validate_update_payload_bytes(&b, is_installer)?;
                             Ok(b)
                         }) {
                             Ok(_) => {
-                                if let Some(exp) = &expected_sha {
-                                    if !actual_sha.eq_ignore_ascii_case(exp) {
-                                        last_err = if lang == Lang::ZhCn {
-                                            "更新包 SHA-256 校验不匹配，已丢弃".to_string()
-                                        } else {
-                                            "Update package SHA-256 verification failed".to_string()
-                                        };
-                                        continue;
-                                    }
+                                if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+                                    last_err = if lang == Lang::ZhCn {
+                                        "更新包 SHA-256 校验不匹配，已丢弃".to_string()
+                                    } else {
+                                        "Update package SHA-256 verification failed".to_string()
+                                    };
+                                    continue;
                                 }
                                 succeeded = Some((size, actual_sha, src.clone()));
                                 break;
@@ -2602,8 +2721,9 @@ pub fn start_github_update_check(
             let checked_at = local_md_hm_now();
             let fallback_releases = format!("https://github.com/{norm_repo}/releases");
 
+            let prefer_installer = crate::services::install::is_installed_build();
             let new_status = match fetch_github_json(&api_path) {
-                Ok((200, body)) => match parse_github_release_json(&body, include_pre) {
+                Ok((200, body)) => match parse_github_release_json_for_install(&body, include_pre, prefer_installer) {
                     Some(info) => {
                         if compare_semver(CURRENT_VERSION, &info.tag_name) == Ordering::Less {
                             if let Some(ready) = restore_pending_update_for_tag(&info.tag_name, channel) {
@@ -3020,5 +3140,78 @@ mod tests {
                 "• monitor: fix light theme chip contrast",
             ]
         );
+    }
+
+    #[test]
+    fn parse_release_prefers_installer_when_installed_and_portable_when_portable() {
+        let release = r#"{
+            "tag_name": "v0.0.4",
+            "assets": [
+                {"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.4/SHA256SUMS.txt"},
+                {"name":"FluentBar-x64-setup.exe","size":4200000,"browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.4/FluentBar-x64-setup.exe"},
+                {"name":"FluentBar-x64-setup.exe.sha256","browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.4/FluentBar-x64-setup.exe.sha256"},
+                {"name":"FluentBar.exe","size":4000000,"browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.4/FluentBar.exe"},
+                {"name":"FluentBar.exe.sha256","browser_download_url":"https://github.com/v-hiker/FluentBar/releases/download/v0.0.4/FluentBar.exe.sha256"}
+            ]
+        }"#;
+
+        let installed = parse_github_release_json_for_install(release, false, true).expect("installed release");
+        assert_eq!(installed.asset_name, "FluentBar-x64-setup.exe");
+        assert!(installed.checksum_asset_url.ends_with("/FluentBar-x64-setup.exe.sha256"));
+
+        let portable = parse_github_release_json_for_install(release, false, false).expect("portable release");
+        assert_eq!(portable.asset_name, "FluentBar.exe");
+        assert!(portable.checksum_asset_url.ends_with("/FluentBar.exe.sha256"));
+    }
+
+    #[test]
+    fn parse_sha256_matches_exact_asset_in_markdown_and_sums_without_cross_match() {
+        let h_setup = "1111111111111111111111111111111111111111111111111111111111111111";
+        let h_exe = "2222222222222222222222222222222222222222222222222222222222222222";
+        let md = format!(
+            "### Checksums\n- `FluentBar-x64-setup.exe` SHA-256: `{h_setup}`\n- `FluentBar.exe` SHA-256: `{h_exe}`\n"
+        );
+        assert_eq!(
+            parse_sha256_from_text(&md, "FluentBar-x64-setup.exe").as_deref(),
+            Some(h_setup)
+        );
+        assert_eq!(
+            parse_sha256_from_text(&md, "FluentBar.exe").as_deref(),
+            Some(h_exe)
+        );
+        assert_eq!(parse_sha256_from_text(&md, "Missing.exe"), None);
+
+        let sums = format!("{h_setup}  FluentBar-x64-setup.exe\n{h_exe}  FluentBar.exe\n");
+        assert_eq!(
+            parse_sha256_from_text(&sums, "FluentBar-x64-setup.exe").as_deref(),
+            Some(h_setup)
+        );
+        assert_eq!(
+            parse_sha256_from_text(&sums, "FluentBar.exe").as_deref(),
+            Some(h_exe)
+        );
+        assert_eq!(parse_sha256_from_text(&sums, "Other.exe"), None);
+    }
+
+    #[test]
+    fn pe_installer_validator_accepts_32bit_nsis_and_rejects_dll_or_portable_32bit() {
+        let mut x86_nsis = vec![0u8; MIN_UPDATE_EXE_BYTES + 128];
+        x86_nsis[0] = b'M';
+        x86_nsis[1] = b'Z';
+        let e_lfanew: u32 = 0x80;
+        x86_nsis[0x3C..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+        let off = e_lfanew as usize;
+        x86_nsis[off..off + 4].copy_from_slice(b"PE\0\0");
+        let coff = off + 4;
+        x86_nsis[coff..coff + 2].copy_from_slice(&0x014Cu16.to_le_bytes());
+        x86_nsis[coff + 18..coff + 20].copy_from_slice(&0x0002u16.to_le_bytes());
+        let opt = coff + 20;
+        x86_nsis[opt..opt + 2].copy_from_slice(&0x010Bu16.to_le_bytes());
+
+        assert!(validate_update_payload_bytes(&x86_nsis, true).is_ok());
+        assert!(validate_update_payload_bytes(&x86_nsis, false).is_err());
+
+        x86_nsis[coff + 18..coff + 20].copy_from_slice(&0x2002u16.to_le_bytes());
+        assert!(validate_update_payload_bytes(&x86_nsis, true).is_err());
     }
 }

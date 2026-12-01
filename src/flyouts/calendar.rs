@@ -8,7 +8,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-use crate::config::{CalendarMonthMode, Config};
+use crate::config::{CalendarMonthMode, CalendarPanelLayout, Config};
 use crate::flyouts::almanac::{compute_almanac, jdn, solar_term_on};
 use crate::flyouts::context_menu::{
     ContextMenuAction, ContextMenuEntry, ContextMenuRequest, MenuIcon,
@@ -979,7 +979,12 @@ impl CalendarFlyout {
         if self.view == CalView::Almanac && !show_lunar {
             self.view = CalView::Days;
         }
-        let pref_w = if self.view == CalView::Almanac {
+        let (layout_dw, layout_dh) = match cfg.calendar_panel_layout {
+            CalendarPanelLayout::Compact => (-34, -32),
+            CalendarPanelLayout::Standard => (0, 0),
+            CalendarPanelLayout::Expanded => (48, 44),
+        };
+        let base_w = if self.view == CalView::Almanac {
             392
         } else if self.view == CalView::DayDetail {
             384
@@ -988,7 +993,7 @@ impl CalendarFlyout {
         } else {
             372
         };
-        let pref_h = if self.view == CalView::Almanac {
+        let base_h = if self.view == CalView::Almanac {
             520
         } else if self.view == CalView::DayDetail {
             468
@@ -999,6 +1004,13 @@ impl CalendarFlyout {
         } else {
             430
         };
+        let pref_w = (base_w + layout_dw).max(320);
+        let mut pref_h = (base_h + layout_dh).max(320);
+        if !cfg.calendar_show_clock_header
+            && !matches!(self.view, CalView::Almanac | CalView::DayDetail | CalView::AnalogClock)
+        {
+            pref_h = (pref_h - 42).max(290);
+        }
         let (w, h) = if let Some(mon) = &self.last_mon {
             let pair = PopupHost::compute_clamped_viewport(pref_w, pref_h, mon);
             self.host.set_size_and_place(pair.0, pair.1, self.last_anchor, mon, false, cfg);
@@ -1040,10 +1052,13 @@ impl CalendarFlyout {
         let compact = hf < 340.0;
         let ultra = hf < 260.0;
         let analog_on = cfg.calendar_show_analog_clock && !ultra;
+        let show_clock_hdr = cfg.calendar_show_clock_header;
         let top_h = if super_short {
             (hf * 0.16).clamp(10.0, 26.0)
         } else if ultra {
-            38.0
+            if show_clock_hdr { 38.0 } else { 28.0 }
+        } else if !show_clock_hdr {
+            if analog_on { 68.0 } else { 40.0 }
         } else if compact {
             62.0
         } else if analog_on {
@@ -1076,7 +1091,12 @@ impl CalendarFlyout {
             format!("{}/{:02}/{:02} {}", self.today_y, self.today_m, self.today_d, s.weekdays_full[wd_today])
         };
 
-        let r_set = HitRect::new(wf - 44.0, if ultra { 6.0 } else if compact { 12.0 } else { 14.0 }, 28.0, if ultra { 24.0 } else { 28.0 });
+        let r_set = HitRect::new(
+            wf - 44.0,
+            if ultra || !show_clock_hdr { 6.0 } else if compact { 12.0 } else { 14.0 },
+            28.0,
+            if ultra { 24.0 } else { 28.0 },
+        );
         let hov_s = self.hovered == Some(self.hits.len());
         fill_round_rect(dc, r_set.x, r_set.y, r_set.w, r_set.h, 7.0, if hov_s { pal.card_hover } else { pal.card_bg });
         draw_text(dc, "\u{E713}", &engine.fonts.icon_sm, r_set.x, r_set.y, r_set.w, r_set.h, pal.text_secondary);
@@ -1084,7 +1104,7 @@ impl CalendarFlyout {
 
         let mut text_right_limit = r_set.x - 10.0;
         if analog_on {
-            let dial_r = if compact { 21.0 } else { 29.0 };
+            let dial_r = if compact || !show_clock_hdr { 21.0 } else { 29.0 };
             let dial_cx = r_set.x - 14.0 - dial_r;
             let dial_cy = top_h * 0.5;
             let dial_box = HitRect::new(
@@ -1111,24 +1131,32 @@ impl CalendarFlyout {
         }
         let text_w = (text_right_limit - 20.0).max(110.0);
 
-        draw_text(
-            dc,
-            &time_str,
-            if ultra {
-                &engine.fonts.body_bold
-            } else if compact || analog_on {
-                &engine.fonts.title_lg
-            } else {
-                &engine.fonts.clock_big
-            },
-            20.0,
-            if ultra { 4.0 } else if compact { 8.0 } else { 12.0 },
-            text_w,
-            if ultra { 18.0 } else if compact { 24.0 } else { 32.0 },
-            pal.text_primary,
-        );
+        if show_clock_hdr {
+            draw_text(
+                dc,
+                &time_str,
+                if ultra {
+                    &engine.fonts.body_bold
+                } else if compact || analog_on {
+                    &engine.fonts.title_lg
+                } else {
+                    &engine.fonts.clock_big
+                },
+                20.0,
+                if ultra { 4.0 } else if compact { 8.0 } else { 12.0 },
+                text_w,
+                if ultra { 18.0 } else if compact { 24.0 } else { 32.0 },
+                pal.text_primary,
+            );
+        }
         if !ultra {
-            let date_y = if compact { 32.0 } else { 44.0 };
+            let date_y = if !show_clock_hdr {
+                (top_h - 24.0).max(4.0) * 0.5
+            } else if compact {
+                32.0
+            } else {
+                44.0
+            };
             if show_lunar {
                 let (sy, sm, sd) = self.selected_date;
                 let sel_lunar = solar_to_lunar(sy, sm, sd);

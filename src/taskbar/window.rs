@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     BackdropMaterial, BarEdge, BarStyle, Config, IconAlign, MiddleClickAction, MultiMonitorMode,
-    SysMonitorLayout, TaskbarOverflowMode,
+    NotifBadgeStyle, TaskbarOverflowMode,
 };
 use crate::flyouts::calendar::{lunar_day_label, lunar_full_string, solar_to_lunar};
 use crate::flyouts::context_menu::{
@@ -542,6 +542,9 @@ struct BarViewState {
     hovered_slot: Option<usize>,
     pressed_slot: Option<usize>,
     hovered_control: Option<BarControlKind>,
+    ctx_locked_cursor_x: Option<f32>,
+    ctx_locked_slot_key: Option<String>,
+    ctx_locked_since: Option<Instant>,
     drag_from: Option<usize>,
     drag_start_pt: Option<POINT>,
     drag_active: bool,
@@ -1378,12 +1381,48 @@ pub(crate) fn compute_overlay_clip_rect(
     }
 }
 
+pub(crate) fn should_allow_hover_bounce(
+    drag_active: bool,
+    tray_drag_active: bool,
+    any_flyout_open: bool,
+    ctx_locked: bool,
+) -> bool {
+    !drag_active && !tray_drag_active && !any_flyout_open && !ctx_locked
+}
+
+pub(crate) fn compute_magnified_app_menu_y(
+    bar_y: i32,
+    bar_h: i32,
+    bar_edge: BarEdge,
+    base_icon_size: f32,
+    locked_scale: f32,
+    dpi_scale: f32,
+) -> i32 {
+    let base_offset = 8;
+    let extra_px = if locked_scale > 1.01 {
+        let sc = dpi_scale.max(1.0);
+        let bar_h_log = (bar_h as f32) / sc;
+        let zoomed_span = base_icon_size * locked_scale + (locked_scale - 1.0) * base_icon_size * 0.18 + 10.0;
+        let stickout_log = (zoomed_span - (bar_h_log - 6.0)).max(0.0);
+        (stickout_log * sc).ceil() as i32
+    } else {
+        0
+    };
+    let offset = base_offset + extra_px;
+    if bar_edge == BarEdge::Top {
+        bar_y + bar_h + offset
+    } else {
+        bar_y - offset
+    }
+}
+
 fn compute_overlay_clip_region_for_bar(
     bar: &BarViewState,
     cfg: &Config,
     vol_osd_active: bool,
 ) -> Option<RECT> {
     let needs_headroom = bar.cursor_local.is_some()
+        || bar.ctx_locked_cursor_x.is_some()
         || bar.hovered_slot.is_some()
         || bar.hovered_control.is_some()
         || bar.drag_active
@@ -2525,6 +2564,9 @@ impl TaskbarManager {
                     hovered_slot: None,
                     pressed_slot: None,
                     hovered_control: None,
+                    ctx_locked_cursor_x: None,
+                    ctx_locked_slot_key: None,
+                    ctx_locked_since: None,
                     drag_from: None,
                     drag_start_pt: None,
                     drag_active: false,
@@ -3476,8 +3518,38 @@ impl TaskbarManager {
     }
 
     pub fn set_open_flyouts(&mut self, flags: OpenFlyoutFlags) {
+        let only_ctx_open = flags.ctx
+            && !flags.start
+            && !flags.search
+            && !flags.task_view
+            && !flags.qs
+            && !flags.cal
+            && !flags.notif
+            && !flags.ime_switcher
+            && !flags.monitor_panel;
+        if !flags.ctx {
+            let mut released_lock = false;
+            for b in &mut self.bars {
+                if b.ctx_locked_cursor_x.take().is_some()
+                    || b.ctx_locked_slot_key.take().is_some()
+                    || b.ctx_locked_since.take().is_some()
+                {
+                    b.hovered_slot = None;
+                    b.cursor_local = None;
+                    b.needs_render = true;
+                    released_lock = true;
+                }
+            }
+            if released_lock {
+                self.wake_vsync();
+            }
+        }
         if flags != OpenFlyoutFlags::default() {
-            self.clear_hover_and_tooltips();
+            if only_ctx_open {
+                self.clear_hover_and_tooltips_preserving_ctx_lock();
+            } else {
+                self.clear_hover_and_tooltips();
+            }
         }
         if self.open_flyouts != flags {
             self.open_flyouts = flags;
@@ -3497,6 +3569,27 @@ impl TaskbarManager {
             b.hovered_slot = None;
             b.pressed_slot = None;
             b.cursor_local = None;
+            b.ctx_locked_cursor_x = None;
+            b.ctx_locked_slot_key = None;
+            b.ctx_locked_since = None;
+            b.needs_render = true;
+        }
+        self.clear_tray_hover_immediately();
+        self.hide_thumbnails_immediately();
+        if !self.is_animating {
+            self.render_all();
+        }
+        self.wake_vsync();
+    }
+
+    fn clear_hover_and_tooltips_preserving_ctx_lock(&mut self) {
+        for b in &mut self.bars {
+            b.hovered_control = None;
+            b.pressed_slot = None;
+            if b.ctx_locked_cursor_x.is_none() {
+                b.hovered_slot = None;
+                b.cursor_local = None;
+            }
             b.needs_render = true;
         }
         self.clear_tray_hover_immediately();
@@ -4330,6 +4423,33 @@ impl TaskbarManager {
         )
     }
 
+    fn is_entry_pinned_to_start(&self, entry: &TaskbarEntry) -> bool {
+        let exe_path = Self::best_entry_file_path(entry).unwrap_or_default().replace('/', "\\");
+        self.cfg.start_pinned_items.iter().any(|item| {
+            let p = item.path.replace('/', "\\");
+            (!exe_path.is_empty() && p.eq_ignore_ascii_case(&exe_path))
+                || (!entry.icon_source.is_empty() && p.eq_ignore_ascii_case(&entry.icon_source))
+                || item.name.eq_ignore_ascii_case(&entry.label)
+        })
+    }
+
+    fn best_entry_file_path(entry: &TaskbarEntry) -> Option<String> {
+        if let Some(p) = entry.pinned.as_ref().filter(|p| !p.target_exe.is_empty()) {
+            return Some(p.target_exe.clone());
+        }
+        if let Some(w) = entry.windows.iter().find(|w| !w.exe_path.is_empty()) {
+            return Some(w.exe_path.clone());
+        }
+        if !entry.icon_source.is_empty() && !entry.icon_source.starts_with("appsfolder:") {
+            return Some(entry.icon_source.clone());
+        }
+        entry
+            .pinned
+            .as_ref()
+            .filter(|p| p.lnk_path.exists())
+            .map(|p| p.lnk_path.to_string_lossy().to_string())
+    }
+
     fn build_app_context_menu(
         &self,
         entry: &TaskbarEntry,
@@ -4338,7 +4458,15 @@ impl TaskbarManager {
     ) -> ContextMenuRequest {
         let lang = Lang::resolve(self.cfg.language);
         let jump_sections = crate::taskbar::jumplist::load_jumplist_sections(entry, lang);
-        Self::build_app_context_menu_from_sections(entry, jump_sections, anchor, is_top, lang)
+        let is_pinned_to_start = self.is_entry_pinned_to_start(entry);
+        Self::build_app_context_menu_from_sections(
+            entry,
+            jump_sections,
+            anchor,
+            is_top,
+            lang,
+            is_pinned_to_start,
+        )
     }
 
     fn build_app_context_menu_from_sections(
@@ -4347,6 +4475,7 @@ impl TaskbarManager {
         anchor: POINT,
         is_top: bool,
         lang: Lang,
+        is_pinned_to_start: bool,
     ) -> ContextMenuRequest {
         let s = strings(lang);
         let mut items = Vec::new();
@@ -4396,6 +4525,18 @@ impl TaskbarManager {
             checked: false,
             action: ContextMenuAction::LaunchApp(entry.clone()),
         });
+        let real_file_path = Self::best_entry_file_path(entry);
+        if let Some(ref admin_target) = real_file_path {
+            if !admin_target.starts_with("appsfolder:") {
+                items.push(ContextMenuEntry::Item {
+                    label: s.ctx_run_as_admin.to_string(),
+                    icon: MenuIcon::Glyph("\u{E7EF}"),
+                    danger: false,
+                    checked: false,
+                    action: ContextMenuAction::RunAsAdmin(admin_target.clone()),
+                });
+            }
+        }
         if let Some(pin) = &entry.pinned {
             items.push(ContextMenuEntry::Item {
                 label: s.ctx_unpin_taskbar.to_string(),
@@ -4413,7 +4554,103 @@ impl TaskbarManager {
                 action: ContextMenuAction::PinTaskbarApp(entry.clone()),
             });
         }
+
+        let mut more_items = vec![
+            ContextMenuEntry::Item {
+                label: s.start_back_to_pinned.to_string(),
+                icon: MenuIcon::Glyph("\u{E72B}"),
+                danger: false,
+                checked: false,
+                action: ContextMenuAction::SubmenuBack,
+            },
+            ContextMenuEntry::Separator,
+            if is_pinned_to_start {
+                ContextMenuEntry::Item {
+                    label: s.ctx_unpin_start.to_string(),
+                    icon: MenuIcon::Glyph("\u{E77A}"),
+                    danger: false,
+                    checked: false,
+                    action: ContextMenuAction::TaskbarUnpinFromStart(entry.clone()),
+                }
+            } else {
+                ContextMenuEntry::Item {
+                    label: s.ctx_pin_start.to_string(),
+                    icon: MenuIcon::Glyph("\u{E718}"),
+                    danger: false,
+                    checked: false,
+                    action: ContextMenuAction::TaskbarPinToStart(entry.clone()),
+                }
+            },
+        ];
+        if let Some(ref p) = real_file_path {
+            more_items.push(ContextMenuEntry::Item {
+                label: s.ctx_open_folder.to_string(),
+                icon: MenuIcon::Glyph("\u{E8DA}"),
+                danger: false,
+                checked: false,
+                action: ContextMenuAction::StartRevealFolder(std::path::PathBuf::from(p)),
+            });
+            more_items.push(ContextMenuEntry::Item {
+                label: s.ctx_properties.to_string(),
+                icon: MenuIcon::Glyph("\u{E946}"),
+                danger: false,
+                checked: false,
+                action: ContextMenuAction::ShowProperties(std::path::PathBuf::from(p)),
+            });
+        }
         if !entry.windows.is_empty() {
+            let primary_hwnd = entry
+                .windows
+                .iter()
+                .find(|w| w.is_active)
+                .map(|w| w.hwnd)
+                .unwrap_or(entry.windows[0].hwnd);
+            more_items.push(ContextMenuEntry::Separator);
+            if !crate::taskbar::is_hwnd_minimized(primary_hwnd) {
+                more_items.push(ContextMenuEntry::Item {
+                    label: s.ctx_minimize_window.to_string(),
+                    icon: MenuIcon::Glyph("\u{E921}"),
+                    danger: false,
+                    checked: false,
+                    action: ContextMenuAction::WindowMinimize(primary_hwnd),
+                });
+            }
+            let can_restore = crate::taskbar::is_hwnd_maximized(primary_hwnd)
+                || crate::taskbar::is_hwnd_minimized(primary_hwnd);
+            more_items.push(ContextMenuEntry::Item {
+                label: if can_restore {
+                    s.ctx_restore_window.to_string()
+                } else {
+                    s.ctx_maximize_window.to_string()
+                },
+                icon: MenuIcon::Glyph(if can_restore { "\u{E923}" } else { "\u{E922}" }),
+                danger: false,
+                checked: false,
+                action: ContextMenuAction::WindowMaximizeOrRestore(primary_hwnd),
+            });
+        }
+        more_items.push(ContextMenuEntry::Separator);
+        let uninstall_aumid = entry
+            .icon_source
+            .strip_prefix("appsfolder:")
+            .map(ToString::to_string);
+        more_items.push(ContextMenuEntry::Item {
+            label: s.ctx_app_uninstall.to_string(),
+            icon: MenuIcon::Glyph("\u{E74D}"),
+            danger: false,
+            checked: false,
+            action: ContextMenuAction::OpenAppUninstall(uninstall_aumid),
+        });
+        items.push(ContextMenuEntry::Item {
+            label: s.ctx_more.to_string(),
+            icon: MenuIcon::Glyph("\u{E712}"),
+            danger: false,
+            checked: false,
+            action: ContextMenuAction::OpenSubmenu(more_items),
+        });
+
+        if !entry.windows.is_empty() {
+            items.push(ContextMenuEntry::Separator);
             items.push(ContextMenuEntry::Item {
                 label: s.ctx_end_task.to_string(),
                 icon: MenuIcon::Glyph("\u{E25B}"),
@@ -4849,16 +5086,26 @@ impl TaskbarManager {
                         bell_col,
                     );
                     if sys.unread_notifications > 0 {
-                        let badge_txt = if sys.unread_notifications > 99 {
-                            "99+".to_string()
-                        } else {
-                            sys.unread_notifications.to_string()
-                        };
-                        let bw = if badge_txt.len() >= 3 { 20.0 } else if badge_txt.len() == 2 { 16.0 } else { 13.0 };
-                        let bx = rx + notif_w - bw - 1.5;
-                        let by = bar_top + 7.5;
-                        bar.surface.fast_fill_round_rect(bx, by, bw, 13.0, 6.5, notif_ink.accent);
-                        bar.surface.fast_draw_text(&badge_txt, &engine.fonts.clock_date, bx, by - 1.0, bw, 14.0, notif_ink.accent_text);
+                        match cfg.notif_badge_style {
+                            NotifBadgeStyle::Count => {
+                                let badge_txt = if sys.unread_notifications > 99 {
+                                    "99+".to_string()
+                                } else {
+                                    sys.unread_notifications.to_string()
+                                };
+                                let bw = if badge_txt.len() >= 3 { 20.0 } else if badge_txt.len() == 2 { 16.0 } else { 13.0 };
+                                let bx = rx + notif_w - bw - 1.5;
+                                let by = bar_top + 7.5;
+                                bar.surface.fast_fill_round_rect(bx, by, bw, 13.0, 6.5, notif_ink.accent);
+                                bar.surface.fast_draw_text(&badge_txt, &engine.fonts.clock_date, bx, by - 1.0, bw, 14.0, notif_ink.accent_text);
+                            }
+                            NotifBadgeStyle::Dot => {
+                                let bx = rx + notif_w - 11.0;
+                                let by = bar_top + 9.0;
+                                bar.surface.fast_fill_round_rect(bx, by, 7.0, 7.0, 3.5, notif_ink.accent);
+                            }
+                            NotifBadgeStyle::Hidden => {}
+                        }
                     }
                 }
                 rx -= 4.0;
@@ -4872,14 +5119,18 @@ impl TaskbarManager {
                 let time_fmt = taskbar_time_format(cfg);
                 let clock_key = taskbar_clock_key(cfg, &st);
                 let clock_sig = format!(
-                    "{lang:?}|{}|{}|{}",
-                    cfg.show_clock_seconds, cfg.clock_time_format, cfg.clock_date_format
+                    "{lang:?}|{}|{}|{}|{}|{}",
+                    cfg.show_clock_seconds,
+                    cfg.clock_time_format,
+                    cfg.clock_date_format,
+                    cfg.clock_show_date,
+                    cfg.clock_single_line,
                 );
                 if clock_key != bar.cached_clock_key || clock_sig != bar.cached_clock_sig {
                     bar.cached_clock_key = clock_key;
                     bar.cached_clock_sig = clock_sig;
                     bar.cached_time_str = format_clock_string(time_fmt, &st, lang);
-                    bar.cached_date_str = if cfg.clock_date_format.trim().is_empty() {
+                    bar.cached_date_str = if !cfg.clock_show_date || cfg.clock_date_format.trim().is_empty() {
                         String::new()
                     } else {
                         format_clock_string(&cfg.clock_date_format, &st, lang)
@@ -4904,7 +5155,14 @@ impl TaskbarManager {
                             w
                         }
                     };
-                    bar.cached_clock_w = tw.max(dw).max(52.0).ceil() + 16.0;
+                    if !bar.cached_date_str.is_empty() && cfg.clock_single_line {
+                        let combo = format!("{}  {}", bar.cached_time_str, bar.cached_date_str);
+                        let combo_meas = normalize_clock_measure_template(&combo);
+                        let cw = engine.measure_text_width(&combo_meas, &engine.fonts.clock_bar, 320.0, 20.0);
+                        bar.cached_clock_w = cw.max(64.0).ceil() + 18.0;
+                    } else {
+                        bar.cached_clock_w = tw.max(dw).max(52.0).ceil() + 16.0;
+                    }
                 }
                 let clock_w = bar.cached_clock_w;
                 rx -= clock_w;
@@ -4917,6 +5175,9 @@ impl TaskbarManager {
                 }
                 if bar.cached_date_str.is_empty() {
                     bar.surface.fast_draw_text(&bar.cached_time_str, &engine.fonts.clock_bar, rx, ctrl_y, clock_w, ctrl_h, clock_ink.text_primary);
+                } else if cfg.clock_single_line {
+                    let single = format!("{}  {}", bar.cached_time_str, bar.cached_date_str);
+                    bar.surface.fast_draw_text(&single, &engine.fonts.clock_bar, rx, ctrl_y, clock_w, ctrl_h, clock_ink.text_primary);
                 } else {
                     let top_off = (bar_h - 36.0) * 0.5;
                     bar.surface.fast_draw_text(&bar.cached_time_str, &engine.fonts.clock_bar, rx, bar_top + top_off, clock_w, 18.0, clock_ink.text_primary);
@@ -6385,6 +6646,9 @@ impl TaskbarManager {
         let Some(idx) = self.bars.iter().position(|b| b.overlay_hwnd == hwnd) else {
             return;
         };
+        if self.open_flyouts.ctx && self.bars[idx].ctx_locked_cursor_x.is_some() {
+            return;
+        }
         if (self.bars[idx].drag_active || self.bars[idx].tray_drag_active)
             && !crate::native::is_primary_mouse_button_down()
         {
@@ -6831,6 +7095,11 @@ impl TaskbarManager {
         };
         let bar = &mut self.bars[idx];
         if bar.drag_from.is_some() || bar.tray_drag_id.is_some() {
+            return;
+        }
+        if self.open_flyouts.ctx && bar.ctx_locked_cursor_x.is_some() {
+            bar.pressed_slot = None;
+            bar.hovered_control = None;
             return;
         }
         bar.cursor_local = None;
@@ -7636,14 +7905,53 @@ impl TaskbarManager {
         let lang = Lang::resolve(self.cfg.language);
         let s = strings(lang);
 
-        // Clear hover/magnify state immediately so popped context menus are never covered by zoomed icons
-        for b in &mut self.bars {
+        let (lx, ly, hit_slot) = {
+            let bar = &self.bars[idx];
+            let lx = x_px as f32 / bar.scale;
+            let ly = y_px as f32 / bar.scale;
+            let hit_slot = bar.slots.iter().position(|slot| {
+                lx >= slot.hit_rect.left as f32
+                    && lx <= slot.hit_rect.right as f32
+                    && ly >= slot.hit_rect.top as f32
+                    && ly <= slot.hit_rect.bottom as f32
+            });
+            (lx, ly, hit_slot)
+        };
+        let keep_magnified = hit_slot.is_some_and(|si| {
+            self.cfg.magnification_enabled
+                && self.bars[idx]
+                    .anim
+                    .scales
+                    .get(si)
+                    .copied()
+                    .unwrap_or(1.0)
+                    > 1.01
+        });
+        for (bi, b) in self.bars.iter_mut().enumerate() {
             b.hovered_control = None;
-            b.cursor_local = None;
-            b.hovered_slot = None;
             b.pressed_slot = None;
+            if bi == idx && keep_magnified {
+                if let Some(si) = hit_slot {
+                    let cx = b
+                        .cursor_local
+                        .map(|(x, _)| x)
+                        .or_else(|| b.slots.get(si).map(|sl| sl.center_x))
+                        .unwrap_or(lx);
+                    b.cursor_local = Some((cx, ly));
+                    b.hovered_slot = Some(si);
+                    b.ctx_locked_cursor_x = Some(cx);
+                    b.ctx_locked_slot_key = b.entries.get(si).map(|e| e.key.clone());
+                    b.ctx_locked_since = Some(Instant::now());
+                }
+            } else {
+                b.cursor_local = None;
+                b.hovered_slot = None;
+                b.ctx_locked_cursor_x = None;
+                b.ctx_locked_slot_key = None;
+                b.ctx_locked_since = None;
+            }
         }
-        let (lx, ly, pt, menu_y, ime_mode_r, ime_brand_r, mon_rect, tray_rects, hit_slot) = {
+        let (pt, menu_y, ime_mode_r, ime_brand_r, mon_rect, tray_rects) = {
             let bar = &mut self.bars[idx];
             bar.anim.sync_len_params(
                 bar.entries.len(),
@@ -7651,9 +7959,23 @@ impl TaskbarManager {
                 self.cfg.spring_response,
                 self.cfg.spring_bounce,
             );
-            let lx = x_px as f32 / bar.scale;
-            let ly = y_px as f32 / bar.scale;
-            let menu_y = if is_top {
+            let menu_y = if let Some(si) = hit_slot.filter(|_| keep_magnified) {
+                let locked_scale = bar
+                    .anim
+                    .scales
+                    .get(si)
+                    .copied()
+                    .unwrap_or(1.0)
+                    .max(self.cfg.max_zoom_scale);
+                compute_magnified_app_menu_y(
+                    bar.bar_y,
+                    bar.bar_h,
+                    self.cfg.bar_edge,
+                    bar.eff_icon_size.max(self.cfg.icon_size),
+                    locked_scale,
+                    bar.scale,
+                )
+            } else if is_top {
                 bar.bar_y + bar.bar_h + 8
             } else {
                 bar.bar_y - 8
@@ -7662,22 +7984,13 @@ impl TaskbarManager {
                 x: bar.ov_x + x_px,
                 y: menu_y,
             };
-            let hit_slot = bar.slots.iter().position(|slot| {
-                lx >= slot.hit_rect.left as f32
-                    && lx <= slot.hit_rect.right as f32
-                    && ly >= slot.hit_rect.top as f32
-                    && ly <= slot.hit_rect.bottom as f32
-            });
             (
-                lx,
-                ly,
                 pt,
                 menu_y,
                 bar.ime_mode_rect,
                 bar.ime_brand_rect,
                 bar.sys_monitor_rect,
                 bar.tray_rects.clone(),
-                hit_slot,
             )
         };
         self.render_bar(idx);
@@ -7719,29 +8032,56 @@ impl TaskbarManager {
                 x: bar.ov_x + x_px,
                 y: bar.ov_y + y_px,
             };
-            let extra_tid = self
-                .last_external_fg
-                .map(|(h, _)| unsafe { GetWindowThreadProcessId(HWND(h as *mut _), None) })
+            let ext_fg = self.last_external_fg_hwnd();
+            let extra_tid = ext_fg
+                .map(|h| unsafe {
+                    let top_tid = GetWindowThreadProcessId(h, None);
+                    if top_tid != 0 {
+                        let mut gti = windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO {
+                            cbSize: std::mem::size_of::<
+                                windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO,
+                            >() as u32,
+                            ..Default::default()
+                        };
+                        if windows::Win32::UI::WindowsAndMessaging::GetGUIThreadInfo(
+                            top_tid,
+                            &mut gti,
+                        )
+                        .is_ok()
+                        {
+                            let fh = if !gti.hwndFocus.0.is_null() {
+                                gti.hwndFocus
+                            } else {
+                                gti.hwndActive
+                            };
+                            if !fh.0.is_null() {
+                                let ftid = GetWindowThreadProcessId(fh, None);
+                                if ftid != 0 {
+                                    return ftid;
+                                }
+                            }
+                        }
+                    }
+                    top_tid
+                })
                 .unwrap_or(0);
-            if self.ime_status.has_mode_button {
-                match try_native_tsf_right_click(hwnd, icon_rc, click_pt, is_top, extra_tid) {
-                    TsfRightClickOutcome::ModernMenu { items, button } => {
-                        self.pending_cmds.push(BarCommand::ShowTsfImeMenu {
-                            anchor: anchor_pt,
-                            align_bottom: !is_top,
-                            items,
-                            button,
-                        });
-                        return;
-                    }
-                    TsfRightClickOutcome::HandledNative => {
-                        self.ime_status = self.query_current_ime_status();
-                        self.render_all();
-                        self.schedule_ime_refresh();
-                        return;
-                    }
-                    TsfRightClickOutcome::NotHandled => {}
+            match try_native_tsf_right_click(hwnd, icon_rc, click_pt, is_top, extra_tid, ext_fg) {
+                TsfRightClickOutcome::ModernMenu { items, button } => {
+                    self.pending_cmds.push(BarCommand::ShowTsfImeMenu {
+                        anchor: anchor_pt,
+                        align_bottom: !is_top,
+                        items,
+                        button,
+                    });
+                    return;
                 }
+                TsfRightClickOutcome::HandledNative => {
+                    self.ime_status = self.query_current_ime_status();
+                    self.render_all();
+                    self.schedule_ime_refresh();
+                    return;
+                }
+                TsfRightClickOutcome::NotHandled => {}
             }
             let mut items = Vec::new();
             if self.ime_status.has_mode_button {
@@ -8086,6 +8426,7 @@ impl TaskbarManager {
             if !bar.needs_render
                 && !clip_dirty
                 && bar.cursor_local.is_none()
+                && bar.ctx_locked_cursor_x.is_none()
                 && bar.anim.is_settled()
                 && tray_settled
                 && bar.auto_hide_slide.value.abs() < 0.003
@@ -8112,11 +8453,51 @@ impl TaskbarManager {
             let now = Instant::now();
             let dt = (now - bar.last_frame).as_secs_f32().clamp(0.002, 0.033);
             bar.last_frame = now;
-            let cursor_x = if bar.drag_active {
-                None
-            } else {
-                bar.cursor_local.map(|(cx, _)| cx)
-            };
+            if bar.ctx_locked_cursor_x.is_some()
+                && !self.open_flyouts.ctx
+                && bar
+                    .ctx_locked_since
+                    .is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(300))
+            {
+                bar.ctx_locked_cursor_x = None;
+                bar.ctx_locked_slot_key = None;
+                bar.ctx_locked_since = None;
+                bar.hovered_slot = None;
+                bar.cursor_local = None;
+                bar.needs_render = true;
+            }
+            if !bar.drag_active
+                && !bar.tray_drag_active
+                && bar.ctx_locked_cursor_x.is_none()
+                && (bar.cursor_local.is_some() || bar.hovered_slot.is_some())
+                && !bar.overlay_hwnd.0.is_null()
+            {
+                let mut cur_pt = POINT::default();
+                if unsafe { GetCursorPos(&mut cur_pt).is_ok() } {
+                    let inside = cur_pt.x >= bar.ov_x - 4
+                        && cur_pt.x <= bar.ov_x + bar.ov_w + 4
+                        && cur_pt.y >= bar.ov_y - 4
+                        && cur_pt.y <= bar.ov_y + bar.ov_h + 4;
+                    if !inside {
+                        bar.cursor_local = None;
+                        bar.hovered_slot = None;
+                        bar.hovered_control = None;
+                        bar.needs_render = true;
+                    }
+                }
+            }
+            if let Some(ref key) = bar.ctx_locked_slot_key {
+                if let Some(si) = bar.entries.iter().position(|e| &e.key == key) {
+                    bar.hovered_slot = Some(si);
+                }
+            }
+            let cursor_x = bar.ctx_locked_cursor_x.or_else(|| {
+                if bar.drag_active {
+                    None
+                } else {
+                    bar.cursor_local.map(|(cx, _)| cx)
+                }
+            });
             let mut targets = compute_target_scales(
                 vis_count.min(bar.entries.len()),
                 base_pitch,
@@ -8129,10 +8510,15 @@ impl TaskbarManager {
             );
             targets.resize(bar.entries.len(), 1.0);
             let mut m = bar.anim.step_params(&targets, dt, self.cfg.animations_enabled, preset, resp, bounce);
-            let active_hover_slot = if bar.drag_active || bar.tray_drag_active || self.open_flyouts != OpenFlyoutFlags::default() {
-                None
-            } else {
+            let active_hover_slot = if should_allow_hover_bounce(
+                bar.drag_active,
+                bar.tray_drag_active,
+                self.open_flyouts != OpenFlyoutFlags::default(),
+                bar.ctx_locked_cursor_x.is_some(),
+            ) {
                 bar.hovered_slot
+            } else {
+                None
             };
             if bar.anim.step_hover_bounce(
                 active_hover_slot,
@@ -10517,6 +10903,7 @@ unsafe extern "system" fn overlay_wndproc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::SysMonitorLayout;
 
     #[test]
     fn resting_app_icon_bounds_align_to_physical_pixels() {
@@ -11330,6 +11717,7 @@ mod tests {
             POINT { x: 100, y: 100 },
             false,
             Lang::ZhCn,
+            false,
         );
         assert!(matches!(&req.items[0], ContextMenuEntry::Header(h) if h == "任务"));
         assert!(matches!(
@@ -11342,23 +11730,66 @@ mod tests {
             } if label == "打开新的无痕式窗口(I)" && launch.args == "--incognito"
         ));
         assert!(matches!(req.items[3], ContextMenuEntry::Separator));
-        assert!(matches!(
-            &req.items[6],
+        assert!(req.items.iter().any(|it| matches!(
+            it,
             ContextMenuEntry::Item {
-                icon: MenuIcon::Glyph("\u{E25B}"),
-                danger: true,
-                action: ContextMenuAction::EndAppTask(_),
+                action: ContextMenuAction::RunAsAdmin(_),
                 ..
             }
-        ));
+        )));
+        assert!(req.items.iter().any(|it| matches!(
+            it,
+            ContextMenuEntry::Item {
+                action: ContextMenuAction::OpenSubmenu(_),
+                ..
+            }
+        )));
+        let end_idx = req
+            .items
+            .iter()
+            .position(|it| {
+                matches!(
+                    it,
+                    ContextMenuEntry::Item {
+                        icon: MenuIcon::Glyph("\u{E25B}"),
+                        danger: true,
+                        action: ContextMenuAction::EndAppTask(_),
+                        ..
+                    }
+                )
+            })
+            .expect("EndAppTask item");
         assert!(matches!(
-            &req.items[7],
+            &req.items[end_idx + 1],
             ContextMenuEntry::Item {
                 icon: MenuIcon::Glyph("\u{F78A}"),
                 action: ContextMenuAction::CloseAppWindows(_),
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn magnified_app_menu_y_clears_zoomed_icon_extent() {
+        let base_bottom = compute_magnified_app_menu_y(1032, 48, BarEdge::Bottom, 28.0, 1.0, 1.0);
+        assert_eq!(base_bottom, 1024);
+        let zoomed_bottom = compute_magnified_app_menu_y(1032, 48, BarEdge::Bottom, 28.0, 1.65, 1.0);
+        assert!(zoomed_bottom < base_bottom, "bottom-bar menu must move higher to avoid overlapping zoomed icon");
+
+        let base_top = compute_magnified_app_menu_y(0, 48, BarEdge::Top, 28.0, 1.0, 1.0);
+        assert_eq!(base_top, 56);
+        let zoomed_top = compute_magnified_app_menu_y(0, 48, BarEdge::Top, 28.0, 1.65, 1.0);
+        assert!(zoomed_top > base_top, "top-bar menu must move lower to avoid overlapping zoomed icon");
+    }
+
+    #[test]
+    fn context_menu_zoom_lock_suppresses_hover_bounce() {
+        assert!(should_allow_hover_bounce(false, false, false, false));
+        assert!(!should_allow_hover_bounce(false, false, true, false));
+        assert!(!should_allow_hover_bounce(false, false, false, true));
+        assert!(!should_allow_hover_bounce(false, false, true, true));
+        assert!(!should_allow_hover_bounce(true, false, false, false));
+        assert!(!should_allow_hover_bounce(false, true, false, false));
     }
 
     #[test]

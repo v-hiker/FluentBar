@@ -40,7 +40,7 @@ jobs:
           name: fluentbar-windows-x64
           path: release-assets
 
-      - name: Verify release tag and executable checksum
+      - name: Verify release tag and asset checksums
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -51,10 +51,18 @@ jobs:
           if ($tagCommit -cne $env:SOURCE_COMMIT) {
             throw 'The release tag no longer points to the commit that was built.'
           }
-          $checksum = (Get-Content -LiteralPath 'release-assets/FluentBar.exe.sha256' -Raw -Encoding utf8).Trim()
-          $actualHash = (Get-FileHash -LiteralPath 'release-assets/FluentBar.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($checksum -cne "$actualHash  FluentBar.exe") {
-            throw 'Release executable SHA-256 does not match the checksum asset.'
+          $expectedLines = @()
+          foreach ($asset in @('FluentBar-x64-setup.exe', 'FluentBar.exe')) {
+            $checksum = (Get-Content -LiteralPath "release-assets/$asset.sha256" -Raw -Encoding utf8).Trim()
+            $actualHash = (Get-FileHash -LiteralPath "release-assets/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($checksum -cne "$actualHash  $asset") {
+              throw "Release $asset SHA-256 does not match its checksum asset."
+            }
+            $expectedLines += "$actualHash  $asset"
+          }
+          $sums = (Get-Content -LiteralPath 'release-assets/SHA256SUMS.txt' -Raw -Encoding utf8).Trim() -replace "`r`n", "`n"
+          if ($sums -cne ($expectedLines -join "`n")) {
+            throw 'Release SHA256SUMS.txt does not match the individual checksums.'
           }
 
       - name: Generate release notes
@@ -66,13 +74,19 @@ jobs:
           ./scripts/build-release-notes.ps1 `
             -Tag $env:GITHUB_REF_NAME `
             -Repository $env:GITHUB_REPOSITORY `
-            -ChecksumPath 'release-assets/FluentBar.exe.sha256' `
+            -ChecksumPath 'release-assets/SHA256SUMS.txt' `
             -OutputPath 'release-notes.md'
 
-      - name: Publish release with both assets
+      - name: Publish release with all assets
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $assets = @('release-assets/FluentBar.exe', 'release-assets/FluentBar.exe.sha256')
+          $assets = @(
+            'release-assets/FluentBar-x64-setup.exe',
+            'release-assets/FluentBar-x64-setup.exe.sha256',
+            'release-assets/FluentBar.exe',
+            'release-assets/FluentBar.exe.sha256',
+            'release-assets/SHA256SUMS.txt'
+          )
           gh release create $env:GITHUB_REF_NAME @assets --repo $env:GITHUB_REPOSITORY --verify-tag --title "FluentBar $env:GITHUB_REF_NAME" --notes-file 'release-notes.md'
