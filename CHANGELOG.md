@@ -4,6 +4,18 @@ All notable changes to **FluentBar** are documented in this file following [Keep
 
 > Publishing workflow: when pushing a `v0.0.x` tag, GitHub Actions extracts the matching `## [v0.0.x]` section from this file as the Release notes; if no manual entry exists yet, commits since the previous tag are automatically parsed and grouped (`⚠️ Breaking Changes` / `✨ Features` / `🐛 Bug Fixes` / `⚡ Performance` / `♻️ Refactor` / `📝 Documentation` / `🔧 Build & CI` / `📦 Other Changes`).
 
+## [v0.0.5] - 2026-12-01
+
+### ✨ Features
+- **start-menu**: add comprehensive Start Menu customization settings (highlight newly installed apps with configurable 3/7/14/30-day window, default view Pinned vs All apps, All apps Grid/List toggle, recent files toggle, top search bar toggle, footer user profile toggle) and highlight newly installed apps with accent badges across Recommended, All apps ("Recently added" section), and Pinned tiles
+- **uninstall**: add direct app uninstallation from Start Menu and Taskbar context menus (`src/services/uninstall.rs`) supporting Win32/MSI/NSIS/Inno/Electron Uninstall registry matching (with `MsiExec /I` -> `/X` normalization and `ShellExecuteExW` UAC elevation) and confirmed UWP/MSIX `Remove-AppxPackage` removal, with clean fallback to Windows Settings
+- **ux**: add thumbnail and tray overflow vertical aim corridors, ellipsis thumbnail titles, thumbnail card right-click menu, Start Menu drag edge auto-scroll, and bolder/higher-contrast taskbar system monitor figures (`12.5pt SemiBold` digits with deeper ink and column headroom)
+
+### 🐛 Bug Fixes
+- **tray**: track `owner_pid` and deduplicate same-process sibling-window tray icon re-registrations (fixing duplicate Wallpaper Engine icons in tray overflow) while preserving multi-instance apps, multi-sensor icons, clickable callbacks, and `NIM_DELETE` semantics
+- **start-menu**: add zero-polling `Start Menu` filesystem and `AppModel\Repository\Packages` registry change watcher, non-dropping refresh queue, icon cache invalidation on index updates, and stale `appsfolder:` / `.lnk` pinned shortcut rebinding when switching from WindowsApp to desktop installer versions
+- **taskbar**: decouple Dock magnification from thumbnail previews and tighten vertical aim corridor leave grace so hover magnification stays smooth after previews appear; add `AppOverflowPopup` `WM_MOUSELEAVE` handling and magnified auto-hide hover margins
+
 ## [v0.0.4] - 2026-12-01
 
 ### ✨ Features

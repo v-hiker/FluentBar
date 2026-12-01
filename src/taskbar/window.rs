@@ -993,20 +993,16 @@ pub(crate) fn point_in_vertical_aim_corridor(
     } else {
         target_rc.top as f32
     };
-    let apex_y = if toward_up {
-        (anchor.y + 4) as f32
-    } else {
-        (anchor.y - 4) as f32
-    };
+    let apex_y = anchor.y as f32;
     if toward_up {
-        if apex_y <= edge_y + 1.0 || (pt.y as f32) > apex_y || (pt.y as f32) < edge_y - 4.0 {
+        if pt.y >= anchor.y || apex_y <= edge_y + 1.0 || (pt.y as f32) < edge_y - 4.0 {
             return false;
         }
         if (pt.y as f32) < edge_y {
             return pt.x >= left_x && pt.x <= right_x;
         }
     } else {
-        if apex_y >= edge_y - 1.0 || (pt.y as f32) < apex_y || (pt.y as f32) > edge_y + 4.0 {
+        if pt.y <= anchor.y || apex_y >= edge_y - 1.0 || (pt.y as f32) > edge_y + 4.0 {
             return false;
         }
         if (pt.y as f32) > edge_y {
@@ -1085,7 +1081,6 @@ pub struct TaskbarManager {
     thumb_grace_until: Option<Instant>,
     thumb_source_bar: Option<usize>,
     thumb_source_key: Option<String>,
-    thumb_locked_cursor_x: Option<f32>,
     thumb_aim_anchor: Option<POINT>,
     thumb_aim_until: Option<Instant>,
     thumb_aim_last_dist: Option<i32>,
@@ -1791,7 +1786,6 @@ impl TaskbarManager {
             thumb_grace_until: None,
             thumb_source_bar: None,
             thumb_source_key: None,
-            thumb_locked_cursor_x: None,
             thumb_aim_anchor: None,
             thumb_aim_until: None,
             thumb_aim_last_dist: None,
@@ -3607,21 +3601,12 @@ impl TaskbarManager {
     }
 
     fn clear_thumb_tracking(&mut self) {
-        let had_lock = self.thumb_locked_cursor_x.take().is_some();
-        let src_bar = self.thumb_source_bar.take();
+        self.thumb_source_bar = None;
         self.thumb_source_key = None;
         self.thumb_aim_anchor = None;
         self.thumb_aim_until = None;
         self.thumb_aim_last_dist = None;
         self.thumb_neighbor_dwell = None;
-        if had_lock {
-            if let Some(b_idx) = src_bar {
-                if let Some(bar) = self.bars.get_mut(b_idx) {
-                    bar.needs_render = true;
-                }
-            }
-            self.wake_vsync();
-        }
     }
 
     pub fn hide_thumbnails_immediately(&mut self) {
@@ -4801,16 +4786,41 @@ impl TaskbarManager {
             });
         }
         more_items.push(ContextMenuEntry::Separator);
-        let uninstall_aumid = entry
-            .icon_source
-            .strip_prefix("appsfolder:")
-            .map(ToString::to_string);
+        let uninstall_target = crate::services::uninstall::AppUninstallTarget {
+            display_name: entry.label.clone(),
+            path: real_file_path
+                .as_ref()
+                .map(std::path::PathBuf::from)
+                .or_else(|| entry.pinned.as_ref().map(|p| p.lnk_path.clone())),
+            exe_path: entry
+                .windows
+                .iter()
+                .find(|w| !w.exe_path.is_empty())
+                .map(|w| std::path::PathBuf::from(&w.exe_path))
+                .or_else(|| {
+                    entry
+                        .pinned
+                        .as_ref()
+                        .filter(|p| !p.target_exe.is_empty())
+                        .map(|p| std::path::PathBuf::from(&p.target_exe))
+                }),
+            aumid: entry
+                .icon_source
+                .strip_prefix("appsfolder:")
+                .map(ToString::to_string)
+                .or_else(|| {
+                    entry
+                        .pinned
+                        .as_ref()
+                        .and_then(|p| p.app_user_model_id.clone())
+                }),
+        };
         more_items.push(ContextMenuEntry::Item {
             label: s.ctx_app_uninstall.to_string(),
             icon: MenuIcon::Glyph("\u{E74D}"),
-            danger: false,
+            danger: true,
             checked: false,
-            action: ContextMenuAction::OpenAppUninstall(uninstall_aumid),
+            action: ContextMenuAction::UninstallApp(uninstall_target),
         });
         items.push(ContextMenuEntry::Item {
             label: s.ctx_more.to_string(),
@@ -5741,6 +5751,7 @@ impl TaskbarManager {
                                 key: inc.key.clone(),
                                 stable_id: inc.id.clone(),
                                 owner_hwnd: 0,
+                                owner_pid: 0,
                                 u_id: 0,
                                 callback_msg: 0,
                                 hicon: inc.hicon,
@@ -7245,28 +7256,26 @@ impl TaskbarManager {
                             .map(|e| &e.key)
                             == self.thumb_source_key.as_ref()
                 });
+                let toward_up = self.cfg.bar_edge != BarEdge::Top;
                 if is_source_slot {
                     self.thumb_grace_until = None;
                     self.thumb_neighbor_dwell = None;
-                    self.thumb_aim_anchor = Some(cur_screen_pt);
-                    self.thumb_aim_until = Some(now + Duration::from_millis(420));
-                    if let Some(rc) = self.thumbnails.as_ref().and_then(|t| t.screen_rect()) {
-                        self.thumb_aim_last_dist = Some(vertical_dist_to_rect_edge(
-                            cur_screen_pt,
-                            rc,
-                            self.cfg.bar_edge != BarEdge::Top,
-                        ));
-                    }
-                    if let Some(si) = new_slot {
-                        if let Some(slot) = self.bars[idx].slots.get(si) {
-                            self.thumb_locked_cursor_x = Some(lx.clamp(
-                                slot.center_x - slot.size * 0.5,
-                                slot.center_x + slot.size * 0.5,
-                            ));
+                    let update_anchor = self.thumb_aim_anchor.is_none_or(|prev| {
+                        if toward_up {
+                            cur_screen_pt.y >= prev.y
+                        } else {
+                            cur_screen_pt.y <= prev.y
+                        }
+                    });
+                    if update_anchor {
+                        self.thumb_aim_anchor = Some(cur_screen_pt);
+                        self.thumb_aim_until = Some(now + Duration::from_millis(420));
+                        if let Some(rc) = self.thumbnails.as_ref().and_then(|t| t.screen_rect()) {
+                            self.thumb_aim_last_dist =
+                                Some(vertical_dist_to_rect_edge(cur_screen_pt, rc, toward_up));
                         }
                     }
                 } else {
-                    let toward_up = self.cfg.bar_edge != BarEdge::Top;
                     let th_rc = self.thumbnails.as_ref().and_then(|t| t.screen_rect());
                     let in_corridor = th_rc
                         .zip(self.thumb_aim_anchor)
@@ -7302,28 +7311,29 @@ impl TaskbarManager {
                             self.thumb_neighbor_dwell = None;
                             self.thumb_grace_until = Some(now + Duration::from_millis(260));
                         }
-                    } else if slot_changed {
+                    } else {
                         self.thumb_aim_anchor = None;
                         self.thumb_aim_until = None;
                         self.thumb_aim_last_dist = None;
-                        self.thumb_neighbor_dwell = None;
-                        self.thumb_locked_cursor_x = None;
-                        if let Some(si) = new_slot {
-                            self.thumb_grace_until = None;
-                            let can_preview = self.cfg.show_thumbnails
-                                && self.bars[idx]
-                                    .entries
-                                    .get(si)
-                                    .is_some_and(|e| !e.windows.is_empty());
-                            if !can_preview {
-                                self.hide_thumbnails_immediately();
+                        let had_dwell = self.thumb_neighbor_dwell.take().is_some();
+                        if slot_changed || had_dwell {
+                            if let Some(si) = new_slot {
+                                self.thumb_grace_until = None;
+                                let can_preview = self.cfg.show_thumbnails
+                                    && self.bars[idx]
+                                        .entries
+                                        .get(si)
+                                        .is_some_and(|e| !e.windows.is_empty());
+                                if !can_preview {
+                                    self.hide_thumbnails_immediately();
+                                } else {
+                                    self.hover_thumb_since = None;
+                                    self.show_thumbnail_for_slot(idx, si);
+                                }
                             } else {
                                 self.hover_thumb_since = None;
-                                self.show_thumbnail_for_slot(idx, si);
+                                self.thumb_grace_until = Some(now + Duration::from_millis(140));
                             }
-                        } else {
-                            self.hover_thumb_since = None;
-                            self.thumb_grace_until = Some(now + Duration::from_millis(260));
                         }
                     }
                 }
@@ -7397,7 +7407,7 @@ impl TaskbarManager {
                     self.thumb_aim_until.is_some_and(|u| now <= u)
                         && point_in_vertical_aim_corridor(pt, anchor, rc, toward_up, 14)
                 });
-            let grace_ms = if in_corridor { 340 } else { 260 };
+            let grace_ms = if in_corridor { 300 } else { 100 };
             self.thumb_grace_until = Some(now + Duration::from_millis(grace_ms));
         }
     }
@@ -8724,11 +8734,6 @@ impl TaskbarManager {
         let now = Instant::now();
         let thumb_vis_here =
             self.thumbnails.as_ref().is_some_and(|t| t.visible) && self.thumb_source_bar == Some(idx);
-        let thumb_lock_x = if thumb_vis_here && self.is_thumb_corridor_or_popup_active_for_bar(idx, now) {
-            self.thumb_locked_cursor_x
-        } else {
-            None
-        };
         let (moving, dirty, force_commit_transform) = {
             let bar = &mut self.bars[idx];
             let dt = (now - bar.last_frame).as_secs_f32().clamp(0.002, 0.033);
@@ -8749,7 +8754,6 @@ impl TaskbarManager {
             if !bar.drag_active
                 && !bar.tray_drag_active
                 && bar.ctx_locked_cursor_x.is_none()
-                && thumb_lock_x.is_none()
                 && (bar.cursor_local.is_some() || bar.hovered_slot.is_some())
                 && !bar.overlay_hwnd.0.is_null()
             {
@@ -8772,7 +8776,7 @@ impl TaskbarManager {
                     bar.hovered_slot = Some(si);
                 }
             }
-            let cursor_x = bar.ctx_locked_cursor_x.or(thumb_lock_x).or_else(|| {
+            let cursor_x = bar.ctx_locked_cursor_x.or_else(|| {
                 if bar.drag_active {
                     None
                 } else {
@@ -8864,30 +8868,6 @@ impl TaskbarManager {
         moving
     }
 
-    fn is_thumb_corridor_or_popup_active_for_bar(&self, idx: usize, now: Instant) -> bool {
-        let Some(th) = self.thumbnails.as_ref().filter(|t| t.visible) else {
-            return false;
-        };
-        if self.thumb_source_bar != Some(idx) {
-            return false;
-        }
-        let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt).is_ok() } {
-            if th.contains_or_near_screen_pt(pt, 14) {
-                return true;
-            }
-            let toward_up = self.cfg.bar_edge != BarEdge::Top;
-            if let (Some(rc), Some(anchor), Some(until)) =
-                (th.screen_rect(), self.thumb_aim_anchor, self.thumb_aim_until)
-            {
-                if now <= until && point_in_vertical_aim_corridor(pt, anchor, rc, toward_up, 14) {
-                    return true;
-                }
-            }
-        }
-        self.thumb_grace_until.is_some_and(|u| now <= u)
-    }
-
     fn show_thumbnail_for_slot(&mut self, b_idx: usize, s_idx: usize) {
         if self.any_flyout_blocks_thumbnails() {
             return;
@@ -8909,13 +8889,6 @@ impl TaskbarManager {
             bar.ov_y + ((slot.center_y + slot.size * 0.5) * bar.scale) as i32
         } else {
             bar.ov_y + ((slot.center_y - slot.size * 0.5) * bar.scale) as i32
-        };
-        let locked_x = if bar.hovered_slot == Some(s_idx) {
-            bar.cursor_local
-                .map(|(cx, _)| cx.clamp(slot.center_x - slot.size * 0.5, slot.center_x + slot.size * 0.5))
-                .unwrap_or(slot.center_x)
-        } else {
-            slot.center_x
         };
         let default_anchor = POINT {
             x: anchor_cx,
@@ -8960,7 +8933,6 @@ impl TaskbarManager {
         }
         self.thumb_source_bar = Some(b_idx);
         self.thumb_source_key = Some(key);
-        self.thumb_locked_cursor_x = Some(locked_x);
         self.thumb_aim_anchor = Some(cur_pt);
         self.thumb_aim_until = Some(now + Duration::from_millis(420));
         self.thumb_aim_last_dist = shown_rc.map(|rc| {
@@ -10466,7 +10438,7 @@ impl TaskbarManager {
         }
         if msg == WM_APP_THUMB_MOUSE_LEAVE {
             if self.thumbnails.as_ref().is_some_and(|t| t.visible) {
-                self.thumb_grace_until = Some(Instant::now() + Duration::from_millis(260));
+                self.thumb_grace_until = Some(Instant::now() + Duration::from_millis(180));
                 self.sync_interact_timer();
             }
             return Some(LRESULT(0));
@@ -11647,6 +11619,7 @@ mod tests {
             key: key.into(),
             stable_id: sid.into(),
             owner_hwnd: 1,
+            owner_pid: 0,
             u_id: 1,
             callback_msg: 0,
             hicon: 0,
@@ -11688,6 +11661,7 @@ mod tests {
             key: key.into(),
             stable_id: sid.into(),
             owner_hwnd: 1,
+            owner_pid: 0,
             u_id: 1,
             callback_msg: 0,
             hicon: 0,
@@ -11730,6 +11704,7 @@ mod tests {
             key: key.into(),
             stable_id: sid.into(),
             owner_hwnd: 10,
+            owner_pid: 0,
             u_id: uid,
             callback_msg: 0,
             hicon: 0,
@@ -11815,6 +11790,7 @@ mod tests {
             key: key.into(),
             stable_id: key.into(),
             owner_hwnd: 1,
+            owner_pid: 0,
             u_id: 1,
             callback_msg: 0,
             hicon: 0,
@@ -11852,6 +11828,7 @@ mod tests {
             key: key.into(),
             stable_id: key.into(),
             owner_hwnd: 1,
+            owner_pid: 0,
             u_id: 1,
             callback_msg: 0,
             hicon: 0,
@@ -12679,6 +12656,21 @@ mod tests {
             true,
             14,
         ));
+        // Pure horizontal move (y == anchor.y) or moving away (y > anchor.y) must NOT trigger corridor debounce
+        assert!(!point_in_vertical_aim_corridor(
+            POINT { x: 560, y: 1040 },
+            anchor_bot,
+            thumb_bot,
+            true,
+            14,
+        ));
+        assert!(!point_in_vertical_aim_corridor(
+            POINT { x: 560, y: 1042 },
+            anchor_bot,
+            thumb_bot,
+            true,
+            14,
+        ));
         // Scrubbing far horizontally along the bottom edge (outside corridor)
         assert!(!point_in_vertical_aim_corridor(
             POINT { x: 860, y: 1038 },
@@ -12693,6 +12685,20 @@ mod tests {
         let thumb_top = RECT { left: 380, top: 56, right: 820, bottom: 214 };
         assert!(point_in_vertical_aim_corridor(
             POINT { x: 565, y: 38 },
+            anchor_top,
+            thumb_top,
+            false,
+            14,
+        ));
+        assert!(!point_in_vertical_aim_corridor(
+            POINT { x: 565, y: 24 },
+            anchor_top,
+            thumb_top,
+            false,
+            14,
+        ));
+        assert!(!point_in_vertical_aim_corridor(
+            POINT { x: 565, y: 22 },
             anchor_top,
             thumb_top,
             false,

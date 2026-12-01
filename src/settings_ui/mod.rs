@@ -567,7 +567,14 @@ enum SettingAct {
     StartCols(usize),
     StartRows(usize),
     StartMenuLayoutMode(StartMenuLayout),
+    StartDefaultAllApps(bool),
+    StartAllAppsGrid(bool),
+    ToggleStartHighlightNewApps,
+    StartNewAppDays(u32),
     ToggleStartShowRecent,
+    ToggleStartShowRecentFiles,
+    ToggleStartShowSearchBar,
+    ToggleStartShowAccountName,
     ToggleStartShowFooterFolders,
     NotifBadgeStyleMode(NotifBadgeStyle),
     NotifPanelWidth,
@@ -5298,6 +5305,58 @@ impl SettingsWindow {
                         ),
                     ],
                 );
+                Self::draw_card_seg(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{E80F}",
+                    s.sec_start_default_view,
+                    &[
+                        (
+                            s.start_view_pinned,
+                            !cfg.start_default_all_apps,
+                            SettingAct::StartDefaultAllApps(false),
+                        ),
+                        (
+                            s.start_view_all_apps,
+                            cfg.start_default_all_apps,
+                            SettingAct::StartDefaultAllApps(true),
+                        ),
+                    ],
+                );
+                Self::draw_card_seg(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{E8A9}",
+                    s.sec_start_all_apps_view,
+                    &[
+                        (
+                            s.view_grid,
+                            cfg.start_all_apps_grid,
+                            SettingAct::StartAllAppsGrid(true),
+                        ),
+                        (
+                            s.view_list,
+                            !cfg.start_all_apps_grid,
+                            SettingAct::StartAllAppsGrid(false),
+                        ),
+                    ],
+                );
                 *y += 6.0;
                 draw_text(
                     dc,
@@ -5322,15 +5381,143 @@ impl SettingsWindow {
                     x,
                     y,
                     w,
+                    "\u{E734}",
+                    s.sec_start_highlight_new,
+                    if lang == Lang::ZhCn {
+                        "在推荐区、全部应用顶部「最近添加」与磁贴上以角标凸显新安装的应用"
+                    } else {
+                        "Highlight newly installed apps with badges in Recommended, All apps, and Pinned"
+                    },
+                    cfg.start_highlight_new_apps,
+                    SettingAct::ToggleStartHighlightNewApps,
+                );
+                if cfg.start_highlight_new_apps {
+                    Self::draw_card_seg(
+                        hits,
+                        clip,
+                        engine,
+                        dc,
+                        fc,
+                        hovered,
+                        pressed,
+                        x,
+                        y,
+                        w,
+                        "\u{E787}",
+                        s.sec_start_new_app_days,
+                        &[
+                            (
+                                if lang == Lang::ZhCn { "3 天" } else { "3d" },
+                                cfg.start_new_app_days == 3,
+                                SettingAct::StartNewAppDays(3),
+                            ),
+                            (
+                                if lang == Lang::ZhCn { "7 天" } else { "7d" },
+                                cfg.start_new_app_days == 7,
+                                SettingAct::StartNewAppDays(7),
+                            ),
+                            (
+                                if lang == Lang::ZhCn { "14 天" } else { "14d" },
+                                cfg.start_new_app_days == 14,
+                                SettingAct::StartNewAppDays(14),
+                            ),
+                            (
+                                if lang == Lang::ZhCn { "30 天" } else { "30d" },
+                                cfg.start_new_app_days == 30,
+                                SettingAct::StartNewAppDays(30),
+                            ),
+                        ],
+                    );
+                }
+                Self::draw_card_toggle(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    pal,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
                     "\u{E81C}",
                     s.sec_start_show_recent,
                     if lang == Lang::ZhCn {
-                        "在开始菜单下半区显示最近打开的文件与项目（无广告）"
+                        "在开始菜单下半区显示最近添加的应用与最近打开的文件（无广告）"
                     } else {
-                        "Display recently opened items in the lower section (ad-free)"
+                        "Display recently added apps and recent files in the lower section (ad-free)"
                     },
                     cfg.start_show_recent,
                     SettingAct::ToggleStartShowRecent,
+                );
+                if cfg.start_show_recent {
+                    Self::draw_card_toggle(
+                        hits,
+                        clip,
+                        engine,
+                        dc,
+                        pal,
+                        fc,
+                        hovered,
+                        pressed,
+                        x,
+                        y,
+                        w,
+                        "\u{E8A5}",
+                        s.sec_start_show_recent_files,
+                        if lang == Lang::ZhCn {
+                            "推荐区除了新安装应用外，也显示最近打开的文档与文件夹"
+                        } else {
+                            "Also include recently opened files and folders alongside new apps"
+                        },
+                        cfg.start_show_recent_files,
+                        SettingAct::ToggleStartShowRecentFiles,
+                    );
+                }
+                Self::draw_card_toggle(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    pal,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{E721}",
+                    s.sec_start_show_search_bar,
+                    if lang == Lang::ZhCn {
+                        "在开始菜单顶部显示搜索框（关闭后仍可直接打字触发搜索）"
+                    } else {
+                        "Display the top search pill (typing still searches even when hidden)"
+                    },
+                    cfg.start_show_search_bar,
+                    SettingAct::ToggleStartShowSearchBar,
+                );
+                Self::draw_card_toggle(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    pal,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{E77B}",
+                    s.sec_start_show_account_name,
+                    if lang == Lang::ZhCn {
+                        "在开始菜单左下角显示当前 Windows 账户头像与用户名"
+                    } else {
+                        "Show your Windows account avatar and name on the bottom left"
+                    },
+                    cfg.start_show_account_name,
+                    SettingAct::ToggleStartShowAccountName,
                 );
                 Self::draw_card_toggle(
                     hits,
@@ -14205,7 +14392,14 @@ impl SettingsWindow {
                     || cfg.start_pinned_cols != def.start_pinned_cols
                     || cfg.start_pinned_rows != def.start_pinned_rows
                     || cfg.start_menu_layout != def.start_menu_layout
+                    || cfg.start_default_all_apps != def.start_default_all_apps
+                    || cfg.start_all_apps_grid != def.start_all_apps_grid
+                    || cfg.start_highlight_new_apps != def.start_highlight_new_apps
+                    || cfg.start_new_app_days != def.start_new_app_days
                     || cfg.start_show_recent != def.start_show_recent
+                    || cfg.start_show_recent_files != def.start_show_recent_files
+                    || cfg.start_show_search_bar != def.start_show_search_bar
+                    || cfg.start_show_account_name != def.start_show_account_name
                     || cfg.start_show_footer_folders != def.start_show_footer_folders
             }
             SettingsTab::Tray => {
@@ -15496,8 +15690,23 @@ impl SettingsWindow {
                         SettingAct::StartCols(c) => cfg.start_pinned_cols = c,
                         SettingAct::StartRows(r) => cfg.start_pinned_rows = r,
                         SettingAct::StartMenuLayoutMode(m) => cfg.start_menu_layout = m,
+                        SettingAct::StartDefaultAllApps(v) => cfg.start_default_all_apps = v,
+                        SettingAct::StartAllAppsGrid(v) => cfg.start_all_apps_grid = v,
+                        SettingAct::ToggleStartHighlightNewApps => {
+                            cfg.start_highlight_new_apps = !cfg.start_highlight_new_apps
+                        }
+                        SettingAct::StartNewAppDays(d) => cfg.start_new_app_days = d.clamp(1, 30),
                         SettingAct::ToggleStartShowRecent => {
                             cfg.start_show_recent = !cfg.start_show_recent
+                        }
+                        SettingAct::ToggleStartShowRecentFiles => {
+                            cfg.start_show_recent_files = !cfg.start_show_recent_files
+                        }
+                        SettingAct::ToggleStartShowSearchBar => {
+                            cfg.start_show_search_bar = !cfg.start_show_search_bar
+                        }
+                        SettingAct::ToggleStartShowAccountName => {
+                            cfg.start_show_account_name = !cfg.start_show_account_name
                         }
                         SettingAct::ToggleStartShowFooterFolders => {
                             cfg.start_show_footer_folders = !cfg.start_show_footer_folders
@@ -15839,7 +16048,14 @@ impl SettingsWindow {
                                     cfg.start_pinned_cols = d.start_pinned_cols;
                                     cfg.start_pinned_rows = d.start_pinned_rows;
                                     cfg.start_menu_layout = d.start_menu_layout;
+                                    cfg.start_default_all_apps = d.start_default_all_apps;
+                                    cfg.start_all_apps_grid = d.start_all_apps_grid;
+                                    cfg.start_highlight_new_apps = d.start_highlight_new_apps;
+                                    cfg.start_new_app_days = d.start_new_app_days;
                                     cfg.start_show_recent = d.start_show_recent;
+                                    cfg.start_show_recent_files = d.start_show_recent_files;
+                                    cfg.start_show_search_bar = d.start_show_search_bar;
+                                    cfg.start_show_account_name = d.start_show_account_name;
                                     cfg.start_show_footer_folders = d.start_show_footer_folders;
                                 }
                                 SettingsTab::Tray => {

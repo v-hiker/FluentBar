@@ -1,12 +1,18 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use std::time::{Duration, UNIX_EPOCH};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Globalization::WideCharToMultiByte;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use crate::native::WM_APP_INDEX_UPDATED;
+use crate::native::{to_wide, WM_APP_INDEX_UPDATED};
+
+static APPS_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static APPS_REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+static LAST_APPS_SCAN_SECS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryKind {
@@ -22,6 +28,7 @@ pub struct SearchEntry {
     pub path: PathBuf,
     pub kind: EntryKind,
     pub initial: char,
+    pub installed_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +45,7 @@ pub struct IndexStore {
     pub apps: Vec<SearchEntry>,
     pub files: Vec<SearchEntry>,
     pub recent: Vec<RecentEntry>,
+    pub generation: u64,
 }
 
 /// Maps the first character of an application name to an A–Z / # index letter,
@@ -103,10 +111,143 @@ pub fn pinyin_initial(name: &str) -> char {
     '#'
 }
 
+pub fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn filetime_to_unix_secs(ft: FILETIME) -> u64 {
+    const WINDOWS_TO_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    if ticks > WINDOWS_TO_UNIX_EPOCH_TICKS {
+        (ticks - WINDOWS_TO_UNIX_EPOCH_TICKS) / 10_000_000
+    } else {
+        0
+    }
+}
+
+pub fn package_full_name_to_family_lower(full_name: &str) -> Option<String> {
+    let mut it = full_name.rsplitn(5, '_');
+    let publisher_id = it.next()?;
+    let _res = it.next()?;
+    let _arch = it.next()?;
+    let _ver = it.next()?;
+    let pkg_name = it.next()?;
+    if pkg_name.is_empty() || publisher_id.is_empty() {
+        return None;
+    }
+    Some(format!("{pkg_name}_{publisher_id}").to_ascii_lowercase())
+}
+
+pub fn is_recently_added_app(installed_secs: u64, now_secs: u64, within_days: u32) -> bool {
+    installed_secs > 0
+        && installed_secs <= now_secs.saturating_add(300)
+        && now_secs.saturating_sub(installed_secs) <= (within_days.clamp(1, 30) as u64) * 86_400
+}
+
+pub fn format_installed_age(installed_secs: u64, now_secs: u64, is_zh: bool) -> String {
+    let age = now_secs.saturating_sub(installed_secs);
+    if age < 86_400 {
+        if is_zh { "今天安装".to_string() } else { "Installed today".to_string() }
+    } else if age < 172_800 {
+        if is_zh { "昨天安装".to_string() } else { "Installed yesterday".to_string() }
+    } else {
+        let days = age / 86_400;
+        if is_zh {
+            format!("{days} 天前安装")
+        } else {
+            format!("Installed {days}d ago")
+        }
+    }
+}
+
+fn collect_uwp_install_timestamps() -> HashMap<String, u64> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_READ,
+    };
+
+    let mut out = HashMap::new();
+    let sub_w = to_wide(
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+    );
+    unsafe {
+        let mut hkey = Default::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey).is_ok() {
+            let mut idx = 0u32;
+            loop {
+                let mut name_buf = [0u16; 260];
+                let mut name_len = name_buf.len() as u32;
+                let mut last_write = FILETIME::default();
+                let res = RegEnumKeyExW(
+                    hkey,
+                    idx,
+                    PWSTR(name_buf.as_mut_ptr()),
+                    &mut name_len,
+                    None,
+                    PWSTR::null(),
+                    None,
+                    Some(&mut last_write),
+                );
+                if res.is_err() {
+                    break;
+                }
+                idx += 1;
+                let sub = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let secs = filetime_to_unix_secs(last_write);
+                if secs > 0 {
+                    if let Some(pfn_lower) = package_full_name_to_family_lower(&sub) {
+                        out.entry(pfn_lower)
+                            .and_modify(|cur| {
+                                if secs > *cur {
+                                    *cur = secs;
+                                }
+                            })
+                            .or_insert(secs);
+                    }
+                }
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    out
+}
+
+fn resolve_uwp_install_secs(
+    aumid: &str,
+    uwp_ts: &HashMap<String, u64>,
+    local_packages_dir: Option<&Path>,
+) -> u64 {
+    let Some((pfn, _)) = aumid.split_once('!') else {
+        return 0;
+    };
+    let pfn_trimmed = pfn.trim();
+    if pfn_trimmed.is_empty() {
+        return 0;
+    }
+    let reg_secs = uwp_ts.get(&pfn_trimmed.to_ascii_lowercase()).copied().unwrap_or(0);
+    let dir_created_secs = local_packages_dir
+        .and_then(|base| {
+            let p = base.join(pfn_trimmed);
+            fs::metadata(&p).ok()?.created().ok()
+        })
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match (reg_secs, dir_created_secs) {
+        (0, d) => d,
+        (r, 0) => r,
+        (r, d) => r.min(d),
+    }
+}
+
 impl IndexStore {
     pub fn start_background(notify_hwnd: Option<HWND>) -> Arc<Mutex<Self>> {
         let store = Arc::new(Mutex::new(Self::default()));
         let bg = Arc::clone(&store);
+        let watcher_store = Arc::clone(&store);
         let raw = notify_hwnd.map(|h| h.0 as isize).unwrap_or(0);
 
         std::thread::Builder::new()
@@ -114,9 +255,11 @@ impl IndexStore {
             .spawn(move || {
                 let apps = scan_start_menu_apps();
                 let recent = scan_recent_items(12);
+                LAST_APPS_SCAN_SECS.store(current_unix_secs(), Ordering::Relaxed);
                 if let Ok(mut g) = bg.lock() {
                     g.apps = apps;
                     g.recent = recent;
+                    g.generation = g.generation.wrapping_add(1);
                 }
                 if raw != 0 {
                     unsafe {
@@ -132,10 +275,89 @@ impl IndexStore {
                         let _ = PostMessageW(HWND(raw as *mut _), WM_APP_INDEX_UPDATED, WPARAM(0), LPARAM(0));
                     }
                 }
+                start_apps_change_watcher(watcher_store, raw);
             })
             .ok();
 
         store
+    }
+
+    pub fn trigger_apps_refresh(store: &Arc<Mutex<Self>>, notify_hwnd: Option<HWND>) {
+        APPS_REFRESH_PENDING.store(true, Ordering::Release);
+        if APPS_REFRESH_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let bg = Arc::clone(store);
+        let raw = notify_hwnd.map(|h| h.0 as isize).unwrap_or(0);
+        if std::thread::Builder::new()
+            .name("fluentbar-index-refresh".into())
+            .spawn(move || {
+                loop {
+                    APPS_REFRESH_PENDING.store(false, Ordering::Release);
+                    let apps = scan_start_menu_apps();
+                    let recent = scan_recent_items(12);
+                    LAST_APPS_SCAN_SECS.store(current_unix_secs(), Ordering::Relaxed);
+                    if let Ok(mut g) = bg.lock() {
+                        g.apps = apps;
+                        g.recent = recent;
+                        g.generation = g.generation.wrapping_add(1);
+                    }
+                    if raw != 0 {
+                        unsafe {
+                            let _ = PostMessageW(HWND(raw as *mut _), WM_APP_INDEX_UPDATED, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    if !APPS_REFRESH_PENDING.load(Ordering::Acquire) {
+                        APPS_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+                        if APPS_REFRESH_PENDING.load(Ordering::Acquire)
+                            && APPS_REFRESH_IN_FLIGHT
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            })
+            .is_err()
+        {
+            APPS_REFRESH_PENDING.store(false, Ordering::Release);
+            APPS_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn maybe_refresh_if_stale(
+        store: &Arc<Mutex<Self>>,
+        notify_hwnd: Option<HWND>,
+        min_interval_secs: u64,
+    ) {
+        let last = LAST_APPS_SCAN_SECS.load(Ordering::Relaxed);
+        if last == 0 {
+            return;
+        }
+        if current_unix_secs().saturating_sub(last) >= min_interval_secs {
+            Self::trigger_apps_refresh(store, notify_hwnd);
+        }
+    }
+
+    pub fn recently_added_apps(&self, now_secs: u64, within_days: u32, limit: usize) -> Vec<SearchEntry> {
+        let mut recent: Vec<SearchEntry> = self
+            .apps
+            .iter()
+            .filter(|a| is_recently_added_app(a.installed_secs, now_secs, within_days))
+            .cloned()
+            .collect();
+        recent.sort_by(|a, b| {
+            b.installed_secs
+                .cmp(&a.installed_secs)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        recent.truncate(limit);
+        recent
     }
 
     pub fn search(&self, query: &str, max_results: usize) -> Vec<SearchEntry> {
@@ -157,17 +379,25 @@ impl IndexStore {
 
 pub fn scan_start_menu_apps() -> Vec<SearchEntry> {
     let mut roots = Vec::new();
+    let mut top_roots = Vec::new();
     if let Some(pd) = std::env::var_os("ProgramData").map(PathBuf::from) {
-        roots.push(pd.join("Microsoft").join("Windows").join("Start Menu").join("Programs"));
+        let sm = pd.join("Microsoft").join("Windows").join("Start Menu");
+        roots.push(sm.join("Programs"));
+        top_roots.push(sm);
     }
     if let Some(ad) = std::env::var_os("APPDATA").map(PathBuf::from) {
-        roots.push(ad.join("Microsoft").join("Windows").join("Start Menu").join("Programs"));
+        let sm = ad.join("Microsoft").join("Windows").join("Start Menu");
+        roots.push(sm.join("Programs"));
+        top_roots.push(sm);
     }
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for root in roots {
         collect_apps_recursive(&root, &mut out, &mut seen, 0);
+    }
+    for top in top_roots {
+        collect_apps_recursive(&top, &mut out, &mut seen, 4);
     }
     collect_appsfolder_uwp_apps(&mut out, &mut seen);
     out.sort_by(|a, b| {
@@ -176,6 +406,160 @@ pub fn scan_start_menu_apps() -> Vec<SearchEntry> {
         key_a.cmp(&key_b).then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     out
+}
+
+fn start_apps_change_watcher(store: Arc<Mutex<IndexStore>>, notify_raw: isize) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    };
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_NOTIFY,
+        REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects, INFINITE};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WatchKind {
+        Dir,
+        Reg,
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("fluentbar-apps-watch".into())
+        .spawn(move || {
+            let mut handles: Vec<HANDLE> = Vec::new();
+            let mut kinds: Vec<WatchKind> = Vec::new();
+            let mut reg_hkey = HKEY::default();
+
+            let dir_flags = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
+            for env_var in ["ProgramData", "APPDATA"] {
+                if let Some(base) = std::env::var_os(env_var).map(PathBuf::from) {
+                    let sm = base.join("Microsoft").join("Windows").join("Start Menu");
+                    if sm.is_dir() {
+                        let w = to_wide(&sm.to_string_lossy());
+                        if let Ok(h) = unsafe { FindFirstChangeNotificationW(PCWSTR(w.as_ptr()), true, dir_flags) } {
+                            if !h.is_invalid() {
+                                handles.push(h);
+                                kinds.push(WatchKind::Dir);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let reg_sub = to_wide(
+                r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+            );
+            unsafe {
+                if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(reg_sub.as_ptr()), 0, KEY_NOTIFY, &mut reg_hkey).is_ok() {
+                    if let Ok(ev) = CreateEventW(None, false, false, PCWSTR::null()) {
+                        if !ev.is_invalid()
+                            && RegNotifyChangeKeyValue(
+                                reg_hkey,
+                                true,
+                                REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+                                ev,
+                                true,
+                            )
+                            .is_ok()
+                        {
+                            handles.push(ev);
+                            kinds.push(WatchKind::Reg);
+                        } else if !ev.is_invalid() {
+                            let _ = CloseHandle(ev);
+                            let _ = RegCloseKey(reg_hkey);
+                            reg_hkey = HKEY::default();
+                        } else {
+                            let _ = RegCloseKey(reg_hkey);
+                            reg_hkey = HKEY::default();
+                        }
+                    } else {
+                        let _ = RegCloseKey(reg_hkey);
+                        reg_hkey = HKEY::default();
+                    }
+                }
+            }
+
+            if handles.is_empty() {
+                return;
+            }
+
+            let rearm = |idx: usize,
+                         handles: &mut Vec<HANDLE>,
+                         kinds: &mut Vec<WatchKind>,
+                         reg_hkey: &mut HKEY| unsafe {
+                match kinds[idx] {
+                    WatchKind::Dir => {
+                        if FindNextChangeNotification(handles[idx]).is_err() {
+                            let h = handles.remove(idx);
+                            kinds.remove(idx);
+                            let _ = FindCloseChangeNotification(h);
+                        }
+                    }
+                    WatchKind::Reg => {
+                        if reg_hkey.0.is_null()
+                            || RegNotifyChangeKeyValue(
+                                *reg_hkey,
+                                true,
+                                REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+                                handles[idx],
+                                true,
+                            )
+                            .is_err()
+                        {
+                            let h = handles.remove(idx);
+                            kinds.remove(idx);
+                            let _ = CloseHandle(h);
+                            if !reg_hkey.0.is_null() {
+                                let _ = RegCloseKey(*reg_hkey);
+                                *reg_hkey = HKEY::default();
+                            }
+                        }
+                    }
+                }
+            };
+
+            while !handles.is_empty() {
+                let wait_res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                let idx = wait_res.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+                if idx >= handles.len() {
+                    break;
+                }
+                rearm(idx, &mut handles, &mut kinds, &mut reg_hkey);
+                if handles.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(800));
+                while !handles.is_empty() {
+                    let drain = unsafe { WaitForMultipleObjects(&handles, false, 0) };
+                    let didx = drain.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+                    if didx >= handles.len() {
+                        break;
+                    }
+                    rearm(didx, &mut handles, &mut kinds, &mut reg_hkey);
+                }
+                let notify = (notify_raw != 0).then_some(HWND(notify_raw as *mut _));
+                IndexStore::trigger_apps_refresh(&store, notify);
+            }
+
+            unsafe {
+                for (h, k) in handles.drain(..).zip(kinds.drain(..)) {
+                    match k {
+                        WatchKind::Dir => {
+                            let _ = FindCloseChangeNotification(h);
+                        }
+                        WatchKind::Reg => {
+                            let _ = CloseHandle(h);
+                        }
+                    }
+                }
+                if !reg_hkey.0.is_null() {
+                    let _ = RegCloseKey(reg_hkey);
+                }
+            }
+        });
 }
 
 fn collect_appsfolder_uwp_apps(out: &mut Vec<SearchEntry>, seen: &mut HashSet<String>) {
@@ -187,6 +571,11 @@ fn collect_appsfolder_uwp_apps(out: &mut Vec<SearchEntry>, seen: &mut HashSet<St
         BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT,
         SHCreateItemInKnownFolder, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
     };
+
+    let uwp_ts = collect_uwp_install_timestamps();
+    let local_packages_dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("Packages"));
 
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
@@ -236,6 +625,11 @@ fn collect_appsfolder_uwp_apps(out: &mut Vec<SearchEntry>, seen: &mut HashSet<St
                         if !seen.insert(key) {
                             continue;
                         }
+                        let installed_secs = if is_uwp {
+                            resolve_uwp_install_secs(&aumid, &uwp_ts, local_packages_dir.as_deref())
+                        } else {
+                            0
+                        };
                         let initial = pinyin_initial(&name);
                         out.push(SearchEntry {
                             name,
@@ -247,6 +641,7 @@ fn collect_appsfolder_uwp_apps(out: &mut Vec<SearchEntry>, seen: &mut HashSet<St
                             path: PathBuf::from(format!("appsfolder:{aumid}")),
                             kind: EntryKind::App,
                             initial,
+                            installed_secs,
                         });
                     }
                     fetched = 0;
@@ -361,12 +756,20 @@ fn collect_apps_recursive(dir: &Path, out: &mut Vec<SearchEntry>, seen: &mut Has
             .unwrap_or("App")
             .to_string();
         let initial = pinyin_initial(&name);
+        let installed_secs = ent
+            .metadata()
+            .ok()
+            .and_then(|m| m.created().or_else(|_| m.modified()).ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         out.push(SearchEntry {
             name,
             subtitle,
             path: p,
             kind: EntryKind::App,
             initial,
+            installed_secs,
         });
     }
 }
@@ -412,6 +815,7 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<SearchEntry>, depth: usize,
             path: p.clone(),
             kind: if is_dir { EntryKind::Folder } else { EntryKind::File },
             initial,
+            installed_secs: 0,
         });
         if is_dir {
             collect_files_recursive(&p, out, depth + 1, limit);
@@ -553,5 +957,72 @@ mod tests {
         assert_eq!(pinyin_initial("桌面"), 'Z');
         assert_eq!(pinyin_initial("Chrome"), 'C');
         assert_eq!(pinyin_initial("7-Zip"), '#');
+    }
+
+    #[test]
+    fn install_timestamps_and_recent_apps_work() {
+        // 2024-01-01T00:00:00Z = 1704067200 Unix secs -> ticks = 133485408000000000
+        let ticks: u64 = 133_485_408_000_000_000;
+        let ft = FILETIME {
+            dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        assert_eq!(filetime_to_unix_secs(ft), 1_704_067_200);
+        assert_eq!(
+            filetime_to_unix_secs(FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }),
+            0
+        );
+
+        assert_eq!(
+            package_full_name_to_family_lower("Microsoft.WindowsTerminal_1.21.10351.0_x64__8wekyb3d8bbwe"),
+            Some("microsoft.windowsterminal_8wekyb3d8bbwe".to_string())
+        );
+        assert!(package_full_name_to_family_lower("MalformedName").is_none());
+
+        let now = 2_000_000_000u64;
+        assert!(is_recently_added_app(now - 3600, now, 7));
+        assert!(is_recently_added_app(now + 100, now, 7));
+        assert!(!is_recently_added_app(now + 900, now, 7));
+        assert!(!is_recently_added_app(now - 8 * 86_400, now, 7));
+        assert!(!is_recently_added_app(0, now, 7));
+        assert!(is_recently_added_app(now - 29 * 86_400, now, 99));
+
+        assert_eq!(format_installed_age(now - 1000, now, true), "今天安装");
+        assert_eq!(format_installed_age(now - 90_000, now, false), "Installed yesterday");
+        assert_eq!(format_installed_age(now - 3 * 86_400, now, true), "3 天前安装");
+
+        let store = IndexStore {
+            apps: vec![
+                SearchEntry {
+                    name: "OldApp".into(),
+                    subtitle: "Old".into(),
+                    path: PathBuf::from("C:\\old.lnk"),
+                    kind: EntryKind::App,
+                    initial: 'O',
+                    installed_secs: now - 40 * 86_400,
+                },
+                SearchEntry {
+                    name: "MidApp".into(),
+                    subtitle: "Mid".into(),
+                    path: PathBuf::from("C:\\mid.lnk"),
+                    kind: EntryKind::App,
+                    initial: 'M',
+                    installed_secs: now - 3 * 86_400,
+                },
+                SearchEntry {
+                    name: "NewApp".into(),
+                    subtitle: "New".into(),
+                    path: PathBuf::from("C:\\new.lnk"),
+                    kind: EntryKind::App,
+                    initial: 'N',
+                    installed_secs: now - 1200,
+                },
+            ],
+            ..Default::default()
+        };
+        let recent = store.recently_added_apps(now, 7, 6);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].name, "NewApp");
+        assert_eq!(recent[1].name, "MidApp");
     }
 }

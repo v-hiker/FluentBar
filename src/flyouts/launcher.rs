@@ -21,6 +21,7 @@ pub struct LauncherFlyout {
     pub host: PopupHost,
     icons: IconCache,
     surface_gen: u64,
+    index_gen: u64,
     query: String,
     results: Vec<SearchEntry>,
     calc_value: Option<String>,
@@ -52,6 +53,7 @@ impl LauncherFlyout {
             host,
             icons: IconCache::new(),
             surface_gen: 0,
+            index_gen: 0,
             query: String::new(),
             results: Vec::new(),
             calc_value: None,
@@ -187,6 +189,10 @@ impl LauncherFlyout {
 
         if self.host.surface.device_generation != self.surface_gen {
             self.surface_gen = self.host.surface.device_generation;
+            self.icons.clear();
+        }
+        if index.generation != self.index_gen {
+            self.index_gen = index.generation;
             self.icons.clear();
         }
         self.host.begin_draw();

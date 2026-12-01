@@ -502,6 +502,12 @@ pub struct Config {
     pub start_pinned_rows: usize,
     pub start_show_recent: bool,
     pub start_show_footer_folders: bool,
+    pub start_highlight_new_apps: bool,
+    pub start_new_app_days: u32,
+    pub start_show_recent_files: bool,
+    pub start_default_all_apps: bool,
+    pub start_show_search_bar: bool,
+    pub start_show_account_name: bool,
     pub start_pinned_items: Vec<StartShortcut>,
     pub start_pinned_customized: bool,
     pub notif_badge_style: NotifBadgeStyle,
@@ -655,6 +661,12 @@ impl Default for Config {
             start_pinned_rows: 3,
             start_show_recent: true,
             start_show_footer_folders: true,
+            start_highlight_new_apps: true,
+            start_new_app_days: 7,
+            start_show_recent_files: true,
+            start_default_all_apps: false,
+            start_show_search_bar: true,
+            start_show_account_name: true,
             start_pinned_items: Vec::new(),
             start_pinned_customized: false,
             notif_badge_style: NotifBadgeStyle::Count,
@@ -1044,6 +1056,7 @@ impl Config {
         self.hover_bounce_height = cf(self.hover_bounce_height, def.hover_bounce_height, 1.0, 10.0);
         self.start_pinned_cols = self.start_pinned_cols.clamp(4, 6);
         self.start_pinned_rows = self.start_pinned_rows.clamp(2, 4);
+        self.start_new_app_days = self.start_new_app_days.clamp(1, 30);
         self.notif_panel_width = if self.notif_panel_width <= 0 {
             def.notif_panel_width
         } else {
@@ -1149,6 +1162,12 @@ impl Config {
             && self.start_pinned_rows == other.start_pinned_rows
             && self.start_show_recent == other.start_show_recent
             && self.start_show_footer_folders == other.start_show_footer_folders
+            && self.start_highlight_new_apps == other.start_highlight_new_apps
+            && self.start_new_app_days == other.start_new_app_days
+            && self.start_show_recent_files == other.start_show_recent_files
+            && self.start_default_all_apps == other.start_default_all_apps
+            && self.start_show_search_bar == other.start_show_search_bar
+            && self.start_show_account_name == other.start_show_account_name
             && self.start_pinned_items == other.start_pinned_items
             && self.start_pinned_customized == other.start_pinned_customized
             && self.notif_badge_style == other.notif_badge_style
@@ -1266,6 +1285,12 @@ mod tests {
         cfg.spring_bounce = 2.0;
         cfg.start_menu_layout = StartMenuLayout::Spacious;
         cfg.start_show_recent = false;
+        cfg.start_highlight_new_apps = false;
+        cfg.start_new_app_days = 99;
+        cfg.start_show_recent_files = false;
+        cfg.start_default_all_apps = true;
+        cfg.start_show_search_bar = false;
+        cfg.start_show_account_name = false;
         cfg.notif_badge_style = NotifBadgeStyle::Dot;
         cfg.notif_panel_width = 999;
         cfg.clock_single_line = true;
@@ -1284,6 +1309,12 @@ mod tests {
         assert!((loaded.spring_bounce - 0.45).abs() < 0.001);
         assert_eq!(loaded.start_menu_layout, StartMenuLayout::Spacious);
         assert!(!loaded.start_show_recent);
+        assert!(!loaded.start_highlight_new_apps);
+        assert_eq!(loaded.start_new_app_days, 30);
+        assert!(!loaded.start_show_recent_files);
+        assert!(loaded.start_default_all_apps);
+        assert!(!loaded.start_show_search_bar);
+        assert!(!loaded.start_show_account_name);
         assert_eq!(loaded.notif_badge_style, NotifBadgeStyle::Dot);
         assert_eq!(loaded.notif_panel_width, 520);
         assert!(loaded.clock_single_line);

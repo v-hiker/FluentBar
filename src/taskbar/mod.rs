@@ -184,7 +184,7 @@ pub fn scan_pinned_apps(pinned_order: &[String]) -> Vec<PinnedApp> {
     list
 }
 
-fn resolve_lnk_target(lnk: &Path) -> Option<String> {
+pub(crate) fn resolve_lnk_target(lnk: &Path) -> Option<String> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let persist: IPersistFile = link.cast().ok()?;
@@ -203,7 +203,7 @@ fn resolve_lnk_target(lnk: &Path) -> Option<String> {
     None
 }
 
-fn resolve_lnk_args_and_aumid(lnk: &Path) -> (Option<String>, Option<String>) {
+pub(crate) fn resolve_lnk_args_and_aumid(lnk: &Path) -> (Option<String>, Option<String>) {
     unsafe {
         let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else {
             return (None, None);
@@ -3616,6 +3616,7 @@ mod tests {
             key: format!("1:{exe}"),
             stable_id: exe.into(),
             owner_hwnd: 1,
+            owner_pid: 0,
             u_id: 1,
             callback_msg: 0x8001,
             hicon: 0,

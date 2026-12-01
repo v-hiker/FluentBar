@@ -6,6 +6,7 @@ pub mod install;
 pub mod media;
 pub mod notifications;
 pub mod telemetry;
+pub mod uninstall;
 pub mod updates;
 pub mod wifi;
 

@@ -164,7 +164,7 @@ pub enum ContextMenuAction {
     TaskbarUnpinFromStart(TaskbarEntry),
     WindowMinimize(isize),
     WindowMaximizeOrRestore(isize),
-    OpenAppUninstall(Option<String>),
+    UninstallApp(crate::services::uninstall::AppUninstallTarget),
 }
 
 #[derive(Debug, Clone)]

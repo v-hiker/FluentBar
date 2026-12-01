@@ -1046,11 +1046,18 @@ unsafe fn handle_settings_event_inner(app: &mut AppRuntime, ev: SettingsEv) {
                 || app.cfg.notif_group_by_app != prev.notif_group_by_app
                 || app.cfg.notif_expand_groups_default != prev.notif_expand_groups_default
                 || app.cfg.notif_show_images != prev.notif_show_images
+                || app.cfg.start_all_apps_grid != prev.start_all_apps_grid
                 || app.cfg.start_menu_layout != prev.start_menu_layout
                 || app.cfg.start_pinned_cols != prev.start_pinned_cols
                 || app.cfg.start_pinned_rows != prev.start_pinned_rows
                 || app.cfg.start_show_recent != prev.start_show_recent
                 || app.cfg.start_show_footer_folders != prev.start_show_footer_folders
+                || app.cfg.start_highlight_new_apps != prev.start_highlight_new_apps
+                || app.cfg.start_new_app_days != prev.start_new_app_days
+                || app.cfg.start_show_recent_files != prev.start_show_recent_files
+                || app.cfg.start_default_all_apps != prev.start_default_all_apps
+                || app.cfg.start_show_search_bar != prev.start_show_search_bar
+                || app.cfg.start_show_account_name != prev.start_show_account_name
                 || app.cfg.show_bar_search != prev.show_bar_search
                 || app.cfg.show_bar_task_view != prev.show_bar_task_view
                 || app.cfg.task_view_scope != prev.task_view_scope
@@ -1899,9 +1906,15 @@ impl AppRuntime {
             ContextMenuAction::WindowMaximizeOrRestore(hwnd) => {
                 taskbar::maximize_or_restore_hwnd(hwnd);
             }
-            ContextMenuAction::OpenAppUninstall(_aumid) => {
+            ContextMenuAction::UninstallApp(target) => {
                 self.hide_all_flyouts_except(0);
-                let _ = native::shell_open_uri_deelevated("ms-settings:appsfeatures");
+                let lang = i18n::Lang::resolve(self.cfg.language);
+                services::uninstall::launch_app_uninstall(
+                    target,
+                    lang,
+                    Arc::clone(&self.index),
+                    self.taskbar.main_hwnd,
+                );
             }
         }
     }
@@ -2174,6 +2187,11 @@ impl AppRuntime {
             return;
         }
         self.hide_all_flyouts_except(TAG_START);
+        services::indexer::IndexStore::maybe_refresh_if_stale(
+            &self.index,
+            Some(self.taskbar.main_hwnd),
+            5,
+        );
         let mon = Self::monitor_for_point(anchor);
         let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
         self.start_menu.show(&self.engine, &self.cfg, &idx, &self.taskbar.pinned, anchor, &mon);
@@ -2194,6 +2212,11 @@ impl AppRuntime {
             return;
         }
         self.hide_all_flyouts_except(TAG_LAUNCH);
+        services::indexer::IndexStore::maybe_refresh_if_stale(
+            &self.index,
+            Some(self.taskbar.main_hwnd),
+            5,
+        );
         let mon = anchor_point
             .map(Self::monitor_for_point)
             .unwrap_or_else(Self::cursor_monitor);

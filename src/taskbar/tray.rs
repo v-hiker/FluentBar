@@ -203,6 +203,7 @@ pub struct TrayIconEntry {
     pub key: String,
     pub stable_id: String,
     pub owner_hwnd: isize,
+    pub owner_pid: u32,
     pub u_id: u32,
     pub callback_msg: u32,
     pub hicon: isize,
@@ -2251,6 +2252,7 @@ impl TrayProxy {
                 || unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(HWND(e.owner_hwnd as *mut _)).as_bool() })
                 && !is_hidden_win11_shell_tray_guid(&e.guid_str, &e.exe_path, &e.tooltip)
         });
+        dedup_same_pid_twins(&mut g);
         g.iter()
             .filter(|i| {
                 !i.hidden
@@ -2573,6 +2575,7 @@ unsafe extern "system" fn proxy_wndproc(
 pub(crate) struct NotifyIconWireInput {
     pub dw_message: u32,
     pub owner_hwnd: isize,
+    pub owner_pid: u32,
     pub u_id: u32,
     pub u_flags: u32,
     pub u_callback_message: u32,
@@ -2583,6 +2586,108 @@ pub(crate) struct NotifyIconWireInput {
     pub copied_icon: isize,
     pub copied_owner: Option<Arc<OwnedHicon>>,
     pub extracted_pixels: Option<(u32, u32, Arc<Vec<u8>>)>,
+}
+
+fn tooltips_compatible_for_uid_dedup(
+    tip_a: &str,
+    tip_b: &str,
+    pix_a: &Option<(u32, u32, Arc<Vec<u8>>)>,
+    pix_b: &Option<(u32, u32, Arc<Vec<u8>>)>,
+) -> bool {
+    tip_a.is_empty()
+        || tip_b.is_empty()
+        || tip_a == tip_b
+        || (pix_a.is_some() && pix_a == pix_b)
+}
+
+fn same_pid_entry_is_duplicate(
+    existing: &TrayIconEntry,
+    owner_pid: u32,
+    uid: u32,
+    raw_guid: &str,
+    tip: &str,
+    pixels: &Option<(u32, u32, Arc<Vec<u8>>)>,
+) -> bool {
+    if owner_pid == 0
+        || existing.owner_pid != owner_pid
+        || !raw_guid.is_empty()
+        || !existing.guid_str.is_empty()
+    {
+        return false;
+    }
+    if existing.u_id == uid {
+        return tooltips_compatible_for_uid_dedup(
+            &existing.tooltip,
+            tip,
+            &existing.icon_pixels,
+            pixels,
+        );
+    }
+    existing.exe_name != "explorer.exe"
+        && !tip.is_empty()
+        && existing.tooltip == tip
+        && existing.icon_pixels.is_some()
+        && existing.icon_pixels == *pixels
+}
+
+pub(crate) fn dedup_same_pid_twins(list: &mut Vec<TrayIconEntry>) {
+    if list.len() < 2 {
+        return;
+    }
+    let mut i = 0usize;
+    while i < list.len() {
+        let mut j = i + 1;
+        while j < list.len() {
+            let is_dup = {
+                let a = &list[i];
+                let b = &list[j];
+                same_pid_entry_is_duplicate(
+                    a,
+                    b.owner_pid,
+                    b.u_id,
+                    &b.guid_str,
+                    &b.tooltip,
+                    &b.icon_pixels,
+                )
+            };
+            if is_dup {
+                let dropped = list.remove(j);
+                let kept = &mut list[i];
+                let take_dropped_identity = (dropped.callback_msg != 0 && kept.callback_msg == 0)
+                    || (dropped.callback_msg != 0
+                        && kept.callback_msg != 0
+                        && dropped.owner_hwnd != kept.owner_hwnd);
+                if take_dropped_identity {
+                    kept.owner_hwnd = dropped.owner_hwnd;
+                    kept.u_id = dropped.u_id;
+                    kept.key = dropped.key;
+                    kept.callback_msg = dropped.callback_msg;
+                    kept.version = dropped.version;
+                    kept.show_standard_tip = dropped.show_standard_tip;
+                }
+                if kept.tooltip.is_empty() && !dropped.tooltip.is_empty() {
+                    kept.tooltip = dropped.tooltip;
+                }
+                if kept.icon_pixels.is_none() && dropped.icon_pixels.is_some() {
+                    kept.icon_pixels = dropped.icon_pixels;
+                    kept.icon_rev = kept.icon_rev.wrapping_add(1).max(1);
+                }
+                if kept.hicon == 0 && dropped.hicon != 0 {
+                    kept.hicon = dropped.hicon;
+                    kept.hicon_owner = dropped.hicon_owner;
+                }
+                if kept.exe_name.is_empty() && !dropped.exe_name.is_empty() {
+                    kept.exe_name = dropped.exe_name;
+                }
+                if kept.exe_path.is_empty() && !dropped.exe_path.is_empty() {
+                    kept.exe_path = dropped.exe_path;
+                }
+            } else {
+                j += 1;
+            }
+        }
+        i += 1;
+    }
 }
 
 pub(crate) fn apply_notify_icon_state_transition(
@@ -2629,10 +2734,29 @@ pub(crate) fn apply_notify_icon_state_transition(
             false
         }
         NIM_ADD | NIM_MODIFY => {
-            if let Some(pos) = find_pos(list) {
+            let exact_pos = find_pos(list);
+            let same_pid_dup = if exact_pos.is_none() {
+                list.iter().position(|e| {
+                    same_pid_entry_is_duplicate(
+                        e,
+                        input.owner_pid,
+                        uid,
+                        &input.raw_guid,
+                        &input.tip,
+                        &input.extracted_pixels,
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some(pos) = exact_pos.or(same_pid_dup) {
+                let matched_via_same_pid = exact_pos.is_none();
+                let allow_owner_switch = !matched_via_same_pid
+                    || input.u_callback_message != 0
+                    || list[pos].callback_msg == 0;
                 let owner_or_uid_changed = {
                     let entry = &list[pos];
-                    owner != 0 && (entry.owner_hwnd != owner || entry.u_id != uid)
+                    owner != 0 && allow_owner_switch && (entry.owner_hwnd != owner || entry.u_id != uid)
                 };
                 let resolved_owner_exe = if owner_or_uid_changed || (owner != 0 && list[pos].exe_path.is_empty()) {
                     Some(resolve_exe(owner))
@@ -2642,7 +2766,10 @@ pub(crate) fn apply_notify_icon_state_transition(
 
                 let entry = &mut list[pos];
                 let old_key = entry.key.clone();
-                if owner != 0 && (entry.owner_hwnd != owner || entry.u_id != uid) {
+                if input.owner_pid != 0 {
+                    entry.owner_pid = input.owner_pid;
+                }
+                if owner != 0 && allow_owner_switch && (entry.owner_hwnd != owner || entry.u_id != uid) {
                     entry.owner_hwnd = owner;
                     entry.u_id = uid;
                     entry.key = key.clone();
@@ -2688,11 +2815,13 @@ pub(crate) fn apply_notify_icon_state_transition(
                 if let Some(h) = input.hidden_update {
                     entry.hidden = h;
                 }
-                if input.dw_message == NIM_ADD {
+                let changed = if input.dw_message == NIM_ADD {
                     true
                 } else {
                     entry.callback_msg != 0
-                }
+                };
+                dedup_same_pid_twins(list);
+                changed
             } else {
                 if owner == 0 {
                     return false;
@@ -2728,6 +2857,7 @@ pub(crate) fn apply_notify_icon_state_transition(
                         key,
                         stable_id,
                         owner_hwnd: owner,
+                        owner_pid: input.owner_pid,
                         u_id: uid,
                         callback_msg: if (input.u_flags & NIF_MESSAGE) != 0 {
                             input.u_callback_message
@@ -2746,6 +2876,7 @@ pub(crate) fn apply_notify_icon_state_transition(
                         version: 0,
                         show_standard_tip: (input.u_flags & NIF_SHOWTIP) != 0,
                     });
+                    dedup_same_pid_twins(list);
                 }
                 input.dw_message == NIM_ADD
             }
@@ -2760,6 +2891,10 @@ unsafe fn handle_notify_icon(
 ) -> bool {
     let nid = &hdr.nid;
     let owner = nid.hwnd as i32 as isize;
+    let mut owner_pid = 0u32;
+    if owner != 0 {
+        GetWindowThreadProcessId(HWND(owner as *mut _), Some(&mut owner_pid));
+    }
     let uid = nid.u_id;
     let raw_guid = format_guid_bytes(&nid.guid_item);
 
@@ -2810,6 +2945,7 @@ unsafe fn handle_notify_icon(
         NotifyIconWireInput {
             dw_message: hdr.dw_message,
             owner_hwnd: owner,
+            owner_pid,
             u_id: uid,
             u_flags: nid.u_flags,
             u_callback_message: nid.u_callback_message,
@@ -6121,6 +6257,7 @@ mod tests {
             key: format!("100:{stable_id}"),
             stable_id: stable_id.to_string(),
             owner_hwnd: 100,
+            owner_pid: 0,
             u_id: 1,
             callback_msg: 0x8001,
             hicon: 0,
@@ -6600,6 +6737,7 @@ mod tests {
             NotifyIconWireInput {
                 dw_message: NIM_MODIFY,
                 owner_hwnd: 1001,
+                owner_pid: 10,
                 u_id: 1,
                 u_flags: NIF_ICON | NIF_TIP,
                 u_callback_message: 0,
@@ -6622,6 +6760,7 @@ mod tests {
             NotifyIconWireInput {
                 dw_message: NIM_MODIFY,
                 owner_hwnd: 1002,
+                owner_pid: 20,
                 u_id: 1,
                 u_flags: NIF_MESSAGE | NIF_TIP | NIF_GUID,
                 u_callback_message: 0x8001,
@@ -6646,6 +6785,7 @@ mod tests {
             NotifyIconWireInput {
                 dw_message: NIM_ADD,
                 owner_hwnd: 2002,
+                owner_pid: 20,
                 u_id: 7,
                 u_flags: NIF_MESSAGE | NIF_TIP,
                 u_callback_message: 0x8002,
@@ -6673,6 +6813,7 @@ mod tests {
             NotifyIconWireInput {
                 dw_message: NIM_ADD,
                 owner_hwnd: 3003,
+                owner_pid: 30,
                 u_id: 1,
                 u_flags: NIF_MESSAGE | NIF_TIP,
                 u_callback_message: 0x0922,
@@ -6695,6 +6836,7 @@ mod tests {
             NotifyIconWireInput {
                 dw_message: NIM_SETVERSION,
                 owner_hwnd: 2002,
+                owner_pid: 20,
                 u_id: 99,
                 u_flags: 0,
                 u_callback_message: 0,
@@ -6713,6 +6855,7 @@ mod tests {
             NotifyIconWireInput {
                 dw_message: NIM_SETVERSION,
                 owner_hwnd: 2002,
+                owner_pid: 20,
                 u_id: 99,
                 u_flags: 0,
                 u_callback_message: 0,
@@ -6915,5 +7058,160 @@ mod tests {
             false,
             false,
         ));
+    }
+
+    #[test]
+    fn same_pid_multi_hwnd_re_registration_deduplicates_without_breaking_multi_instance_or_sensors() {
+        let mut list = Vec::new();
+        let resolve = |_: isize| ("wallpaper64.exe".to_string(), r"E:\Apps\wallpaper64.exe".to_string());
+        let px_wp = Some((2, 2, Arc::new(vec![1u8, 2, 3, 4])));
+
+        // 10 different hwnds from the same PID & u_id=1000 collapse into 1 entry
+        for i in 0..10isize {
+            let hwnd = 9000 + i;
+            assert!(apply_notify_icon_state_transition(
+                &mut list,
+                NotifyIconWireInput {
+                    dw_message: NIM_ADD,
+                    owner_hwnd: hwnd,
+                    owner_pid: 27088,
+                    u_id: 1000,
+                    u_flags: NIF_MESSAGE | NIF_TIP | NIF_ICON,
+                    u_callback_message: 0x8001,
+                    raw_guid: String::new(),
+                    tip: "Wallpaper Engine".to_string(),
+                    hidden_update: None,
+                    u_timeout_or_version: 0,
+                    copied_icon: 0,
+                    copied_owner: None,
+                    extracted_pixels: px_wp.clone(),
+                },
+                resolve,
+            ));
+        }
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].owner_hwnd, 9009);
+
+        // Dummy sibling window with callback_msg == 0 MUST NOT hijack clickable owner_hwnd
+        assert!(apply_notify_icon_state_transition(
+            &mut list,
+            NotifyIconWireInput {
+                dw_message: NIM_ADD,
+                owner_hwnd: 9999,
+                owner_pid: 27088,
+                u_id: 1000,
+                u_flags: NIF_TIP,
+                u_callback_message: 0,
+                raw_guid: String::new(),
+                tip: "Wallpaper Engine".to_string(),
+                hidden_update: None,
+                u_timeout_or_version: 0,
+                copied_icon: 0,
+                copied_owner: None,
+                extracted_pixels: px_wp.clone(),
+            },
+            resolve,
+        ));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].owner_hwnd, 9009);
+        assert_eq!(list[0].callback_msg, 0x8001);
+
+        // Stale older hwnd sending NIM_DELETE MUST NOT delete the active icon
+        assert!(!apply_notify_icon_state_transition(
+            &mut list,
+            NotifyIconWireInput {
+                dw_message: NIM_DELETE,
+                owner_hwnd: 9000,
+                owner_pid: 27088,
+                u_id: 1000,
+                u_flags: 0,
+                u_callback_message: 0,
+                raw_guid: String::new(),
+                tip: String::new(),
+                hidden_update: None,
+                u_timeout_or_version: 0,
+                copied_icon: 0,
+                copied_owner: None,
+                extracted_pixels: None,
+            },
+            resolve,
+        ));
+        assert_eq!(list.len(), 1);
+
+        // Same PID, different u_id, identical non-empty tooltip & identical pixels -> still deduplicated
+        assert!(apply_notify_icon_state_transition(
+            &mut list,
+            NotifyIconWireInput {
+                dw_message: NIM_ADD,
+                owner_hwnd: 9010,
+                owner_pid: 27088,
+                u_id: 1001,
+                u_flags: NIF_MESSAGE | NIF_TIP | NIF_ICON,
+                u_callback_message: 0x8001,
+                raw_guid: String::new(),
+                tip: "Wallpaper Engine".to_string(),
+                hidden_update: None,
+                u_timeout_or_version: 0,
+                copied_icon: 0,
+                copied_owner: None,
+                extracted_pixels: px_wp.clone(),
+            },
+            resolve,
+        ));
+        assert_eq!(list.len(), 1);
+
+        // Multi-instance app (different PIDs with same exe_name and u_id=1) MUST stay separate
+        let mut ahk_list = Vec::new();
+        let resolve_ahk = |_: isize| ("autohotkey64.exe".to_string(), r"C:\AHK\AutoHotkey64.exe".to_string());
+        for pid in [5001u32, 5002u32] {
+            assert!(apply_notify_icon_state_transition(
+                &mut ahk_list,
+                NotifyIconWireInput {
+                    dw_message: NIM_ADD,
+                    owner_hwnd: pid as isize,
+                    owner_pid: pid,
+                    u_id: 1,
+                    u_flags: NIF_MESSAGE | NIF_TIP | NIF_ICON,
+                    u_callback_message: 0x0404,
+                    raw_guid: String::new(),
+                    tip: "script.ahk".to_string(),
+                    hidden_update: None,
+                    u_timeout_or_version: 0,
+                    copied_icon: 0,
+                    copied_owner: None,
+                    extracted_pixels: px_wp.clone(),
+                },
+                resolve_ahk,
+            ));
+        }
+        assert_eq!(ahk_list.len(), 2);
+
+        // Single PID with distinct sensor icons (different u_ids, different tooltips/pixels) MUST stay separate
+        let mut fan_list = Vec::new();
+        let resolve_fan = |_: isize| ("fancontrol.exe".to_string(), r"D:\FanControl\FanControl.exe".to_string());
+        let px_cpu = Some((2, 2, Arc::new(vec![10u8, 20, 30, 40])));
+        let px_gpu = Some((2, 2, Arc::new(vec![50u8, 60, 70, 80])));
+        for (uid, tip, px) in [(1u32, "CPU 50C", px_cpu), (2u32, "GPU 45C", px_gpu)] {
+            assert!(apply_notify_icon_state_transition(
+                &mut fan_list,
+                NotifyIconWireInput {
+                    dw_message: NIM_ADD,
+                    owner_hwnd: 60010,
+                    owner_pid: 6001,
+                    u_id: uid,
+                    u_flags: NIF_MESSAGE | NIF_TIP | NIF_ICON,
+                    u_callback_message: 0x8001,
+                    raw_guid: String::new(),
+                    tip: tip.to_string(),
+                    hidden_update: None,
+                    u_timeout_or_version: 0,
+                    copied_icon: 0,
+                    copied_owner: None,
+                    extracted_pixels: px,
+                },
+                resolve_fan,
+            ));
+        }
+        assert_eq!(fan_list.len(), 2);
     }
 }

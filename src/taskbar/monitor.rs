@@ -162,8 +162,8 @@ impl MonitorColors {
             Self {
                 ink: Rgba::new(255, 255, 255, 1.0),
                 high: Rgba::new(244, 180, 70, 1.0),
-                name_alpha: 0.78,
-                unit_alpha: 0.62,
+                name_alpha: 0.84,
+                unit_alpha: 0.74,
                 tile_fill: Rgba::new(255, 255, 255, 0.08),
                 pill_fill: Rgba::new(255, 255, 255, 0.10),
                 curve_fill_alpha: 0.24,
@@ -173,10 +173,10 @@ impl MonitorColors {
             }
         } else {
             Self {
-                ink: Rgba::new(26, 26, 26, 1.0),
-                high: Rgba::new(194, 122, 0, 1.0),
-                name_alpha: 0.72,
-                unit_alpha: 0.60,
+                ink: Rgba::new(12, 14, 18, 1.0),
+                high: Rgba::new(186, 102, 0, 1.0),
+                name_alpha: 0.82,
+                unit_alpha: 0.72,
                 tile_fill: Rgba::new(0, 0, 0, 0.05),
                 pill_fill: Rgba::new(0, 0, 0, 0.065),
                 curve_fill_alpha: 0.16,
@@ -1068,7 +1068,7 @@ fn build_labels_columns_from_meta(metas: &[MetricStaticMeta]) -> Vec<LabelsCol> 
     }
 
     for col in &mut cols {
-        let mut max_w = 56.0f32;
+        let mut max_w = 60.0f32;
         let mut prev_group: Option<DeviceGroup> = None;
         for &idx in &col.indices {
             let m = &metas[idx];
@@ -1079,13 +1079,13 @@ fn build_labels_columns_from_meta(metas: &[MetricStaticMeta]) -> Vec<LabelsCol> 
                     m.label
                 };
                 let lw = approx_text_w(lbl, 7.6);
-                let vw = approx_text_w(m.widest, 7.2);
+                let vw = approx_text_w(m.widest, 8.0);
                 max_w = max_w.max(lw + 8.0 + vw);
                 prev_group = Some(m.group);
             } else {
                 for mark in m.pair_marks {
                     let mw = approx_text_w(mark, 7.6);
-                    let vw = approx_text_w(m.pair_widest, 7.2);
+                    let vw = approx_text_w(m.pair_widest, 8.0);
                     max_w = max_w.max(mw + 6.0 + vw);
                 }
                 prev_group = None;
@@ -1110,21 +1110,21 @@ fn static_item_width(
         match style {
             SysMonitorLayout::Curves => {
                 let lw = approx_text_w(lbl, 7.2);
-                let vw = approx_text_w(m.widest, 8.2);
+                let vw = approx_text_w(m.widest, 8.8);
                 (16.0 + lw + 8.0 + vw).ceil().max(64.0)
             }
             SysMonitorLayout::Capsules => {
                 let lw = approx_text_w(lbl, 7.6);
-                let vw = approx_text_w(m.widest, 8.2);
+                let vw = approx_text_w(m.widest, 8.8);
                 (14.0 + 11.0 + lw + 5.0 + vw).ceil().max(58.0)
             }
             SysMonitorLayout::Figures => {
                 let lw = approx_text_w(lbl, 7.2);
                 let (w_fig, w_unit) = split_figure_unit(m.widest);
-                let wide_w = approx_text_w(w_fig, 11.2) + approx_text_w(w_unit, 7.0);
+                let wide_w = approx_text_w(w_fig, 12.0) + approx_text_w(w_unit, 7.0);
                 lw.max(wide_w).ceil().max(38.0)
             }
-            SysMonitorLayout::Labels => 56.0,
+            SysMonitorLayout::Labels => 60.0,
         }
     } else {
         match style {
@@ -1135,7 +1135,7 @@ fn static_item_width(
                         sum += 7.0;
                     }
                     let mw = approx_text_w(mark, 7.6);
-                    let vw = approx_text_w(m.pair_widest, 7.8);
+                    let vw = approx_text_w(m.pair_widest, 8.4);
                     sum += mw + 3.0 + vw;
                 }
                 sum.ceil()
@@ -1144,7 +1144,7 @@ fn static_item_width(
                 let mut max_rw = 64.0f32;
                 for mark in m.pair_marks {
                     let mw = approx_text_w(mark, 7.6);
-                    let vw = approx_text_w(m.pair_widest, 7.6);
+                    let vw = approx_text_w(m.pair_widest, 8.4);
                     max_rw = max_rw.max(mw + 5.0 + vw);
                 }
                 let pad = if style == SysMonitorLayout::Curves { 16.0 } else { 2.0 };
@@ -1267,7 +1267,7 @@ fn draw_figure_unit(
     let fig_w = cached_text_width(engine, val_fmt_id, val_fmt, fig, h);
     let unit_w = cached_text_width(engine, FMT_LABEL_SM, unit_fmt, unit, h);
     let unit_col = color.with_alpha(color.a * unit_alpha);
-    let unit_y_off = if h >= 20.0 { 2.5 } else { 0.5 };
+    let unit_y_off = if h >= 20.0 { 2.5 } else { 0.8 };
     if right_align {
         let ux = x + w - unit_w;
         let fx = ux - fig_w;
@@ -1409,7 +1409,7 @@ pub fn draw_monitor_strip(
     match item_effective_style(cfg, h) {
         SysMonitorLayout::Labels => {
             let cols = build_labels_columns_from_meta(&metas);
-            let row_h = 15.0f32;
+            let row_h = ((h - 4.0) * 0.5).clamp(15.0, 17.0);
             let top_y = y + (h - row_h * 2.0) * 0.5;
             let mut cx = x + 6.0;
             for (ci, col) in cols.iter().enumerate() {
@@ -1528,9 +1528,9 @@ pub fn draw_monitor_strip(
                             engine,
                             value,
                             cx + 7.0,
-                            tile_y + 1.5,
+                            tile_y + 1.0,
                             tw - 14.0,
-                            16.0,
+                            17.0,
                             true,
                             FMT_VAL_SM,
                             &engine.fonts.mon_val_sm,
