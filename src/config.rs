@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -180,6 +181,25 @@ impl DockAnimPreset {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum NotificationIconEffect {
+    Bounce,
+    #[serde(alias = "highlight")]
+    Flash,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayNotificationEffect {
+    #[default]
+    NativeBlink,
+    Bounce,
+    Flash,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WindowAnimStyle {
     #[serde(alias = "fluent_fade")]
     Native,
@@ -353,7 +373,8 @@ impl HotkeyBinding {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeyConfig {
-    /// All global hotkeys default to OFF / None so nothing interferes with user shortcuts.
+    /// `default()` / `disabled()` keep all global hotkeys OFF for partial TOML deserialization,
+    /// preview mode, and Clear All; `Config::default()` uses `native_replacement()`.
     pub intercept_win_a: bool,
     pub intercept_win_n: bool,
     pub intercept_win_space: bool,
@@ -366,6 +387,24 @@ pub struct HotkeyConfig {
 }
 
 impl HotkeyConfig {
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    pub fn native_replacement() -> Self {
+        Self {
+            intercept_win_a: true,
+            intercept_win_n: true,
+            intercept_win_space: true,
+            intercept_win_key: true,
+            intercept_win_s: true,
+            intercept_win_tab: true,
+            emergency_restore_hotkey: true,
+            launcher_hotkey: None,
+            qs_hotkey: None,
+        }
+    }
+
     pub fn any_active(&self) -> bool {
         self.intercept_win_a
             || self.intercept_win_n
@@ -380,13 +419,6 @@ impl HotkeyConfig {
 
     pub fn recommended() -> Self {
         Self {
-            intercept_win_a: true,
-            intercept_win_n: true,
-            intercept_win_space: true,
-            intercept_win_key: true,
-            intercept_win_s: true,
-            intercept_win_tab: true,
-            emergency_restore_hotkey: true,
             launcher_hotkey: Some(HotkeyBinding {
                 ctrl: false,
                 alt: true,
@@ -394,7 +426,74 @@ impl HotkeyConfig {
                 win: false,
                 vk: 0x20, // Alt + Space
             }),
-            qs_hotkey: None,
+            ..Self::native_replacement()
+        }
+    }
+}
+
+/// First-run Windows native taskbar preferences read from HKCU.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeTaskbarPrefs {
+    pub icon_align: Option<IconAlign>,
+    pub show_bar_search: Option<bool>,
+    pub show_bar_task_view: Option<bool>,
+    pub multi_monitor_mode: Option<MultiMonitorMode>,
+    pub window_scope: Option<WindowScope>,
+    pub auto_hide: Option<bool>,
+    pub bar_edge: Option<BarEdge>,
+}
+
+impl NativeTaskbarPrefs {
+    /// Parses raw HKCU values (`TaskbarAl`, `SearchboxTaskbarMode`, `ShowTaskViewButton`,
+    /// `MMTaskbarEnabled`, `MMTaskbarMode`, `StuckRects3/Settings`).
+    pub fn from_raw(
+        taskbar_al: Option<u32>,
+        searchbox_mode: Option<u32>,
+        show_task_view: Option<u32>,
+        mm_enabled: Option<u32>,
+        mm_mode: Option<u32>,
+        stuck_rects3_settings: Option<&[u8]>,
+    ) -> Self {
+        let icon_align = match taskbar_al {
+            Some(0) => Some(IconAlign::Left),
+            Some(1) => Some(IconAlign::Center),
+            _ => None,
+        };
+        let show_bar_search = searchbox_mode.map(|v| v != 0);
+        let show_bar_task_view = show_task_view.map(|v| v != 0);
+        let multi_monitor_mode = mm_enabled.map(|v| {
+            if v == 0 {
+                MultiMonitorMode::PrimaryOnly
+            } else {
+                MultiMonitorMode::AllMonitors
+            }
+        });
+        let window_scope = match mm_mode {
+            Some(0) => Some(WindowScope::AllBars),
+            Some(1) => Some(WindowScope::MainAllSecondaryOwn),
+            Some(2) => Some(WindowScope::OwnMonitor),
+            _ => None,
+        };
+        let (auto_hide, bar_edge) = match stuck_rects3_settings {
+            Some(bytes) if bytes.len() >= 13 => {
+                let auto_hide = Some((bytes[8] & 0x01) != 0);
+                let bar_edge = match bytes[12] {
+                    1 => Some(BarEdge::Top),
+                    3 => Some(BarEdge::Bottom),
+                    _ => None,
+                };
+                (auto_hide, bar_edge)
+            }
+            _ => (None, None),
+        };
+        Self {
+            icon_align,
+            show_bar_search,
+            show_bar_task_view,
+            multi_monitor_mode,
+            window_scope,
+            auto_hide,
+            bar_edge,
         }
     }
 }
@@ -455,6 +554,10 @@ pub struct AppOrderMove {
     pub after_anchor: bool,
 }
 
+pub const DEFAULT_NOTIF_HISTORY_LIMIT: usize = 300;
+pub const MIN_NOTIF_HISTORY_LIMIT: usize = 50;
+pub const MAX_NOTIF_HISTORY_LIMIT: usize = 10_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -469,6 +572,10 @@ pub struct Config {
     pub glass_refraction: f32,
     pub glass_tint: GlassTintPreset,
     pub liquid_specular: bool,
+    pub flyout_material_independent: bool,
+    pub flyout_material: BackdropMaterial,
+    pub flyout_glass_opacity: f32,
+    pub flyout_glass_blur: f32,
     pub mica_tint_strength: f32,
     pub solid_color_preset: SolidColorPreset,
     pub bar_height: i32,
@@ -477,6 +584,7 @@ pub struct Config {
     pub dock_corner_radius: f32,
     pub dock_margin: f32,
     pub magnification_enabled: bool,
+    pub secondary_magnification_enabled: bool,
     pub dock_anim_preset: DockAnimPreset,
     pub max_zoom_scale: f32,
     pub zoom_radius: f32,
@@ -487,6 +595,8 @@ pub struct Config {
     pub hover_bounce_height: f32,
     pub window_anim_style: WindowAnimStyle,
     pub launch_bounce: bool,
+    pub notification_icon_effect: NotificationIconEffect,
+    pub tray_notification_effect: TrayNotificationEffect,
     pub animations_enabled: bool,
     pub show_thumbnails: bool,
     pub aero_peek_enabled: bool,
@@ -510,11 +620,15 @@ pub struct Config {
     pub start_show_account_name: bool,
     pub start_pinned_items: Vec<StartShortcut>,
     pub start_pinned_customized: bool,
+    pub start_local_only_pins: Vec<StartShortcut>,
+    pub start_pin_order_base: Option<Vec<String>>,
+    pub start_hidden_native_pins: BTreeSet<String>,
     pub notif_badge_style: NotifBadgeStyle,
     pub notif_panel_width: i32,
     pub notif_group_by_app: bool,
     pub notif_expand_groups_default: bool,
     pub notif_show_images: bool,
+    pub notif_history_limit: usize,
     pub show_clock_seconds: bool,
     pub clock_show_date: bool,
     pub clock_single_line: bool,
@@ -630,24 +744,31 @@ impl Default for Config {
             glass_refraction: 0.68,
             glass_tint: GlassTintPreset::Auto,
             liquid_specular: true,
+            flyout_material_independent: false,
+            flyout_material: BackdropMaterial::LiquidGlass,
+            flyout_glass_opacity: 0.62,
+            flyout_glass_blur: 0.78,
             mica_tint_strength: 0.35,
             solid_color_preset: SolidColorPreset::Slate,
             bar_height: 48,
-            icon_size: 28.0,
-            icon_gap: 10.0,
+            icon_size: 24.0,
+            icon_gap: 8.0,
             dock_corner_radius: 24.0,
             dock_margin: 12.0,
             magnification_enabled: true,
+            secondary_magnification_enabled: true,
             dock_anim_preset: DockAnimPreset::MacOsWave,
-            max_zoom_scale: 1.60,
+            max_zoom_scale: 2.20,
             zoom_radius: 130.0,
             spring_response: 0.21,
             spring_bounce: 0.04,
             hover_bounce_enabled: true,
             hover_bounce_delay_ms: 450,
             hover_bounce_height: 4.5,
-            window_anim_style: WindowAnimStyle::MacGenie,
+            window_anim_style: WindowAnimStyle::Native,
             launch_bounce: true,
+            notification_icon_effect: NotificationIconEffect::Flash,
+            tray_notification_effect: TrayNotificationEffect::NativeBlink,
             animations_enabled: true,
             show_thumbnails: true,
             aero_peek_enabled: true,
@@ -659,7 +780,7 @@ impl Default for Config {
             custom_task_view: true,
             start_all_apps_grid: true,
             start_menu_layout: StartMenuLayout::Standard,
-            start_pinned_cols: 5,
+            start_pinned_cols: 6,
             start_pinned_rows: 3,
             start_show_recent: true,
             start_show_footer_folders: true,
@@ -671,11 +792,15 @@ impl Default for Config {
             start_show_account_name: true,
             start_pinned_items: Vec::new(),
             start_pinned_customized: false,
+            start_local_only_pins: Vec::new(),
+            start_pin_order_base: None,
+            start_hidden_native_pins: BTreeSet::new(),
             notif_badge_style: NotifBadgeStyle::Count,
             notif_panel_width: 408,
             notif_group_by_app: true,
             notif_expand_groups_default: false,
             notif_show_images: true,
+            notif_history_limit: DEFAULT_NOTIF_HISTORY_LIMIT,
             show_clock_seconds: true,
             clock_show_date: true,
             clock_single_line: false,
@@ -693,7 +818,7 @@ impl Default for Config {
             show_bar_search: true,
             show_bar_task_view: true,
             show_bar_wifi: true,
-            show_bar_bluetooth: true,
+            show_bar_bluetooth: false,
             show_bar_volume: true,
             show_bar_battery: true,
             show_bar_ime: true,
@@ -745,7 +870,7 @@ impl Default for Config {
             autostart: false,
             dnd_enabled: false,
             night_light_enabled: false,
-            hotkeys: HotkeyConfig::default(),
+            hotkeys: HotkeyConfig::native_replacement(),
             pinned_tray_apps: Vec::new(),
             hidden_tray_apps: Vec::new(),
             disabled_taskbar_components: Vec::new(),
@@ -766,15 +891,70 @@ impl Default for Config {
 }
 
 impl Config {
+    pub(crate) fn sync_start_pins_from(&mut self, saved: &Self) {
+        self.start_pinned_items.clone_from(&saved.start_pinned_items);
+        self.start_pinned_customized = saved.start_pinned_customized;
+        self.start_local_only_pins.clone_from(&saved.start_local_only_pins);
+        self.start_pin_order_base.clone_from(&saved.start_pin_order_base);
+        self.start_hidden_native_pins.clone_from(&saved.start_hidden_native_pins);
+    }
+
+    pub(crate) fn effective_notification_icon_effect(&self) -> NotificationIconEffect {
+        match self.notification_icon_effect {
+            NotificationIconEffect::Bounce if self.animations_enabled => NotificationIconEffect::Bounce,
+            NotificationIconEffect::Bounce => NotificationIconEffect::Flash,
+            other => other,
+        }
+    }
+
+    pub(crate) fn effective_tray_notification_effect(&self) -> TrayNotificationEffect {
+        match self.tray_notification_effect {
+            TrayNotificationEffect::Bounce if self.animations_enabled => TrayNotificationEffect::Bounce,
+            TrayNotificationEffect::Bounce => TrayNotificationEffect::Flash,
+            other => other,
+        }
+    }
+
+    pub(crate) fn tray_replaces_native_blink(&self) -> bool {
+        matches!(
+            self.effective_tray_notification_effect(),
+            TrayNotificationEffect::Bounce | TrayNotificationEffect::Flash
+        )
+    }
+
+    pub fn effective_magnification_enabled(&self, is_primary: bool) -> bool {
+        self.magnification_enabled && (is_primary || self.secondary_magnification_enabled)
+    }
+
+    pub fn apply_native_taskbar_prefs(&mut self, prefs: &NativeTaskbarPrefs) {
+        if let Some(align) = prefs.icon_align {
+            self.icon_align = align;
+        }
+        if let Some(show_search) = prefs.show_bar_search {
+            self.show_bar_search = show_search;
+        }
+        if let Some(show_task_view) = prefs.show_bar_task_view {
+            self.show_bar_task_view = show_task_view;
+        }
+        if let Some(mm_mode) = prefs.multi_monitor_mode {
+            self.multi_monitor_mode = mm_mode;
+        }
+        if let Some(scope) = prefs.window_scope {
+            self.window_scope = scope;
+        }
+        if let Some(auto_hide) = prefs.auto_hide {
+            self.auto_hide = auto_hide;
+        }
+        if let Some(edge) = prefs.bar_edge {
+            self.bar_edge = edge;
+        }
+    }
+
     pub fn recommended_sizes_for_logical_width(log_w: i32) -> (i32, f32, f32, f32) {
         if log_w <= 1440 {
-            (44, 24.0, 8.0, 1.45)
-        } else if log_w <= 1920 {
-            (48, 28.0, 12.0, 1.60)
-        } else if log_w <= 2560 {
-            (52, 32.0, 14.0, 1.70)
+            (48, 24.0, 10.0, 2.20)
         } else {
-            (56, 34.0, 16.0, 1.80)
+            (48, 24.0, 12.0, 2.20)
         }
     }
 
@@ -794,7 +974,9 @@ impl Config {
         let log_w = primary
             .map(|m| (m.width_px() as f32 / m.scale()).round() as i32)
             .unwrap_or(1920);
-        Self::default_for_logical_width(log_w)
+        let mut cfg = Self::default_for_logical_width(log_w);
+        cfg.apply_native_taskbar_prefs(&crate::native::probe_native_taskbar_prefs());
+        cfg
     }
 
     pub fn config_dir() -> PathBuf {
@@ -1046,6 +1228,9 @@ impl Config {
         self.glass_opacity = cf(self.glass_opacity, def.glass_opacity, 0.0, 1.0);
         self.glass_blur = cf(self.glass_blur, def.glass_blur, 0.0, 1.0);
         self.glass_refraction = cf(self.glass_refraction, def.glass_refraction, 0.0, 1.0);
+        self.flyout_glass_opacity =
+            cf(self.flyout_glass_opacity, def.flyout_glass_opacity, 0.0, 1.0);
+        self.flyout_glass_blur = cf(self.flyout_glass_blur, def.flyout_glass_blur, 0.0, 1.0);
         self.mica_tint_strength = cf(self.mica_tint_strength, def.mica_tint_strength, 0.05, 0.85);
         self.bar_height = self.bar_height.clamp(40, 72);
         self.icon_size = cf(self.icon_size, def.icon_size, 20.0, 44.0);
@@ -1079,7 +1264,7 @@ impl Config {
         self.spring_bounce = cf(self.spring_bounce, def.spring_bounce, 0.0, 0.45);
         self.hover_bounce_delay_ms = self.hover_bounce_delay_ms.clamp(100, 1500);
         self.hover_bounce_height = cf(self.hover_bounce_height, def.hover_bounce_height, 1.0, 10.0);
-        self.start_pinned_cols = self.start_pinned_cols.clamp(4, 6);
+        self.start_pinned_cols = self.start_pinned_cols.clamp(4, 8);
         self.start_pinned_rows = self.start_pinned_rows.clamp(2, 4);
         self.start_new_app_days = self.start_new_app_days.clamp(1, 30);
         self.notif_panel_width = if self.notif_panel_width <= 0 {
@@ -1087,6 +1272,11 @@ impl Config {
         } else {
             self.notif_panel_width.clamp(340, 520)
         };
+        if self.notif_history_limit > 0 {
+            self.notif_history_limit = self
+                .notif_history_limit
+                .clamp(MIN_NOTIF_HISTORY_LIMIT, MAX_NOTIF_HISTORY_LIMIT);
+        }
         self.calendar_week_start %= 7;
         self.host_third_party_plugins = true;
         if self.clock_time_format.trim().is_empty() {
@@ -1129,6 +1319,46 @@ impl Config {
         }
     }
 
+    pub fn effective_flyout_material(&self) -> BackdropMaterial {
+        if self.flyout_material_independent {
+            self.flyout_material
+        } else {
+            self.material
+        }
+    }
+
+    pub fn effective_flyout_glass_opacity(&self) -> f32 {
+        if self.flyout_material_independent {
+            self.flyout_glass_opacity
+        } else {
+            self.glass_opacity
+        }
+    }
+
+    pub fn effective_flyout_glass_blur(&self) -> f32 {
+        if self.flyout_material_independent {
+            self.flyout_glass_blur
+        } else {
+            self.glass_blur
+        }
+    }
+
+    /// Switches independent flyout material and applies balanced readability defaults.
+    pub fn apply_flyout_material_preset(&mut self, mat: BackdropMaterial) {
+        self.flyout_material = mat;
+        match mat {
+            BackdropMaterial::LiquidGlass => {
+                self.flyout_glass_opacity = 0.58;
+                self.flyout_glass_blur = 0.78;
+            }
+            BackdropMaterial::Acrylic => {
+                self.flyout_glass_opacity = 0.68;
+                self.flyout_glass_blur = 0.90;
+            }
+            BackdropMaterial::Mica | BackdropMaterial::MicaAlt | BackdropMaterial::Solid => {}
+        }
+    }
+
     pub fn is_dark(&self) -> bool {
         match self.theme_mode {
             ThemeMode::Dark => true,
@@ -1150,6 +1380,10 @@ impl Config {
             && eqf(self.glass_refraction, other.glass_refraction)
             && self.glass_tint == other.glass_tint
             && self.liquid_specular == other.liquid_specular
+            && self.flyout_material_independent == other.flyout_material_independent
+            && self.flyout_material == other.flyout_material
+            && eqf(self.flyout_glass_opacity, other.flyout_glass_opacity)
+            && eqf(self.flyout_glass_blur, other.flyout_glass_blur)
             && eqf(self.mica_tint_strength, other.mica_tint_strength)
             && self.solid_color_preset == other.solid_color_preset
             && self.bar_height == other.bar_height
@@ -1158,6 +1392,7 @@ impl Config {
             && eqf(self.dock_corner_radius, other.dock_corner_radius)
             && eqf(self.dock_margin, other.dock_margin)
             && self.magnification_enabled == other.magnification_enabled
+            && self.secondary_magnification_enabled == other.secondary_magnification_enabled
             && self.dock_anim_preset == other.dock_anim_preset
             && eqf(self.max_zoom_scale, other.max_zoom_scale)
             && eqf(self.zoom_radius, other.zoom_radius)
@@ -1168,6 +1403,8 @@ impl Config {
             && eqf(self.hover_bounce_height, other.hover_bounce_height)
             && self.window_anim_style == other.window_anim_style
             && self.launch_bounce == other.launch_bounce
+            && self.notification_icon_effect == other.notification_icon_effect
+            && self.tray_notification_effect == other.tray_notification_effect
             && self.animations_enabled == other.animations_enabled
             && self.show_thumbnails == other.show_thumbnails
             && self.aero_peek_enabled == other.aero_peek_enabled
@@ -1195,11 +1432,15 @@ impl Config {
             && self.start_show_account_name == other.start_show_account_name
             && self.start_pinned_items == other.start_pinned_items
             && self.start_pinned_customized == other.start_pinned_customized
+            && self.start_local_only_pins == other.start_local_only_pins
+            && self.start_pin_order_base == other.start_pin_order_base
+            && self.start_hidden_native_pins == other.start_hidden_native_pins
             && self.notif_badge_style == other.notif_badge_style
             && self.notif_panel_width == other.notif_panel_width
             && self.notif_group_by_app == other.notif_group_by_app
             && self.notif_expand_groups_default == other.notif_expand_groups_default
             && self.notif_show_images == other.notif_show_images
+            && self.notif_history_limit == other.notif_history_limit
             && self.show_clock_seconds == other.show_clock_seconds
             && self.clock_show_date == other.clock_show_date
             && self.clock_single_line == other.clock_single_line
@@ -1315,19 +1556,31 @@ mod tests {
     }
 
     #[test]
-    fn config_round_trip_and_zero_default_hotkeys() {
+    fn config_round_trip_and_seamless_native_defaults() {
         let mut cfg = Config::default();
-        assert!(!cfg.hotkeys.any_active(), "hotkeys must default to OFF/unbound");
+        assert_eq!(cfg.hotkeys, HotkeyConfig::native_replacement());
+        assert!(cfg.hotkeys.any_active(), "seamless replacement defaults must enable native Win hotkeys");
+        assert!(cfg.hotkeys.launcher_hotkey.is_none());
+        assert!(cfg.hotkeys.qs_hotkey.is_none());
         assert_eq!(cfg.theme_mode, ThemeMode::System);
         assert_eq!(cfg.material, BackdropMaterial::Mica);
-        assert_eq!(cfg.window_anim_style, WindowAnimStyle::MacGenie);
+        assert_eq!(cfg.window_anim_style, WindowAnimStyle::Native);
+        assert!(cfg.magnification_enabled);
+        assert!(cfg.hover_bounce_enabled);
+        assert!(cfg.launch_bounce);
+        assert!((cfg.max_zoom_scale - 2.20).abs() < 0.01);
         assert!(!cfg.tray_overflow_scrollable);
         assert_eq!(cfg.tray_overflow_fixed_count, 5);
         assert_eq!(cfg.tray_overflow_layout, TrayOverflowLayout::FixedColumns);
         assert!(cfg.show_bar_task_view && cfg.custom_search && cfg.custom_task_view);
-        assert_eq!(cfg.icon_size, 28.0);
-        assert_eq!(cfg.start_pinned_cols, 5);
+        assert_eq!(cfg.bar_height, 48);
+        assert_eq!(cfg.icon_size, 24.0);
+        assert_eq!(cfg.icon_gap, 8.0);
+        assert_eq!(cfg.start_pinned_cols, 6);
         assert_eq!(cfg.start_pinned_rows, 3);
+        assert!(!cfg.show_bar_bluetooth);
+        assert!(cfg.show_clock_seconds);
+        assert_eq!(cfg.clock_time_format, "HH:mm:ss");
 
         cfg.language = LanguagePref::ZhCn;
         cfg.bar_style = BarStyle::FloatingDock;
@@ -1372,6 +1625,38 @@ mod tests {
         assert_eq!(loaded.notif_panel_width, 520);
         assert!(loaded.clock_single_line);
         assert_eq!(loaded.calendar_panel_layout, CalendarPanelLayout::Expanded);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn notif_history_limit_defaults_clamps_and_persists_unlimited() {
+        let def = Config::default();
+        assert_eq!(def.notif_history_limit, 300);
+
+        let dir = std::env::temp_dir().join("batten_test_cfg_hist_limit");
+        let path = dir.join("config.toml");
+
+        let mut unlimited = def.clone();
+        unlimited.notif_history_limit = 0;
+        assert!(!def.approx_eq(&unlimited));
+        unlimited.save_to(&path).expect("save unlimited");
+        assert_eq!(Config::load_from(&path).notif_history_limit, 0);
+
+        let mut too_small = def.clone();
+        too_small.notif_history_limit = 10;
+        too_small.save_to(&path).expect("save too small");
+        assert_eq!(Config::load_from(&path).notif_history_limit, 50);
+
+        let mut too_large = def.clone();
+        too_large.notif_history_limit = 99999;
+        too_large.save_to(&path).expect("save too large");
+        assert_eq!(Config::load_from(&path).notif_history_limit, 10_000);
+
+        let mut custom = def;
+        custom.notif_history_limit = 1000;
+        custom.save_to(&path).expect("save custom");
+        assert_eq!(Config::load_from(&path).notif_history_limit, 1000);
+
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1421,10 +1706,17 @@ mod tests {
 
     #[test]
     fn adaptive_defaults_and_sys_monitor_config_round_trip() {
+        let small = Config::default_for_logical_width(1366);
+        assert_eq!(small.bar_height, 48);
+        assert!((small.icon_size - 24.0).abs() < 0.01);
+        assert!((small.dock_margin - 10.0).abs() < 0.01);
+        assert!((small.max_zoom_scale - 2.20).abs() < 0.01);
+
         let mut cfg = Config::default_for_logical_width(2560);
-        assert_eq!(cfg.bar_height, 52);
-        assert!((cfg.icon_size - 32.0).abs() < 0.01);
-        assert!((cfg.max_zoom_scale - 1.70).abs() < 0.01);
+        assert_eq!(cfg.bar_height, 48);
+        assert!((cfg.icon_size - 24.0).abs() < 0.01);
+        assert!((cfg.dock_margin - 12.0).abs() < 0.01);
+        assert!((cfg.max_zoom_scale - 2.20).abs() < 0.01);
         assert!(cfg.sys_monitor_metrics.contains(&SysMonitorMetric::Cpu));
         assert!(cfg.sys_monitor_metrics.contains(&SysMonitorMetric::Gpu));
         assert!(cfg.sys_monitor_metrics.contains(&SysMonitorMetric::Network));
@@ -1536,7 +1828,7 @@ mod tests {
         assert!(rec_nan.spring_response.is_finite());
         assert!((rec_nan.max_zoom_scale - Config::default().max_zoom_scale).abs() < 1e-4);
 
-        // Legacy TOML missing newer fields loads cleanly with Mica & MacGenie defaults
+        // Legacy TOML missing newer fields loads cleanly with Mica & Native defaults
         let legacy_toml = "bar_height = 50\nshow_bar_search = false\nwindow_anim_style = \"fluent_fade\"\n";
         fs::write(&path, legacy_toml).unwrap();
         let rec_legacy = Config::load_from(&path);
@@ -1598,14 +1890,28 @@ mod tests {
 
     #[test]
     fn hotkey_config_win_n_and_win_space_defaults_recommended_and_roundtrip() {
-        let def = HotkeyConfig::default();
+        let def = HotkeyConfig::disabled();
+        assert_eq!(def, HotkeyConfig::default());
         assert!(!def.intercept_win_n);
         assert!(!def.intercept_win_space);
         assert!(!def.any_active());
 
+        let native = HotkeyConfig::native_replacement();
+        assert!(native.intercept_win_a);
+        assert!(native.intercept_win_n);
+        assert!(native.intercept_win_space);
+        assert!(native.intercept_win_key);
+        assert!(native.intercept_win_s);
+        assert!(native.intercept_win_tab);
+        assert!(native.emergency_restore_hotkey);
+        assert!(native.launcher_hotkey.is_none());
+        assert!(native.qs_hotkey.is_none());
+        assert!(native.any_active());
+
         let rec = HotkeyConfig::recommended();
         assert!(rec.intercept_win_n);
         assert!(rec.intercept_win_space);
+        assert!(rec.launcher_hotkey.is_some());
         assert!(rec.any_active());
 
         let mut only_n = HotkeyConfig::default();
@@ -1707,5 +2013,160 @@ mod tests {
         let toml_str = toml::to_string_pretty(&custom).expect("serialize ime_order cfg");
         let parsed: Config = toml::from_str(&toml_str).expect("deserialize ime_order cfg");
         assert_eq!(parsed.ime_order, custom.ime_order);
+    }
+
+    #[test]
+    fn flyout_material_defaults_follow_taskbar_and_independent_override_sanitizes() {
+        let mut cfg = Config::default();
+        cfg.apply_material_preset(BackdropMaterial::LiquidGlass);
+        cfg.glass_opacity = 0.44;
+        cfg.glass_blur = 0.69;
+        assert!(!cfg.flyout_material_independent);
+        assert_eq!(cfg.effective_flyout_material(), BackdropMaterial::LiquidGlass);
+        assert!((cfg.effective_flyout_glass_opacity() - 0.44).abs() < 1e-4);
+        assert!((cfg.effective_flyout_glass_blur() - 0.69).abs() < 1e-4);
+
+        cfg.flyout_material_independent = true;
+        cfg.apply_flyout_material_preset(BackdropMaterial::Acrylic);
+        assert_eq!(cfg.effective_flyout_material(), BackdropMaterial::Acrylic);
+        assert!((cfg.effective_flyout_glass_opacity() - 0.68).abs() < 1e-4);
+        assert!((cfg.effective_flyout_glass_blur() - 0.90).abs() < 1e-4);
+
+        cfg.flyout_glass_opacity = f32::NAN;
+        cfg.flyout_glass_blur = 2.4;
+        let clean = cfg.sanitized();
+        assert!((clean.flyout_glass_opacity - Config::default().flyout_glass_opacity).abs() < 1e-4);
+        assert!((clean.flyout_glass_blur - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn taskbar_and_tray_notification_effects_default_to_native_and_degrade_when_animations_off() {
+        let def = Config::default();
+        assert_eq!(def.notification_icon_effect, NotificationIconEffect::Flash);
+        assert_eq!(def.tray_notification_effect, TrayNotificationEffect::NativeBlink);
+        assert!(!def.tray_replaces_native_blink());
+
+        let parsed: Config =
+            toml::from_str("notification_icon_effect = 'highlight'\ntray_notification_effect = 'bounce'")
+                .expect("parse notification alert fields");
+        assert_eq!(parsed.notification_icon_effect, NotificationIconEffect::Flash);
+        assert_eq!(parsed.tray_notification_effect, TrayNotificationEffect::Bounce);
+        assert!(parsed.tray_replaces_native_blink());
+
+        let mut static_cfg = parsed.clone();
+        static_cfg.notification_icon_effect = NotificationIconEffect::Bounce;
+        static_cfg.animations_enabled = false;
+        assert_eq!(static_cfg.effective_notification_icon_effect(), NotificationIconEffect::Flash);
+        assert_eq!(static_cfg.effective_tray_notification_effect(), TrayNotificationEffect::Flash);
+        assert!(static_cfg.tray_replaces_native_blink());
+
+        let mut changed = def.clone();
+        changed.tray_notification_effect = TrayNotificationEffect::Flash;
+        assert!(!def.approx_eq(&changed));
+    }
+
+    #[test]
+    fn secondary_magnification_defaults_persists_and_resolves_per_monitor() {
+        let def = Config::default();
+        assert!(def.magnification_enabled);
+        assert!(def.secondary_magnification_enabled);
+        assert!(def.effective_magnification_enabled(true));
+        assert!(def.effective_magnification_enabled(false));
+
+        let legacy: Config = toml::from_str("magnification_enabled = true").expect("parse legacy config");
+        assert!(legacy.secondary_magnification_enabled);
+        assert!(legacy.effective_magnification_enabled(true));
+        assert!(legacy.effective_magnification_enabled(false));
+
+        let parsed: Config = toml::from_str("magnification_enabled = true\nsecondary_magnification_enabled = false")
+            .expect("parse disabled secondary zoom");
+        assert!(!parsed.secondary_magnification_enabled);
+        assert!(parsed.effective_magnification_enabled(true));
+        assert!(!parsed.effective_magnification_enabled(false));
+
+        let mut master_off = parsed.clone();
+        master_off.magnification_enabled = false;
+        master_off.secondary_magnification_enabled = true;
+        assert!(!master_off.effective_magnification_enabled(true));
+        assert!(!master_off.effective_magnification_enabled(false));
+
+        let mut changed = def.clone();
+        changed.secondary_magnification_enabled = false;
+        assert!(!def.approx_eq(&changed));
+    }
+
+    #[test]
+    fn native_taskbar_prefs_parses_registry_values_and_keeps_clock_seconds_default() {
+        let mut stuck_top_autohide = [0u8; 48];
+        stuck_top_autohide[8] = 0x03; // bit 0 => auto-hide ON
+        stuck_top_autohide[12] = 1; // Top edge
+
+        let prefs = NativeTaskbarPrefs::from_raw(
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(2),
+            Some(&stuck_top_autohide),
+        );
+        assert_eq!(prefs.icon_align, Some(IconAlign::Left));
+        assert_eq!(prefs.show_bar_search, Some(false));
+        assert_eq!(prefs.show_bar_task_view, Some(false));
+        assert_eq!(prefs.multi_monitor_mode, Some(MultiMonitorMode::PrimaryOnly));
+        assert_eq!(prefs.window_scope, Some(WindowScope::OwnMonitor));
+        assert_eq!(prefs.auto_hide, Some(true));
+        assert_eq!(prefs.bar_edge, Some(BarEdge::Top));
+
+        let mut cfg = Config::default();
+        cfg.apply_native_taskbar_prefs(&prefs);
+        assert_eq!(cfg.icon_align, IconAlign::Left);
+        assert!(!cfg.show_bar_search);
+        assert!(!cfg.show_bar_task_view);
+        assert_eq!(cfg.multi_monitor_mode, MultiMonitorMode::PrimaryOnly);
+        assert_eq!(cfg.window_scope, WindowScope::OwnMonitor);
+        assert!(cfg.auto_hide);
+        assert_eq!(cfg.bar_edge, BarEdge::Top);
+        // Clock seconds stay enabled by default regardless of native registry prefs
+        assert!(cfg.show_clock_seconds);
+        assert_eq!(cfg.clock_time_format, "HH:mm:ss");
+
+        let mut stuck_bottom_fixed = [0u8; 48];
+        stuck_bottom_fixed[8] = 0x02;
+        stuck_bottom_fixed[12] = 3; // Bottom edge
+        let prefs2 = NativeTaskbarPrefs::from_raw(
+            Some(1),
+            Some(2),
+            Some(1),
+            Some(1),
+            Some(0),
+            Some(&stuck_bottom_fixed),
+        );
+        assert_eq!(prefs2.icon_align, Some(IconAlign::Center));
+        assert_eq!(prefs2.show_bar_search, Some(true));
+        assert_eq!(prefs2.show_bar_task_view, Some(true));
+        assert_eq!(prefs2.multi_monitor_mode, Some(MultiMonitorMode::AllMonitors));
+        assert_eq!(prefs2.window_scope, Some(WindowScope::AllBars));
+        assert_eq!(prefs2.auto_hide, Some(false));
+        assert_eq!(prefs2.bar_edge, Some(BarEdge::Bottom));
+
+        // Unknown values and truncated/unsupported edge values are ignored cleanly
+        let mut stuck_left_side = [0u8; 48];
+        stuck_left_side[8] = 0x00;
+        stuck_left_side[12] = 0; // Left edge (not supported by Batten)
+        let ignored_edge = NativeTaskbarPrefs::from_raw(
+            Some(9),
+            None,
+            None,
+            None,
+            Some(99),
+            Some(&stuck_left_side),
+        );
+        assert_eq!(ignored_edge.icon_align, None);
+        assert_eq!(ignored_edge.window_scope, None);
+        assert_eq!(ignored_edge.auto_hide, Some(false));
+        assert_eq!(ignored_edge.bar_edge, None);
+
+        let truncated = NativeTaskbarPrefs::from_raw(None, None, None, None, None, Some(&[0u8; 12]));
+        assert_eq!(truncated, NativeTaskbarPrefs::default());
     }
 }

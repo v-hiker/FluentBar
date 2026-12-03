@@ -20,18 +20,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
 
-use crate::config::{BackdropMaterial, BarEdge, Config};
+use crate::config::{BackdropMaterial, BarEdge, Config, NotificationIconEffect};
 use crate::i18n::Lang;
 use crate::native::{
-    apply_window_material, enter_wndproc_lock, frame_interval_ms, to_wide, try_enter_wndproc_lock,
+    enter_wndproc_lock, frame_interval_ms, to_wide, try_enter_wndproc_lock,
     MonitorDesc,
 };
 use crate::render::motion::Spring;
 use crate::render::{
-    draw_bitmap, draw_flyout_surface, draw_text, fill_round_rect, stroke_round_rect, DCompSurface,
-    HitRect, RenderEngine, Rgba, ThemePalette,
+    draw_bitmap_alpha, draw_flyout_surface_ex, draw_text, fill_round_rect, stroke_round_rect,
+    DCompSurface, HitRect, PopupBackdrop, RenderEngine, ThemePalette,
 };
 use crate::taskbar::{IconCache, TaskbarEntry};
+use super::attention::{AttentionFrame, AttentionPulses};
+use super::tray::HwndGuard;
 
 pub const WM_APP_APP_OVERFLOW_ACTION: u32 = WM_APP + 22;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -70,8 +72,14 @@ pub struct AppOverflowPopup {
     pub owner_bar_idx: Option<usize>,
     pub escape_focus_hwnd: HWND,
     pub last_deactivated_at: Option<Instant>,
-    last_mat_sig: Option<(bool, BackdropMaterial)>,
+    backdrop: PopupBackdrop,
+    last_w_px: i32,
+    last_h_px: i32,
     entries: Vec<TaskbarEntry>,
+    attention: AttentionPulses,
+    attention_effect: NotificationIconEffect,
+    attention_animations_enabled: bool,
+    attention_animating: bool,
     hit_items: Vec<(HitRect, TaskbarEntry)>,
     hovered: Option<usize>,
     pressed: Option<usize>,
@@ -87,6 +95,9 @@ pub struct AppOverflowPopup {
     dark: bool,
     opacity: f32,
     material: BackdropMaterial,
+    glass_blur: f32,
+    liquid_specular: bool,
+    glass_highlight: f32,
     lang: Lang,
     pal: ThemePalette,
     refresh_hz: u32,
@@ -100,6 +111,7 @@ static APP_OVERFLOW_ACTIVE_PTR: std::sync::atomic::AtomicIsize =
 
 impl AppOverflowPopup {
     pub fn new(engine: Arc<RenderEngine>, notify_hwnd: HWND) -> Option<Self> {
+        let _lock = enter_wndproc_lock(&APP_OVERFLOW_LOCK);
         unsafe {
             let cls = to_wide("BattenAppOverflow");
             let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
@@ -127,11 +139,18 @@ impl AppOverflowPopup {
                 None,
             )
             .ok()?;
+            let hwnd_guard = HwndGuard::new(hwnd);
+            let no_trans = windows::Win32::Foundation::BOOL::from(true);
+            let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED,
+                &no_trans as *const _ as *const _,
+                std::mem::size_of_val(&no_trans) as u32,
+            );
             let surface = DCompSurface::new_popup(&engine, hwnd, 1, 1).ok()?;
-            apply_window_material(hwnd, true, BackdropMaterial::Mica, true);
             let _ = ShowWindow(hwnd, SW_HIDE);
             Some(Self {
-                hwnd,
+                hwnd: hwnd_guard.disarm(),
                 engine,
                 surface,
                 surface_gen: 0,
@@ -141,13 +160,19 @@ impl AppOverflowPopup {
                 owner_bar_idx: None,
                 escape_focus_hwnd: HWND::default(),
                 last_deactivated_at: None,
-                last_mat_sig: None,
+                backdrop: PopupBackdrop::new(),
+                last_w_px: 220,
+                last_h_px: 72,
                 entries: Vec::new(),
+                attention: AttentionPulses::default(),
+                attention_effect: NotificationIconEffect::Flash,
+                attention_animations_enabled: true,
+                attention_animating: false,
                 hit_items: Vec::new(),
                 hovered: None,
                 pressed: None,
                 tracking_mouse: false,
-                pop_spring: Spring::pop(1.0),
+                pop_spring: Spring::new(1.0, 0.22, 0.0),
                 last_frame: Instant::now(),
                 anim_timer_running: false,
                 last_anchor_x: 0,
@@ -158,6 +183,9 @@ impl AppOverflowPopup {
                 dark: true,
                 opacity: 0.78,
                 material: BackdropMaterial::Mica,
+                glass_blur: 0.65,
+                liquid_specular: true,
+                glass_highlight: 0.80,
                 lang: Lang::ZhCn,
                 pal: ThemePalette::for_mode(true, 0.78, BackdropMaterial::LiquidGlass),
                 refresh_hz: 60,
@@ -184,7 +212,9 @@ impl AppOverflowPopup {
 
     fn ensure_anim_timer(&mut self) {
         if !self.anim_timer_running {
-            self.last_frame = Instant::now();
+            if self.last_frame.elapsed() > Duration::from_millis(50) {
+                self.last_frame = Instant::now();
+            }
             let interval = frame_interval_ms(self.refresh_hz);
             unsafe {
                 let _ = SetTimer(self.hwnd, APP_OVERFLOW_ANIM_TIMER, interval, None);
@@ -203,14 +233,66 @@ impl AppOverflowPopup {
     }
 
     fn apply_pop_transform(&self) {
-        let s = self.pop_spring.value.clamp(0.88, 1.03);
-        let prog = ((1.0 - s) / 0.07).clamp(0.0, 1.0);
+        if (self.pop_spring.value - 1.0).abs() <= 1e-4 && self.pop_spring.velocity.abs() <= 1e-4 {
+            self.surface.set_visual_transform(1.0, 0.0, 0.0, 1.0);
+            self.backdrop
+                .set_visual_transform_anchored(1.0, 0.5, 0.5, 0.0, 0.0);
+            return;
+        }
+        let s = self.pop_spring.value.clamp(0.975, 1.0);
+        let prog = ((1.0 - s) / 0.025).clamp(0.0, 1.0);
         let dir = match self.edge {
             BarEdge::Top => -1.0,
             BarEdge::Bottom => 1.0,
         };
-        let dy = prog * 12.0 * self.scale * dir;
+        let py = match self.edge {
+            BarEdge::Top => 0.0,
+            BarEdge::Bottom => 1.0,
+        };
+        let dy = prog * 5.0 * self.scale * dir;
         self.surface.set_visual_transform(s, 0.0, dy, 1.0);
+        self.backdrop
+            .set_visual_transform_anchored(s, 0.5, py, 0.0, dy);
+    }
+
+    fn pop_spring_active(&self) -> bool {
+        (self.pop_spring.value - self.pop_spring.target).abs() > 0.0
+            || self.pop_spring.velocity.abs() > 0.0
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.visible && self.pop_spring_active()
+    }
+
+    pub fn tick_vsync(&mut self) -> bool {
+        self.stop_anim_timer();
+        if !self.is_animating() {
+            return false;
+        }
+        self.step_animation()
+    }
+
+    fn step_animation(&mut self) -> bool {
+        if !self.visible {
+            self.stop_anim_timer();
+            return false;
+        }
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.033);
+        self.last_frame = now;
+        let was_active = self.pop_spring_active();
+        let moving = self.pop_spring.step(dt);
+        if moving || was_active {
+            if !moving {
+                self.pop_spring.snap(self.pop_spring.target);
+            }
+            self.apply_pop_transform();
+            let _ = self.surface.commit_transform();
+        }
+        if !moving {
+            self.stop_anim_timer();
+        }
+        moving
     }
 
     fn grid_layout(&self) -> (i32, i32, usize, usize, f32, f32, f32) {
@@ -237,13 +319,30 @@ impl AppOverflowPopup {
 
     pub fn refresh_theme_if_visible(&mut self, cfg: &Config) {
         self.dark = cfg.is_dark();
-        self.opacity = cfg.glass_opacity;
-        self.material = cfg.material;
+        self.opacity = cfg.effective_flyout_glass_opacity();
+        self.material = cfg.effective_flyout_material();
+        self.glass_blur = cfg.effective_flyout_glass_blur();
+        self.liquid_specular = cfg.liquid_specular;
+        self.glass_highlight = cfg.dock_highlight_strength;
         self.lang = Lang::resolve(cfg.language);
-        self.pal = ThemePalette::from_config(cfg);
+        self.pal = ThemePalette::for_flyout(cfg);
         if self.visible {
-            apply_window_material(self.hwnd, self.dark, self.material, true);
-            self.last_mat_sig = Some((self.dark, self.material));
+            {
+                let _lock = enter_wndproc_lock(&APP_OVERFLOW_LOCK);
+                self.backdrop.sync_from_params(
+                    self.hwnd,
+                    self.dark,
+                    self.material,
+                    self.glass_blur,
+                    self.opacity,
+                    self.glass_highlight,
+                    self.liquid_specular,
+                    self.scale,
+                    self.last_w_px,
+                    self.last_h_px,
+                    true,
+                );
+            }
             let _ = self.redraw(false, false);
         }
     }
@@ -267,22 +366,28 @@ impl AppOverflowPopup {
         self.refresh_hz = mon.refresh_hz;
         self.edge = cfg.bar_edge;
         self.dark = cfg.is_dark();
-        self.opacity = cfg.glass_opacity;
-        self.material = cfg.material;
+        self.opacity = cfg.effective_flyout_glass_opacity();
+        self.material = cfg.effective_flyout_material();
+        self.glass_blur = cfg.effective_flyout_glass_blur();
+        self.liquid_specular = cfg.liquid_specular;
+        self.glass_highlight = cfg.dock_highlight_strength;
         self.lang = Lang::resolve(cfg.language);
-        self.pal = ThemePalette::from_config(cfg);
+        self.pal = ThemePalette::for_flyout(cfg);
         self.hovered = None;
         self.pressed = None;
         self.scroll_y = 0.0;
         self.last_deactivated_at = None;
 
-        self.pop_spring.snap(if cfg.animations_enabled { 0.93 } else { 1.0 });
+        self.pop_spring.snap(if cfg.animations_enabled { 0.975 } else { 1.0 });
         self.pop_spring.set_target(1.0);
         self.apply_pop_transform();
         if !self.redraw(true, true) && !self.visible {
             return;
         }
         self.visible = true;
+        self.last_frame = Instant::now()
+            .checked_sub(Duration::from_millis(4))
+            .unwrap_or_else(Instant::now);
         if cfg.animations_enabled {
             self.ensure_anim_timer();
         }
@@ -305,7 +410,47 @@ impl AppOverflowPopup {
         let _ = self.redraw(prev_len != self.entries.len(), false);
     }
 
+    pub(super) fn tick_attention(
+        &mut self,
+        pulses: &AttentionPulses,
+        effect: NotificationIconEffect,
+        animations_enabled: bool,
+    ) -> bool {
+        let was_animating = self.attention_animating;
+        let needs_reset = !self.attention.is_empty();
+        if !self.visible {
+            self.attention.clear();
+            self.attention_animating = false;
+            return false;
+        }
+        if !needs_reset && pulses.is_empty() {
+            self.attention_animating = false;
+            return false;
+        }
+        self.attention_effect = effect;
+        self.attention_animations_enabled = animations_enabled;
+        self.attention = pulses.for_keys(self.entries.iter().map(|entry| entry.key.as_str()));
+        let active = effect != NotificationIconEffect::Off && !self.attention.is_empty();
+        let now = Instant::now();
+        let wave_active = active
+            && self.entries.iter().any(|entry| {
+                self.attention
+                    .is_animating_for_taskbar(&entry.key, effect, animations_enabled, now)
+            });
+        let vsync_needed = active
+            && self.entries.iter().any(|entry| {
+                self.attention
+                    .needs_vsync_for_taskbar(&entry.key, effect, animations_enabled, now)
+            });
+        self.attention_animating = wave_active;
+        if wave_active || was_animating || (needs_reset && !active) {
+            let _ = self.redraw(false, false);
+        }
+        vsync_needed
+    }
+
     fn redraw(&mut self, reposition: bool, activate: bool) -> bool {
+        let now = Instant::now();
         let (w_log, h_log, cols, vis_rows, view_h, eff_pad_y, footer_h) = self.grid_layout();
         let count = self.entries.len().max(1);
         let total_rows = (count + cols - 1) / cols;
@@ -316,6 +461,8 @@ impl AppOverflowPopup {
         let sc = self.scale;
         let w_px = (w_log as f32 * sc).round() as i32;
         let h_px = (h_log as f32 * sc).round() as i32;
+        self.last_w_px = w_px;
+        self.last_h_px = h_px;
 
         let _ = self.surface.resize(w_px, h_px);
 
@@ -324,14 +471,22 @@ impl AppOverflowPopup {
         for pass in 0..2 {
             if self.surface.device_generation != self.surface_gen {
                 self.surface_gen = self.surface.device_generation;
-                self.icons.clear();
+                self.icons.sync_device_generation(self.surface_gen);
             }
             let engine = &self.engine;
             self.hit_items.clear();
 
             self.surface.begin_draw(sc);
             let dc = &self.surface.dc;
-            draw_flyout_surface(dc, w_log as f32, h_log as f32, pal.flyout_tint, &pal, self.material);
+            draw_flyout_surface_ex(
+                dc,
+                w_log as f32,
+                h_log as f32,
+                pal.flyout_tint,
+                &pal,
+                self.material,
+                self.surface.acrylic_noise_brush.as_ref(),
+            );
 
             let grid_top = eff_pad_y;
             let grid_bottom = (eff_pad_y + view_h).min((h_log as f32 - eff_pad_y - footer_h).max(grid_top));
@@ -380,23 +535,59 @@ impl AppOverflowPopup {
                     stroke_round_rect(dc, ix + 0.5, iy + 0.5, CELL_W - 1.0, CELL_H - 1.0, 8.0, 1.0, pal.border);
                 }
 
+                let motion = self.attention.motion(&entry.key, now);
+                let force_highlight = !entry.any_active && entry.any_flashing;
+                let attention = AttentionFrame::for_taskbar(
+                    self.attention_effect,
+                    motion,
+                    force_highlight,
+                    self.dark,
+                    self.attention_animations_enabled,
+                );
+                if attention.plate_fill.a > 0.0 {
+                    fill_round_rect(dc, ix, iy, CELL_W, CELL_H, 8.0, attention.plate_fill);
+                }
+                if attention.plate_border.a > 0.0 {
+                    stroke_round_rect(
+                        dc,
+                        ix + 0.5,
+                        iy + 0.5,
+                        CELL_W - 1.0,
+                        CELL_H - 1.0,
+                        8.0,
+                        1.0,
+                        attention.plate_border,
+                    );
+                }
                 let isz = 26.0f32;
+                let iw = isz * attention.scale_x;
+                let ih = isz * attention.scale_y;
+                let lift = 6.5 * attention.lift;
+                let cx_ico = ix + CELL_W * 0.5;
+                let cy_ico = iy + CELL_H * 0.5 - 1.0 - lift + (isz - ih) * 0.5;
                 let dst = D2D_RECT_F {
-                    left: ix + (CELL_W - isz) * 0.5,
-                    top: iy + (CELL_H - isz) * 0.5 - 1.0,
-                    right: ix + (CELL_W + isz) * 0.5,
-                    bottom: iy + (CELL_H + isz) * 0.5 - 1.0,
+                    left: cx_ico - iw * 0.5,
+                    top: cy_ico - ih * 0.5,
+                    right: cx_ico + iw * 0.5,
+                    bottom: cy_ico + ih * 0.5,
                 };
                 if let Some(bmp) = self.icons.get_or_extract(dc, &entry.key, &entry.icon_source, entry.icon_hwnd) {
-                    draw_bitmap(dc, &bmp, dst);
+                    draw_bitmap_alpha(dc, &bmp, dst, attention.opacity);
                 } else {
-                    fill_round_rect(dc, dst.left, dst.top, isz, isz, 6.0, pal.accent);
+                    fill_round_rect(dc, dst.left, dst.top, isz, isz, 6.0, pal.accent.with_alpha(attention.opacity));
                 }
 
                 if entry.is_running() {
-                    let pw = if entry.any_active { 16.0 } else if multi_win { 10.0 } else { 6.0 };
-                    let pcol = if entry.any_flashing {
-                        Rgba::new(251, 146, 60, 1.0)
+                    let has_alert_pill = !entry.any_active && attention.pill_color.is_some();
+                    let pw = if entry.any_active || has_alert_pill {
+                        16.0
+                    } else if multi_win {
+                        10.0
+                    } else {
+                        6.0
+                    };
+                    let pcol = if let Some(alert_col) = (!entry.any_active).then_some(attention.pill_color).flatten() {
+                        alert_col
                     } else if entry.any_active {
                         pal.accent
                     } else {
@@ -453,7 +644,7 @@ impl AppOverflowPopup {
             let ok = self.surface.end_and_present().is_ok();
             if self.surface.device_generation != self.surface_gen {
                 self.surface_gen = self.surface.device_generation;
-                self.icons.clear();
+                self.icons.sync_device_generation(self.surface_gen);
             }
             let need_retry = !ok || self.surface.needs_recover_redraw;
             self.surface.needs_recover_redraw = false;
@@ -468,10 +659,21 @@ impl AppOverflowPopup {
         if !presented_ok && !self.visible {
             return false;
         }
-        let mat_sig = (self.dark, self.material);
-        if self.last_mat_sig != Some(mat_sig) {
-            apply_window_material(self.hwnd, self.dark, self.material, true);
-            self.last_mat_sig = Some(mat_sig);
+        {
+            let _lock = enter_wndproc_lock(&APP_OVERFLOW_LOCK);
+            self.backdrop.sync_from_params(
+                self.hwnd,
+                self.dark,
+                self.material,
+                self.glass_blur,
+                self.opacity,
+                self.glass_highlight,
+                self.liquid_specular,
+                sc,
+                w_px,
+                h_px,
+                true,
+            );
         }
 
         if reposition {
@@ -526,6 +728,8 @@ impl AppOverflowPopup {
             self.owner_bar_idx = None;
             self.hovered = None;
             self.pressed = None;
+            self.backdrop
+                .set_visual_transform_anchored(1.0, 0.5, 0.5, 0.0, 0.0);
             let _lock = enter_wndproc_lock(&APP_OVERFLOW_LOCK);
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -622,16 +826,8 @@ unsafe extern "system" fn app_overflow_wndproc(
             }
             WM_TIMER => {
                 if wparam.0 == APP_OVERFLOW_ANIM_TIMER {
-                    let now = Instant::now();
-                    let dt = (now - pop.last_frame).as_secs_f32().clamp(0.002, 0.033);
-                    pop.last_frame = now;
-                    let moving = pop.pop_spring.step(dt);
-                    if pop.visible {
-                        pop.apply_pop_transform();
-                        let _ = pop.surface.commit_transform();
-                    }
-                    if !moving {
-                        pop.stop_anim_timer();
+                    if pop.anim_timer_running {
+                        pop.step_animation();
                     }
                     return LRESULT(0);
                 }
@@ -813,6 +1009,23 @@ fn compute_app_overflow_grid(entry_count: usize) -> (i32, i32, usize, usize, f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_pop_spring_settles_without_overshooting() {
+        for dt in [0.001, 1.0 / 120.0, 1.0 / 60.0, 0.033] {
+            let mut spring = Spring::new(1.0, 0.22, 0.0);
+            spring.snap(0.975);
+            spring.set_target(1.0);
+            for _ in 0..1000 {
+                let moving = spring.step(dt);
+                assert!((0.975..=1.0).contains(&spring.value));
+                if !moving {
+                    break;
+                }
+            }
+            assert_eq!((spring.value, spring.velocity), (1.0, 0.0));
+        }
+    }
 
     #[test]
     fn app_overflow_above_forty_items_enables_scroll_and_reaches_last() {

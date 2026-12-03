@@ -134,6 +134,9 @@ type FnCmLocateDevNode = unsafe extern "system" fn(*mut u32, PCWSTR, u32) -> u32
 type FnCmGetDevNodeProperty =
     unsafe extern "system" fn(u32, *const DEVPROPKEY, *mut u32, *mut u8, *mut u32, u32) -> u32;
 
+const CM_GETIDLIST_FILTER_ENUMERATOR: u32 = 0x0000_0001;
+const CM_GETIDLIST_FILTER_PRESENT: u32 = 0x0000_0100;
+
 struct CfgMgrApi {
     get_list_size: FnCmGetDeviceIdListSize,
     get_list: FnCmGetDeviceIdList,
@@ -193,102 +196,149 @@ pub fn set_radio_power(on: bool) {
     }
 }
 
+fn utf16_starts_with_ascii_ignore_case(slice: &[u16], prefix: &[u8]) -> bool {
+    slice.get(..prefix.len()).is_some_and(|units| {
+        units.iter().zip(prefix).all(|(&unit, byte)| {
+            u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(byte))
+        })
+    })
+}
+
+fn is_bt_devnode_id_utf16(slice: &[u16]) -> bool {
+    [b"BTHENUM\\".as_slice(), b"BTHLE\\", b"BTHLEDevice\\", b"BTH\\"]
+        .into_iter()
+        .any(|prefix| utf16_starts_with_ascii_ignore_case(slice, prefix))
+}
+
+fn parse_bt_addr_utf16(slice: &[u16]) -> Option<u64> {
+    let mut addr = None;
+    for unit in slice.iter().copied().take_while(|&unit| unit != 0) {
+        if unit == u16::from(b':') {
+            continue;
+        }
+        let digit = char::from(u8::try_from(unit).ok()?).to_digit(16)?;
+        addr = Some(u64::checked_mul(addr.unwrap_or(0), 16)?.checked_add(u64::from(digit))?);
+    }
+    addr
+}
+
+fn parse_dev_addr_from_id_utf16(slice: &[u16]) -> Option<u64> {
+    let start = slice
+        .windows(4)
+        .rposition(|window| utf16_starts_with_ascii_ignore_case(window, b"DEV_"))?
+        + 4;
+    let mut addr = None;
+    for unit in slice[start..].iter().copied().take(12).take_while(|&unit| unit != 0) {
+        let digit = char::from(u8::try_from(unit).ok()?).to_digit(16)?;
+        addr = Some((addr.unwrap_or(0) << 4) | u64::from(digit));
+    }
+    addr
+}
+
+unsafe fn collect_devnode_meta(cm: &CfgMgrApi, buf: &[u16], map: &mut HashMap<u64, BtDevMeta>) {
+    for terminated_id in buf.split_inclusive(|&unit| unit == 0) {
+        let Some(id_slice) = terminated_id.strip_suffix(&[0]) else {
+            break;
+        };
+        if id_slice.is_empty() {
+            break;
+        }
+        if !is_bt_devnode_id_utf16(id_slice) {
+            continue;
+        }
+        let mut devnode = 0u32;
+        let id = PCWSTR(terminated_id.as_ptr());
+        if (cm.locate)(&mut devnode, id, 0) != 0 {
+            continue;
+        }
+
+        let mut ptype = 0u32;
+        let mut addr_buf = [0u16; 64];
+        let mut addr_sz = (addr_buf.len() * 2) as u32;
+        let mut parsed_addr: Option<u64> = None;
+        if (cm.get_prop)(
+            devnode,
+            &DEVPKEY_BT_ADDR,
+            &mut ptype,
+            addr_buf.as_mut_ptr() as *mut u8,
+            &mut addr_sz,
+            0,
+        ) == 0
+        {
+            parsed_addr = parse_bt_addr_utf16(&addr_buf);
+        }
+        let Some(addr) = parsed_addr.or_else(|| parse_dev_addr_from_id_utf16(id_slice)) else {
+            continue;
+        };
+
+        let mut bat_val: Option<u8> = None;
+        let mut bat = 0u8;
+        let mut bat_sz = 1u32;
+        if (cm.get_prop)(devnode, &DEVPKEY_BT_BATTERY, &mut ptype, &mut bat, &mut bat_sz, 0) == 0
+        {
+            bat_val = Some(bat.min(100));
+        }
+
+        let mut cid_str = String::new();
+        let mut cid_guid = GUID::zeroed();
+        let mut cid_sz = std::mem::size_of::<GUID>() as u32;
+        if (cm.get_prop)(
+            devnode,
+            &DEVPKEY_CONTAINER_ID,
+            &mut ptype,
+            &mut cid_guid as *mut _ as *mut u8,
+            &mut cid_sz,
+            0,
+        ) == 0
+            && cid_guid != GUID::zeroed()
+        {
+            cid_str = format!("{:?}", cid_guid).to_lowercase();
+        }
+
+        let entry = map.entry(addr).or_default();
+        if entry.battery.is_none() && bat_val.is_some() {
+            entry.battery = bat_val;
+        }
+        if entry.container_id.is_empty() && !cid_str.is_empty() {
+            entry.container_id = cid_str;
+        }
+    }
+}
+
 fn read_devnode_meta() -> HashMap<u64, BtDevMeta> {
-    let mut map: HashMap<u64, BtDevMeta> = HashMap::new();
+    let mut map = HashMap::new();
     let Some(cm) = cfgmgr_api() else {
         return map;
     };
-    unsafe {
+    let mut buf = Vec::new();
+    let mut read_list = |filter: PCWSTR, flags: u32| unsafe {
         let mut size = 0u32;
-        if (cm.get_list_size)(&mut size, PCWSTR::null(), 0) != 0 || size == 0 {
-            return map;
+        if (cm.get_list_size)(&mut size, filter, flags) != 0 {
+            return false;
         }
-        let mut buf = vec![0u16; size as usize];
-        if (cm.get_list)(PCWSTR::null(), buf.as_mut_ptr(), size, 0) != 0 {
-            return map;
-        }
-        let mut start = 0usize;
-        while start < buf.len() && buf[start] != 0 {
-            let end = buf[start..]
-                .iter()
-                .position(|&c| c == 0)
-                .map(|p| start + p)
-                .unwrap_or(buf.len());
-            let id_slice = &buf[start..end];
-            start = end + 1;
-            let id_str = String::from_utf16_lossy(id_slice);
-            if !id_str.starts_with("BTHENUM\\")
-                && !id_str.starts_with("BTHLE\\")
-                && !id_str.starts_with("BTHLEDevice\\")
-            {
-                continue;
-            }
-            let mut devnode = 0u32;
-            let wide_id = to_wide(&id_str);
-            if (cm.locate)(&mut devnode, PCWSTR(wide_id.as_ptr()), 0) != 0 {
-                continue;
-            }
-
-            let mut ptype = 0u32;
-            let mut addr_buf = [0u16; 64];
-            let mut addr_sz = (addr_buf.len() * 2) as u32;
-            let mut parsed_addr: Option<u64> = None;
-            if (cm.get_prop)(
-                devnode,
-                &DEVPKEY_BT_ADDR,
-                &mut ptype,
-                addr_buf.as_mut_ptr() as *mut u8,
-                &mut addr_sz,
-                0,
-            ) == 0
-            {
-                let s = String::from_utf16_lossy(&addr_buf)
-                    .trim_end_matches('\0')
-                    .to_string();
-                parsed_addr = u64::from_str_radix(&s.replace(':', ""), 16).ok();
-            }
-            if parsed_addr.is_none() {
-                if let Some(pos) = id_str.rfind("DEV_") {
-                    let hex: String = id_str[pos + 4..].chars().take(12).collect();
-                    parsed_addr = u64::from_str_radix(&hex, 16).ok();
-                }
-            }
-            let Some(addr) = parsed_addr else {
-                continue;
-            };
-
-            let mut bat_val: Option<u8> = None;
-            let mut bat = 0u8;
-            let mut bat_sz = 1u32;
-            if (cm.get_prop)(devnode, &DEVPKEY_BT_BATTERY, &mut ptype, &mut bat, &mut bat_sz, 0) == 0
-            {
-                bat_val = Some(bat.min(100));
-            }
-
-            let mut cid_str = String::new();
-            let mut cid_guid = GUID::zeroed();
-            let mut cid_sz = std::mem::size_of::<GUID>() as u32;
-            if (cm.get_prop)(
-                devnode,
-                &DEVPKEY_CONTAINER_ID,
-                &mut ptype,
-                &mut cid_guid as *mut _ as *mut u8,
-                &mut cid_sz,
-                0,
-            ) == 0
-                && cid_guid != GUID::zeroed()
-            {
-                cid_str = format!("{:?}", cid_guid).to_lowercase();
-            }
-
-            let entry = map.entry(addr).or_default();
-            if entry.battery.is_none() && bat_val.is_some() {
-                entry.battery = bat_val;
-            }
-            if entry.container_id.is_empty() && !cid_str.is_empty() {
-                entry.container_id = cid_str;
+        if size != 0 {
+            buf.clear();
+            buf.resize(size as usize, 0u16);
+            if (cm.get_list)(filter, buf.as_mut_ptr(), size, flags) == 0 {
+                collect_devnode_meta(cm, &buf, &mut map);
             }
         }
+        true
+    };
+
+    let mut any_filter_supported = false;
+    for filter in [
+        windows::core::w!("BTHENUM"),
+        windows::core::w!("BTHLE"),
+        windows::core::w!("BTHLEDevice"),
+    ] {
+        any_filter_supported |= read_list(
+            filter,
+            CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT,
+        );
+    }
+    if !any_filter_supported {
+        read_list(PCWSTR::null(), CM_GETIDLIST_FILTER_PRESENT);
     }
     map
 }
@@ -716,6 +766,37 @@ const _KEEP_MAX_PATH: u32 = MAX_PATH;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filters_bluetooth_devnode_enumerators() {
+        for id in ["BTHENUM\\Dev_A", "bthle\\Dev_A", "BthLeDevice\\Dev_A", "BTH\\Dev_A"] {
+            assert!(is_bt_devnode_id_utf16(&to_wide(id)));
+        }
+        for id in ["USB\\Dev_A", "BTHLEDeviceExtra\\Dev_A", "BTHENUM", "łTH\\Dev_A"] {
+            assert!(!is_bt_devnode_id_utf16(&to_wide(id)));
+        }
+    }
+
+    #[test]
+    fn parses_bluetooth_address_property_as_utf16() {
+        assert_eq!(parse_bt_addr_utf16(&to_wide("01:23:45:aB:Cd:Ef\0ignored")), Some(0x0123_45ab_cdef));
+        assert_eq!(parse_bt_addr_utf16(&to_wide("012345ABCDEF")), Some(0x0123_45ab_cdef));
+        assert_eq!(parse_bt_addr_utf16(&to_wide("::")), None);
+        assert_eq!(parse_bt_addr_utf16(&to_wide("01:GG")), None);
+        assert_eq!(parse_bt_addr_utf16(&to_wide("FFFFFFFFFFFFFFFFF")), None);
+    }
+
+    #[test]
+    fn parses_last_bluetooth_dev_address_from_id() {
+        assert_eq!(
+            parse_dev_addr_from_id_utf16(&to_wide("BTHENUM\\DEV_000000000001\\dev_012345abCDef&0")),
+            Some(0x0123_45ab_cdef)
+        );
+        assert_eq!(parse_dev_addr_from_id_utf16(&to_wide("BTHLE\\DEV_12")), Some(0x12));
+        assert_eq!(parse_dev_addr_from_id_utf16(&to_wide("BTHLE\\DEV_12G")), None);
+        assert_eq!(parse_dev_addr_from_id_utf16(&to_wide("BTHLE\\DEV_")), None);
+        assert_eq!(parse_dev_addr_from_id_utf16(&to_wide("BTHLE\\NONE")), None);
+    }
 
     fn mk_bt(addr: u64, name: &str, connected: bool, is_audio: bool, cid: &str) -> BluetoothDeviceInfo {
         BluetoothDeviceInfo {

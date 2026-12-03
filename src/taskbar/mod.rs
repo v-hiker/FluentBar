@@ -1,4 +1,5 @@
 pub mod app_overflow;
+mod attention;
 mod argus_popup;
 pub mod ime;
 pub mod jumplist;
@@ -10,22 +11,23 @@ pub mod tray;
 pub mod win_anim;
 pub mod window;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use windows::core::{GUID, Interface, PCWSTR};
 use windows::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1DeviceContext};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-use windows::Win32::Graphics::Gdi::{DeleteObject, MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{DeleteObject, MonitorFromWindow, HBITMAP, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, GetFileVersionInfoSizeW, GetFileVersionInfoW,
     VerQueryValueW,
 };
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
-    STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
@@ -44,12 +46,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, DestroyIcon, EnumWindows, GetAncestor, GetClassLongPtrW,
-    GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes, GetSystemMetrics, GetWindow,
+    GetClassNameW, GetForegroundWindow, GetIconInfo, GetLayeredWindowAttributes, GetSystemMetrics, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
     IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW, ShowWindow, GA_ROOTOWNER,
-    GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GW_OWNER, HICON, ICON_BIG, ICON_SMALL2, LWA_ALPHA,
+    GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GW_OWNER, HICON, ICONINFO, ICON_BIG, ICON_SMALL2, LWA_ALPHA,
     SC_CLOSE, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_RESTORE, WM_CLOSE, WM_GETICON, WM_LBUTTONUP, WM_SYSCOMMAND,
+    SM_YVIRTUALSCREEN, SW_RESTORE, WM_APP, WM_CLOSE, WM_GETICON, WM_LBUTTONUP, WM_SYSCOMMAND,
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
@@ -59,7 +61,9 @@ use crate::native::{
     shell_open, shell_open_deelevated, to_wide,
 };
 use crate::render::motion::Spring;
-use crate::render::{hbitmap_to_d2d_bitmap, hicon_to_d2d_bitmap};
+use crate::render::{
+    bgra_to_d2d_bitmap, create_batten_app_hicon, extract_hicon_premul_bgra, hbitmap_to_premul_bgra,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedApp {
@@ -870,6 +874,20 @@ unsafe fn read_window_prop_strings_cached(
         }
     }
     props
+}
+
+unsafe fn read_window_prop_strings_for_hwnd(hwnd: isize) -> WindowAppProps {
+    if hwnd == 0 || !IsWindow(HWND(hwnd as *mut _)).as_bool() {
+        return WindowAppProps::default();
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid));
+    let creation_time = if pid != 0 {
+        query_process_image_and_time(pid).and_then(|(_, ct)| ct).unwrap_or(0)
+    } else {
+        0
+    };
+    read_window_prop_strings_cached(hwnd, pid, creation_time)
 }
 
 unsafe fn read_window_relaunch_or_aumid_name_from_props(props: &WindowAppProps) -> Option<String> {
@@ -1868,6 +1886,56 @@ pub fn maximize_or_restore_hwnd(hwnd: isize) {
     }
 }
 
+fn is_generic_or_noise_token(clean: &str) -> bool {
+    if matches!(
+        clean,
+        "exe"
+            | "app"
+            | "com"
+            | "net"
+            | "org"
+            | "tencent"
+            | "windows"
+            | "microsoft"
+            | "system"
+            | "system32"
+            | "systemtoast"
+            | "shell"
+            | "program"
+            | "files"
+            | "users"
+            | "appdata"
+            | "local"
+            | "roaming"
+            | "programs"
+            | "x86"
+            | "x64"
+            | "64"
+            | "32"
+            | "bin"
+            | "core"
+            | "helper"
+            | "tray"
+            | "service"
+            | "host"
+            | "client"
+            | "desktop"
+            | "update"
+            | "updater"
+            | "notify"
+            | "notification"
+    ) {
+        return true;
+    }
+    if clean.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let hex_guid_chunk = matches!(clean.len(), 4 | 8 | 12 | 16 | 32)
+        && clean.bytes().all(|b| b.is_ascii_hexdigit())
+        && clean.bytes().any(|b| b.is_ascii_digit());
+    hex_guid_chunk
+}
+
 pub(crate) fn collect_app_match_tokens(raw_app_id: &str, app_name: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     fn push_tok(tokens: &mut Vec<String>, s: &str) {
@@ -1875,7 +1943,7 @@ pub(crate) fn collect_app_match_tokens(raw_app_id: &str, app_name: &str) -> Vec<
             .trim()
             .trim_end_matches(".exe")
             .to_ascii_lowercase();
-        if !clean.is_empty() && !tokens.contains(&clean) {
+        if clean.len() >= 2 && !is_generic_or_noise_token(&clean) && !tokens.contains(&clean) {
             tokens.push(clean);
         }
     }
@@ -1885,10 +1953,14 @@ pub(crate) fn collect_app_match_tokens(raw_app_id: &str, app_name: &str) -> Vec<
         push_tok(&mut tokens, stem);
     }
     push_tok(&mut tokens, app_name);
-    for part in raw_app_id.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if part.len() >= 2 && !matches!(part.to_ascii_lowercase().as_str(), "exe" | "app" | "com" | "tencent") {
-            push_tok(&mut tokens, part);
-        }
+    let tail = norm.rsplit(['\\', '!']).next().unwrap_or(&norm);
+    let scan_src = if let Some((pkg_head, _)) = tail.split_once('_') {
+        pkg_head
+    } else {
+        tail
+    };
+    for part in scan_src.split(|c: char| !c.is_ascii_alphanumeric()) {
+        push_tok(&mut tokens, part);
     }
 
     // Known messenger / Chinese desktop app aliases
@@ -1945,11 +2017,17 @@ pub fn pick_notification_tray_match<'a>(
         let tip_l = ic.tooltip.to_ascii_lowercase();
         let mut score = 0i32;
         for t in &tokens {
-            if exe_stem == *t {
+            if !exe_stem.is_empty() && exe_stem == *t {
                 score = score.max(100);
-            } else if !exe_stem.is_empty() && (exe_stem.contains(t.as_str()) || t.contains(exe_stem.as_str())) {
+            } else if exe_stem.len() >= 4
+                && t.len() >= 4
+                && (exe_stem.contains(t.as_str()) || t.contains(exe_stem.as_str()))
+            {
                 score = score.max(70);
-            } else if !tip_l.is_empty() && tip_l.contains(t.as_str()) {
+            } else if !tip_l.is_empty()
+                && (t.chars().count() >= 3 || (!t.is_ascii() && t.chars().count() >= 2))
+                && tip_l.contains(t.as_str())
+            {
                 score = score.max(60);
             }
         }
@@ -2304,38 +2382,270 @@ pub fn activate_or_launch_app_by_id(
 }
 
 const MAX_ICON_CACHE_ENTRIES: usize = 256;
+pub const WM_APP_ICON_CACHE_READY: u32 = WM_APP + 52;
+
+type IconPixels = (u32, u32, Vec<u8>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct IconKey(u64, u64);
+
+impl IconKey {
+    fn for_app(key: &str, source_path: &str, has_hwnd: bool) -> Self {
+        Self::hash_parts(1, &[key, source_path], 0, has_hwnd, false)
+    }
+
+    fn for_resource(
+        key: &str,
+        icon_path: &str,
+        icon_index: i32,
+        fallback_path: &str,
+        has_hwnd: bool,
+        is_folder: bool,
+    ) -> Self {
+        Self::hash_parts(2, &[key, icon_path, fallback_path], icon_index, has_hwnd, is_folder)
+    }
+
+    fn hash_parts(tag: u8, strings: &[&str], index: i32, has_hwnd: bool, is_folder: bool) -> Self {
+        let mut hash = Self(0xcbf2_9ce4_8422_2325, 0x6c62_272e_07bb_0142);
+        hash.write(&[tag]);
+        for part in strings {
+            hash.write(&(part.len() as u64).to_le_bytes());
+            hash.write(part.as_bytes());
+        }
+        hash.write(&index.to_le_bytes());
+        hash.write(&[u8::from(has_hwnd), u8::from(is_folder)]);
+        Self(hash.0 ^ (hash.0 >> 32), hash.1 ^ (hash.1 >> 32))
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            self.1 = (self.1 ^ u64::from(byte)).wrapping_mul(0x9e37_79b1_85eb_ca87);
+        }
+    }
+}
+
+struct IconWorkerRequest {
+    generation: u64,
+    key: IconKey,
+    source_path: String,
+    hwnd: isize,
+}
+
+struct IconWorkerResult {
+    generation: u64,
+    key: IconKey,
+    pixels: Option<IconPixels>,
+}
+
+struct IconWorker {
+    req_tx: mpsc::SyncSender<IconWorkerRequest>,
+    res_rx: mpsc::Receiver<IconWorkerResult>,
+}
+
+impl IconWorker {
+    fn spawn(wake_pending: Arc<AtomicBool>, notify_target: Arc<(AtomicIsize, AtomicU32)>) -> Option<Self> {
+        // Both queues stay bounded even if the device changes before the UI drains results.
+        let (req_tx, req_rx) = mpsc::sync_channel::<IconWorkerRequest>(MAX_ICON_CACHE_ENTRIES);
+        let (res_tx, res_rx) = mpsc::sync_channel(MAX_ICON_CACHE_ENTRIES);
+        std::thread::Builder::new()
+            .name("taskbar-icon-loader".into())
+            .spawn(move || {
+                let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+                while let Ok(req) = req_rx.recv() {
+                    let pixels = if com {
+                        extract_d2d_icon_pixels(&req.source_path, req.hwnd)
+                    } else {
+                        unsafe { extract_hwnd_window_icon_pixels(req.hwnd) }
+                    };
+                    if res_tx.send(IconWorkerResult {
+                        generation: req.generation,
+                        key: req.key,
+                        pixels,
+                    }).is_err() {
+                        break;
+                    }
+                    post_icon_cache_wake(&wake_pending, &notify_target);
+                }
+                if com {
+                    unsafe { CoUninitialize() };
+                }
+            })
+            .ok()?;
+        Some(Self { req_tx, res_rx })
+    }
+}
+
+fn post_icon_cache_wake(wake_pending: &AtomicBool, notify_target: &(AtomicIsize, AtomicU32)) {
+    let hwnd = notify_target.0.load(Ordering::Acquire);
+    let msg = notify_target.1.load(Ordering::Acquire);
+    if hwnd != 0 && msg != 0 && !wake_pending.swap(true, Ordering::AcqRel) {
+        if unsafe { PostMessageW(HWND(hwnd as *mut _), msg, WPARAM(0), LPARAM(0)) }.is_err() {
+            wake_pending.store(false, Ordering::Release);
+        }
+    }
+}
 
 pub struct IconCache {
-    bitmaps: HashMap<String, Option<ID2D1Bitmap>>,
-    order: std::collections::VecDeque<String>,
+    bitmaps: HashMap<IconKey, Option<ID2D1Bitmap>>,
+    order: VecDeque<IconKey>,
+    in_flight: HashSet<IconKey>,
+    device_generation: u64,
+    worker_gen: u64,
+    worker: Option<IconWorker>,
+    wake_pending: Arc<AtomicBool>,
+    notify_target: Arc<(AtomicIsize, AtomicU32)>,
+}
+
+impl Default for IconCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl IconCache {
     pub fn new() -> Self {
         Self {
             bitmaps: HashMap::new(),
-            order: std::collections::VecDeque::new(),
+            order: VecDeque::new(),
+            in_flight: HashSet::new(),
+            device_generation: 0,
+            worker_gen: 0,
+            worker: None,
+            wake_pending: Arc::new(AtomicBool::new(false)),
+            notify_target: Arc::new((AtomicIsize::new(0), AtomicU32::new(0))),
         }
+    }
+
+    pub fn new_async(notify_hwnd: HWND, notify_msg: u32) -> Self {
+        let mut cache = Self::new();
+        cache.set_notify_target(notify_hwnd, notify_msg);
+        cache
+    }
+
+    pub fn set_notify_target(&mut self, notify_hwnd: HWND, notify_msg: u32) {
+        let hwnd = notify_hwnd.0 as isize;
+        let old_msg = self.notify_target.1.swap(notify_msg, Ordering::AcqRel);
+        let old_hwnd = self.notify_target.0.swap(hwnd, Ordering::AcqRel);
+        if old_hwnd != hwnd || old_msg != notify_msg {
+            self.wake_pending.store(false, Ordering::Release);
+            if self.has_pending() {
+                post_icon_cache_wake(&self.wake_pending, &self.notify_target);
+            }
+        }
+    }
+
+    pub fn device_generation(&self) -> u64 {
+        self.device_generation
+    }
+
+    pub fn sync_device_generation(&mut self, device_generation: u64) -> bool {
+        if self.device_generation == device_generation {
+            return false;
+        }
+        self.clear();
+        self.device_generation = device_generation;
+        true
     }
 
     pub fn clear(&mut self) {
         self.bitmaps.clear();
         self.order.clear();
+        self.in_flight.clear();
+        self.worker_gen = self.worker_gen.wrapping_add(1);
+        self.wake_pending.store(false, Ordering::Release);
     }
 
-    fn insert_bounded(&mut self, cache_key: String, bmp: Option<ID2D1Bitmap>) {
+    pub fn has_pending(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
+    pub fn get_cached(&self, key: &str, source_path: &str, hwnd: isize) -> Option<Option<ID2D1Bitmap>> {
+        self.bitmaps.get(&IconKey::for_app(key, source_path, hwnd != 0)).cloned()
+    }
+
+    pub fn get_or_enqueue(&mut self, key: &str, source_path: &str, hwnd: isize) -> Option<ID2D1Bitmap> {
+        let key = IconKey::for_app(key, source_path, hwnd != 0);
+        if let Some(cached) = self.bitmaps.get(&key) {
+            return cached.clone();
+        }
+        if source_path.is_empty() && hwnd == 0 {
+            self.insert_bounded(key, None);
+            return None;
+        }
+        if self.in_flight.len() >= MAX_ICON_CACHE_ENTRIES || !self.in_flight.insert(key) {
+            return None;
+        }
+
+        if self.worker.is_none() {
+            self.worker = IconWorker::spawn(Arc::clone(&self.wake_pending), Arc::clone(&self.notify_target));
+        }
+        let Some(worker) = &self.worker else {
+            self.in_flight.remove(&key);
+            return None;
+        };
+        match worker.req_tx.try_send(IconWorkerRequest {
+            generation: self.worker_gen,
+            key,
+            source_path: source_path.to_owned(),
+            hwnd,
+        }) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.in_flight.remove(&key);
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.worker = None;
+                self.clear();
+            }
+        }
+        None
+    }
+
+    pub fn get_or_enqueue_for_generation(
+        &mut self,
+        device_generation: u64,
+        key: &str,
+        source_path: &str,
+        hwnd: isize,
+    ) -> Option<ID2D1Bitmap> {
+        self.sync_device_generation(device_generation);
+        self.get_or_enqueue(key, source_path, hwnd)
+    }
+
+    pub fn drain_ready(&mut self, dc: &ID2D1DeviceContext) -> bool {
+        // Let results arriving during the drain schedule another wake.
+        self.wake_pending.store(false, Ordering::Release);
+        let mut changed = false;
+        while let Some(Ok(result)) = self.worker.as_ref().map(|worker| worker.res_rx.try_recv()) {
+            if result.generation != self.worker_gen || !self.in_flight.remove(&result.key) {
+                continue;
+            }
+            let bmp = result.pixels.and_then(|(w, h, px)| bgra_to_d2d_bitmap(dc, w, h, &px, None));
+            self.insert_bounded(result.key, bmp);
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn drain_ready_for_generation(&mut self, dc: &ID2D1DeviceContext, device_generation: u64) -> bool {
+        self.sync_device_generation(device_generation);
+        self.drain_ready(dc)
+    }
+
+    fn insert_bounded(&mut self, cache_key: IconKey, bmp: Option<ID2D1Bitmap>) {
         self.insert_bounded_with_cap(cache_key, bmp, MAX_ICON_CACHE_ENTRIES);
     }
 
     fn insert_bounded_with_cap(
         &mut self,
-        cache_key: String,
+        cache_key: IconKey,
         bmp: Option<ID2D1Bitmap>,
         cap: usize,
     ) {
         let cap = cap.max(1);
-        if self.bitmaps.contains_key(&cache_key) {
-            self.bitmaps.insert(cache_key, bmp);
+        if let Some(slot) = self.bitmaps.get_mut(&cache_key) {
+            *slot = bmp;
             return;
         }
         while self.bitmaps.len() >= cap {
@@ -2345,7 +2655,7 @@ impl IconCache {
             };
             self.bitmaps.remove(&oldest);
         }
-        self.order.push_back(cache_key.clone());
+        self.order.push_back(cache_key);
         self.bitmaps.insert(cache_key, bmp);
     }
 
@@ -2356,13 +2666,26 @@ impl IconCache {
         source_path: &str,
         hwnd: isize,
     ) -> Option<ID2D1Bitmap> {
-        let cache_key = format!("{key}|{source_path}|{}", if hwnd != 0 { 1 } else { 0 });
+        let cache_key = IconKey::for_app(key, source_path, hwnd != 0);
+        self.in_flight.remove(&cache_key);
         if let Some(cached) = self.bitmaps.get(&cache_key) {
             return cached.clone();
         }
         let bmp = extract_d2d_icon(dc, source_path, hwnd);
         self.insert_bounded(cache_key, bmp.clone());
         bmp
+    }
+
+    pub fn get_or_extract_for_generation(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        device_generation: u64,
+        key: &str,
+        source_path: &str,
+        hwnd: isize,
+    ) -> Option<ID2D1Bitmap> {
+        self.sync_device_generation(device_generation);
+        self.get_or_extract(dc, key, source_path, hwnd)
     }
 
     pub fn get_or_extract_resource(
@@ -2375,10 +2698,8 @@ impl IconCache {
         fallback_hwnd: isize,
         is_folder: bool,
     ) -> Option<ID2D1Bitmap> {
-        let cache_key = format!(
-            "res|{key}|{icon_path}|{icon_index}|{fallback_path}|{}|{}",
-            if fallback_hwnd != 0 { 1 } else { 0 },
-            is_folder as u8
+        let cache_key = IconKey::for_resource(
+            key, icon_path, icon_index, fallback_path, fallback_hwnd != 0, is_folder,
         );
         if let Some(cached) = self.bitmaps.get(&cache_key) {
             return cached.clone();
@@ -2409,7 +2730,8 @@ impl IconCache {
                 ) != 0
                     && !sfi.hIcon.0.is_null()
                 {
-                    bmp = hicon_to_d2d_bitmap(dc, sfi.hIcon, true);
+                    bmp = extract_hicon_pixels(sfi.hIcon, true)
+                        .and_then(|(w, h, px)| bgra_to_d2d_bitmap(dc, w, h, &px, None));
                 }
             }
         }
@@ -2454,6 +2776,11 @@ pub fn extract_icon_at_index(
     raw_path: &str,
     icon_index: i32,
 ) -> Option<ID2D1Bitmap> {
+    extract_icon_at_index_pixels(raw_path, icon_index)
+        .and_then(|(w, h, px)| bgra_to_d2d_bitmap(dc, w, h, &px, None))
+}
+
+fn extract_icon_at_index_pixels(raw_path: &str, icon_index: i32) -> Option<IconPixels> {
     let cleaned = raw_path.trim().trim_matches('"');
     let cleaned = cleaned.strip_prefix('@').unwrap_or(cleaned).trim();
     if cleaned.is_empty() {
@@ -2465,8 +2792,8 @@ pub fn extract_icon_at_index(
         return None;
     }
     if icon_index == 0 {
-        if let Some(b) = unsafe { extract_shell_image(dc, expanded) } {
-            return Some(b);
+        if let Some(pixels) = unsafe { shell_icon_pixels(expanded, false) } {
+            return Some(pixels);
         }
     }
     unsafe {
@@ -2485,69 +2812,125 @@ pub fn extract_icon_at_index(
         } else {
             small
         };
-        let bmp = if got > 0 && !chosen.0.is_null() {
-            hicon_to_d2d_bitmap(dc, chosen, false)
+        let pixels = if got > 0 {
+            extract_hicon_pixels(chosen, false)
         } else {
             None
         };
         if !large.0.is_null() {
             let _ = DestroyIcon(large);
         }
-        if !small.0.is_null() {
+        if !small.0.is_null() && small != large {
             let _ = DestroyIcon(small);
         }
-        bmp
+        pixels
     }
 }
 
-unsafe fn extract_shell_image(dc: &ID2D1DeviceContext, path: &str) -> Option<ID2D1Bitmap> {
-    if path.is_empty() {
+unsafe fn shell_icon_pixels(source: &str, apps_folder: bool) -> Option<IconPixels> {
+    let hbmp = shell_icon_bitmap(source, apps_folder)?;
+    let result = hbitmap_to_premul_bgra(hbmp);
+    let _ = DeleteObject(hbmp);
+    result
+}
+
+unsafe fn shell_icon_bitmap(source: &str, apps_folder: bool) -> Option<HBITMAP> {
+    if source.is_empty() { return None; }
+    let wide = to_wide(source);
+    let factory: IShellItemImageFactory = if apps_folder {
+        SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, PCWSTR(wide.as_ptr()))
+    } else {
+        SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)
+    }.ok()?;
+    factory.GetImage(SIZE { cx: 128, cy: 128 }, SIIGBF_ICONONLY).ok()
+}
+
+fn start_app_icon_source(path: &Path) -> Option<(String, bool)> {
+    let source = path.to_string_lossy();
+    if let Some(id) = source.strip_prefix("appsfolder:") {
+        return Some((id.to_owned(), true));
+    }
+    let normalized = source.replace('/', "\\");
+    if normalized.is_empty() || jumplist::is_remote_path(&normalized) {
         return None;
     }
-    let wide = to_wide(path);
-    if let Ok(factory) = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(
-        PCWSTR(wide.as_ptr()),
-        None,
-    ) {
-        if let Ok(hbmp) = factory.GetImage(SIZE { cx: 128, cy: 128 }, SIIGBF_ICONONLY) {
-            let bmp = hbitmap_to_d2d_bitmap(dc, hbmp);
-            let _ = DeleteObject(hbmp);
-            if bmp.is_some() {
-                return bmp;
+    Some((normalized, false))
+}
+
+pub(crate) fn extract_start_app_icon_pixels(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let (source, apps_folder) = start_app_icon_source(path)?;
+    let source = source.as_str();
+    unsafe {
+        if !apps_folder
+            && Path::new(source)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("batten.exe"))
+        {
+            let icon = create_batten_app_hicon(128);
+            if !icon.0.is_null() {
+                let pixels = extract_hicon_premul_bgra(icon);
+                let _ = DestroyIcon(icon);
+                if pixels.is_some() {
+                    return pixels;
+                }
             }
         }
-    }
-    None
-}
-
-unsafe fn extract_appsfolder_image(dc: &ID2D1DeviceContext, aumid: &str) -> Option<ID2D1Bitmap> {
-    if aumid.is_empty() {
-        return None;
-    }
-    let wide = to_wide(aumid);
-    if let Ok(factory) = SHCreateItemInKnownFolder::<_, IShellItemImageFactory>(
-        &FOLDERID_AppsFolder,
-        KF_FLAG_DEFAULT,
-        PCWSTR(wide.as_ptr()),
-    ) {
-        if let Ok(hbmp) = factory.GetImage(SIZE { cx: 128, cy: 128 }, SIIGBF_ICONONLY) {
-            let bmp = hbitmap_to_d2d_bitmap(dc, hbmp);
-            let _ = DeleteObject(hbmp);
-            if bmp.is_some() {
-                return bmp;
-            }
+        if let Some(pixels) = shell_icon_pixels(source, apps_folder) {
+            return Some(pixels);
         }
+        if apps_folder {
+            return None;
+        }
+        let wide = to_wide(source);
+        let mut info = SHFILEINFOW::default();
+        if SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            Default::default(),
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        ) == 0
+            || info.hIcon.0.is_null()
+        {
+            return None;
+        }
+        let pixels = extract_hicon_premul_bgra(info.hIcon);
+        let _ = DestroyIcon(info.hIcon);
+        pixels
     }
-    None
 }
 
-unsafe fn extract_hwnd_window_icon(dc: &ID2D1DeviceContext, hwnd: isize) -> Option<ID2D1Bitmap> {
-    if hwnd == 0 {
+unsafe fn extract_hicon_pixels(hicon: HICON, destroy_after: bool) -> Option<IconPixels> {
+    if hicon.0.is_null() {
         return None;
     }
+    let pixels = extract_hicon_premul_bgra(hicon).or_else(|| {
+        let mut info = ICONINFO::default();
+        GetIconInfo(hicon, &mut info).ok()?;
+        let bitmap = if info.hbmColor.0.is_null() { info.hbmMask } else { info.hbmColor };
+        let pixels = hbitmap_to_premul_bgra(bitmap);
+        if !info.hbmColor.0.is_null() {
+            let _ = DeleteObject(info.hbmColor);
+        }
+        if !info.hbmMask.0.is_null() {
+            let _ = DeleteObject(info.hbmMask);
+        }
+        pixels
+    });
+    if destroy_after {
+        let _ = DestroyIcon(hicon);
+    }
+    pixels
+}
+
+unsafe fn extract_hwnd_window_icon_pixels(hwnd: isize) -> Option<IconPixels> {
     let h = HWND(hwnd as *mut _);
-    let mut res = 0usize;
+    if hwnd == 0 || !IsWindow(h).as_bool() {
+        return None;
+    }
     for icon_ty in [ICON_BIG, ICON_SMALL2] {
+        let mut res = 0usize;
         if SendMessageTimeoutW(
             h,
             WM_GETICON,
@@ -2560,27 +2943,21 @@ unsafe fn extract_hwnd_window_icon(dc: &ID2D1DeviceContext, hwnd: isize) -> Opti
         .0 != 0
             && res != 0
         {
-            if let Some(b) = hicon_to_d2d_bitmap(dc, HICON(res as *mut _), false) {
-                return Some(b);
+            if let Some(pixels) = extract_hicon_pixels(HICON(res as *mut _), false) {
+                return Some(pixels);
             }
         }
     }
-    let cls_icon = GetClassLongPtrW(h, GCLP_HICON);
-    if cls_icon != 0 {
-        if let Some(b) = hicon_to_d2d_bitmap(dc, HICON(cls_icon as *mut _), false) {
-            return Some(b);
-        }
-    }
-    let cls_sm = GetClassLongPtrW(h, GCLP_HICONSM);
-    if cls_sm != 0 {
-        if let Some(b) = hicon_to_d2d_bitmap(dc, HICON(cls_sm as *mut _), false) {
-            return Some(b);
+    for class_icon in [GCLP_HICON, GCLP_HICONSM] {
+        let icon = HICON(GetClassLongPtrW(h, class_icon) as *mut _);
+        if let Some(pixels) = extract_hicon_pixels(icon, false) {
+            return Some(pixels);
         }
     }
     None
 }
 
-unsafe fn extract_icon_resource(dc: &ID2D1DeviceContext, res_spec: &str) -> Option<ID2D1Bitmap> {
+unsafe fn extract_icon_resource_pixels(res_spec: &str) -> Option<IconPixels> {
     let trimmed = res_spec.trim();
     let trimmed = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
     if trimmed.is_empty() {
@@ -2596,31 +2973,49 @@ unsafe fn extract_icon_resource(dc: &ID2D1DeviceContext, res_spec: &str) -> Opti
         }
         None => (trimmed.trim_matches('"'), 0),
     };
-    extract_icon_at_index(dc, raw_file, idx)
+    extract_icon_at_index_pixels(raw_file, idx)
 }
 
 pub fn extract_d2d_icon(dc: &ID2D1DeviceContext, source_path: &str, hwnd: isize) -> Option<ID2D1Bitmap> {
-    if let Some(aumid) = source_path.strip_prefix("appsfolder:") {
-        if let Some(bmp) = unsafe { extract_appsfolder_image(dc, aumid) } {
-            return Some(bmp);
+    if !source_path.starts_with("appsfolder:") && (is_batten_icon_source(source_path) || is_own_icon_window(hwnd)) {
+        if let Some(bitmap) = crate::render::create_batten_app_bitmap(dc) {
+            return Some(bitmap);
         }
     }
+    extract_d2d_icon_pixels(source_path, hwnd)
+        .and_then(|(w, h, px)| bgra_to_d2d_bitmap(dc, w, h, &px, None))
+}
 
-    let norm_path = if source_path.starts_with("appsfolder:") {
+fn is_batten_icon_source(source_path: &str) -> bool {
+    Path::new(source_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("batten.exe"))
+}
+
+fn is_own_icon_window(hwnd: isize) -> bool {
+    hwnd != 0 && unsafe {
+        let mut wpid = 0u32;
+        GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut wpid));
+        wpid != 0 && wpid == GetCurrentProcessId()
+    }
+}
+
+pub(crate) fn extract_d2d_icon_pixels(source_path: &str, hwnd: isize) -> Option<(u32, u32, Vec<u8>)> {
+    let norm_path = if let Some(aumid) = source_path.strip_prefix("appsfolder:") {
+        if let Some(pixels) = unsafe { shell_icon_pixels(aumid, true) } {
+            return Some(pixels);
+        }
         String::new()
     } else {
         source_path.replace('/', "\\")
     };
     let lower = norm_path.to_ascii_lowercase();
-    let is_batten_exe = Path::new(&lower).file_name().is_some_and(|name| name == "batten.exe");
-    let is_self_hwnd = hwnd != 0 && unsafe {
-        let mut wpid = 0u32;
-        GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut wpid));
-        wpid != 0 && wpid == GetCurrentProcessId()
-    };
+    let is_batten_exe = is_batten_icon_source(&norm_path);
+    let is_self_hwnd = is_own_icon_window(hwnd);
     if is_self_hwnd || is_batten_exe {
-        if let Some(bitmap) = crate::render::create_batten_app_bitmap(dc) {
-            return Some(bitmap);
+        if let Some(pixels) = unsafe { extract_hicon_pixels(create_batten_app_hicon(128), true) } {
+            return Some(pixels);
         }
     }
     let is_generic_host = lower.ends_with("vscodium.exe")
@@ -2633,22 +3028,22 @@ pub fn extract_d2d_icon(dc: &ID2D1DeviceContext, source_path: &str, hwnd: isize)
         || is_batten_exe;
 
     if hwnd != 0 {
-        let props = unsafe { read_window_prop_strings(hwnd) };
+        let props = unsafe { read_window_prop_strings_for_hwnd(hwnd) };
         if let Some(ref spec) = props.relaunch_icon {
-            if let Some(bmp) = unsafe { extract_icon_resource(dc, spec) } {
-                return Some(bmp);
+            if let Some(pixels) = unsafe { extract_icon_resource_pixels(spec) } {
+                return Some(pixels);
             }
         }
         if lower.ends_with("applicationframehost.exe") {
             if let Some(ref aumid) = props.aumid {
-                if let Some(bmp) = unsafe { extract_appsfolder_image(dc, aumid) } {
-                    return Some(bmp);
+                if let Some(pixels) = unsafe { shell_icon_pixels(aumid, true) } {
+                    return Some(pixels);
                 }
             }
         }
         if props.aumid.as_deref().is_some_and(|a| !a.is_empty()) {
-            if let Some(bmp) = unsafe { extract_hwnd_window_icon(dc, hwnd) } {
-                return Some(bmp);
+            if let Some(pixels) = unsafe { extract_hwnd_window_icon_pixels(hwnd) } {
+                return Some(pixels);
             }
         }
     }
@@ -2661,28 +3056,28 @@ pub fn extract_d2d_icon(dc: &ID2D1DeviceContext, source_path: &str, hwnd: isize)
             .map(|p| p.join("windhawk.exe"))
         {
             if wh_exe.exists() {
-                if let Some(bmp) = unsafe { extract_shell_image(dc, &wh_exe.to_string_lossy()) } {
-                    return Some(bmp);
+                if let Some(pixels) = unsafe { shell_icon_pixels(&wh_exe.to_string_lossy(), false) } {
+                    return Some(pixels);
                 }
             }
         }
     }
 
-    if is_generic_host && hwnd != 0 {
-        if let Some(bmp) = unsafe { extract_hwnd_window_icon(dc, hwnd) } {
-            return Some(bmp);
+    if is_generic_host && hwnd != 0 && !is_self_hwnd {
+        if let Some(pixels) = unsafe { extract_hwnd_window_icon_pixels(hwnd) } {
+            return Some(pixels);
         }
     }
 
     if !norm_path.is_empty() {
-        if let Some(bmp) = unsafe { extract_shell_image(dc, &norm_path) } {
-            return Some(bmp);
+        if let Some(pixels) = unsafe { shell_icon_pixels(&norm_path, false) } {
+            return Some(pixels);
         }
     }
 
-    if hwnd != 0 {
-        if let Some(bmp) = unsafe { extract_hwnd_window_icon(dc, hwnd) } {
-            return Some(bmp);
+    if hwnd != 0 && !is_self_hwnd {
+        if let Some(pixels) = unsafe { extract_hwnd_window_icon_pixels(hwnd) } {
+            return Some(pixels);
         }
     }
 
@@ -2699,7 +3094,7 @@ pub fn extract_d2d_icon(dc: &ID2D1DeviceContext, source_path: &str, hwnd: isize)
             ) != 0
                 && !sfi.hIcon.0.is_null()
             {
-                return hicon_to_d2d_bitmap(dc, sfi.hIcon, true);
+                return extract_hicon_pixels(sfi.hIcon, true);
             }
         }
     }
@@ -2739,9 +3134,10 @@ pub fn eval_hover_bounce_wave(phase_sec: f32, intensity: f32, max_height: f32) -
     }
     const PERIOD_SEC: f32 = 1.2;
     let t = (phase_sec.rem_euclid(PERIOD_SEC)) / PERIOD_SEC;
-    let wave = (t * std::f32::consts::PI).sin().max(0.0);
-    let i = intensity.clamp(0.0, 1.0);
-    (max_height * wave * i, 0.05 * wave * i)
+    let wave = 0.5 * (1.0 - (t * std::f32::consts::TAU).cos());
+    let raw = intensity.clamp(0.0, 1.0);
+    let ease = raw * raw * (3.0 - 2.0 * raw);
+    (max_height * wave * ease, 0.05 * wave * ease)
 }
 
 impl DockAnimState {
@@ -2847,7 +3243,7 @@ impl DockAnimState {
         } else {
             self.hover_dwell_sec = 0.0;
         }
-        let fade_step = (dt_sec / 0.16).clamp(0.0, 1.0);
+        let fade_step = (dt_sec / 0.22).clamp(0.0, 1.0);
         let mut active = enabled && hovered_slot.is_some();
         for (i, inten) in self.hover_bounce_intensity.iter_mut().enumerate() {
             let target = if enabled && hovered_slot == Some(i) && self.hover_dwell_sec >= delay_sec {
@@ -2883,11 +3279,36 @@ impl DockAnimState {
 
     pub fn is_settled(&self) -> bool {
         self.scales.iter().all(|&s| (s - 1.0).abs() < 0.001)
-            && self.springs.iter().all(|s| s.velocity.abs() < 0.005 && (s.value - s.target).abs() < 0.0008)
-            && self.x_offsets.iter().all(|s| s.value.abs() < 0.05 && s.velocity.abs() < 0.2)
-            && self.bounce_phase.iter().all(|&p| p <= 0.0)
-            && self.hover_bounce_intensity.iter().all(|&v| v <= 0.002)
+            && !self.has_moving_springs()
             && self.hover_slot.is_none()
+    }
+
+    pub fn has_moving_springs(&self) -> bool {
+        self.springs
+            .iter()
+            .any(|s| s.velocity.abs() >= 0.005 || (s.value - s.target).abs() >= 0.0008)
+            || self
+                .x_offsets
+                .iter()
+                .any(|s| s.value.abs() >= 0.05 || s.velocity.abs() >= 0.2)
+            || self.bounce_phase.iter().any(|&p| p > 0.0)
+            || self.hover_bounce_intensity.iter().any(|&v| v > 0.002)
+    }
+
+    pub fn reset_to_rest(&mut self) {
+        self.scales.fill(1.0);
+        for sp in &mut self.springs {
+            sp.snap(1.0);
+        }
+        for sp in &mut self.x_offsets {
+            sp.snap(0.0);
+        }
+        self.bounces.fill(0.0);
+        self.bounce_phase.fill(0.0);
+        self.hover_slot = None;
+        self.hover_dwell_sec = 0.0;
+        self.hover_phase_sec = 0.0;
+        self.hover_bounce_intensity.fill(0.0);
     }
 
     pub fn trigger_bounce(&mut self, idx: usize) {
@@ -2939,10 +3360,16 @@ impl DockAnimState {
             }
 
             if self.bounce_phase[i] > 0.0 {
-                self.bounce_phase[i] = (self.bounce_phase[i] - dt_sec * 2.1).max(0.0);
+                self.bounce_phase[i] = (self.bounce_phase[i] - dt_sec * 1.8).max(0.0);
                 let t = 1.0 - self.bounce_phase[i];
-                let s = (std::f32::consts::PI * t).sin();
-                self.bounces[i] = s * s * 10.0;
+                self.bounces[i] = if t < 0.64 {
+                    let u = t / 0.64;
+                    (4.0 * u * (1.0 - u)).max(0.0) * 10.5
+                } else {
+                    let u = (t - 0.64) / 0.36;
+                    let s = (std::f32::consts::PI * u).sin();
+                    s * s * 2.6
+                };
                 moving = true;
             } else {
                 self.bounces[i] = 0.0;
@@ -2950,6 +3377,165 @@ impl DockAnimState {
         }
         moving
     }
+}
+
+pub fn solve_bounded_dock_x(
+    widths: &[f32],
+    gap: f32,
+    anchor_x: f32,
+    align_fraction: f32,
+    min_x: f32,
+    max_right: f32,
+) -> f32 {
+    if widths.is_empty() {
+        return min_x;
+    }
+    let total_w: f32 = widths.iter().sum::<f32>() + gap * (widths.len().saturating_sub(1) as f32);
+    let desired = anchor_x - total_w * align_fraction;
+    let hi = (max_right - total_w).max(min_x);
+    desired.clamp(min_x, hi)
+}
+
+fn fit_bounded_scales_and_gap(
+    scales: &[f32],
+    base_icon_size: f32,
+    gap: f32,
+    avail: f32,
+) -> (Vec<f32>, f32) {
+    let n = scales.len();
+    if n == 0 {
+        return (Vec::new(), gap);
+    }
+    let gap_count = n.saturating_sub(1) as f32;
+    let base_icons_w = n as f32 * base_icon_size;
+    let rest_total_gap = gap_count * gap;
+    let raw_icons_w: f32 = scales.iter().map(|&s| base_icon_size * s.max(1.0)).sum();
+    let raw_total_w = raw_icons_w + rest_total_gap;
+
+    if raw_total_w <= avail + 0.01 || raw_icons_w <= base_icons_w + 0.01 {
+        let eff = scales.iter().map(|&s| s.max(1.0)).collect();
+        return (eff, gap);
+    }
+
+    // Absorb magnification expansion into elastic gap compression first so narrow/overflowed bars
+    // preserve smooth hover zoom without clipping or colliding into adjacent controls.
+    let min_gap = if gap_count > 0.0 {
+        (gap * 0.25).min(2.5).min(gap)
+    } else {
+        gap
+    };
+    let min_total_gap = gap_count * min_gap;
+
+    if raw_icons_w + min_total_gap <= avail + 0.01 {
+        let eff_gap = if gap_count > 0.0 {
+            ((avail - raw_icons_w) / gap_count).clamp(min_gap, gap)
+        } else {
+            gap
+        };
+        let eff = scales.iter().map(|&s| s.max(1.0)).collect();
+        return (eff, eff_gap);
+    }
+
+    let eff_gap = min_gap;
+    let k = if avail >= base_icons_w + min_total_gap - 0.01 {
+        ((avail - min_total_gap - base_icons_w) / (raw_icons_w - base_icons_w)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let eff = scales
+        .iter()
+        .map(|&s| {
+            let s = s.max(1.0);
+            if s > 1.0 { 1.0 + (s - 1.0) * k } else { s }
+        })
+        .collect();
+    (eff, eff_gap)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_target_scales_for_layout(
+    count: usize,
+    base_icon_size: f32,
+    gap: f32,
+    min_x: f32,
+    max_right: f32,
+    anchor_x: f32,
+    align_fraction: f32,
+    cursor_x: Option<f32>,
+    enabled: bool,
+    max_scale: f32,
+    radius: f32,
+    preset: DockAnimPreset,
+) -> Vec<f32> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let pitch = (base_icon_size + gap).max(1.0);
+    let rest_origin = solve_bounded_dock_x(
+        &vec![base_icon_size; count],
+        gap,
+        anchor_x,
+        align_fraction,
+        min_x,
+        max_right,
+    );
+    let Some(mx) = cursor_x.filter(|_| enabled && max_scale > 1.001) else {
+        return vec![1.0; count];
+    };
+
+    // Map cursor position in visual magnified coordinates back onto rest-space coordinates
+    // so left-aligned and edge-clamped magnification peaks directly under the pointer.
+    let mut scales = compute_target_scales(
+        count,
+        pitch,
+        rest_origin,
+        Some(mx),
+        true,
+        max_scale,
+        radius,
+        preset,
+    );
+    let avail = (max_right - min_x).max(0.0);
+    for _iter in 0..3 {
+        let (eff_scales, eff_gap) = fit_bounded_scales_and_gap(&scales, base_icon_size, gap, avail);
+        let widths: Vec<f32> = eff_scales.iter().map(|&s| base_icon_size * s).collect();
+        let mut x = solve_bounded_dock_x(&widths, eff_gap, anchor_x, align_fraction, min_x, max_right);
+        let mut cx_vis = Vec::with_capacity(count);
+        for &w in &widths {
+            cx_vis.push(x + w * 0.5);
+            x += w + eff_gap;
+        }
+        let mx_eff = if count == 1 || mx <= cx_vis[0] {
+            rest_origin + 0.5 * pitch + (mx - cx_vis[0])
+        } else if mx >= cx_vis[count - 1] {
+            rest_origin + ((count - 1) as f32 + 0.5) * pitch + (mx - cx_vis[count - 1])
+        } else {
+            let mut mapped = mx;
+            for i in 0..count - 1 {
+                if mx >= cx_vis[i] && mx <= cx_vis[i + 1] {
+                    let span = (cx_vis[i + 1] - cx_vis[i]).max(1e-3);
+                    let u = i as f32 + (mx - cx_vis[i]) / span;
+                    mapped = rest_origin + (u + 0.5) * pitch;
+                    break;
+                }
+            }
+            mapped
+        };
+        let next = compute_target_scales(
+            count,
+            pitch,
+            rest_origin,
+            Some(mx_eff),
+            true,
+            max_scale,
+            radius,
+            preset,
+        );
+        for (dst, src) in scales.iter_mut().zip(next) {
+            *dst = *dst * 0.35 + src * 0.65;
+        }
+    }
+    scales
 }
 
 pub fn compute_target_scales(
@@ -2995,6 +3581,84 @@ pub fn compute_target_scales(
         }
     }
     scales
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_dock_slots_bounded(
+    scales: &[f32],
+    bounces: &[f32],
+    base_icon_size: f32,
+    gap: f32,
+    anchor_x: f32,
+    bar_top_y: f32,
+    bar_height: f32,
+    align_fraction: f32,
+    expand_downward: bool,
+    min_x: f32,
+    max_right: f32,
+) -> Vec<IconSlotLayout> {
+    let n = scales.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let avail = (max_right - min_x).max(0.0);
+    let (eff_scales, eff_gap) = fit_bounded_scales_and_gap(scales, base_icon_size, gap, avail);
+    let widths: Vec<f32> = eff_scales.iter().map(|&s| base_icon_size * s).collect();
+
+    let mut x = solve_bounded_dock_x(&widths, eff_gap, anchor_x, align_fraction, min_x, max_right);
+    let base_center_y = bar_top_y + bar_height * 0.5;
+    let base_bottom_y = base_center_y + base_icon_size * 0.5;
+    let base_top_y = base_center_y - base_icon_size * 0.5;
+    let bar_top_px = bar_top_y.round() as i32;
+    let bar_bot_px = (bar_top_y + bar_height).round() as i32;
+
+    let mut out = Vec::with_capacity(n);
+    let mut prev_right = (x - eff_gap * 0.5).floor() as i32;
+    for (i, &s) in eff_scales.iter().enumerate() {
+        let w = widths[i];
+        let cx = x + w * 0.5;
+        let bounce = bounces.get(i).copied().unwrap_or(0.0);
+        let lift = (s - 1.0) * base_icon_size * 0.18 + bounce;
+        let cy = if expand_downward {
+            base_top_y + w * 0.5 + lift
+        } else {
+            base_bottom_y - w * 0.5 - lift
+        };
+
+        let resting = s <= 1.01 && bounce <= 0.5;
+        let top_raw = if expand_downward {
+            bar_top_y as i32
+        } else {
+            (cy - w * 0.5 - 4.0) as i32
+        };
+        let bottom_raw = if expand_downward {
+            (cy + w * 0.5 + 4.0) as i32
+        } else {
+            (bar_top_y + bar_height) as i32
+        };
+        let left = prev_right;
+        let right = if i + 1 < n {
+            ((x + w + eff_gap * 0.5).round() as i32).max(left + 1)
+        } else {
+            ((x + w + eff_gap * 0.5).ceil() as i32).max(left + 1)
+        };
+        prev_right = right;
+
+        let hit_rect = RECT {
+            left,
+            top: if resting { bar_top_px } else { top_raw.min(bar_top_px) },
+            right,
+            bottom: if resting { bar_bot_px } else { bottom_raw.max(bar_bot_px) },
+        };
+        out.push(IconSlotLayout {
+            center_x: cx,
+            center_y: cy,
+            size: w,
+            hit_rect,
+        });
+        x += w + eff_gap;
+    }
+    out
 }
 
 pub fn compute_dock_slots(
@@ -3065,6 +3729,25 @@ pub fn compute_dock_slots(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_app_icon_source_normalizes_file_paths_and_preserves_apps_folder_ids() {
+        let (source, apps_folder) = start_app_icon_source(Path::new("C:/Apps/Batten.exe")).unwrap();
+        assert_eq!(source, r"C:\Apps\Batten.exe");
+        assert!(!apps_folder);
+
+        let (source, apps_folder) = start_app_icon_source(Path::new("appsfolder:Example!App")).unwrap();
+        assert_eq!(source, "Example!App");
+        assert!(apps_folder);
+    }
+
+    #[test]
+    fn start_app_icon_extraction_skips_unc_paths_before_shell_lookup() {
+        for path in ["//server/share/App.lnk", r"\\server\share\Batten.exe"] {
+            assert!(start_app_icon_source(Path::new(path)).is_none());
+            assert!(extract_start_app_icon_pixels(Path::new(path)).is_none());
+        }
+    }
 
     #[test]
     fn explorer_namespace_pin_uses_live_windows_and_keeps_its_saved_position() {
@@ -3592,6 +4275,9 @@ mod tests {
     fn hover_bounce_wave_zero_at_boundaries_and_peaks_mid_cycle() {
         let (l0, s0) = eval_hover_bounce_wave(0.0, 1.0, 5.0);
         assert!(l0.abs() < 1e-4 && s0.abs() < 1e-4);
+        // C-infinity cosine turnaround starts softly with near-zero initial velocity.
+        let (l_early, _) = eval_hover_bounce_wave(0.03, 1.0, 5.0);
+        assert!(l_early < 0.08);
         let (lm, sm) = eval_hover_bounce_wave(0.6, 1.0, 5.0);
         assert!((lm - 5.0).abs() < 1e-3 && (sm - 0.05).abs() < 1e-4);
         let (l1, _) = eval_hover_bounce_wave(1.2, 1.0, 5.0);
@@ -3626,10 +4312,32 @@ mod tests {
             hidden: false,
             version: 4,
             show_standard_tip: true,
+            attention: Default::default(),
         };
-        let icons = vec![mk("Weixin.exe", "微信"), mk("QQ.exe", "QQ")];
+        let icons = vec![
+            mk("Weixin.exe", "微信"),
+            mk("QQ.exe", "QQ"),
+            mk("CoreTemp.exe", "Core Temp 67C"),
+            mk("procexp64.exe", "Process Explorer"),
+        ];
         assert_eq!(pick_notification_tray_match("TencentQQNT", "QQ", &icons), Some(1));
         assert_eq!(pick_notification_tray_match("WeChat", "微信", &icons), Some(0));
+        assert_eq!(
+            pick_notification_tray_match(
+                r"C:\Program Files (x86)\Vendor\64\Core\Windows.SystemToast.Security",
+                "Windows 安全中心",
+                &icons,
+            ),
+            None
+        );
+        assert_eq!(
+            pick_notification_tray_match(
+                "Microsoft.MicrosoftPCManager_8wekyb3d8bbwe!App",
+                "电脑管家",
+                &icons,
+            ),
+            None
+        );
     }
 
     #[test]
@@ -3780,17 +4488,255 @@ mod tests {
     #[test]
     fn icon_cache_evicts_oldest_entries_beyond_limit() {
         let mut cache = IconCache::new();
+        let key = |i| IconKey::for_app(&format!("k{i}"), "", false);
         for i in 0..300 {
-            cache.insert_bounded_with_cap(format!("k{i}"), None, MAX_ICON_CACHE_ENTRIES);
+            cache.insert_bounded(key(i), None);
         }
         assert_eq!(cache.bitmaps.len(), MAX_ICON_CACHE_ENTRIES);
         assert_eq!(cache.order.len(), MAX_ICON_CACHE_ENTRIES);
-        assert!(!cache.bitmaps.contains_key("k0"));
-        assert!(!cache.bitmaps.contains_key("k43"));
-        assert!(cache.bitmaps.contains_key("k44"));
-        assert!(cache.bitmaps.contains_key("k299"));
+        assert!(!cache.bitmaps.contains_key(&key(0)));
+        assert!(!cache.bitmaps.contains_key(&key(43)));
+        assert!(cache.bitmaps.contains_key(&key(44)));
+        assert!(cache.bitmaps.contains_key(&key(299)));
         cache.clear();
         assert!(cache.bitmaps.is_empty());
         assert!(cache.order.is_empty());
+    }
+
+    #[test]
+    fn icon_key_delimits_strings_and_separates_kinds_and_flags() {
+        let app = IconKey::for_app("ab", "c", false);
+        assert_ne!(app, IconKey::for_app("a", "bc", false));
+        assert_ne!(app, IconKey::for_app("ab", "c", true));
+        assert_ne!(app, IconKey::hash_parts(2, &["ab", "c"], 0, false, false));
+        let resource = IconKey::for_resource("ab", "c", 0, "", false, false);
+        assert_ne!(app, resource);
+        assert_ne!(resource, IconKey::for_resource("ab", "c", -1, "", false, false));
+        assert_ne!(resource, IconKey::for_resource("ab", "c", 0, "", false, true));
+    }
+
+    #[test]
+    fn icon_cache_sync_discards_previous_device_state() {
+        let mut cache = IconCache::new();
+        let key = IconKey::for_app("app", "", false);
+        cache.insert_bounded(key, None);
+        cache.in_flight.insert(IconKey::for_app("pending", "", true));
+        cache.wake_pending.store(true, Ordering::Release);
+        assert_eq!(cache.device_generation(), 0);
+        assert!(!cache.sync_device_generation(0));
+        assert!(matches!(cache.get_cached("app", "", 0), Some(None)));
+        assert!(cache.has_pending());
+        assert_eq!(cache.worker_gen, 0);
+
+        assert!(cache.sync_device_generation(9));
+        assert_eq!(cache.device_generation(), 9);
+        assert!(cache.get_cached("app", "", 0).is_none());
+        assert!(!cache.has_pending());
+        assert!(cache.order.is_empty());
+        assert_eq!(cache.worker_gen, 1);
+        assert!(!cache.wake_pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn icon_cache_enqueue_deduplicates_and_clear_invalidates_work() {
+        let mut cache = IconCache::new_async(HWND::default(), WM_APP_ICON_CACHE_READY);
+        assert!(cache.get_or_enqueue("empty", "", 0).is_none());
+        assert!(matches!(cache.get_cached("empty", "", 0), Some(None)));
+        assert!(cache.worker.is_none());
+        assert!(!cache.has_pending());
+
+        // Hold the worker channels locally so the queue can be inspected without timing or Shell calls.
+        let (req_tx, req_rx) = mpsc::sync_channel(2);
+        let (_res_tx, res_rx) = mpsc::sync_channel(1);
+        cache.worker = Some(IconWorker { req_tx, res_rx });
+        assert!(cache.get_or_enqueue("app", "fixture.exe", 0).is_none());
+        assert!(cache.get_or_enqueue("app", "fixture.exe", 0).is_none());
+        assert!(cache.has_pending());
+        assert_eq!(cache.in_flight.len(), 1);
+        let first = req_rx.try_recv().unwrap();
+        assert_eq!(first.key, IconKey::for_app("app", "fixture.exe", false));
+        assert!(matches!(req_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        cache.clear();
+        assert!(!cache.has_pending());
+        assert!(cache.get_cached("empty", "", 0).is_none());
+        assert!(cache.get_or_enqueue("app", "fixture.exe", 0).is_none());
+        let next = req_rx.try_recv().unwrap();
+        assert_eq!(first.key, next.key);
+        assert_ne!(first.generation, next.generation);
+        assert_eq!(next.generation, cache.worker_gen);
+    }
+
+    #[test]
+    fn dock_anim_reset_to_rest_clears_magnification_and_hover_bounce() {
+        let mut anim = DockAnimState::new();
+        assert!(anim.step(&[1.65, 1.25], 0.016, true, DockAnimPreset::MacOsWave));
+        anim.trigger_bounce(0);
+        assert!(anim.step(&[1.65, 1.25], 0.05, true, DockAnimPreset::MacOsWave));
+        anim.nudge_x(0, 12.0);
+        assert!(anim.step_hover_bounce(Some(0), 0.25, true, 100));
+        assert!(!anim.is_settled());
+        assert!(anim.has_above_bar_motion());
+
+        anim.reset_to_rest();
+        assert!(anim.scales.iter().all(|&s| (s - 1.0).abs() < 1e-6));
+        assert!(anim.is_settled());
+        assert!(!anim.has_above_bar_motion());
+        assert_eq!(anim.offset_x(0), 0.0);
+    }
+
+    #[test]
+    fn bounded_dock_layout_never_overflows_bounds_and_keeps_contiguous_hit_rects() {
+        let mut scales = vec![1.0; 14];
+        scales[10] = 1.65;
+        scales[11] = 2.2;
+        scales[12] = 1.7;
+        let bounces = vec![0.0; 14];
+        let min_x = 120.0f32;
+        let max_right = 680.0f32;
+        let slots = compute_dock_slots_bounded(
+            &scales,
+            &bounces,
+            28.0,
+            10.0,
+            min_x,
+            56.0,
+            48.0,
+            0.0,
+            false,
+            min_x,
+            max_right,
+        );
+        assert_eq!(slots.len(), 14);
+        let first_left = slots.first().unwrap().center_x - slots.first().unwrap().size * 0.5;
+        let last_right = slots.last().unwrap().center_x + slots.last().unwrap().size * 0.5;
+        assert!(first_left >= min_x - 0.1, "first_left={first_left} < {min_x}");
+        assert!(last_right <= max_right + 0.1, "last_right={last_right} > {max_right}");
+        for pair in slots.windows(2) {
+            assert_eq!(
+                pair[0].hit_rect.right, pair[1].hit_rect.left,
+                "adjacent hit_rects must be contiguous without overlap or gap"
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_point_target_scales_prevent_left_aligned_drift() {
+        let count = 12usize;
+        let icon_size = 28.0f32;
+        let gap = 10.0f32;
+        let min_x = 110.0f32;
+        let max_right = 900.0f32;
+        let target_idx = 5usize;
+        // Simulate resting pointer X over target_idx
+        let cursor_x = min_x + (target_idx as f32 + 0.5) * (icon_size + gap);
+        let scales = compute_target_scales_for_layout(
+            count,
+            icon_size,
+            gap,
+            min_x,
+            max_right,
+            min_x,
+            0.0,
+            Some(cursor_x),
+            true,
+            2.2,
+            130.0,
+            DockAnimPreset::MacOsWave,
+        );
+        let slots = compute_dock_slots_bounded(
+            &scales,
+            &vec![0.0; count],
+            icon_size,
+            gap,
+            min_x,
+            56.0,
+            48.0,
+            0.0,
+            false,
+            min_x,
+            max_right,
+        );
+        let peak_idx = scales
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        let peak_slot = &slots[peak_idx];
+        assert!(
+            cursor_x >= peak_slot.center_x - peak_slot.size * 0.6
+                && cursor_x <= peak_slot.center_x + peak_slot.size * 0.6,
+            "cursor_x={cursor_x} should lie inside peak slot {peak_idx} ([{}, {}])",
+            peak_slot.center_x - peak_slot.size * 0.5,
+            peak_slot.center_x + peak_slot.size * 0.5
+        );
+    }
+
+    #[test]
+    fn overflowed_tight_bar_preserves_magnification_via_elastic_gap_within_bounds() {
+        let count = 17usize;
+        let icon_size = 28.0f32;
+        let gap = 10.0f32;
+        let min_x = 54.0f32;
+        let base_w = count as f32 * icon_size + (count - 1) as f32 * gap;
+        let cursor_x = min_x + 7.5 * (icon_size + gap);
+
+        for extra_right in [0.0f32, 20.0f32] {
+            let max_right = min_x + base_w + extra_right;
+            let scales = compute_target_scales_for_layout(
+                count,
+                icon_size,
+                gap,
+                min_x,
+                max_right,
+                min_x,
+                0.0,
+                Some(cursor_x),
+                true,
+                2.2,
+                130.0,
+                DockAnimPreset::MacOsWave,
+            );
+            let slots = compute_dock_slots_bounded(
+                &scales,
+                &vec![0.0; count],
+                icon_size,
+                gap,
+                min_x,
+                56.0,
+                48.0,
+                0.0,
+                false,
+                min_x,
+                max_right,
+            );
+            assert_eq!(slots.len(), count);
+            let (peak_idx, peak_slot) = slots
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.size.total_cmp(&b.1.size))
+                .unwrap();
+            assert!(
+                peak_slot.size >= icon_size * 1.85,
+                "extra_right={extra_right}: peak size {:.2} should keep strong zoom (>= {:.2})",
+                peak_slot.size,
+                icon_size * 1.85
+            );
+            let first_left = slots.first().unwrap().center_x - slots.first().unwrap().size * 0.5;
+            let last_right = slots.last().unwrap().center_x + slots.last().unwrap().size * 0.5;
+            assert!(first_left >= min_x - 0.1, "first_left={first_left} < {min_x}");
+            assert!(last_right <= max_right + 0.1, "last_right={last_right} > {max_right}");
+            assert!(
+                cursor_x >= peak_slot.center_x - peak_slot.size * 0.65
+                    && cursor_x <= peak_slot.center_x + peak_slot.size * 0.65,
+                "cursor_x={cursor_x} should lie inside peak slot {peak_idx} ([{}, {}])",
+                peak_slot.center_x - peak_slot.size * 0.5,
+                peak_slot.center_x + peak_slot.size * 0.5
+            );
+            for pair in slots.windows(2) {
+                assert_eq!(pair[0].hit_rect.right, pair[1].hit_rect.left);
+            }
+        }
     }
 }

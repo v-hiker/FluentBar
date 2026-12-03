@@ -8,16 +8,19 @@ pub use compat::{
     unregister_wts_session_notification,
 };
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, BSTR, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
@@ -42,7 +45,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, CreateEventW, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
-    OpenProcess, QueryFullProcessImageNameW, SetThreadPriority, WaitForSingleObject,
+    OpenProcess, QueryFullProcessImageNameW, SetEvent, SetThreadPriority, WaitForSingleObject,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -61,7 +64,8 @@ use windows::Win32::UI::Shell::{
     IShellDispatch2, IShellFolderViewDual, IShellWindows, SHAppBarMessage, ShellExecuteW,
     ShellWindows, Shell_NotifyIconW, ABE_BOTTOM, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS,
     ABM_REMOVE, ABM_SETSTATE, ABM_SETPOS, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA, NIF_ICON,
-    NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SID_STopLevelBrowser,
+    NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+    NOTIFYICONDATAW, NOTIFYICON_VERSION_4, SID_STopLevelBrowser,
     SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -69,17 +73,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, EnumWindows, FindWindowExW,
     FindWindowW, GetAncestor, GetClassNameW, GetDesktopWindow, GetForegroundWindow,
     GetLastActivePopup, GetMessageW, GetParent, GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PeekMessageW,
+    GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    MsgWaitForMultipleObjectsEx, PeekMessageW,
     PostMessageW, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW,
     SendNotifyMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
     ShowWindowAsync, SwitchToThisWindow, UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW,
     EVENT_OBJECT_SHOW, GA_ROOT, GA_ROOTOWNER, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT,
     GW_OWNER, HICON, HWND_BOTTOM, HWND_BROADCAST, HWND_TOP, HWND_TOPMOST, KBDLLHOOKSTRUCT, MSG,
-    MSGFLT_ALLOW, OBJID_WINDOW, PM_NOREMOVE, SC_MINIMIZE, SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS,
+    MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, OBJID_WINDOW, PM_NOREMOVE, QS_SENDMESSAGE, SC_MINIMIZE,
+    SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_FORCEMINIMIZE, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU,
-    WM_COPYDATA, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY,
+    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_CONTEXTMENU, WM_COPYDATA, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY,
     WM_QUIT, WM_RBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASSW,
     WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX,
     WS_POPUP, WS_THICKFRAME,
@@ -111,6 +117,7 @@ pub const WM_APP_IME_SWITCH_STEP: u32 = WM_APP + 44;
 pub const WM_APP_IME_SWITCH_COMMIT: u32 = WM_APP + 45;
 pub const WM_APP_IME_SWITCH_CANCEL: u32 = WM_APP + 46;
 pub const WM_APP_IME_UPDATED: u32 = WM_APP + 47;
+pub const WM_APP_START_PINS_UPDATED: u32 = WM_APP + 50;
 pub const WM_APP_FOCUS_TASKBAR: u32 = WM_APP + 0x628;
 
 static WIN_WAKE_ON_KEY: AtomicBool = AtomicBool::new(false);
@@ -122,6 +129,7 @@ pub fn set_win_key_wake_enabled(enabled: bool) -> bool {
 static NATIVE_HIDDEN: AtomicBool = AtomicBool::new(false);
 static NATIVE_PREV_STATE: AtomicI32 = AtomicI32::new(-1);
 static APPBAR_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static APPBAR_EXPLORER_PID: AtomicU32 = AtomicU32::new(0);
 static MAIN_HWND_RAW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LAST_SHELL_TRAY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static NATIVE_HIDE_HOOK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -588,14 +596,14 @@ pub fn enumerate_monitors() -> Vec<MonitorDesc> {
 
 /// Extends DWM glass frame across the entire window and applies OS-appropriate material attributes.
 pub fn apply_window_material(hwnd: HWND, dark: bool, material: BackdropMaterial, round: bool) {
+    let margins = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
     let caps = os_capabilities();
     unsafe {
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
         let host_off = BOOL::from(false);
@@ -714,6 +722,21 @@ pub fn find_explorer_shell_tray() -> Option<HWND> {
         }
     }
     None
+}
+
+fn explorer_tray_pid(tray: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(tray, Some(&mut pid)) };
+    pid
+}
+
+unsafe fn has_reachable_explorer_shell_tray() -> bool {
+    if find_explorer_shell_tray().is_none() {
+        return false;
+    }
+    let cls = to_wide("Shell_TrayWnd");
+    let top = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()).unwrap_or_default();
+    !top.0.is_null() && !is_our_window(top)
 }
 
 pub(crate) fn find_native_taskbars() -> Vec<HWND> {
@@ -941,22 +964,93 @@ fn with_proxy_aside<F: FnOnce() -> R, R>(f: F) -> R {
     }
 }
 
+struct SharedWin32Event(HANDLE);
+
+// Event waits and signaling are supported across threads. The Arc keeps the handle
+// open through both the wait and the worker's final signal, including after a timeout.
+unsafe impl Send for SharedWin32Event {}
+unsafe impl Sync for SharedWin32Event {}
+
+impl Drop for SharedWin32Event {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+struct SignalOnDrop(Arc<SharedWin32Event>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        let _ = unsafe { SetEvent(self.0.0) };
+    }
+}
+
+fn run_bounded_appbar_op<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(
+    thread_name: &str,
+    timeout_ms: u64,
+    work: F,
+) -> Option<T> {
+    let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms))?;
+    let ev = Arc::new(SharedWin32Event(
+        unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?,
+    ));
+    let worker_ev = Arc::clone(&ev);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<T>(1);
+    let _ = std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            let _signal = SignalOnDrop(worker_ev);
+            let _ = tx.send(work());
+        })
+        .ok()?;
+
+    loop {
+        if let Ok(val) = rx.try_recv() {
+            return Some(val);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return rx.try_recv().ok();
+        }
+        let rem_ms = rem.as_nanos().div_ceil(1_000_000).min(u128::from(u32::MAX - 1)) as u32;
+        let wait_res = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&[ev.0]), rem_ms, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE)
+        };
+        if wait_res == WAIT_OBJECT_0 || wait_res == WAIT_TIMEOUT {
+            return rx.try_recv().ok();
+        }
+        if wait_res.0 == WAIT_OBJECT_0.0 + 1 {
+            // Let Win32 deliver inbound sent messages while leaving posted messages queued.
+            unsafe {
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
+            }
+        } else {
+            return rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok();
+        }
+    }
+}
+
 unsafe fn sh_appbar_msg_bounded(msg: u32, tray: HWND, lparam: isize, timeout_ms: u64) -> Option<usize> {
     let raw = tray.0 as isize;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<usize>(1);
-    let _ = std::thread::Builder::new()
-        .name("batten-appbar-msg".into())
-        .spawn(move || {
-            let mut abd = APPBARDATA {
-                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                hWnd: HWND(raw as *mut _),
-                lParam: LPARAM(lparam),
-                ..Default::default()
-            };
-            let res = unsafe { SHAppBarMessage(msg, &mut abd) };
-            let _ = tx.send(res);
-        });
-    rx.recv_timeout(Duration::from_millis(timeout_ms)).ok()
+    if !has_reachable_explorer_shell_tray() {
+        return None;
+    }
+    run_bounded_appbar_op("batten-appbar-msg", timeout_ms, move || {
+        if !has_reachable_explorer_shell_tray() {
+            return None;
+        }
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: HWND(raw as *mut _),
+            lParam: LPARAM(lparam),
+            ..Default::default()
+        };
+        Some(SHAppBarMessage(msg, &mut abd))
+    })
+    .flatten()
 }
 
 static NATIVE_PREV_VISIBLE: Mutex<Vec<(isize, bool)>> = Mutex::new(Vec::new());
@@ -978,6 +1072,7 @@ pub fn last_takeover_error() -> Option<String> {
 }
 
 fn query_explorer_autohide_state(tray: HWND) -> Option<i32> {
+    find_explorer_shell_tray()?;
     if find_our_shell_tray().is_none() {
         unsafe { sh_appbar_msg_bounded(ABM_GETSTATE, tray, 0, 600).map(|v| v as i32) }
             .or_else(|| send_explorer_appbar_state(ABM_GETSTATE, 0).map(|v| v as i32))
@@ -993,6 +1088,9 @@ fn query_explorer_autohide_state(tray: HWND) -> Option<i32> {
 }
 
 fn write_explorer_autohide_state(tray: HWND, val: i32) -> bool {
+    if find_explorer_shell_tray().is_none() {
+        return false;
+    }
     if find_our_shell_tray().is_none() {
         let primary = unsafe { sh_appbar_msg_bounded(ABM_SETSTATE, tray, val as isize, 800) };
         if matches!(primary, Some(v) if v != 0) {
@@ -1405,7 +1503,7 @@ pub fn is_window_foreground_or_owned(target_hwnd: HWND) -> bool {
     is_window_foreground_or_owned_with_prev(target_hwnd, None)
 }
 
-unsafe fn hwnd_matches_target_or_owned(candidate: HWND, target_hwnd: HWND) -> bool {
+pub(crate) unsafe fn hwnd_matches_target_or_owned(candidate: HWND, target_hwnd: HWND) -> bool {
     if candidate.0.is_null() {
         return false;
     }
@@ -1664,9 +1762,14 @@ pub fn force_activate_window(hwnd: HWND) -> bool {
         }
         let _ = AllowSetForegroundWindow(ASFW_ANY);
 
+        let is_target_or_same_app_fg = || {
+            GetForegroundWindow() == target
+                || is_window_foreground_or_owned(hwnd)
+                || is_window_foreground_or_same_app(hwnd, None, &[])
+        };
         let mut fg_ok = SetForegroundWindow(target).as_bool();
 
-        if !fg_ok && GetForegroundWindow() != target && !is_window_foreground_or_owned(hwnd) {
+        if !fg_ok && !is_target_or_same_app_fg() {
             let cur_tid = GetCurrentThreadId();
             let fg_hwnd = GetForegroundWindow();
             let fg_tid = if !fg_hwnd.0.is_null() {
@@ -1704,17 +1807,17 @@ pub fn force_activate_window(hwnd: HWND) -> bool {
             }
         }
 
-        if !fg_ok && GetForegroundWindow() != target && !is_window_foreground_or_owned(hwnd) {
+        if !fg_ok && !is_target_or_same_app_fg() {
             send_dummy_mask_key();
             if !was_iconic {
                 let _ = BringWindowToTop(target);
             }
             fg_ok = SetForegroundWindow(target).as_bool() || fg_ok;
         }
-        if !fg_ok && GetForegroundWindow() != target && !is_window_foreground_or_owned(hwnd) {
+        if !fg_ok && !is_target_or_same_app_fg() {
             SwitchToThisWindow(target, true);
         }
-        restore_ok && (fg_ok || is_window_foreground_or_owned(hwnd) || GetForegroundWindow() == target)
+        restore_ok && (fg_ok || is_target_or_same_app_fg())
     }
 }
 
@@ -1900,8 +2003,77 @@ pub fn list_running_app_exes() -> Vec<String> {
     ctx.set.into_iter().collect()
 }
 
+/// Returns lowercased `.exe` filenames for all accessible running processes (including
+/// tray-only background processes with no visible app window).
+pub fn list_all_running_process_exes() -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let mut cap = 1024usize;
+    let mut pids = vec![0u32; cap];
+    let mut bytes_returned = 0u32;
+    loop {
+        let ok = unsafe {
+            windows::Win32::System::ProcessStatus::EnumProcesses(
+                pids.as_mut_ptr(),
+                (pids.len() * std::mem::size_of::<u32>()) as u32,
+                &mut bytes_returned,
+            )
+            .is_ok()
+        };
+        if !ok {
+            return out;
+        }
+        let filled = bytes_returned as usize / std::mem::size_of::<u32>();
+        if filled < pids.len() || cap >= 16_384 {
+            pids.truncate(filled);
+            break;
+        }
+        cap = (cap * 2).min(16_384);
+        pids.resize(cap, 0);
+    }
+    let mut buf = [0u16; 520];
+    for pid in pids {
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        unsafe {
+            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                continue;
+            };
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                h,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(h);
+            if ok && len > 0 {
+                let full = String::from_utf16_lossy(&buf[..len as usize]);
+                if let Some(name) = Path::new(&full)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    out.insert(name.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn is_appbar_registered() -> bool {
     APPBAR_HWND.load(Ordering::SeqCst) != 0
+}
+
+pub fn invalidate_appbar_registration() {
+    APPBAR_HWND.store(0, Ordering::SeqCst);
+    APPBAR_EXPLORER_PID.store(0, Ordering::SeqCst);
+    if let Ok(mut g) = APPBAR_LAST_SPEC.lock() {
+        *g = None;
+    }
 }
 
 pub fn appbar_workarea_intact(edge: BarEdge, rect: RECT) -> bool {
@@ -1921,6 +2093,19 @@ pub fn appbar_workarea_intact(edge: BarEdge, rect: RECT) -> bool {
 }
 
 pub fn register_appbar(hwnd: HWND, edge: BarEdge, rect: RECT) -> bool {
+    let Some(tray) = find_explorer_shell_tray() else {
+        return false;
+    };
+    let tray_pid = explorer_tray_pid(tray);
+    let explorer_pid = if tray_pid != 0 {
+        tray_pid
+    } else {
+        explorer_shell_pid()
+    };
+    let hwnd_raw = hwnd.0 as isize;
+    let prev = APPBAR_HWND.load(Ordering::SeqCst);
+    let prev_pid = APPBAR_EXPLORER_PID.load(Ordering::SeqCst);
+    let explorer_restarted = prev_pid != 0 && explorer_pid != 0 && prev_pid != explorer_pid;
     let thickness = (rect.bottom - rect.top).max(1);
     let hmon = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
@@ -1946,68 +2131,97 @@ pub fn register_appbar(hwnd: HWND, edge: BarEdge, rect: RECT) -> bool {
     } else {
         rect
     };
+    let monitor_rect = mi.rcMonitor;
 
-    if APPBAR_HWND.load(Ordering::SeqCst) == hwnd.0 as isize {
+    if prev == hwnd_raw && prev_pid != 0 && (explorer_pid == 0 || prev_pid == explorer_pid) {
         let same_spec = APPBAR_LAST_SPEC
             .lock()
             .ok()
             .and_then(|g| *g)
-            .is_some_and(|(h, e, r)| h == hwnd.0 as isize && e == edge && r == desired_rect);
+            .is_some_and(|(h, e, r)| h == hwnd_raw && e == edge && r == desired_rect);
         if same_spec && (!has_mon || appbar_workarea_intact(edge, desired_rect)) {
             return true;
         }
     }
 
+    if explorer_restarted {
+        invalidate_appbar_registration();
+    }
     with_proxy_aside(|| unsafe {
-        let prev = APPBAR_HWND.load(Ordering::SeqCst);
-        if prev != 0 && prev != hwnd.0 as isize {
-            if !unregister_appbar_inner() {
+        if !explorer_restarted && prev != 0 && prev != hwnd_raw && !unregister_appbar_inner() {
+            return false;
+        }
+        if find_explorer_shell_tray().is_none() || !has_reachable_explorer_shell_tray() {
+            return false;
+        }
+        let need_new = APPBAR_HWND.load(Ordering::SeqCst) != hwnd_raw
+            || prev_pid == 0
+            || (explorer_pid != 0 && prev_pid != explorer_pid);
+        let result = run_bounded_appbar_op("batten-appbar-register", 800, move || {
+            let u_edge = match edge {
+                BarEdge::Bottom => ABE_BOTTOM,
+                BarEdge::Top => ABE_TOP,
+            };
+            let mut abd = APPBARDATA {
+                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                hWnd: HWND(hwnd_raw as *mut _),
+                uCallbackMessage: WM_APP_BAR_CB,
+                uEdge: u_edge,
+                rc: desired_rect,
+                lParam: LPARAM(0),
+            };
+            if need_new {
+                if !has_reachable_explorer_shell_tray() {
+                    return false;
+                }
+                if SHAppBarMessage(ABM_NEW, &mut abd) != 0 {
+                    APPBAR_HWND.store(hwnd_raw, Ordering::SeqCst);
+                    APPBAR_EXPLORER_PID.store(explorer_pid, Ordering::SeqCst);
+                    if let Ok(mut g) = APPBAR_LAST_SPEC.lock() {
+                        *g = None;
+                    }
+                } else if prev != hwnd_raw || explorer_restarted {
+                    return false;
+                }
+            }
+            if has_mon {
+                abd.rc = monitor_rect;
+            }
+            if !has_reachable_explorer_shell_tray() {
                 return false;
             }
-        }
-        let u_edge = match edge {
-            BarEdge::Bottom => ABE_BOTTOM,
-            BarEdge::Top => ABE_TOP,
-        };
-        let mut abd = APPBARDATA {
-            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            hWnd: hwnd,
-            uCallbackMessage: WM_APP_BAR_CB,
-            uEdge: u_edge,
-            rc: desired_rect,
-            lParam: LPARAM(0),
-        };
-        if APPBAR_HWND.load(Ordering::SeqCst) != hwnd.0 as isize {
-            if SHAppBarMessage(ABM_NEW, &mut abd) == 0 {
+            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            if has_mon {
+                abd.rc.left = monitor_rect.left;
+                abd.rc.right = monitor_rect.right;
+            }
+            match edge {
+                BarEdge::Bottom => {
+                    if has_mon {
+                        abd.rc.bottom = monitor_rect.bottom;
+                    }
+                    abd.rc.top = abd.rc.bottom - thickness;
+                }
+                BarEdge::Top => {
+                    if has_mon {
+                        abd.rc.top = monitor_rect.top;
+                    }
+                    abd.rc.bottom = abd.rc.top + thickness;
+                }
+            }
+            if !has_reachable_explorer_shell_tray() {
                 return false;
             }
-            APPBAR_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+            SHAppBarMessage(ABM_SETPOS, &mut abd);
+            true
+        });
+        if result != Some(true) {
+            return false;
         }
-        if has_mon {
-            abd.rc = mi.rcMonitor;
-        }
-        SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-        if has_mon {
-            abd.rc.left = mi.rcMonitor.left;
-            abd.rc.right = mi.rcMonitor.right;
-        }
-        match edge {
-            BarEdge::Bottom => {
-                if has_mon {
-                    abd.rc.bottom = mi.rcMonitor.bottom;
-                }
-                abd.rc.top = abd.rc.bottom - thickness;
-            }
-            BarEdge::Top => {
-                if has_mon {
-                    abd.rc.top = mi.rcMonitor.top;
-                }
-                abd.rc.bottom = abd.rc.top + thickness;
-            }
-        }
-        SHAppBarMessage(ABM_SETPOS, &mut abd);
+        APPBAR_HWND.store(hwnd_raw, Ordering::SeqCst);
+        APPBAR_EXPLORER_PID.store(explorer_pid, Ordering::SeqCst);
         if let Ok(mut g) = APPBAR_LAST_SPEC.lock() {
-            *g = Some((hwnd.0 as isize, edge, desired_rect));
+            *g = Some((hwnd_raw, edge, desired_rect));
         }
         true
     })
@@ -2015,48 +2229,46 @@ pub fn register_appbar(hwnd: HWND, edge: BarEdge, rect: RECT) -> bool {
 
 unsafe fn unregister_appbar_inner() -> bool {
     let raw = APPBAR_HWND.load(Ordering::SeqCst);
-    if raw == 0 {
+    if raw == 0 || !IsWindow(HWND(raw as *mut _)).as_bool() {
+        invalidate_appbar_registration();
+        return true;
+    }
+    if !has_reachable_explorer_shell_tray() {
+        return false;
+    }
+    let removed = run_bounded_appbar_op("batten-appbar-remove", 600, move || {
+        if !has_reachable_explorer_shell_tray() {
+            return false;
+        }
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: HWND(raw as *mut _),
+            ..Default::default()
+        };
+        SHAppBarMessage(ABM_REMOVE, &mut abd);
+        true
+    });
+    // A timeout leaves the registration recorded so subsequent cleanup can retry.
+    if removed != Some(true) {
+        return false;
+    }
+    if APPBAR_HWND.compare_exchange(raw, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        APPBAR_EXPLORER_PID.store(0, Ordering::SeqCst);
         if let Ok(mut g) = APPBAR_LAST_SPEC.lock() {
             *g = None;
         }
-        return true;
     }
-    if !IsWindow(HWND(raw as *mut _)).as_bool() {
-        let _ = APPBAR_HWND.compare_exchange(raw, 0, Ordering::SeqCst, Ordering::SeqCst);
-        if let Ok(mut g) = APPBAR_LAST_SPEC.lock() {
-            *g = None;
-        }
-        return true;
-    }
-    let (tx, rx) = std::sync::mpsc::sync_channel::<usize>(1);
-    let _ = std::thread::Builder::new()
-        .name("batten-appbar-remove".into())
-        .spawn(move || {
-            let mut abd = APPBARDATA {
-                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                hWnd: HWND(raw as *mut _),
-                ..Default::default()
-            };
-            let res = unsafe { SHAppBarMessage(ABM_REMOVE, &mut abd) };
-            let _ = tx.send(res);
-        });
-    // Never block process teardown/handoff for 20+ seconds if Explorer or another shell window hangs.
-    // Keep APPBAR_HWND recorded if removal timed out so subsequent cleanup can retry.
-    match rx.recv_timeout(Duration::from_millis(600)) {
-        Ok(_) => {
-            let _ = APPBAR_HWND.compare_exchange(raw, 0, Ordering::SeqCst, Ordering::SeqCst);
-            if let Ok(mut g) = APPBAR_LAST_SPEC.lock() {
-                *g = None;
-            }
-            true
-        }
-        Err(_) => false,
-    }
+    true
 }
 
 pub fn unregister_appbar() -> bool {
-    if APPBAR_HWND.load(Ordering::SeqCst) == 0 {
+    let raw = APPBAR_HWND.load(Ordering::SeqCst);
+    if raw == 0 || !unsafe { IsWindow(HWND(raw as *mut _)).as_bool() } {
+        invalidate_appbar_registration();
         return true;
+    }
+    if find_explorer_shell_tray().is_none() {
+        return false;
     }
     with_proxy_aside(|| unsafe { unregister_appbar_inner() })
 }
@@ -2225,6 +2437,7 @@ pub fn is_screenshot_overlay_active() -> bool {
         let fg = GetForegroundWindow();
         if !fg.0.is_null() && !is_our_window(fg) && IsWindowVisible(fg).as_bool()
             && is_visible_capture_window(fg)
+            && !is_window_cloaked_native(fg)
         {
             return true;
         }
@@ -2774,6 +2987,7 @@ pub fn restart_as_admin_for_handoff(
     let file = to_wide(&exe.to_string_lossy());
     let params = to_wide(&arg_str);
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let res = ShellExecuteW(
             HWND::default(),
             PCWSTR(op.as_ptr()),
@@ -2800,6 +3014,7 @@ pub fn restart_as_admin_with_flags(extra_flags: &str) -> bool {
     let file = to_wide(&exe.to_string_lossy());
     let params = to_wide(&arg_str);
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let res = ShellExecuteW(
             HWND::default(),
             PCWSTR(op.as_ptr()),
@@ -2855,6 +3070,7 @@ pub fn launch_exe_same_privilege_with_flags(exe: &Path, extra_flags: &str) -> bo
         .map(|w| PCWSTR(w.as_ptr()))
         .unwrap_or(PCWSTR::null());
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let res = ShellExecuteW(
             HWND::default(),
             PCWSTR(op.as_ptr()),
@@ -2877,6 +3093,7 @@ pub fn launch_installer_same_privilege(installer: &Path, args: &str) -> bool {
         .map(|w| PCWSTR(w.as_ptr()))
         .unwrap_or(PCWSTR::null());
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let res = ShellExecuteW(
             HWND::default(),
             PCWSTR(op.as_ptr()),
@@ -3635,6 +3852,7 @@ fn try_shell_open_raw(target: &str, args: Option<&str>) -> bool {
         .filter(|p| p.is_dir())
         .map(|p| to_wide(&p.to_string_lossy()));
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let res = ShellExecuteW(
             HWND::default(),
             PCWSTR(op.as_ptr()),
@@ -4037,6 +4255,80 @@ fn format_guid_bytes_braced(b: &[u8]) -> Option<String> {
         "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
         d1, d2, d3, b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
     ))
+}
+
+fn query_hkcu_dword_from_key(hkey: windows::Win32::System::Registry::HKEY, value_name: &str) -> Option<u32> {
+    use windows::Win32::System::Registry::REG_VALUE_TYPE;
+    let val = to_wide(value_name);
+    unsafe {
+        let mut data: u32 = 0;
+        let mut sz = std::mem::size_of::<u32>() as u32;
+        let mut ty = REG_VALUE_TYPE(0);
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(&mut data as *mut u32 as *mut u8),
+            Some(&mut sz),
+        )
+        .is_ok();
+        if ok && ty == REG_DWORD && sz == std::mem::size_of::<u32>() as u32 {
+            Some(data)
+        } else {
+            None
+        }
+    }
+}
+
+fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
+    let sub = to_wide(subkey);
+    unsafe {
+        let mut hkey = Default::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let out = query_hkcu_dword_from_key(hkey, value_name);
+        let _ = RegCloseKey(hkey);
+        out
+    }
+}
+
+/// Probes HKCU Windows native taskbar preferences for first-run defaults
+/// (intentionally omits `ShowSecondsInSystemClock` so Batten keeps seconds enabled by default).
+pub fn probe_native_taskbar_prefs() -> crate::config::NativeTaskbarPrefs {
+    let adv_sub = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+    let (taskbar_al, show_task_view, mm_enabled, mm_mode) = unsafe {
+        let mut hkey = Default::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(adv_sub.as_ptr()), 0, KEY_READ, &mut hkey).is_ok() {
+            let res = (
+                query_hkcu_dword_from_key(hkey, "TaskbarAl"),
+                query_hkcu_dword_from_key(hkey, "ShowTaskViewButton"),
+                query_hkcu_dword_from_key(hkey, "MMTaskbarEnabled"),
+                query_hkcu_dword_from_key(hkey, "MMTaskbarMode"),
+            );
+            let _ = RegCloseKey(hkey);
+            res
+        } else {
+            (None, None, None, None)
+        }
+    };
+    let searchbox_mode = read_hkcu_dword(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Search",
+        "SearchboxTaskbarMode",
+    );
+    let stuck_rects = read_hkcu_binary(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StuckRects3",
+        "Settings",
+    );
+    crate::config::NativeTaskbarPrefs::from_raw(
+        taskbar_al,
+        searchbox_mode,
+        show_task_view,
+        mm_enabled,
+        mm_mode,
+        stuck_rects.as_deref(),
+    )
 }
 
 fn read_hkcu_binary(subkey: &str, value_name: &str) -> Option<Vec<u8>> {
@@ -5217,6 +5509,106 @@ struct SelfTrayState {
     taskbar_created_msg: u32,
     nid: NOTIFYICONDATAW,
     registered: bool,
+    version_4: bool,
+    destroyed: bool,
+    last_right_button_up: Option<Instant>,
+}
+
+impl SelfTrayState {
+    unsafe fn register_or_update(state: &RefCell<SelfTrayState>) -> bool {
+        let (mut nid, mut version_4) = {
+            let st = state.borrow();
+            if st.destroyed || st.nid.hWnd.0.is_null() {
+                return false;
+            }
+            (st.nid, st.version_4)
+        };
+        let mut registered = Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool();
+        if !registered {
+            {
+                let mut st = state.borrow_mut();
+                if st.destroyed {
+                    return false;
+                }
+                st.version_4 = false;
+            }
+            version_4 = false;
+            registered = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        }
+        if registered && !version_4 {
+            if state.borrow().destroyed {
+                return false;
+            }
+            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            version_4 = Shell_NotifyIconW(NIM_SETVERSION, &nid).as_bool();
+        }
+        let mut st = state.borrow_mut();
+        if st.destroyed {
+            return false;
+        }
+        st.registered = registered;
+        st.version_4 = version_4;
+        st.nid.Anonymous.uVersion = nid.Anonymous.uVersion;
+        registered
+    }
+
+    unsafe fn register_force_add(state: &RefCell<SelfTrayState>) -> bool {
+        let mut nid = {
+            let mut st = state.borrow_mut();
+            if st.destroyed || st.nid.hWnd.0.is_null() {
+                return false;
+            }
+            st.version_4 = false;
+            st.nid
+        };
+        let mut registered = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        if !registered {
+            if state.borrow().destroyed {
+                return false;
+            }
+            registered = Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool();
+        }
+        let mut version_4 = false;
+        if registered {
+            if state.borrow().destroyed {
+                return false;
+            }
+            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            version_4 = Shell_NotifyIconW(NIM_SETVERSION, &nid).as_bool();
+        }
+        let mut st = state.borrow_mut();
+        if st.destroyed {
+            return false;
+        }
+        st.registered = registered;
+        st.version_4 = version_4;
+        st.nid.Anonymous.uVersion = nid.Anonymous.uVersion;
+        registered
+    }
+}
+
+fn self_tray_action(event: u32, now: Instant, last_right_button_up: &mut Option<Instant>) -> Option<u32> {
+    const NIN_KEYSELECT: u32 = WM_USER + 1;
+    match event {
+        WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_KEYSELECT => Some(WM_APP_OPEN_SETTINGS),
+        WM_RBUTTONUP => {
+            *last_right_button_up = Some(now);
+            Some(WM_APP_SELF_TRAY_MENU)
+        }
+        WM_CONTEXTMENU => {
+            let follows_right_click = last_right_button_up.take()
+                .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_millis(100));
+            (!follows_right_click).then_some(WM_APP_SELF_TRAY_MENU)
+        }
+        _ => None,
+    }
+}
+
+fn self_tray_menu_point_from_wparam(wparam: WPARAM) -> POINT {
+    POINT {
+        x: wparam.0 as i16 as i32,
+        y: (wparam.0 >> 16) as i16 as i32,
+    }
 }
 
 unsafe extern "system" fn self_tray_wndproc(
@@ -5225,43 +5617,72 @@ unsafe extern "system" fn self_tray_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
     if msg == WM_NCCREATE {
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SelfTrayState;
-    if !ptr.is_null() {
-        let st = &mut *ptr;
-        if msg == st.taskbar_created_msg && st.taskbar_created_msg != 0 {
-            let ok = Shell_NotifyIconW(NIM_MODIFY, &st.nid).as_bool()
-                || Shell_NotifyIconW(NIM_ADD, &st.nid).as_bool();
-            st.registered = ok;
-            return LRESULT(0);
-        }
-        if msg == WM_APP_SELF_TRAY_CB {
-            let ev = (lparam.0 & 0xFFFF) as u32;
-            match ev {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                    if !st.notify_hwnd.0.is_null() {
-                        let _ = PostMessageW(st.notify_hwnd, WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
-                    }
-                    return LRESULT(0);
-                }
-                WM_RBUTTONUP | WM_CONTEXTMENU => {
-                    if !st.notify_hwnd.0.is_null() {
-                        let _ = PostMessageW(st.notify_hwnd, WM_APP_SELF_TRAY_MENU, WPARAM(0), LPARAM(0));
-                    }
-                    return LRESULT(0);
-                }
-                _ => {}
+        let ptr = cs.lpCreateParams as *const RefCell<SelfTrayState>;
+        if !ptr.is_null() {
+            // The window's reference belongs to GWLP_USERDATA until WM_NCDESTROY.
+            Rc::increment_strong_count(ptr);
+            SetLastError(WIN32_ERROR(0));
+            if SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize) == 0 && GetLastError().0 != 0 {
+                drop(Rc::from_raw(ptr));
+                return LRESULT(0);
             }
         }
-        if msg == WM_NCDESTROY {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(ptr));
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<SelfTrayState>;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let state = Rc::from_raw(ptr);
+        if let Ok(mut st) = state.try_borrow_mut() {
+            st.destroyed = true;
+            st.registered = false;
         }
+        drop(state);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    // A nested WM_NCDESTROY may release the window's reference during a Win32 call.
+    Rc::increment_strong_count(ptr);
+    let state = Rc::from_raw(ptr);
+    let (taskbar_created_msg, notify_hwnd, version_4) = {
+        let st = state.borrow();
+        (st.taskbar_created_msg, st.notify_hwnd, st.version_4)
+    };
+    if msg == taskbar_created_msg && taskbar_created_msg != 0 {
+        SelfTrayState::register_or_update(&state);
+        return LRESULT(0);
+    }
+    if msg == WM_APP_SELF_TRAY_CB {
+        let ev = (lparam.0 & 0xFFFF) as u32;
+        let action = {
+            let mut st = state.borrow_mut();
+            self_tray_action(ev, Instant::now(), &mut st.last_right_button_up)
+        };
+        if let Some(action) = action.filter(|_| !notify_hwnd.0.is_null()) {
+            let mut point = POINT::default();
+            if action == WM_APP_SELF_TRAY_MENU {
+                if ev == WM_CONTEXTMENU && version_4 {
+                    point = self_tray_menu_point_from_wparam(wparam);
+                } else {
+                    let _ = GetCursorPos(&mut point);
+                }
+            }
+            let _ = PostMessageW(
+                notify_hwnd,
+                action,
+                WPARAM(point.x as isize as usize),
+                LPARAM(point.y as isize),
+            );
+        }
+        return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -5271,7 +5692,7 @@ unsafe extern "system" fn self_tray_wndproc(
 pub struct AppTrayIcon {
     hwnd: HWND,
     hicon: HICON,
-    state: *mut SelfTrayState,
+    state: Rc<RefCell<SelfTrayState>>,
 }
 
 impl AppTrayIcon {
@@ -5291,21 +5712,26 @@ impl AppTrayIcon {
             let hicon = crate::render::create_batten_app_hicon(32);
             let tc_name = to_wide("TaskbarCreated");
             let tc_msg = RegisterWindowMessageW(PCWSTR(tc_name.as_ptr()));
-            let mut nid = NOTIFYICONDATAW {
+            let mut tip = [0; 128];
+            encode_tray_tip_128(tooltip, &mut tip);
+            let nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: HWND::default(),
                 uID: 1,
-                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
                 uCallbackMessage: WM_APP_SELF_TRAY_CB,
                 hIcon: hicon,
+                szTip: tip,
                 ..Default::default()
             };
-            encode_tray_tip_128(tooltip, &mut nid.szTip);
-            let state = Box::into_raw(Box::new(SelfTrayState {
+            let state = Rc::new(RefCell::new(SelfTrayState {
                 notify_hwnd,
                 taskbar_created_msg: tc_msg,
                 nid,
                 registered: false,
+                version_4: false,
+                destroyed: false,
+                last_right_button_up: None,
             }));
 
             let Ok(hwnd) = CreateWindowExW(
@@ -5320,16 +5746,15 @@ impl AppTrayIcon {
                 None,
                 None,
                 hinst,
-                Some(state as *const std::ffi::c_void),
+                Some(Rc::as_ptr(&state).cast()),
             ) else {
-                drop(Box::from_raw(state));
                 if !hicon.0.is_null() {
                     let _ = DestroyIcon(hicon);
                 }
                 return None;
             };
 
-            (*state).nid.hWnd = hwnd;
+            state.borrow_mut().nid.hWnd = hwnd;
             if tc_msg != 0 {
                 let _ = ChangeWindowMessageFilterEx(hwnd, tc_msg, MSGFLT_ALLOW, None);
             }
@@ -5339,28 +5764,38 @@ impl AppTrayIcon {
         }
     }
 
+    fn has_live_window(&self) -> bool {
+        let destroyed = self.state.borrow().destroyed;
+        !destroyed && !self.hwnd.0.is_null() && unsafe { IsWindow(self.hwnd).as_bool() }
+    }
+
     pub fn sync(&mut self, tooltip: &str) -> bool {
-        if self.hwnd.0.is_null() || self.state.is_null() {
+        if !self.has_live_window() {
             return false;
         }
-        unsafe {
-            let st = &mut *self.state;
-            encode_tray_tip_128(tooltip, &mut st.nid.szTip);
-            let ok = Shell_NotifyIconW(NIM_MODIFY, &st.nid).as_bool()
-                || Shell_NotifyIconW(NIM_ADD, &st.nid).as_bool();
-            st.registered = ok;
-            ok
+        let mut tip = [0; 128];
+        encode_tray_tip_128(tooltip, &mut tip);
+        self.state.borrow_mut().nid.szTip = tip;
+        unsafe { SelfTrayState::register_or_update(&self.state) }
+    }
+
+    pub fn re_register(&mut self, tooltip: &str) -> bool {
+        if !self.has_live_window() {
+            return false;
         }
+        let mut tip = [0; 128];
+        encode_tray_tip_128(tooltip, &mut tip);
+        self.state.borrow_mut().nid.szTip = tip;
+        unsafe { SelfTrayState::register_force_add(&self.state) }
     }
 
     pub fn ensure_registered_if_needed(&mut self, tooltip: &str) {
-        if self.state.is_null() {
-            return;
-        }
-        unsafe {
-            if !(*self.state).registered {
-                let _ = self.sync(tooltip);
-            }
+        let needs_registration = {
+            let st = self.state.borrow();
+            !st.destroyed && !st.registered
+        };
+        if needs_registration {
+            let _ = self.sync(tooltip);
         }
     }
 
@@ -5369,29 +5804,31 @@ impl AppTrayIcon {
     }
 
     pub fn remove(&mut self) {
-        if self.hwnd.0.is_null() || self.state.is_null() {
+        if !self.has_live_window() {
             return;
         }
-        unsafe {
-            let st = &mut *self.state;
-            if st.registered {
-                let _ = Shell_NotifyIconW(NIM_DELETE, &st.nid);
-                st.registered = false;
+        let nid = {
+            let mut st = self.state.borrow_mut();
+            if st.destroyed || !st.registered {
+                return;
             }
-        }
+            st.registered = false;
+            st.version_4 = false;
+            st.nid
+        };
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
     }
 }
 
 impl Drop for AppTrayIcon {
     fn drop(&mut self) {
         self.remove();
-        if !self.hwnd.0.is_null() {
+        if self.has_live_window() {
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
-            self.hwnd = HWND::default();
-            self.state = std::ptr::null_mut();
         }
+        self.hwnd = HWND::default();
         if !self.hicon.0.is_null() {
             unsafe {
                 let _ = DestroyIcon(self.hicon);
@@ -5404,6 +5841,100 @@ impl Drop for AppTrayIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalidating_appbar_clears_explorer_and_position_tracking() {
+        APPBAR_HWND.store(123, Ordering::SeqCst);
+        APPBAR_EXPLORER_PID.store(456, Ordering::SeqCst);
+        *APPBAR_LAST_SPEC.lock().unwrap() = Some((123, BarEdge::Bottom, RECT::default()));
+
+        invalidate_appbar_registration();
+
+        assert_eq!(APPBAR_HWND.load(Ordering::SeqCst), 0);
+        assert_eq!(APPBAR_EXPLORER_PID.load(Ordering::SeqCst), 0);
+        assert!(APPBAR_LAST_SPEC.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn bounded_appbar_work_completes_or_times_out() {
+        assert_eq!(run_bounded_appbar_op("batten-appbar-test", 500, || 42), Some(42));
+
+        let (release, blocked) = std::sync::mpsc::channel();
+        let result = run_bounded_appbar_op("batten-appbar-timeout-test", 25, move || {
+            let _ = blocked.recv();
+            42
+        });
+        assert_eq!(result, None);
+        let _ = release.send(());
+    }
+
+    #[test]
+    fn tray_callback_reentry_can_borrow_and_release_window_state() {
+        let owner = Rc::new(RefCell::new(SelfTrayState {
+            notify_hwnd: HWND::default(),
+            taskbar_created_msg: 0,
+            nid: NOTIFYICONDATAW::default(),
+            registered: true,
+            version_4: false,
+            destroyed: false,
+            last_right_button_up: None,
+        }));
+        let ptr = Rc::into_raw(Rc::clone(&owner));
+        unsafe { Rc::increment_strong_count(ptr) };
+        let callback = unsafe { Rc::from_raw(ptr) };
+        drop(owner);
+
+        let nid = { callback.borrow().nid };
+        // Simulate WM_NCDESTROY releasing the window's Rc during the shell call.
+        let window_state = unsafe { Rc::from_raw(ptr) };
+        {
+            let mut nested = window_state.try_borrow_mut().unwrap();
+            nested.destroyed = true;
+            nested.registered = false;
+        }
+        drop(window_state);
+
+        assert!(callback.borrow().destroyed);
+        assert!(!callback.borrow().registered);
+        assert_eq!(Rc::strong_count(&callback), 1);
+        let icon_id = nid.uID;
+        assert_eq!(icon_id, 0);
+    }
+
+    #[test]
+    fn self_tray_menu_point_sign_extends_each_coordinate() {
+        for (x, y) in [(-1920, 144), (256, -1080), (-1920, -1080)] {
+            let packed = WPARAM(x as u16 as usize | ((y as u16 as usize) << 16));
+            let point = self_tray_menu_point_from_wparam(packed);
+
+            assert_eq!((point.x, point.y), (x, y));
+        }
+    }
+
+    #[test]
+    fn self_tray_menu_opens_once_for_one_forwarded_right_click() {
+        let now = Instant::now();
+        for version in [0, 3, 4] {
+            let mut last_right_button_up = None;
+            let actions: Vec<_> = crate::taskbar::tray::tray_click_messages(WM_RBUTTONUP, version)
+                .into_iter()
+                .filter_map(|event| self_tray_action(event, now, &mut last_right_button_up))
+                .collect();
+            assert_eq!(actions, [WM_APP_SELF_TRAY_MENU]);
+        }
+        assert_eq!(self_tray_action(WM_LBUTTONUP, now, &mut None), Some(WM_APP_OPEN_SETTINGS));
+    }
+
+    #[test]
+    fn self_tray_context_menu_opens_for_keyboard_callback() {
+        let now = Instant::now();
+        assert_eq!(self_tray_action(WM_CONTEXTMENU, now, &mut None), Some(WM_APP_SELF_TRAY_MENU));
+        let mut last_right_button_up = Some(now);
+        assert_eq!(
+            self_tray_action(WM_CONTEXTMENU, now + Duration::from_millis(101), &mut last_right_button_up),
+            Some(WM_APP_SELF_TRAY_MENU),
+        );
+    }
 
     const WIN_T: HotkeyBinding = HotkeyBinding {
         vk: VK_T.0, win: true, ctrl: false, alt: false, shift: false,

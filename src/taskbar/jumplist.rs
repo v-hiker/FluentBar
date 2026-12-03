@@ -1,15 +1,19 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
 use windows::Win32::System::Com::StructuredStorage::StgOpenStorage;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoTaskMemFree, IPersistStream, STATFLAG_NONAME, STATSTG, STGM_READ,
-    STGM_SHARE_DENY_WRITE, STGM_SHARE_EXCLUSIVE, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistStream,
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, STATFLAG_NONAME,
+    STATSTG, STGM_READ, STGM_SHARE_DENY_WRITE, STGM_SHARE_EXCLUSIVE,
 };
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::Win32::UI::Shell::{
     ApplicationActivationManager, FOLDERID_Recent, IApplicationActivationManager, IShellItem,
     IShellLinkW, SHCreateItemFromParsingName, SHCreateMemStream, SHGetKnownFolderPath,
@@ -993,69 +997,84 @@ fn is_generic_shell_host(exe_lower: &str) -> bool {
     )
 }
 
-fn find_custom_hash_by_exe_scan(recent_dir: &Path, exe_path: &str) -> Option<String> {
-    if exe_path.is_empty() {
-        return None;
+struct ExeHashCache {
+    built_at: Instant,
+    map: HashMap<String, Option<String>>,
+}
+
+static EXE_HASH_CACHE: Mutex<Option<ExeHashCache>> = Mutex::new(None);
+const EXE_HASH_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn normalize_exe_lookup(exe_path: &str) -> String {
+    expand_env_vars(exe_path.trim()).replace('/', "\\").to_ascii_lowercase()
+}
+
+fn read_exe_hash_index(exe_lower: &str) -> (Option<String>, bool) {
+    let index = EXE_HASH_CACHE.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(cache) = index.as_ref() {
+        (cache.map.get(exe_lower).cloned().flatten(), cache.built_at.elapsed() < EXE_HASH_CACHE_TTL)
+    } else {
+        (None, false)
     }
-    let exe_lower = expand_env_vars(exe_path).replace('/', "\\").to_ascii_lowercase();
-    if is_generic_shell_host(&exe_lower) {
-        return None;
+}
+
+fn warm_exe_scan_index(recent_dir: &Path) {
+    if read_exe_hash_index("").1 {
+        return;
     }
-    struct ExeHashCache {
-        built_at: Instant,
-        map: HashMap<String, Option<String>>,
-    }
-    static CACHE: OnceLock<Mutex<Option<ExeHashCache>>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = lock.lock() {
-        let stale = guard
-            .as_ref()
-            .is_none_or(|c| c.built_at.elapsed() > Duration::from_secs(60));
-        if stale {
-            let mut map: HashMap<String, Option<String>> = HashMap::new();
-            let cd_dir = recent_dir.join("CustomDestinations");
-            if let Ok(dir_entries) = std::fs::read_dir(&cd_dir) {
-                for ent in dir_entries.flatten() {
-                    let p = ent.path();
-                    if p.extension().and_then(|s| s.to_str()).map(|e| e.eq_ignore_ascii_case("customDestinations-ms")) != Some(true) {
+    // Build outside the index lock so UI readers can still use the previous version.
+    let mut map: HashMap<String, Option<String>> = HashMap::new();
+    if let Ok(dir_entries) = std::fs::read_dir(recent_dir.join("CustomDestinations")) {
+        for ent in dir_entries.flatten() {
+            let path = ent.path();
+            if !path.extension().and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("customDestinations-ms"))
+            {
+                continue;
+            }
+            let Some(hash) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            for category in parse_custom_destinations_bytes(&bytes, "", false) {
+                for item in category.items {
+                    let prog = item.launch.program.replace('/', "\\").to_ascii_lowercase();
+                    if prog.is_empty() || is_generic_shell_host(&prog) {
                         continue;
                     }
-                    let Some(hash) = p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
-                        continue;
-                    };
-                    let Ok(bytes) = std::fs::read(&p) else {
-                        continue;
-                    };
-                    for cat in parse_custom_destinations_bytes(&bytes, "", false) {
-                        for item in cat.items {
-                            let prog = item.launch.program.replace('/', "\\").to_ascii_lowercase();
-                            if prog.is_empty() || is_generic_shell_host(&prog) {
-                                continue;
-                            }
-                            match map.get_mut(&prog) {
-                                None => {
-                                    map.insert(prog, Some(hash.clone()));
-                                }
-                                Some(slot) => {
-                                    if slot.as_deref() != Some(&hash) {
-                                        *slot = None;
-                                    }
-                                }
-                            }
-                        }
+                    let slot = map.entry(prog).or_insert_with(|| Some(hash.to_owned()));
+                    if slot.as_deref() != Some(hash) {
+                        *slot = None;
                     }
                 }
             }
-            *guard = Some(ExeHashCache {
-                built_at: Instant::now(),
-                map,
-            });
         }
-        return guard
-            .as_ref()
-            .and_then(|c| c.map.get(&exe_lower).and_then(|v| v.clone()));
     }
-    None
+    let old_index = EXE_HASH_CACHE.lock().unwrap_or_else(|err| err.into_inner())
+        .replace(ExeHashCache { built_at: Instant::now(), map });
+    drop(old_index);
+}
+
+fn find_custom_hash_by_exe_scan(
+    recent_dir: &Path, exe_path: &str, allow_blocking_scan: bool,
+) -> (Option<String>, bool) {
+    let exe_lower = normalize_exe_lookup(exe_path);
+    if exe_lower.is_empty() || is_generic_shell_host(&exe_lower) {
+        return (None, true);
+    }
+    let cached = read_exe_hash_index(&exe_lower);
+    if cached.1 {
+        return cached;
+    }
+    if allow_blocking_scan {
+        warm_exe_scan_index(recent_dir);
+        read_exe_hash_index(&exe_lower)
+    } else {
+        jumplist_worker().enqueue(JumpListJob::WarmExeScanIndex);
+        cached
+    }
 }
 
 fn extract_entry_exe_path(entry: &TaskbarEntry) -> String {
@@ -1119,8 +1138,7 @@ fn collect_candidate_appids(entry: &TaskbarEntry, exe_path: &str) -> Vec<String>
     let existing_copy = candidates.clone();
     for c in &existing_copy {
         for root in ["Chrome", "MSEdge", "Brave", "Vivaldi", "Opera"] {
-            if c.len() > root.len()
-                && c[..root.len()].eq_ignore_ascii_case(root)
+            if c.get(..root.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(root))
                 && c.as_bytes().get(root.len()) == Some(&b'.')
             {
                 push_unique_candidate(&mut candidates, root);
@@ -1162,13 +1180,266 @@ fn collect_candidate_appids(entry: &TaskbarEntry, exe_path: &str) -> Vec<String>
     candidates
 }
 
+const JUMPLIST_CACHE_TTL: Duration = Duration::from_secs(30);
+const JUMPLIST_CACHE_CAP: usize = 64;
+const JUMPLIST_QUEUE_CAP: usize = 16;
+
+#[derive(Clone)]
+struct JumpListLookupSpec {
+    cache_key: String,
+    exe_path: String,
+    candidates: Vec<String>,
+    lang: Lang,
+}
+
+impl JumpListLookupSpec {
+    fn new(entry: &TaskbarEntry, lang: Lang) -> Self {
+        let exe_path = extract_entry_exe_path(entry);
+        let candidates = collect_candidate_appids(entry, &exe_path);
+        let mut key_parts = vec![lang.code().to_owned(), normalize_exe_lookup(&exe_path)];
+        key_parts.extend(candidates.iter().map(|candidate| candidate.to_ascii_lowercase()));
+        Self { cache_key: key_parts.join("|"), exe_path, candidates, lang }
+    }
+}
+
+struct CachedJumpListEntry {
+    sections: Vec<JumpListSection>,
+    loaded_at: Instant,
+    last_used: Instant,
+}
+
+static JUMPLIST_CACHE: OnceLock<Mutex<HashMap<String, CachedJumpListEntry>>> = OnceLock::new();
+static JUMPLIST_CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn jumplist_cache() -> &'static Mutex<HashMap<String, CachedJumpListEntry>> {
+    JUMPLIST_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_cached_sections<T>(
+    key: &str, ttl: Duration, read: impl FnOnce(&CachedJumpListEntry) -> T,
+) -> Option<T> {
+    let mut cache = jumplist_cache().lock().unwrap_or_else(|err| err.into_inner());
+    let entry = cache.get_mut(key)?;
+    let now = Instant::now();
+    if now.duration_since(entry.loaded_at) >= ttl {
+        return None;
+    }
+    entry.last_used = now;
+    Some(read(entry))
+}
+
+fn cache_sections(key: &str, sections: Vec<JumpListSection>, generation: u64) -> bool {
+    let mut cache = jumplist_cache().lock().unwrap_or_else(|err| err.into_inner());
+    if JUMPLIST_CACHE_GENERATION.load(Ordering::Acquire) != generation {
+        return false;
+    }
+    if cache.len() >= JUMPLIST_CACHE_CAP && !cache.contains_key(key) {
+        if let Some(oldest) = cache.iter().min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone())
+        {
+            cache.remove(&oldest);
+        }
+    }
+    let now = Instant::now();
+    cache.insert(key.to_owned(), CachedJumpListEntry { sections, loaded_at: now, last_used: now });
+    true
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct JumpListNotification {
+    hwnd: isize,
+    msg: u32,
+}
+
+impl JumpListNotification {
+    fn post(self) {
+        unsafe {
+            let _ = PostMessageW(HWND(self.hwnd as *mut _), self.msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+enum JumpListJob {
+    PrewarmEntry { spec: JumpListLookupSpec, notifications: Vec<JumpListNotification> },
+    WarmExeScanIndex,
+}
+
+#[derive(Default)]
+struct WorkerQueue {
+    jobs: VecDeque<JumpListJob>,
+    active: Option<(String, Vec<JumpListNotification>)>,
+    started: bool,
+}
+
+#[derive(Default)]
+struct JumpListWorker {
+    queue: Mutex<WorkerQueue>,
+    wake: Condvar,
+}
+
+fn jumplist_worker() -> &'static JumpListWorker {
+    static WORKER: OnceLock<JumpListWorker> = OnceLock::new();
+    WORKER.get_or_init(JumpListWorker::default)
+}
+
+fn merge_jumplist_notifications(
+    into: &mut Vec<JumpListNotification>, notifications: &[JumpListNotification],
+) {
+    for &notification in notifications {
+        if !into.contains(&notification) {
+            into.push(notification);
+        }
+    }
+}
+
+impl JumpListWorker {
+    fn enqueue(&'static self, job: JumpListJob) {
+        let Ok(mut queue) = self.queue.lock() else { return; };
+        match &job {
+            JumpListJob::PrewarmEntry { spec, notifications } => {
+                if let Some((key, active)) = &mut queue.active {
+                    if key.as_str() == spec.cache_key.as_str() {
+                        merge_jumplist_notifications(active, notifications);
+                        return;
+                    }
+                }
+                for queued in &mut queue.jobs {
+                    if let JumpListJob::PrewarmEntry { spec: pending, notifications: waiters } = queued {
+                        if pending.cache_key == spec.cache_key {
+                            merge_jumplist_notifications(waiters, notifications);
+                            return;
+                        }
+                    }
+                }
+            }
+            JumpListJob::WarmExeScanIndex => {
+                if queue.jobs.iter().any(|job| matches!(job, JumpListJob::WarmExeScanIndex)) {
+                    return;
+                }
+            }
+        }
+
+        if queue.jobs.len() >= JUMPLIST_QUEUE_CAP {
+            let Some(index) = queue.jobs.iter()
+                .position(|job| matches!(job, JumpListJob::PrewarmEntry { .. })) else { return; };
+            queue.jobs.remove(index);
+        }
+        if !queue.started {
+            let spawned = std::thread::Builder::new().name("batten-jumplist-worker".into())
+                .spawn(move || self.run());
+            if spawned.is_err() {
+                return;
+            }
+            queue.started = true;
+        }
+        queue.jobs.push_back(job);
+        self.wake.notify_one();
+    }
+
+    fn next_job(&self) -> Option<JumpListJob> {
+        let queue = self.queue.lock().ok()?;
+        let mut queue = self.wake.wait_while(queue, |queue| queue.jobs.is_empty()).ok()?;
+        let mut job = queue.jobs.pop_front()?;
+        if let JumpListJob::PrewarmEntry { spec, notifications } = &mut job {
+            queue.active = Some((spec.cache_key.clone(), std::mem::take(notifications)));
+        }
+        Some(job)
+    }
+
+    fn run(&self) {
+        let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        while let Some(job) = self.next_job() {
+            match job {
+                JumpListJob::PrewarmEntry { spec, .. } => {
+                    loop {
+                        let generation = JUMPLIST_CACHE_GENERATION.load(Ordering::Acquire);
+                        let (sections, _) = load_jumplist_sections_from_spec(&spec, true);
+                        if cache_sections(&spec.cache_key, sections, generation) {
+                            break;
+                        }
+                    }
+                    let active = self.queue.lock().ok().and_then(|mut queue| queue.active.take());
+                    if let Some((_, notifications)) = active {
+                        for notification in notifications {
+                            notification.post();
+                        }
+                    }
+                }
+                JumpListJob::WarmExeScanIndex => {
+                    if let Some(recent_dir) = recent_folder() {
+                        warm_exe_scan_index(&recent_dir);
+                    }
+                }
+            }
+        }
+        if com_hr.is_ok() {
+            unsafe { CoUninitialize(); }
+        }
+    }
+}
+
+/// Looks up fresh sections in memory without reading destination files.
+#[allow(dead_code)] // Wave 2 lookup API.
+pub fn get_cached_jumplist_sections(entry: &TaskbarEntry, lang: Lang) -> Option<Vec<JumpListSection>> {
+    let spec = JumpListLookupSpec::new(entry, lang);
+    lookup_cached_sections(&spec.cache_key, JUMPLIST_CACHE_TTL, |entry| entry.sections.clone())
+}
+
+pub fn prewarm_jumplist_async(entry: &TaskbarEntry, lang: Lang) {
+    prewarm_jumplist_with_notify_async(entry, lang, HWND::default(), 0);
+}
+
+/// Posts the supplied message when sections are ready, including on a fresh cache hit.
+pub fn prewarm_jumplist_with_notify_async(
+    entry: &TaskbarEntry, lang: Lang, notify_hwnd: HWND, notify_msg: u32,
+) {
+    let spec = JumpListLookupSpec::new(entry, lang);
+    let notification = (!notify_hwnd.0.is_null() && notify_msg != 0).then_some(JumpListNotification {
+        hwnd: notify_hwnd.0 as isize,
+        msg: notify_msg,
+    });
+    if lookup_cached_sections(&spec.cache_key, JUMPLIST_CACHE_TTL / 2, |_| ()).is_some() {
+        if let Some(notification) = notification {
+            notification.post();
+        }
+        return;
+    }
+    jumplist_worker().enqueue(JumpListJob::PrewarmEntry {
+        spec,
+        notifications: notification.into_iter().collect(),
+    });
+}
+
+#[allow(dead_code)] // Explicit invalidation API.
+pub fn invalidate_jumplist_cache() {
+    let mut cache = jumplist_cache().lock().unwrap_or_else(|err| err.into_inner());
+    JUMPLIST_CACHE_GENERATION.fetch_add(1, Ordering::Release);
+    cache.clear();
+}
+
 pub fn load_jumplist_sections(entry: &TaskbarEntry, lang: Lang) -> Vec<JumpListSection> {
+    let spec = JumpListLookupSpec::new(entry, lang);
+    if let Some(sections) = lookup_cached_sections(&spec.cache_key, JUMPLIST_CACHE_TTL, |entry| entry.sections.clone()) {
+        return sections;
+    }
+    let generation = JUMPLIST_CACHE_GENERATION.load(Ordering::Acquire);
+    let (sections, complete) = load_jumplist_sections_from_spec(&spec, false);
+    if complete {
+        cache_sections(&spec.cache_key, sections.clone(), generation);
+    } else {
+        prewarm_jumplist_async(entry, lang);
+    }
+    sections
+}
+
+fn load_jumplist_sections_from_spec(
+    spec: &JumpListLookupSpec, allow_blocking_exe_scan: bool,
+) -> (Vec<JumpListSection>, bool) {
     let Some(recent_dir) = recent_folder() else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    let s = strings(lang);
-    let exe_path = extract_entry_exe_path(entry);
-    let candidates = collect_candidate_appids(entry, &exe_path);
+    let s = strings(spec.lang);
+    let exe_path = &spec.exe_path;
 
     let cd_dir = recent_dir.join("CustomDestinations");
     let ad_dir = recent_dir.join("AutomaticDestinations");
@@ -1177,7 +1448,7 @@ pub fn load_jumplist_sections(entry: &TaskbarEntry, lang: Lang) -> Vec<JumpListS
     let mut chosen_ad: Option<PathBuf> = None;
     let mut seen_hashes = HashSet::new();
 
-    for cand in &candidates {
+    for cand in &spec.candidates {
         let hash = jumplist_appid_hash(cand);
         if !seen_hashes.insert(hash.clone()) {
             continue;
@@ -1199,8 +1470,11 @@ pub fn load_jumplist_sections(entry: &TaskbarEntry, lang: Lang) -> Vec<JumpListS
         // unless this is a profile AUMID without custom tasks whose root hash may provide tasks below.
     }
 
+    let mut complete = true;
     if chosen_cd.is_none() && chosen_ad.is_none() {
-        if let Some(hash) = find_custom_hash_by_exe_scan(&recent_dir, &exe_path) {
+        let (hash, index_ready) = find_custom_hash_by_exe_scan(&recent_dir, exe_path, allow_blocking_exe_scan);
+        complete = index_ready;
+        if let Some(hash) = hash {
             let cd_path = cd_dir.join(format!("{hash}.customDestinations-ms"));
             let ad_path = ad_dir.join(format!("{hash}.automaticDestinations-ms"));
             if cd_path.exists() {
@@ -1213,14 +1487,14 @@ pub fn load_jumplist_sections(entry: &TaskbarEntry, lang: Lang) -> Vec<JumpListS
     }
 
     let (auto_pinned, auto_recent) = if let Some(ad_path) = chosen_ad {
-        load_automatic_destinations(&ad_path, &exe_path)
+        load_automatic_destinations(&ad_path, exe_path)
     } else {
         (Vec::new(), Vec::new())
     };
 
     let custom_cats = if let Some(cd_path) = chosen_cd {
         if let Ok(bytes) = std::fs::read(&cd_path) {
-            parse_custom_destinations_bytes(&bytes, &exe_path, true)
+            parse_custom_destinations_bytes(&bytes, exe_path, true)
         } else {
             Vec::new()
         }
@@ -1302,7 +1576,7 @@ pub fn load_jumplist_sections(entry: &TaskbarEntry, lang: Lang) -> Vec<JumpListS
         push_section(s.ctx_jump_tasks.to_string(), cat.items, 8);
     }
 
-    sections
+    (sections, complete)
 }
 
 pub fn launch_jumplist_item(item: &JumpListLaunch) {
@@ -1325,6 +1599,9 @@ pub fn launch_jumplist_item(item: &JumpListLaunch) {
         let _ = shell_open_deelevated(&target, None);
     } else if let Some(ref aumid) = item.aumid {
         unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+            );
             if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
                 &ApplicationActivationManager,
                 None,
@@ -1345,6 +1622,54 @@ pub fn launch_jumplist_item(item: &JumpListLaunch) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lookup_entry(app_id: &str, exe: &str) -> TaskbarEntry {
+        TaskbarEntry {
+            key: "jumplist-cache-test".to_owned(),
+            label: "Cache Test".to_owned(),
+            pinned: Some(crate::taskbar::PinnedApp {
+                id: "jumplist-cache-test".to_owned(),
+                name: "Cache Test".to_owned(),
+                lnk_path: PathBuf::new(),
+                target_exe: exe.to_owned(),
+                app_user_model_id: Some(app_id.to_owned()),
+            }),
+            windows: Vec::new(),
+            icon_source: String::new(),
+            icon_hwnd: 0,
+            any_active: false,
+            any_flashing: false,
+        }
+    }
+
+    #[test]
+    fn lookup_key_uses_case_insensitive_app_identity_and_language() {
+        let entry = lookup_entry("Example.Cache", r"C:\JumpCacheTest\App.exe");
+        let same = lookup_entry("example.cache", "c:/jumpcachetest/app.exe");
+        let other = lookup_entry("Example.Other", r"C:\JumpCacheTest\App.exe");
+        let english = JumpListLookupSpec::new(&entry, Lang::EnUs).cache_key;
+        assert_eq!(english, JumpListLookupSpec::new(&same, Lang::EnUs).cache_key);
+        assert_ne!(english, JumpListLookupSpec::new(&other, Lang::EnUs).cache_key);
+        assert_ne!(english, JumpListLookupSpec::new(&entry, Lang::ZhCn).cache_key);
+    }
+
+    #[test]
+    fn section_cache_hits_expires_and_invalidates_in_memory() {
+        let entry = lookup_entry("Example.CacheApi", r"C:\JumpCacheTest\CacheApi.exe");
+        let spec = JumpListLookupSpec::new(&entry, Lang::EnUs);
+        let sections = vec![JumpListSection { title: "test".to_owned(), items: Vec::new() }];
+        invalidate_jumplist_cache();
+        assert_eq!(get_cached_jumplist_sections(&entry, Lang::EnUs), None);
+        let generation = JUMPLIST_CACHE_GENERATION.load(Ordering::Acquire);
+        assert!(cache_sections(&spec.cache_key, sections.clone(), generation));
+        assert_eq!(get_cached_jumplist_sections(&entry, Lang::EnUs), Some(sections.clone()));
+        assert_eq!(get_cached_jumplist_sections(&entry, Lang::ZhCn), None);
+
+        assert_eq!(lookup_cached_sections(&spec.cache_key, Duration::ZERO, |_| ()), None);
+        invalidate_jumplist_cache();
+        assert!(!cache_sections(&spec.cache_key, sections, generation));
+        assert_eq!(get_cached_jumplist_sections(&entry, Lang::EnUs), None);
+    }
 
     fn build_test_shell_link(
         target: &str,

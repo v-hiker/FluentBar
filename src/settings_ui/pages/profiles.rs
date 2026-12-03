@@ -890,7 +890,7 @@ impl PageDraw<'_> {
                 self.dc,
                 cx,
                 edit.y + 7.,
-                1.2,
+                2.2,
                 edit.h - 14.,
                 self.fc.ink_primary,
             );

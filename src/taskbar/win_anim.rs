@@ -1,68 +1,75 @@
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, OnceLock};
-use std::time::Instant;
-use windows::core::{Interface, PCSTR, PCWSTR};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::core::{Interface, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
-    D2D1_PIXEL_FORMAT, D2D_MATRIX_4X4_F, D2D_MATRIX_4X4_F_0, D2D_MATRIX_4X4_F_0_0, D2D_POINT_2F,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT, D2D_MATRIX_4X4_F, D2D_MATRIX_4X4_F_0,
+    D2D_MATRIX_4X4_F_0_0, D2D_POINT_2F,
     D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1Factory1, ID2D1Geometry, D2D1_ANTIALIAS_MODE_ALIASED,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_PROPERTIES, D2D1_INTERPOLATION_MODE_ANISOTROPIC,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_ROUNDED_RECT,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_PROPERTIES,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmRegisterThumbnail, DwmSetWindowAttribute, DwmUnregisterThumbnail,
-    DwmUpdateThumbnailProperties, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
-    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
-    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_TRANSITIONS_FORCEDISABLED,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
-    GetWindowDC, MonitorFromWindow, ReleaseDC, SelectObject, ValidateRect, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetClipBox,
+    GetMonitorInfoW, GetWindowDC, MonitorFromWindow, ReleaseDC, SelectObject, SetBrushOrgEx,
+    SetStretchBltMode, StretchBlt, ValidateRect, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    NULLREGION, SRCCOPY,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowPlacement, GetWindowRect, IsIconic,
-    IsWindow, KillTimer, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CREATESTRUCTW, GWLP_USERDATA, HTTRANSPARENT, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, WINDOWPLACEMENT, WM_ERASEBKGND, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
-    WM_TIMER, WNDCLASSW, WPF_RESTORETOMAXIMIZED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow,
+    GetLastActivePopup, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    KillTimer, RegisterClassW, SendMessageTimeoutW, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, ShowWindowAsync, ASFW_ANY, GWL_EXSTYLE, HTTRANSPARENT, HWND_TOPMOST,
+    SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, WINDOWPLACEMENT,
+    WM_ERASEBKGND, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_TIMER, WNDCLASSW, WPF_RESTORETOMAXIMIZED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::config::WindowAnimStyle;
 use crate::native::{
-    enter_wndproc_lock, force_activate_window, minimize_task_window, to_wide, try_enter_wndproc_lock,
+    enter_wndproc_lock, force_activate_window, hwnd_matches_target_or_owned,
+    is_window_foreground_or_same_app, minimize_task_window, to_wide, try_enter_wndproc_lock,
 };
 use crate::render::motion::ease_out_cubic;
 use crate::render::{DCompSurface, RenderEngine, Rgba};
 
-const ANIM_TIMER_ID: usize = 7101;
 const CLEANUP_DWM_TIMER_ID: usize = 7102;
-const WARP_STRIPS: usize = 112;
+const RELEASE_SURFACE_TIMER_ID: usize = 7103;
+const WARP_STRIPS: usize = 64;
 const WARP_SILHOUETTE_SAMPLES: usize = WARP_STRIPS;
 const SNAPSHOT_CACHE_CAP: usize = 6;
+const SNAPSHOT_MAX_EDGE: u32 = 1600;
+const MAX_OVERLAY_PIXELS: i64 = 10_000_000;
+const PW_RENDERFULLCONTENT: u32 = 2;
+const RESTORE_PRETRIGGER_PROGRESS: f32 = 0.94;
+const RESTORE_HANDOFF_SETTLE: Duration = Duration::from_millis(8);
+const RESTORE_HANDOFF_NUDGE_AFTER: Duration = Duration::from_millis(8);
+const RESTORE_HANDOFF_TIMEOUT: Duration = Duration::from_millis(140);
+const SYSTEM_TRANSITION_SETTLE: Duration = Duration::from_millis(260);
+const SYSTEM_TRANSITION_TIMEOUT: Duration = Duration::from_millis(650);
 
-type PfnPrintWindow = unsafe extern "system" fn(HWND, windows::Win32::Graphics::Gdi::HDC, u32) -> BOOL;
-
-fn get_print_window_fn() -> Option<PfnPrintWindow> {
-    static FN: OnceLock<Option<usize>> = OnceLock::new();
-    let ptr = (*FN.get_or_init(|| unsafe {
-        let dll = to_wide("user32.dll");
-        let hmod = GetModuleHandleW(PCWSTR(dll.as_ptr()))
-            .ok()
-            .or_else(|| LoadLibraryW(PCWSTR(dll.as_ptr())).ok())?;
-        GetProcAddress(hmod, PCSTR(b"PrintWindow\0".as_ptr())).map(|f| f as usize)
-    }))?;
-    Some(unsafe { std::mem::transmute(ptr) })
+// windows 0.58 exposes this User32 export behind the Win32_Storage_Xps feature.
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> BOOL;
 }
 
 #[inline]
@@ -127,6 +134,20 @@ pub fn eval_warp_edges(
     icon: (f32, f32, f32, f32),
     dock_bottom: bool,
 ) -> (f32, f32, f32) {
+    eval_warp_edges_ex(style, collapse, u, win, icon, dock_bottom, false)
+}
+
+/// Evaluates continuous `(left, right, y)` edge coordinates along normalized scanline `u in [0, 1]`,
+/// using a continuous ease-out restore funnel for `MacGenie` when `restore` is `true`.
+pub fn eval_warp_edges_ex(
+    style: WindowAnimStyle,
+    collapse: f32,
+    u: f32,
+    win: (f32, f32, f32, f32),
+    icon: (f32, f32, f32, f32),
+    dock_bottom: bool,
+    restore: bool,
+) -> (f32, f32, f32) {
     let p = collapse.clamp(0.0, 1.0);
     let u = u.clamp(0.0, 1.0);
     let (wl, wt, wr, wb) = win;
@@ -137,6 +158,17 @@ pub fn eval_warp_edges(
     let closeness = if dock_bottom { u } else { 1.0 - u };
 
     match style {
+        WindowAnimStyle::MacGenie if restore => {
+            let y_t = p.powf(2.15);
+            let top_k = p.powf(3.2);
+            let bot_k = p.powf(1.85);
+            let curve = smoothstep(0.0, 1.0, closeness);
+            let funnel_k = curve * bot_k + (1.0 - curve) * top_k;
+            let left = lerp(wl, il, funnel_k);
+            let right = lerp(wr, ir, funnel_k);
+            let y = lerp(wt + u * wh, it + u * ih, y_t);
+            (left, right, y)
+        }
         WindowAnimStyle::MacGenie => {
             let p_pinch = smoothstep(0.0, 0.52, p);
             let p_slide = ease_in_out_cubic(((p - 0.18) / 0.82).clamp(0.0, 1.0));
@@ -265,11 +297,36 @@ pub fn compute_warp_strip_trapezoid_bounds(
     dock_bottom: bool,
     overdraw: bool,
 ) -> (f32, f32, f32, f32, f32, f32) {
+    compute_warp_strip_trapezoid_bounds_ex(
+        style,
+        collapse,
+        i,
+        total_strips,
+        win,
+        icon,
+        dock_bottom,
+        overdraw,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_warp_strip_trapezoid_bounds_ex(
+    style: WindowAnimStyle,
+    collapse: f32,
+    i: usize,
+    total_strips: usize,
+    win: (f32, f32, f32, f32),
+    icon: (f32, f32, f32, f32),
+    dock_bottom: bool,
+    overdraw: bool,
+    restore: bool,
+) -> (f32, f32, f32, f32, f32, f32) {
     let total = total_strips.max(1);
     let u0 = i as f32 / total as f32;
     let u1 = (i + 1) as f32 / total as f32;
-    let (l0, r0, y0) = eval_warp_edges(style, collapse, u0, win, icon, dock_bottom);
-    let (l1, r1, y1) = eval_warp_edges(style, collapse, u1, win, icon, dock_bottom);
+    let (l0, r0, y0) = eval_warp_edges_ex(style, collapse, u0, win, icon, dock_bottom, restore);
+    let (l1, r1, y1) = eval_warp_edges_ex(style, collapse, u1, win, icon, dock_bottom, restore);
     if !overdraw {
         return (l0, r0, y0, l1, r1, y1);
     }
@@ -289,44 +346,224 @@ pub fn compute_warp_strip_trapezoid_bounds(
     )
 }
 
-enum ActiveAnim {
-    Thumb {
-        target_hwnd: isize,
-        thumb: isize,
-        minimize: bool,
-        from_rc: RECT,
-        to_rc: RECT,
-        started: Instant,
-        duration_ms: f32,
-    },
-    Warp {
-        target_hwnd: isize,
-        bmp: ID2D1Bitmap,
-        minimize: bool,
-        pending_restore_commit: bool,
-        style: WindowAnimStyle,
-        win_local: RECT,
-        icon_local: RECT,
-        overlay_w: f32,
-        overlay_h: f32,
-        dock_bottom: bool,
-        started: Instant,
-        duration_ms: f32,
-    },
+struct ActiveAnim {
+    target: HWND,
+    foreground: TransitionForeground,
+    bmp: ID2D1Bitmap,
+    minimize: bool,
+    restore_handoff: Option<RestoreHandoff>,
+    restore_triggered: bool,
+    restore_requested_at: Option<Instant>,
+    restore_failed: bool,
+    pre_ready_since: Option<Instant>,
+    pre_ready_frames: u8,
+    last_rendered_progress: f32,
+    final_minimize_frame_shown: bool,
+    style: WindowAnimStyle,
+    win_screen: RECT,
+    win_local: RECT,
+    icon_local: RECT,
+    overlay_w: f32,
+    overlay_h: f32,
+    dock_bottom: bool,
+    started: Instant,
+    duration_ms: f32,
+}
+
+struct RestoreHandoff {
+    requested_at: Instant,
+    ready_since: Option<Instant>,
+    ready_frames: u8,
+    activation_nudged: bool,
+    paint_synced: bool,
+}
+
+impl RestoreHandoff {
+    fn new(requested_at: Instant) -> Self {
+        Self {
+            requested_at,
+            ready_since: None,
+            ready_frames: 0,
+            activation_nudged: false,
+            paint_synced: false,
+        }
+    }
+
+    fn should_nudge_activation(&self, now: Instant, unminimized: bool, is_fg: bool) -> bool {
+        !self.activation_nudged
+            && unminimized
+            && !is_fg
+            && now.duration_since(self.requested_at) >= RESTORE_HANDOFF_NUDGE_AFTER
+    }
+
+    fn complete(&mut self, now: Instant, ready: bool) -> bool {
+        if ready {
+            let since = *self.ready_since.get_or_insert(now);
+            self.ready_frames = self.ready_frames.saturating_add(1);
+            (self.ready_frames >= 2 && now.duration_since(since) >= RESTORE_HANDOFF_SETTLE)
+                || now.duration_since(self.requested_at) >= RESTORE_HANDOFF_TIMEOUT
+        } else {
+            self.ready_since = None;
+            self.ready_frames = 0;
+            now.duration_since(self.requested_at) >= RESTORE_HANDOFF_TIMEOUT
+        }
+    }
+
+    fn sync_paint(&mut self, target: HWND) {
+        if !self.paint_synced {
+            self.paint_synced = true;
+            unsafe {
+                let _ = SendMessageTimeoutW(
+                    target, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 8, None,
+                );
+            }
+        }
+    }
+}
+
+struct TransitionForeground {
+    last: HWND,
+    handed_off: bool,
+}
+
+impl TransitionForeground {
+    fn accepts_change(
+        &mut self,
+        foreground: HWND,
+        belongs_to_target: bool,
+        can_follow_minimize: bool,
+    ) -> bool {
+        if foreground.0.is_null() || foreground == self.last {
+            return true;
+        }
+        if belongs_to_target || (can_follow_minimize && !self.handed_off) {
+            self.last = foreground;
+            self.handed_off |= !belongs_to_target;
+            return true;
+        }
+        false
+    }
 }
 
 struct SnapshotCacheEntry {
     hwnd: isize,
     bmp: ID2D1Bitmap,
     win_rc: RECT,
+    placement: RestorePlacement,
     device_gen: u64,
     last_used: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RestorePlacement {
+    normal_frame: RECT,
+    monitor: RECT,
+    work_area: RECT,
+    dpi: u32,
+    maximized: bool,
+}
+
+impl RestorePlacement {
+    fn read(hwnd: HWND) -> Option<Self> {
+        unsafe {
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            GetWindowPlacement(hwnd, &mut placement).ok()?;
+            let mut monitor = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let handle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let dpi = GetDpiForWindow(hwnd);
+            if !GetMonitorInfoW(handle, &mut monitor).as_bool() || dpi == 0 {
+                return None;
+            }
+            let screen_coordinates = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32
+                & WS_EX_TOOLWINDOW.0 != 0;
+            let maximized = if IsIconic(hwnd).as_bool() {
+                (placement.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0
+            } else {
+                IsZoomed(hwnd).as_bool()
+            };
+            Some(Self {
+                normal_frame: placement_frame_in_screen(
+                    placement.rcNormalPosition, monitor.rcMonitor, monitor.rcWork, screen_coordinates,
+                ),
+                monitor: monitor.rcMonitor,
+                work_area: monitor.rcWork,
+                dpi,
+                maximized,
+            })
+        }
+    }
+
+    fn for_snapshot(hwnd: HWND) -> Option<Self> {
+        let mut frame = RECT::default();
+        unsafe {
+            if IsZoomed(hwnd).as_bool() {
+                let placement = Self::read(hwnd)?;
+                let ext = WindowAnimator::effective_win_rect(hwnd)?;
+                let monitor = placement.monitor;
+                return (placement.maximized
+                    && ext.right > ext.left && ext.bottom > ext.top
+                    && ext.left < monitor.right && ext.right > monitor.left
+                    && ext.top < monitor.bottom && ext.bottom > monitor.top)
+                    .then_some(placement);
+            }
+            GetWindowRect(hwnd, &mut frame).ok()?;
+        }
+        let placement = Self::read(hwnd)?;
+        (!placement.maximized && rects_align(frame, placement.normal_frame)).then_some(placement)
+    }
+
+    fn matches_for_restore(&self, current: &Self) -> bool {
+        self.maximized == current.maximized
+            && self.monitor == current.monitor
+            && self.work_area == current.work_area
+            && self.dpi == current.dpi
+            && (self.maximized || self.normal_frame == current.normal_frame)
+    }
+}
+
+fn placement_frame_in_screen(frame: RECT, monitor: RECT, work: RECT, already_screen: bool) -> RECT {
+    if already_screen {
+        return frame;
+    }
+    let x = work.left - monitor.left;
+    let y = work.top - monitor.top;
+    RECT { left: frame.left + x, top: frame.top + y, right: frame.right + x, bottom: frame.bottom + y }
+}
+
+fn rects_align_tol(a: RECT, b: RECT, tol: u32) -> bool {
+    a.left.abs_diff(b.left) <= tol
+        && a.top.abs_diff(b.top) <= tol
+        && a.right.abs_diff(b.right) <= tol
+        && a.bottom.abs_diff(b.bottom) <= tol
+}
+
+fn rects_align(a: RECT, b: RECT) -> bool {
+    rects_align_tol(a, b, 1)
 }
 
 struct PendingDwmRestore {
     hwnd: isize,
     expect_minimized: bool,
-    started: Instant,
+    requested_at: Option<Instant>,
+}
+
+impl PendingDwmRestore {
+    fn can_release(&self, now: Instant, iconic: Option<bool>) -> bool {
+        let Some(iconic) = iconic else {
+            return true;
+        };
+        self.requested_at.is_some_and(|at| {
+            let elapsed = now.duration_since(at);
+            elapsed >= SYSTEM_TRANSITION_TIMEOUT
+                || (elapsed >= SYSTEM_TRANSITION_SETTLE && iconic == self.expect_minimized)
+        })
+    }
 }
 
 pub struct WindowAnimator {
@@ -385,7 +622,7 @@ impl WindowAnimator {
     }
 
     pub fn bind_ptr(&mut self) {
-        ANIM_PTR.store(self as *mut Self as isize, std::sync::atomic::Ordering::SeqCst);
+        ANIM_PTR.store(self as *mut Self as isize, Ordering::SeqCst);
     }
 
     #[inline]
@@ -400,8 +637,19 @@ impl WindowAnimator {
         self.active.is_some()
     }
 
-    fn store_snapshot(&mut self, hwnd_raw: isize, bmp: ID2D1Bitmap, win_rc: RECT, device_gen: u64) {
-        self.snapshot_cache.retain(|e| e.hwnd != hwnd_raw);
+    pub fn invalidate_snapshots(&mut self) {
+        self.snapshot_cache.clear();
+    }
+
+    pub fn invalidate_snapshot_for(&mut self, hwnd: isize) {
+        self.snapshot_cache.retain(|entry| entry.hwnd != hwnd);
+    }
+
+    fn store_snapshot(
+        &mut self, hwnd_raw: isize, bmp: ID2D1Bitmap, win_rc: RECT, device_gen: u64,
+        placement: RestorePlacement,
+    ) {
+        self.invalidate_snapshot_for(hwnd_raw);
         if self.snapshot_cache.len() >= SNAPSHOT_CACHE_CAP {
             if let Some((oldest_i, _)) = self
                 .snapshot_cache
@@ -416,245 +664,70 @@ impl WindowAnimator {
             hwnd: hwnd_raw,
             bmp,
             win_rc,
+            placement,
             device_gen,
             last_used: Instant::now(),
         });
     }
 
-    fn take_cached_snapshot(&mut self, hwnd_raw: isize, device_gen: u64) -> Option<(ID2D1Bitmap, RECT)> {
-        let idx = self
-            .snapshot_cache
-            .iter()
-            .position(|e| e.hwnd == hwnd_raw && e.device_gen == device_gen)?;
-        self.snapshot_cache[idx].last_used = Instant::now();
-        Some((self.snapshot_cache[idx].bmp.clone(), self.snapshot_cache[idx].win_rc))
-    }
-
-    fn capture_window_bitmap(
-        &self,
-        hwnd: HWND,
-        win_rc: RECT,
-        allow_screen_fallback: bool,
-    ) -> Option<ID2D1Bitmap> {
-        let surf = self.warp_surface.as_ref()?;
-        let mut full_rc = RECT::default();
-        let got_full = unsafe { GetWindowRect(hwnd, &mut full_rc).is_ok() }
-            && full_rc.right > full_rc.left
-            && full_rc.bottom > full_rc.top;
-        if !got_full {
-            full_rc = win_rc;
-        }
-        let (full_w, full_h, crop_x, crop_y, crop_w, crop_h) =
-            compute_capture_crop(full_rc, win_rc);
-        if full_w < 8 || full_h < 8 || crop_w < 8 || crop_h < 8 {
+    fn cached_snapshot(&mut self, hwnd: HWND, device_gen: u64) -> Option<(ID2D1Bitmap, RECT)> {
+        let entry = self.snapshot_cache.iter_mut().find(|e| {
+            e.hwnd == hwnd.0 as isize && e.device_gen == device_gen
+        })?;
+        let current = RestorePlacement::read(hwnd)?;
+        if !entry.placement.matches_for_restore(&current) {
             return None;
         }
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
+        entry.last_used = Instant::now();
+        Some((entry.bmp.clone(), entry.win_rc))
+    }
+
+    fn capture_window_bitmap(&self, hwnd: HWND, win_rc: RECT) -> Option<ID2D1Bitmap> {
+        let surf = self.warp_surface.as_ref()?;
+        let mut full_rc = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut full_rc).ok()? };
+        let (full_w, full_h, crop_x, crop_y, crop_w, crop_h) = compute_capture_crop(full_rc, win_rc);
+        let size = snapshot_size(crop_w, crop_h)?;
+        let crop = RECT {
+            left: crop_x as i32,
+            top: crop_y as i32,
+            right: (crop_x + crop_w) as i32,
+            bottom: (crop_y + crop_h) as i32,
         };
         unsafe {
-            let mut bmp_opt: Option<ID2D1Bitmap> = None;
-            let mem_dc = CreateCompatibleDC(HDC::default());
-            if !mem_dc.is_invalid() {
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: full_w as i32,
-                        biHeight: -(full_h as i32), // top-down
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-                if let Ok(hbmp) =
-                    CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-                {
-                    let old = SelectObject(mem_dc, hbmp);
-                    let mut captured = false;
-                    if let Some(print_win) = get_print_window_fn() {
-                        // PW_RENDERFULLCONTENT (2) captures GPU/DWM/Chromium windows crisply.
-                        if print_win(hwnd, mem_dc, 2).as_bool()
-                            || print_win(hwnd, mem_dc, 0).as_bool()
-                        {
-                            captured = true;
-                        }
-                    }
-                    if !captured {
-                        let wdc = GetWindowDC(hwnd);
-                        if !wdc.is_invalid() {
-                            captured = BitBlt(
-                                mem_dc,
-                                0,
-                                0,
-                                full_w as i32,
-                                full_h as i32,
-                                wdc,
-                                0,
-                                0,
-                                SRCCOPY,
-                            )
-                            .is_ok();
-                            let _ = ReleaseDC(hwnd, wdc);
-                        }
-                    }
-                    if captured && !bits_ptr.is_null() {
-                        let fw = full_w as usize;
-                        let cx0 = crop_x as usize;
-                        let cy0 = crop_y as usize;
-                        let cw = crop_w as usize;
-                        let ch = crop_h as usize;
-                        let words = std::slice::from_raw_parts_mut(
-                            bits_ptr as *mut u32,
-                            fw * (full_h as usize),
-                        );
-                        let mut any_rgb = false;
-                        let mut any_alpha = false;
-                        'scan: for y in (cy0..cy0 + ch).step_by(3) {
-                            let row = &words[y * fw + cx0..y * fw + cx0 + cw];
-                            for &w in row.iter().step_by(5) {
-                                if (w & 0x00FF_FFFF) != 0 {
-                                    any_rgb = true;
-                                }
-                                if (w & 0xFF00_0000) != 0 {
-                                    any_alpha = true;
-                                }
-                                if any_rgb && any_alpha {
-                                    break 'scan;
-                                }
-                            }
-                        }
-                        if any_rgb {
-                            for y in cy0..cy0 + ch {
-                                let row = &mut words[y * fw + cx0..y * fw + cx0 + cw];
-                                if !any_alpha {
-                                    for w in row.iter_mut() {
-                                        *w |= 0xFF00_0000;
-                                    }
-                                } else {
-                                    for w in row.iter_mut() {
-                                        if (*w & 0xFF00_0000) == 0 && *w != 0 {
-                                            *w |= 0xFF00_0000;
-                                        }
-                                    }
-                                }
-                            }
-                            let byte_slice = std::slice::from_raw_parts(
-                                bits_ptr as *const u8,
-                                fw * (full_h as usize) * 4,
-                            );
-                            let start_off = (cy0 * fw + cx0) * 4;
-                            bmp_opt = windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::CreateBitmap(
-                                &surf.dc,
-                                D2D_SIZE_U {
-                                    width: crop_w,
-                                    height: crop_h,
-                                },
-                                Some(byte_slice.as_ptr().add(start_off) as *const _),
-                                full_w * 4,
-                                &props,
-                            )
-                            .ok();
-                        }
-                    }
-                    SelectObject(mem_dc, old);
-                    let _ = DeleteObject(hbmp);
+            let mut output = CaptureDib::new(size)?;
+            let _ = SetStretchBltMode(output.dc, HALFTONE);
+            let _ = SetBrushOrgEx(output.dc, 0, 0, None);
+            // PrintWindow paints at native size, so crop and downscale in a second DC.
+            let printed = i64::from(full_w) * i64::from(full_h) <= MAX_OVERLAY_PIXELS
+                && !IsHungAppWindow(hwnd).as_bool()
+                && SendMessageTimeoutW(
+                    hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 30, None,
+                )
+                .0 != 0
+                && CaptureDib::new(D2D_SIZE_U { width: full_w, height: full_h })
+                    .is_some_and(|mut printed| {
+                        printed.clear();
+                        PrintWindow(hwnd, printed.dc, PW_RENDERFULLCONTENT).as_bool()
+                            && output.copy_from(printed.dc, crop)
+                    });
+            if !printed {
+                let source = GetWindowDC(hwnd);
+                if source.is_invalid() {
+                    return None;
                 }
-                let _ = DeleteDC(mem_dc);
-            }
-
-            if bmp_opt.is_none() && allow_screen_fallback {
-                let ext_w = (win_rc.right - win_rc.left).max(1) as u32;
-                let ext_h = (win_rc.bottom - win_rc.top).max(1) as u32;
-                if ext_w >= 8 && ext_h >= 8 {
-                    let sdc = GetDC(None);
-                    if !sdc.is_invalid() {
-                        let mem_dc = CreateCompatibleDC(HDC::default());
-                        if !mem_dc.is_invalid() {
-                            let bmi = BITMAPINFO {
-                                bmiHeader: BITMAPINFOHEADER {
-                                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                                    biWidth: ext_w as i32,
-                                    biHeight: -(ext_h as i32),
-                                    biPlanes: 1,
-                                    biBitCount: 32,
-                                    biCompression: BI_RGB.0,
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            };
-                            let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-                            if let Ok(hbmp) = CreateDIBSection(
-                                mem_dc,
-                                &bmi,
-                                DIB_RGB_COLORS,
-                                &mut bits_ptr,
-                                None,
-                                0,
-                            ) {
-                                let old = SelectObject(mem_dc, hbmp);
-                                let ok = BitBlt(
-                                    mem_dc,
-                                    0,
-                                    0,
-                                    ext_w as i32,
-                                    ext_h as i32,
-                                    sdc,
-                                    win_rc.left,
-                                    win_rc.top,
-                                    SRCCOPY,
-                                )
-                                .is_ok();
-                                if ok && !bits_ptr.is_null() {
-                                    let words = std::slice::from_raw_parts_mut(
-                                        bits_ptr as *mut u32,
-                                        (ext_w * ext_h) as usize,
-                                    );
-                                    let any_rgb = words
-                                        .iter()
-                                        .step_by(17)
-                                        .any(|&w| (w & 0x00FF_FFFF) != 0);
-                                    if any_rgb {
-                                        for w in words.iter_mut() {
-                                            *w |= 0xFF00_0000;
-                                        }
-                                        let byte_slice = std::slice::from_raw_parts(
-                                            bits_ptr as *const u8,
-                                            (ext_w * ext_h * 4) as usize,
-                                        );
-                                        bmp_opt = windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::CreateBitmap(
-                                            &surf.dc,
-                                            D2D_SIZE_U {
-                                                width: ext_w,
-                                                height: ext_h,
-                                            },
-                                            Some(byte_slice.as_ptr() as *const _),
-                                            ext_w * 4,
-                                            &props,
-                                        )
-                                        .ok();
-                                    }
-                                }
-                                SelectObject(mem_dc, old);
-                                let _ = DeleteObject(hbmp);
-                            }
-                            let _ = DeleteDC(mem_dc);
-                        }
-                        let _ = ReleaseDC(None, sdc);
-                    }
+                let mut clip = RECT::default();
+                let copied = GetClipBox(source, &mut clip).0 > NULLREGION.0
+                    && output.copy_from(source, crop_for_window_dc(crop, full_w, full_h, clip));
+                let _ = ReleaseDC(hwnd, source);
+                if !copied {
+                    return None;
                 }
             }
-
-            bmp_opt
+            create_snapshot_bitmap(surf, size, output.bits.cast()).ok()
         }
     }
+
 
     fn effective_win_rect(hwnd: HWND) -> Option<RECT> {
         unsafe {
@@ -675,297 +748,461 @@ impl WindowAnimator {
         }
     }
 
+    pub fn is_pending_restore(&self, hwnd: HWND) -> bool {
+        self.active.as_ref().is_some_and(|a| {
+            a.target == hwnd && !a.minimize && !a.restore_triggered && a.restore_handoff.is_none()
+        })
+    }
+
+    pub fn observe_foreground(&mut self, foreground: HWND, needs_native: impl FnOnce(HWND) -> bool) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if foreground.0.is_null() || foreground == active.foreground.last {
+            return;
+        }
+        let belongs_to_target = unsafe { hwnd_matches_target_or_owned(foreground, active.target) };
+        if belongs_to_target && !active.minimize && !active.restore_triggered && active.restore_handoff.is_none()
+            && !unsafe { IsIconic(active.target).as_bool() }
+        {
+            self.finish_active();
+            return;
+        }
+        // Windows normally selects the next app when the target of a minimize leaves the foreground.
+        let follows_minimize = !belongs_to_target
+            && active.minimize
+            && !active.foreground.handed_off
+            && unsafe { IsIconic(active.target).as_bool() || !IsWindowVisible(active.target).as_bool() }
+            && !needs_native(foreground);
+        if !active.foreground.accepts_change(foreground, belongs_to_target, follows_minimize) {
+            self.finish_active();
+        }
+    }
+
     pub fn animate_toggle(
         &mut self,
         hwnd: HWND,
-        currently_active: bool,
+        minimize: bool,
         style: WindowAnimStyle,
         icon_screen_rect: RECT,
-    ) -> bool {
+        foreground: HWND,
+    ) {
+        let _lock = enter_wndproc_lock(&ANIM_LOCK);
+        self.finish_active();
+        let hwnd_raw = hwnd.0 as isize;
         unsafe {
             if !IsWindow(hwnd).as_bool() {
-                return false;
+                self.flush_pending_dwm_restore_for(hwnd_raw);
+                return;
             }
             let iconic = IsIconic(hwnd).as_bool();
-            let minimize = !iconic && currently_active;
-
-            match style {
-                WindowAnimStyle::Native => {
-                    return if minimize {
-                        minimize_task_window(hwnd)
-                    } else {
-                        force_activate_window(hwnd)
-                    };
-                }
-                WindowAnimStyle::None => {
-                    self.flush_pending_dwm_restore_for(hwnd.0 as isize);
-                    let on = BOOL(1);
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_TRANSITIONS_FORCEDISABLED,
-                        &on as *const _ as *const _,
-                        std::mem::size_of::<BOOL>() as u32,
-                    );
-                    let ok = if minimize {
-                        minimize_task_window(hwnd)
-                    } else {
-                        force_activate_window(hwnd)
-                    };
-                    self.pending_dwm_restores.insert(
-                        hwnd.0 as isize,
-                        PendingDwmRestore {
-                            hwnd: hwnd.0 as isize,
-                            expect_minimized: minimize,
-                            started: Instant::now(),
-                        },
-                    );
-                    SetTimer(self.overlay, CLEANUP_DWM_TIMER_ID, 40, None);
-                    return ok;
-                }
-                WindowAnimStyle::DockScale
-                | WindowAnimStyle::MacGenie
-                | WindowAnimStyle::MacSuck => {
-                    if !minimize && !iconic {
-                        return force_activate_window(hwnd);
-                    }
-                }
+            if minimize && iconic {
+                return;
             }
-
-            self.finish_active();
-            self.flush_pending_dwm_restore_for(hwnd.0 as isize);
-
-            let Some(mut win_rc) = Self::effective_win_rect(hwnd) else {
-                return if minimize {
-                    minimize_task_window(hwnd)
-                } else {
-                    force_activate_window(hwnd)
-                };
-            };
-            let want_warp = matches!(
-                style,
-                WindowAnimStyle::MacGenie | WindowAnimStyle::MacSuck | WindowAnimStyle::DockScale
-            );
-            let mut deferred_restore_bmp: Option<ID2D1Bitmap> = None;
-            let mut win32_ok = true;
-            if iconic {
-                let on = BOOL(1);
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_TRANSITIONS_FORCEDISABLED,
-                    &on as *const _ as *const _,
-                    std::mem::size_of::<BOOL>() as u32,
-                );
-                let mut wp = WINDOWPLACEMENT {
-                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                    ..Default::default()
-                };
-                if GetWindowPlacement(hwnd, &mut wp).is_ok() {
-                    if (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0 {
-                        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                        let mut mi = MONITORINFO {
-                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                            ..Default::default()
-                        };
-                        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                            win_rc = mi.rcWork;
-                        }
-                    } else if wp.rcNormalPosition.right > wp.rcNormalPosition.left
-                        && wp.rcNormalPosition.bottom > wp.rcNormalPosition.top
-                    {
-                        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                        let mut mi = MONITORINFO {
-                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                            ..Default::default()
-                        };
-                        let (ox, oy) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                            (
-                                mi.rcWork.left - mi.rcMonitor.left,
-                                mi.rcWork.top - mi.rcMonitor.top,
-                            )
-                        } else {
-                            (0, 0)
-                        };
-                        win_rc = RECT {
-                            left: wp.rcNormalPosition.left + ox,
-                            top: wp.rcNormalPosition.top + oy,
-                            right: wp.rcNormalPosition.right + ox,
-                            bottom: wp.rcNormalPosition.bottom + oy,
-                        };
-                    }
-                }
-                if want_warp {
-                    let dev_gen = self.warp_surface.as_ref().map(|s| s.device_generation).unwrap_or(0);
-                    if let Some((cached_bmp, cached_rc)) = self.take_cached_snapshot(hwnd.0 as isize, dev_gen) {
-                        win_rc = cached_rc;
-                        deferred_restore_bmp = Some(cached_bmp);
-                    }
-                }
-                if deferred_restore_bmp.is_none() {
-                    win32_ok = force_activate_window(hwnd);
-                }
-            }
-
-            let union_rc = RECT {
-                left: win_rc.left.min(icon_screen_rect.left),
-                top: win_rc.top.min(icon_screen_rect.top),
-                right: win_rc.right.max(icon_screen_rect.right),
-                bottom: win_rc.bottom.max(icon_screen_rect.bottom),
-            };
-            let uw = (union_rc.right - union_rc.left).max(64);
-            let uh = (union_rc.bottom - union_rc.top).max(64);
-            let local_win = RECT {
-                left: win_rc.left - union_rc.left,
-                top: win_rc.top - union_rc.top,
-                right: win_rc.right - union_rc.left,
-                bottom: win_rc.bottom - union_rc.top,
-            };
-            let local_icon = RECT {
-                left: icon_screen_rect.left - union_rc.left,
-                top: icon_screen_rect.top - union_rc.top,
-                right: icon_screen_rect.right - union_rc.left,
-                bottom: icon_screen_rect.bottom - union_rc.top,
-            };
-
-            let icon_cy = (icon_screen_rect.top + icon_screen_rect.bottom) / 2;
-            let win_cy = (win_rc.top + win_rc.bottom) / 2;
-            let dock_bottom = icon_cy >= win_cy;
-
-            if want_warp {
-                let bmp_opt = deferred_restore_bmp
-                    .clone()
-                    .or_else(|| self.capture_window_bitmap(hwnd, win_rc, minimize && !iconic));
-                if let (Some(bmp), Some(surf)) = (bmp_opt, self.warp_surface.as_mut()) {
-                    let surf_gen = surf.device_generation;
-                    if minimize {
-                        let on = BOOL(1);
-                        let _ = DwmSetWindowAttribute(
-                            hwnd,
-                            DWMWA_TRANSITIONS_FORCEDISABLED,
-                            &on as *const _ as *const _,
-                            4,
-                        );
-                    }
-                    let _ = surf.resize(uw, uh);
-                    let _lock = enter_wndproc_lock(&ANIM_LOCK);
-                    let _ = SetWindowPos(
-                        self.overlay,
-                        HWND_TOPMOST,
-                        union_rc.left,
-                        union_rc.top,
-                        uw,
-                        uh,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                    drop(_lock);
-                    let pending_restore_commit = !minimize && iconic && deferred_restore_bmp.is_some();
-                    self.active = Some(ActiveAnim::Warp {
-                        target_hwnd: hwnd.0 as isize,
-                        bmp: bmp.clone(),
-                        minimize,
-                        pending_restore_commit,
-                        style,
-                        win_local: local_win,
-                        icon_local: local_icon,
-                        overlay_w: uw as f32,
-                        overlay_h: uh as f32,
-                        dock_bottom,
-                        started: Instant::now(),
-                        duration_ms: match style {
-                            WindowAnimStyle::MacGenie => 320.0,
-                            WindowAnimStyle::MacSuck => 270.0,
-                            WindowAnimStyle::DockScale => 220.0,
-                            _ => 240.0,
-                        },
-                    });
-                    if minimize {
-                        self.store_snapshot(hwnd.0 as isize, bmp, win_rc, surf_gen);
-                    }
-                    self.step();
-                    if minimize {
-                        win32_ok = minimize_task_window(hwnd);
-                    }
-                    let interval = crate::native::frame_interval_ms(crate::native::max_display_refresh_hz());
-                    SetTimer(self.overlay, ANIM_TIMER_ID, interval, None);
-                    return win32_ok;
-                }
-                if iconic && deferred_restore_bmp.is_some() {
-                    win32_ok = force_activate_window(hwnd);
-                }
-            }
-
-            // Thumbnail path for DockScale / FluentFade / warp capture fallback
-            let Ok(thumb) = DwmRegisterThumbnail(self.overlay, hwnd) else {
-                if iconic && IsIconic(hwnd).as_bool() {
-                    self.pending_dwm_restores.insert(
-                        hwnd.0 as isize,
-                        PendingDwmRestore {
-                            hwnd: hwnd.0 as isize,
-                            expect_minimized: false,
-                            started: Instant::now(),
-                        },
-                    );
-                    SetTimer(self.overlay, CLEANUP_DWM_TIMER_ID, 40, None);
-                } else {
-                    let off = BOOL(0);
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_TRANSITIONS_FORCEDISABLED,
-                        &off as *const _ as *const _,
-                        4,
-                    );
-                }
+            if style == WindowAnimStyle::None {
+                self.invalidate_snapshot_for(hwnd_raw);
+                self.toggle_without_system_animation(hwnd, minimize);
+            } else if style == WindowAnimStyle::Native
+                || (!minimize && !iconic)
+                || !self.start_custom_animation(hwnd, minimize, style, icon_screen_rect, foreground)
+            {
+                self.invalidate_snapshot_for(hwnd_raw);
+                self.flush_pending_dwm_restore_for(hwnd_raw);
                 if minimize {
-                    return minimize_task_window(hwnd);
+                    minimize_task_window(hwnd);
+                } else if !iconic || !request_restore(hwnd) {
+                    force_activate_window(hwnd);
                 }
-                return win32_ok;
-            };
-
-            if minimize {
-                let on = BOOL(1);
-                let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as *const _, 4);
             }
+        }
+    }
 
-            let _lock = enter_wndproc_lock(&ANIM_LOCK);
-            let _ = SetWindowPos(
-                self.overlay,
-                HWND_TOPMOST,
-                union_rc.left,
-                union_rc.top,
-                uw,
-                uh,
+    pub fn activate_without_overlay(&mut self, hwnd: HWND, native: bool) {
+        let _lock = enter_wndproc_lock(&ANIM_LOCK);
+        self.finish_active();
+        self.invalidate_snapshot_for(hwnd.0 as isize);
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                if !native {
+                    self.toggle_without_system_animation(hwnd, false);
+                    return;
+                }
+                self.flush_pending_dwm_restore_for(hwnd.0 as isize);
+                if request_restore(hwnd) {
+                    return;
+                }
+            }
+            force_activate_window(hwnd);
+        }
+    }
+
+    fn start_custom_animation(
+        &mut self,
+        hwnd: HWND,
+        minimize: bool,
+        style: WindowAnimStyle,
+        icon: RECT,
+        foreground: HWND,
+    ) -> bool {
+        let Some(surface) = self.warp_surface.as_ref() else {
+            return false;
+        };
+        let (cached_bmp, win) = if minimize {
+            self.invalidate_snapshot_for(hwnd.0 as isize);
+            let Some(win) = Self::effective_win_rect(hwnd) else {
+                return false;
+            };
+            (None, win)
+        } else {
+            let Some((bmp, win)) = self.cached_snapshot(hwnd, surface.device_generation) else {
+                return false;
+            };
+            (Some(bmp), win)
+        };
+        let snapshot_placement = if minimize {
+            RestorePlacement::for_snapshot(hwnd)
+        } else {
+            None
+        };
+        let union = RECT {
+            left: win.left.min(icon.left),
+            top: win.top.min(icon.top),
+            right: win.right.max(icon.right),
+            bottom: win.bottom.max(icon.bottom),
+        };
+        let width = (union.right - union.left).max(64);
+        let height = (union.bottom - union.top).max(64);
+        if i64::from(width) * i64::from(height) > MAX_OVERLAY_PIXELS {
+            return false;
+        }
+
+        let Some(surf) = self.warp_surface.as_mut() else {
+            return false;
+        };
+        let generation = surf.device_generation;
+        // Keep the buffers warm for adjacent clicks and release them when the overlay is idle.
+        unsafe { SetTimer(self.overlay, RELEASE_SURFACE_TIMER_ID, 1800, None) };
+        if surf.resize(width, height).is_err() || surf.device_generation != generation {
+            return false;
+        }
+        let Some(bmp) = cached_bmp.or_else(|| self.capture_window_bitmap(hwnd, win)) else {
+            return false;
+        };
+
+        let local = |rc: RECT| RECT {
+            left: rc.left - union.left,
+            top: rc.top - union.top,
+            right: rc.right - union.left,
+            bottom: rc.bottom - union.top,
+        };
+        let mut active = ActiveAnim {
+            target: hwnd,
+            foreground: TransitionForeground { last: foreground, handed_off: false },
+            bmp,
+            minimize,
+            restore_handoff: None,
+            restore_triggered: false,
+            restore_requested_at: None,
+            restore_failed: false,
+            pre_ready_since: None,
+            pre_ready_frames: 0,
+            last_rendered_progress: if minimize { 0.0 } else { 0.05 },
+            final_minimize_frame_shown: false,
+            style,
+            win_screen: win,
+            win_local: local(win),
+            icon_local: local(icon),
+            overlay_w: width as f32,
+            overlay_h: height as f32,
+            dock_bottom: icon.top + icon.bottom >= win.top + win.bottom,
+            started: Instant::now(),
+            duration_ms: match (style, minimize) {
+                (WindowAnimStyle::MacGenie, true) => 280.0,
+                (WindowAnimStyle::MacSuck, true) => 245.0,
+                (_, true) => 200.0,
+                (WindowAnimStyle::MacGenie, false) => 210.0,
+                (WindowAnimStyle::MacSuck, false) => 175.0,
+                (_, false) => 150.0,
+            },
+        };
+        // Present the first frame before exposing a surface that may still hold the last animation.
+        if !self.render_frame(&active, active.last_rendered_progress) {
+            return false;
+        }
+        if !self.prepare_without_system_animation(hwnd, minimize) {
+            return false;
+        }
+        let positioned = unsafe {
+            SetWindowPos(
+                self.overlay, HWND_TOPMOST, union.left, union.top, width, height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            drop(_lock);
-
-            let (from_rc, to_rc) = if minimize {
-                (local_win, local_icon)
-            } else {
-                (local_icon, local_win)
-            };
-
-            self.active = Some(ActiveAnim::Thumb {
-                target_hwnd: hwnd.0 as isize,
-                thumb,
-                minimize,
-                from_rc,
-                to_rc,
-                started: Instant::now(),
-                duration_ms: if want_warp || style == WindowAnimStyle::DockScale {
-                    220.0
-                } else {
-                    185.0
-                },
-            });
-            self.step();
-            if minimize {
-                win32_ok = minimize_task_window(hwnd);
+            )
+            .is_ok()
+        };
+        if !positioned {
+            self.flush_pending_dwm_restore_for(hwnd.0 as isize);
+            return false;
+        }
+        if minimize {
+            if let Some(placement) = snapshot_placement.filter(|_| {
+                Self::effective_win_rect(hwnd).is_some_and(|rect| rects_align(rect, win))
+            }) {
+                self.store_snapshot(hwnd.0 as isize, active.bmp.clone(), win, generation, placement);
             }
-            let interval = crate::native::frame_interval_ms(crate::native::max_display_refresh_hz());
-            SetTimer(self.overlay, ANIM_TIMER_ID, interval, None);
-            win32_ok
+            if !self.toggle_without_system_animation(hwnd, true) {
+                unsafe {
+                    let _ = ShowWindow(self.overlay, SW_HIDE);
+                }
+                self.invalidate_snapshot_for(hwnd.0 as isize);
+                return false;
+            }
+        }
+        active.started = if minimize {
+            Instant::now()
+        } else {
+            Instant::now()
+                .checked_sub(Duration::from_millis(10))
+                .unwrap_or_else(Instant::now)
+        };
+        self.active = Some(active);
+        true
+    }
+
+    fn prepare_without_system_animation(&mut self, hwnd: HWND, minimize: bool) -> bool {
+        let hwnd_raw = hwnd.0 as isize;
+        if let Some(entry) = self.pending_dwm_restores.get_mut(&hwnd_raw) {
+            entry.expect_minimized = minimize;
+            entry.requested_at = None;
+            return true;
+        }
+        unsafe {
+            let on = BOOL(1);
+            let suppressed = DwmSetWindowAttribute(
+                hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            );
+            if suppressed.is_err() {
+                return false;
+            }
+        }
+        self.pending_dwm_restores.insert(hwnd_raw, PendingDwmRestore {
+            hwnd: hwnd_raw,
+            expect_minimized: minimize,
+            requested_at: None,
+        });
+        true
+    }
+
+    fn toggle_without_system_animation(&mut self, hwnd: HWND, minimize: bool) -> bool {
+        self.toggle_without_system_animation_inner(hwnd, minimize, false)
+    }
+
+    fn toggle_without_system_animation_inner(
+        &mut self,
+        hwnd: HWND,
+        minimize: bool,
+        async_restore: bool,
+    ) -> bool {
+        let suppressed = self.prepare_without_system_animation(hwnd, minimize);
+        let requested = unsafe {
+            if minimize {
+                minimize_task_window(hwnd)
+            } else if IsIconic(hwnd).as_bool() {
+                let restored = if async_restore {
+                    request_restore_async(hwnd)
+                } else {
+                    request_restore(hwnd)
+                };
+                restored || force_activate_window(hwnd)
+            } else {
+                force_activate_window(hwnd)
+            }
+        };
+        if suppressed {
+            let hwnd_raw = hwnd.0 as isize;
+            if requested {
+                if let Some(transition) = self.pending_dwm_restores.get_mut(&hwnd_raw) {
+                    transition.requested_at = Some(Instant::now());
+                }
+                if unsafe { SetTimer(self.overlay, CLEANUP_DWM_TIMER_ID, 80, None) } == 0 {
+                    self.flush_pending_dwm_restore_for(hwnd_raw);
+                }
+            } else {
+                self.flush_pending_dwm_restore_for(hwnd_raw);
+            }
+        }
+        requested
+    }
+}
+
+struct CaptureDib {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old_bitmap: HGDIOBJ,
+    bits: *mut u32,
+    size: D2D_SIZE_U,
+}
+
+impl CaptureDib {
+    unsafe fn new(size: D2D_SIZE_U) -> Option<Self> {
+        let dc = CreateCompatibleDC(HDC::default());
+        if dc.is_invalid() {
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size.width as i32,
+                biHeight: -(size.height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let Ok(bitmap) = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
+        let old_bitmap = SelectObject(dc, bitmap);
+        if old_bitmap.is_invalid() || bits.is_null() {
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(bitmap);
+            return None;
+        }
+        Some(Self { dc, bitmap, old_bitmap, bits: bits.cast(), size })
+    }
+
+    unsafe fn clear(&mut self) {
+        self.bits.write_bytes(0, (self.size.width * self.size.height) as usize);
+    }
+
+    unsafe fn copy_from(&mut self, source: HDC, crop: RECT) -> bool {
+        if crop.right <= crop.left || crop.bottom <= crop.top {
+            return false;
+        }
+        let copied = StretchBlt(
+            self.dc, 0, 0, self.size.width as i32, self.size.height as i32, source,
+            crop.left, crop.top, crop.right - crop.left, crop.bottom - crop.top, SRCCOPY,
+        )
+        .as_bool();
+        if !GdiFlush().as_bool() || !copied {
+            return false;
+        }
+
+        let width = self.size.width as usize;
+        let height = self.size.height as usize;
+        let pixels = std::slice::from_raw_parts(self.bits, width * height);
+        // Ignore alpha and the window frame when detecting blank captures.
+        let mut inner = pixels
+            .chunks_exact(width)
+            .skip(height / 8)
+            .take(height - 2 * (height / 8))
+            .flat_map(|row| &row[width / 8..width - width / 8])
+            .map(|pixel| pixel & 0x00ff_ffff);
+        inner.next().is_some_and(|first| inner.any(|pixel| pixel != first))
+    }
+}
+
+impl Drop for CaptureDib {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.dc, self.old_bitmap);
+            let _ = DeleteDC(self.dc);
+            let _ = DeleteObject(self.bitmap);
         }
     }
 }
+
+fn crop_for_window_dc(mut crop: RECT, full_w: u32, full_h: u32, clip: RECT) -> RECT {
+    let width = i64::from(clip.right);
+    let height = i64::from(clip.bottom);
+    let full_w = i64::from(full_w);
+    let full_h = i64::from(full_h);
+    // A DPI-virtualized DC can expose a smaller, proportionally scaled window at (0, 0).
+    if clip.left == 0 && clip.top == 0 && width > 0 && height > 0
+        && width < full_w && height < full_h
+        && (width * full_h - height * full_w).abs() <= full_w + full_h
+    {
+        let scale = |edge: i32, source, full| ((i64::from(edge) * source + full / 2) / full) as i32;
+        crop.left = scale(crop.left, width, full_w);
+        crop.right = scale(crop.right, width, full_w);
+        crop.top = scale(crop.top, height, full_h);
+        crop.bottom = scale(crop.bottom, height, full_h);
+    }
+    RECT {
+        left: crop.left.max(clip.left),
+        top: crop.top.max(clip.top),
+        right: crop.right.min(clip.right),
+        bottom: crop.bottom.min(clip.bottom),
+    }
+}
+
+fn snapshot_size(width: u32, height: u32) -> Option<D2D_SIZE_U> {
+    if width < 8 || height < 8 {
+        return None;
+    }
+    let long = width.max(height);
+    let scale = |edge| (u64::from(edge) * u64::from(SNAPSHOT_MAX_EDGE) / u64::from(long)).max(1) as u32;
+    Some(D2D_SIZE_U {
+        width: if long > SNAPSHOT_MAX_EDGE { scale(width) } else { width },
+        height: if long > SNAPSHOT_MAX_EDGE { scale(height) } else { height },
+    })
+}
+
+unsafe fn create_snapshot_bitmap(
+    surf: &DCompSurface,
+    size: D2D_SIZE_U,
+    bits: *const std::ffi::c_void,
+) -> windows::core::Result<ID2D1Bitmap> {
+    let props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::CreateBitmap(
+        &surf.dc,
+        size,
+        Some(bits),
+        size.width * 4,
+        &props,
+    )
+}
+
+unsafe fn request_restore_async(hwnd: HWND) -> bool {
+    let popup = GetLastActivePopup(hwnd);
+    let target = if !popup.0.is_null() { popup } else { hwnd };
+    let mut pid = 0;
+    GetWindowThreadProcessId(target, Some(&mut pid));
+    if pid != 0 {
+        let _ = AllowSetForegroundWindow(pid);
+    }
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
+    let posted = ShowWindowAsync(hwnd, SW_RESTORE).as_bool();
+    if !popup.0.is_null() && popup != hwnd && IsIconic(popup).as_bool() {
+        let _ = ShowWindowAsync(popup, SW_RESTORE);
+    }
+    let _ = SetForegroundWindow(target);
+    posted
+}
+
+unsafe fn request_restore(hwnd: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    if !fg.0.is_null() {
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if fg_pid != 0 && fg_pid != std::process::id() {
+            return false;
+        }
+    }
+    request_restore_async(hwnd)
+}
+
 
 #[allow(clippy::too_many_arguments)]
 fn render_warp_frame(
@@ -980,11 +1217,43 @@ fn render_warp_frame(
     overlay_w: f32,
     overlay_h: f32,
     dock_bottom: bool,
+    restore: bool,
 ) -> windows::core::Result<()> {
     let bmp_sz = unsafe { bmp.GetSize() };
     let bw = bmp_sz.width.max(1.0);
     let bh = bmp_sz.height.max(1.0);
 
+    if alpha <= 0.0 {
+        surf.begin_draw(1.0);
+        return surf.end_and_present();
+    }
+    if collapse <= 0.001 {
+        let src = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: bw,
+            bottom: bh,
+        };
+        let dst = D2D_RECT_F {
+            left: win_f.0,
+            top: win_f.1,
+            right: win_f.2,
+            bottom: win_f.3,
+        };
+        surf.begin_draw(1.0);
+        unsafe {
+            surf.dc.DrawBitmap(
+                bmp,
+                Some(&dst),
+                alpha,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                Some(&src),
+                None,
+            );
+        }
+        return surf.end_and_present();
+    }
+    let edge_alpha = 0.14 * alpha * smoothstep(0.0, 0.12, collapse);
     if style == WindowAnimStyle::DockScale {
         let sr = compute_dock_scale_rect(collapse, win_f, icon_f);
         let cur_w = (sr.right - sr.left).max(1.0);
@@ -1011,10 +1280,10 @@ fn render_warp_frame(
         if let Some(ref mask) = mask_geo {
             let mut params = D2D1_LAYER_PARAMETERS1 {
                 contentBounds: D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: overlay_w,
-                    bottom: overlay_h,
+                    left: sr.left - 1.0,
+                    top: sr.top - 1.0,
+                    right: sr.right + 1.0,
+                    bottom: sr.bottom + 1.0,
                 },
                 geometricMask: ManuallyDrop::new(Some(mask.clone())),
                 maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -1068,32 +1337,49 @@ fn render_warp_frame(
                 surf.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
         }
-        if let Some(ref geo) = round_geo {
-            unsafe {
-                surf.brush
-                    .SetColor(&Rgba::new(255, 255, 255, 0.14 * alpha).to_d2d());
-                surf.dc.DrawGeometry(geo, &surf.brush, 0.85, None);
+        if edge_alpha > 0.001 {
+            if let Some(ref geo) = round_geo {
+                unsafe {
+                    surf.brush
+                        .SetColor(&Rgba::new(255, 255, 255, edge_alpha).to_d2d());
+                    surf.dc.DrawGeometry(geo, &surf.brush, 0.85, None);
+                }
             }
         }
         return surf.end_and_present();
     }
 
     // Build smooth closed vector silhouette so D2D hardware antialiasing eliminates staircase edges.
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
     let silhouette = unsafe {
         d2d_factory.CreatePathGeometry().ok().and_then(|geo| {
             if let Ok(sink) = geo.Open() {
-                let (l0, _, y0) = eval_warp_edges(style, collapse, 0.0, win_f, icon_f, dock_bottom);
+                let mut track = |x: f32, y: f32| {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                };
+                let (l0, r0, y0) =
+                    eval_warp_edges_ex(style, collapse, 0.0, win_f, icon_f, dock_bottom, restore);
+                track(l0, y0);
+                track(r0, y0);
                 sink.BeginFigure(D2D_POINT_2F { x: l0, y: y0 }, D2D1_FIGURE_BEGIN_FILLED);
                 for s in 1..=WARP_SILHOUETTE_SAMPLES {
                     let u = s as f32 / WARP_SILHOUETTE_SAMPLES as f32;
                     let (ls, _, ys) =
-                        eval_warp_edges(style, collapse, u, win_f, icon_f, dock_bottom);
+                        eval_warp_edges_ex(style, collapse, u, win_f, icon_f, dock_bottom, restore);
+                    track(ls, ys);
                     sink.AddLine(D2D_POINT_2F { x: ls, y: ys });
                 }
                 for s in (0..=WARP_SILHOUETTE_SAMPLES).rev() {
                     let u = s as f32 / WARP_SILHOUETTE_SAMPLES as f32;
                     let (_, rs, ys) =
-                        eval_warp_edges(style, collapse, u, win_f, icon_f, dock_bottom);
+                        eval_warp_edges_ex(style, collapse, u, win_f, icon_f, dock_bottom, restore);
+                    track(rs, ys);
                     sink.AddLine(D2D_POINT_2F { x: rs, y: ys });
                 }
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
@@ -1112,12 +1398,32 @@ fn render_warp_frame(
     let mask_geo: Option<ID2D1Geometry> = silhouette.as_ref().and_then(|g| g.cast().ok());
     let mut pushed_layer = false;
     if let Some(ref mask) = mask_geo {
+        let cb_left = if min_x.is_finite() {
+            (min_x - 2.0).clamp(0.0, overlay_w)
+        } else {
+            0.0
+        };
+        let cb_top = if min_y.is_finite() {
+            (min_y - 2.0).clamp(0.0, overlay_h)
+        } else {
+            0.0
+        };
+        let cb_right = if max_x.is_finite() {
+            (max_x + 2.0).clamp(cb_left, overlay_w)
+        } else {
+            overlay_w
+        };
+        let cb_bottom = if max_y.is_finite() {
+            (max_y + 2.0).clamp(cb_top, overlay_h)
+        } else {
+            overlay_h
+        };
         let mut params = D2D1_LAYER_PARAMETERS1 {
             contentBounds: D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: overlay_w,
-                bottom: overlay_h,
+                left: cb_left,
+                top: cb_top,
+                right: cb_right,
+                bottom: cb_bottom,
             },
             geometricMask: ManuallyDrop::new(Some(mask.clone())),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -1139,7 +1445,7 @@ fn render_warp_frame(
         let u0 = i as f32 / WARP_STRIPS as f32;
         let u1 = (i + 1) as f32 / WARP_STRIPS as f32;
         let sh = ((u1 - u0) * bh).max(1e-3);
-        let (l0_d, r0_d, y0_d, l1_d, r1_d, y1_d) = compute_warp_strip_trapezoid_bounds(
+        let (l0_d, r0_d, y0_d, l1_d, r1_d, y1_d) = compute_warp_strip_trapezoid_bounds_ex(
             style,
             collapse,
             i,
@@ -1148,6 +1454,7 @@ fn render_warp_frame(
             icon_f,
             dock_bottom,
             pushed_layer,
+            restore,
         );
         let mat = compute_trapezoid_matrix(bw, sh, l0_d, r0_d, y0_d, l1_d, r1_d, y1_d);
         let src = D2D_RECT_F {
@@ -1167,7 +1474,7 @@ fn render_warp_frame(
                 bmp,
                 Some(&dst),
                 if pushed_layer { 1.0 } else { alpha },
-                D2D1_INTERPOLATION_MODE_ANISOTROPIC,
+                D2D1_INTERPOLATION_MODE_LINEAR,
                 Some(&src),
                 Some(&mat),
             );
@@ -1179,11 +1486,13 @@ fn render_warp_frame(
             surf.dc.PopLayer();
             surf.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
-        if let Some(ref geo) = silhouette {
-            unsafe {
-                surf.brush
-                    .SetColor(&Rgba::new(255, 255, 255, 0.14 * alpha).to_d2d());
-                surf.dc.DrawGeometry(geo, &surf.brush, 0.85, None);
+        if edge_alpha > 0.001 {
+            if let Some(ref geo) = silhouette {
+                unsafe {
+                    surf.brush
+                        .SetColor(&Rgba::new(255, 255, 255, edge_alpha).to_d2d());
+                    surf.dc.DrawGeometry(geo, &surf.brush, 0.85, None);
+                }
             }
         }
     }
@@ -1220,21 +1529,11 @@ impl WindowAnimator {
             if surf.resize(w as i32, h as i32).is_err() {
                 return false;
             }
-            let props = D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-            };
             let Ok(bmp) = (unsafe {
-                windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::CreateBitmap(
-                    &surf.dc,
+                create_snapshot_bitmap(
+                    surf,
                     D2D_SIZE_U { width: w, height: h },
-                    Some(pixels.as_ptr() as *const _),
-                    w * 4,
-                    &props,
+                    pixels.as_ptr().cast(),
                 )
             }) else {
                 return false;
@@ -1246,23 +1545,26 @@ impl WindowAnimator {
                 WindowAnimStyle::MacSuck,
                 WindowAnimStyle::DockScale,
             ] {
-                if render_warp_frame(
-                    &engine.d2d_factory,
-                    surf,
-                    &bmp,
-                    style,
-                    0.45,
-                    0.85,
-                    win_f,
-                    icon_f,
-                    w as f32,
-                    h as f32 + 80.0,
-                    true,
-                )
-                .is_err()
-                {
-                    surf.shrink_for_hide();
-                    return false;
+                for restore in [false, true] {
+                    if render_warp_frame(
+                        &engine.d2d_factory,
+                        surf,
+                        &bmp,
+                        style,
+                        0.45,
+                        0.85,
+                        win_f,
+                        icon_f,
+                        w as f32,
+                        h as f32 + 80.0,
+                        true,
+                        restore,
+                    )
+                    .is_err()
+                    {
+                        surf.shrink_for_hide();
+                        return false;
+                    }
                 }
             }
             surf.shrink_for_hide();
@@ -1273,111 +1575,129 @@ impl WindowAnimator {
 }
 
 impl WindowAnimator {
+    fn render_frame(&mut self, active: &ActiveAnim, progress: f32) -> bool {
+        let Some(surf) = self.warp_surface.as_mut() else {
+            return false;
+        };
+        let (collapse, alpha) = transition_visuals(active.minimize, progress);
+        let as_floats = |rc: RECT| (rc.left as f32, rc.top as f32, rc.right as f32, rc.bottom as f32);
+        render_warp_frame(
+            &self.engine.d2d_factory, surf, &active.bmp, active.style, collapse, alpha,
+            as_floats(active.win_local), as_floats(active.icon_local), active.overlay_w,
+            active.overlay_h, active.dock_bottom, !active.minimize,
+        )
+        .is_ok() && !surf.needs_recover_redraw
+    }
+
     fn step(&mut self) {
-        let Some(act) = &mut self.active else {
+        let _lock = enter_wndproc_lock(&ANIM_LOCK);
+        let Some(mut active) = self.active.take() else {
             return;
         };
-        let done = match act {
-            ActiveAnim::Warp {
-                target_hwnd,
-                bmp,
-                minimize,
-                pending_restore_commit,
-                style,
-                win_local,
-                icon_local,
-                overlay_w,
-                overlay_h,
-                dock_bottom,
-                started,
-                duration_ms,
-            } => {
-                let raw_t = (started.elapsed().as_secs_f32() * 1000.0 / *duration_ms).clamp(0.0, 1.0);
-                if *pending_restore_commit && raw_t >= 0.78 {
-                    *pending_restore_commit = false;
-                    let th = HWND(*target_hwnd as *mut _);
-                    let _ = force_activate_window(th);
-                }
-                let collapse = if *minimize { raw_t } else { 1.0 - raw_t };
-                let alpha = if *minimize {
-                    (1.0 - smoothstep(0.68, 1.0, raw_t)).clamp(0.0, 1.0)
-                } else {
-                    smoothstep(0.0, 0.25, raw_t).clamp(0.15, 1.0)
-                };
-                if let Some(surf) = self.warp_surface.as_mut() {
-                    let win_f = (
-                        win_local.left as f32,
-                        win_local.top as f32,
-                        win_local.right as f32,
-                        win_local.bottom as f32,
-                    );
-                    let icon_f = (
-                        icon_local.left as f32,
-                        icon_local.top as f32,
-                        icon_local.right as f32,
-                        icon_local.bottom as f32,
-                    );
-                    let _ = render_warp_frame(
-                        &self.engine.d2d_factory,
-                        surf,
-                        bmp,
-                        *style,
-                        collapse,
-                        alpha,
-                        win_f,
-                        icon_f,
-                        *overlay_w,
-                        *overlay_h,
-                        *dock_bottom,
-                    );
-                }
-                raw_t >= 1.0
-            }
-            ActiveAnim::Thumb {
-                thumb,
-                minimize,
-                from_rc,
-                to_rc,
-                started,
-                duration_ms,
-                ..
-            } => {
-                let raw_t = (started.elapsed().as_secs_f32() * 1000.0 / *duration_ms).clamp(0.0, 1.0);
-                let t = ease_out_cubic(raw_t);
-                let lerp = |x: i32, y: i32| x + ((y - x) as f32 * t).round() as i32;
-                let cur = RECT {
-                    left: lerp(from_rc.left, to_rc.left),
-                    top: lerp(from_rc.top, to_rc.top),
-                    right: lerp(from_rc.right, to_rc.right),
-                    bottom: lerp(from_rc.bottom, to_rc.bottom),
-                };
-                let opacity = if *minimize {
-                    ((1.0 - t) * 255.0).round() as u8
-                } else {
-                    (t * 255.0).round() as u8
-                };
-                unsafe {
-                    let props = DWM_THUMBNAIL_PROPERTIES {
-                        dwFlags: DWM_TNP_RECTDESTINATION
-                            | DWM_TNP_OPACITY
-                            | DWM_TNP_VISIBLE
-                            | DWM_TNP_SOURCECLIENTAREAONLY,
-                        rcDestination: cur,
-                        opacity,
-                        fVisible: BOOL(1),
-                        fSourceClientAreaOnly: BOOL(0),
-                        ..Default::default()
-                    };
-                    let _ = DwmUpdateThumbnailProperties(*thumb, &props);
-                }
-                raw_t >= 1.0
-            }
-        };
-
-        if done {
+        let keep = self.advance_animation(&mut active, Instant::now());
+        self.active = Some(active);
+        if !keep {
             self.finish_active();
         }
     }
+
+    fn advance_animation(&mut self, active: &mut ActiveAnim, now: Instant) -> bool {
+        if !unsafe { IsWindow(active.target).as_bool() } {
+            return false;
+        }
+        if let Some(handoff) = &mut active.restore_handoff {
+            // Keep the already presented bitmap in place until the real window can replace it.
+            let unminimized = unsafe {
+                !IsIconic(active.target).as_bool() && IsWindowVisible(active.target).as_bool()
+            };
+            let mut is_fg = is_target_foreground(active.target);
+            if handoff.should_nudge_activation(now, unminimized, is_fg) {
+                handoff.activation_nudged = true;
+                force_activate_window(active.target);
+                is_fg = is_target_foreground(active.target);
+            }
+            let ready = unminimized && is_fg;
+            if ready {
+                handoff.sync_paint(active.target);
+            }
+            if ready
+                && handoff.ready_frames >= 1
+                && Self::effective_win_rect(active.target).is_some_and(|rect| {
+                    rect.left > -10_000
+                        && rect.top > -10_000
+                        && !rects_align_tol(rect, active.win_screen, 4)
+                })
+            {
+                return false;
+            }
+            return !handoff.complete(now, ready);
+        }
+        let progress = (now.duration_since(active.started).as_secs_f32() * 1000.0
+            / active.duration_ms)
+            .clamp(0.0, 1.0);
+        if active.minimize {
+            let frame = if progress < 1.0 {
+                progress
+            } else if let Some(final_progress) = should_render_final_minimize_frame(
+                progress, active.last_rendered_progress, active.final_minimize_frame_shown,
+            ) {
+                active.final_minimize_frame_shown = true;
+                final_progress
+            } else {
+                return false;
+            };
+            let rendered = self.render_frame(active, frame);
+            if rendered {
+                active.last_rendered_progress = frame;
+            }
+            return rendered;
+        }
+        let rendered = self.render_frame(active, progress);
+        if rendered {
+            active.last_rendered_progress = progress;
+        }
+        if !active.restore_triggered
+            && (!rendered || progress >= 1.0
+                || (progress >= RESTORE_PRETRIGGER_PROGRESS && unsafe {
+                    GetWindowLongPtrW(active.target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0
+                }))
+        {
+            active.restore_triggered = true;
+            self.invalidate_snapshot_for(active.target.0 as isize);
+            active.restore_failed = !self.toggle_without_system_animation_inner(active.target, false, true);
+            active.restore_requested_at = Some(now);
+        }
+        if progress < 1.0 && rendered {
+            if active.restore_triggered && !active.restore_failed {
+                if restore_target_is_ready(active.target) {
+                    active.pre_ready_since.get_or_insert(now);
+                    active.pre_ready_frames = active.pre_ready_frames.saturating_add(1);
+                } else {
+                    active.pre_ready_since = None;
+                    active.pre_ready_frames = 0;
+                }
+            }
+            return true;
+        }
+
+        if active.restore_failed || !rendered {
+            return false;
+        }
+        let mut handoff = RestoreHandoff::new(active.restore_requested_at.unwrap_or(now));
+        if restore_target_is_ready(active.target) {
+            if let Some(since) = active.pre_ready_since {
+                handoff.ready_since = Some(since);
+                handoff.ready_frames = active.pre_ready_frames;
+            }
+            handoff.sync_paint(active.target);
+            if handoff.complete(now, true) {
+                return false;
+            }
+        }
+        active.restore_handoff = Some(handoff);
+        true
+    }
+
 
     fn flush_pending_dwm_restore_for(&mut self, hwnd_raw: isize) {
         if let Some(p) = self.pending_dwm_restores.remove(&hwnd_raw) {
@@ -1425,17 +1745,16 @@ impl WindowAnimator {
             }
             return;
         }
+        let now = Instant::now();
         let done_keys: Vec<isize> = self
             .pending_dwm_restores
             .iter()
             .filter_map(|(&k, p)| {
                 let hwnd = HWND(p.hwnd as *mut _);
-                let done = unsafe {
-                    !IsWindow(hwnd).as_bool()
-                        || IsIconic(hwnd).as_bool() == p.expect_minimized
-                        || p.started.elapsed().as_millis() >= 650
+                let iconic = unsafe {
+                    IsWindow(hwnd).as_bool().then(|| IsIconic(hwnd).as_bool())
                 };
-                done.then_some(k)
+                p.can_release(now, iconic).then_some(k)
             })
             .collect();
         for k in done_keys {
@@ -1443,73 +1762,58 @@ impl WindowAnimator {
         }
     }
 
-    fn finish_active(&mut self) {
-        let _lock = enter_wndproc_lock(&ANIM_LOCK);
-        unsafe {
-            let _ = KillTimer(self.overlay, ANIM_TIMER_ID);
-            let _ = ShowWindow(self.overlay, SW_HIDE);
-            if let Some(a) = self.active.take() {
-                let (target_hwnd, minimize, started) = match a {
-                    ActiveAnim::Thumb {
-                        target_hwnd,
-                        thumb,
-                        minimize,
-                        started,
-                        ..
-                    } => {
-                        let _ = DwmUnregisterThumbnail(thumb);
-                        (target_hwnd, minimize, started)
-                    }
-                    ActiveAnim::Warp {
-                        target_hwnd,
-                        minimize,
-                        pending_restore_commit,
-                        started,
-                        ..
-                    } => {
-                        if pending_restore_commit {
-                            let th = HWND(target_hwnd as *mut _);
-                            let _ = force_activate_window(th);
-                        }
-                        (target_hwnd, minimize, started)
-                    }
-                };
-                let hwnd = HWND(target_hwnd as *mut _);
-                if IsWindow(hwnd).as_bool() {
-                    if IsIconic(hwnd).as_bool() == minimize {
-                        let off = BOOL(0);
-                        let _ = DwmSetWindowAttribute(
-                            hwnd,
-                            DWMWA_TRANSITIONS_FORCEDISABLED,
-                            &off as *const _ as *const _,
-                            std::mem::size_of::<BOOL>() as u32,
-                        );
-                    } else {
-                        self.pending_dwm_restores.insert(
-                            target_hwnd,
-                            PendingDwmRestore {
-                                hwnd: target_hwnd,
-                                expect_minimized: minimize,
-                                started,
-                            },
-                        );
-                        SetTimer(self.overlay, CLEANUP_DWM_TIMER_ID, 40, None);
-                    }
-                }
+    pub fn finish_active(&mut self) {
+        if let Some(active) = self.active.take() {
+            let _lock = enter_wndproc_lock(&ANIM_LOCK);
+            let hwnd_raw = active.target.0 as isize;
+            if self.pending_dwm_restores.get(&hwnd_raw).is_some_and(|p| p.requested_at.is_none()) {
+                self.flush_pending_dwm_restore_for(hwnd_raw);
             }
-        }
-        if let Some(surf) = self.warp_surface.as_mut() {
-            surf.shrink_for_hide();
+            unsafe {
+                let _ = ShowWindow(self.overlay, SW_HIDE);
+                SetTimer(self.overlay, RELEASE_SURFACE_TIMER_ID, 1800, None);
+            }
         }
     }
 }
+
+fn is_target_foreground(target: HWND) -> bool {
+    unsafe {
+        hwnd_matches_target_or_owned(GetForegroundWindow(), target)
+            || is_window_foreground_or_same_app(target, None, &[])
+    }
+}
+
+fn restore_target_is_ready(target: HWND) -> bool {
+    unsafe {
+        !IsIconic(target).as_bool()
+            && IsWindowVisible(target).as_bool()
+            && is_target_foreground(target)
+    }
+}
+
+fn should_render_final_minimize_frame(
+    progress: f32, last_rendered: f32, already_shown: bool,
+) -> Option<f32> {
+    (progress >= 1.0 && last_rendered < 0.96 && !already_shown).then_some(0.96)
+}
+
+fn transition_visuals(minimize: bool, progress: f32) -> (f32, f32) {
+    if minimize {
+        return (progress, 1.0 - smoothstep(0.68, 1.0, progress));
+    }
+    (1.0 - progress, smoothstep(0.0, 0.22, progress))
+}
+
 
 impl Drop for WindowAnimator {
     fn drop(&mut self) {
         self.finish_active();
         self.flush_all_pending_dwm_restores();
         let _lock = enter_wndproc_lock(&ANIM_LOCK);
-        ANIM_PTR.store(0, std::sync::atomic::Ordering::SeqCst);
+        let _ = ANIM_PTR.compare_exchange(
+            self as *mut Self as isize, 0, Ordering::SeqCst, Ordering::SeqCst,
+        );
         unsafe {
             let _ = DestroyWindow(self.overlay);
         }
@@ -1526,14 +1830,7 @@ unsafe extern "system" fn anim_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    } else if msg == WM_NCDESTROY {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    } else if msg == WM_ERASEBKGND {
+    if msg == WM_ERASEBKGND {
         return LRESULT(1);
     } else if msg == WM_PAINT {
         let _ = ValidateRect(hwnd, None);
@@ -1544,11 +1841,16 @@ unsafe extern "system" fn anim_wndproc(
         let Some(_lock) = try_enter_wndproc_lock(&ANIM_LOCK) else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
-        let raw = ANIM_PTR.load(std::sync::atomic::Ordering::Relaxed);
+        let raw = ANIM_PTR.load(Ordering::Relaxed);
         if raw != 0 {
             let anim = &mut *(raw as *mut WindowAnimator);
-            if wparam.0 == ANIM_TIMER_ID {
-                anim.step();
+            if wparam.0 == RELEASE_SURFACE_TIMER_ID {
+                let _ = KillTimer(hwnd, RELEASE_SURFACE_TIMER_ID);
+                if !anim.is_animating() {
+                    if let Some(surf) = anim.warp_surface.as_mut() {
+                        surf.shrink_for_hide();
+                    }
+                }
                 return LRESULT(0);
             }
             if wparam.0 == CLEANUP_DWM_TIMER_ID {
@@ -1563,6 +1865,356 @@ unsafe extern "system" fn anim_wndproc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maximized_snapshot_requires_the_same_monitor_work_area_and_dpi() {
+        let monitor = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let work_area = RECT { bottom: 1040, ..monitor };
+        let cached = RestorePlacement {
+            normal_frame: RECT { left: -900, top: 100, right: -100, bottom: 700 },
+            monitor,
+            work_area,
+            dpi: 120,
+            maximized: true,
+        };
+        let mut current = cached;
+        current.normal_frame.left += 24;
+        assert!(cached.matches_for_restore(&current));
+        assert!(!cached.matches_for_restore(&RestorePlacement { dpi: 144, ..current }));
+        assert!(!cached.matches_for_restore(&RestorePlacement { work_area: monitor, ..current }));
+        assert!(!cached.matches_for_restore(&RestorePlacement { monitor: work_area, ..current }));
+        assert!(!cached.matches_for_restore(&RestorePlacement { maximized: false, ..current }));
+
+        let normal_cached = RestorePlacement { maximized: false, ..cached };
+        let normal_current = RestorePlacement { maximized: false, ..current };
+        assert!(normal_cached.matches_for_restore(&normal_cached));
+        assert!(!normal_cached.matches_for_restore(&normal_current));
+    }
+
+    #[test]
+    fn skipped_minimize_tail_gets_one_near_end_frame() {
+        assert_eq!(should_render_final_minimize_frame(0.95, 0.90, false), None);
+        assert_eq!(should_render_final_minimize_frame(1.0, 0.90, false), Some(0.96));
+        assert_eq!(should_render_final_minimize_frame(1.0, 0.96, false), None);
+        assert_eq!(should_render_final_minimize_frame(1.0, 0.90, true), None);
+    }
+
+    #[test]
+    fn system_transition_stays_suppressed_through_the_restore() {
+        let requested_at = Instant::now();
+        let time = |ms| requested_at + Duration::from_millis(ms);
+        let mut pending = PendingDwmRestore {
+            hwnd: 1,
+            expect_minimized: false,
+            requested_at: None,
+        };
+        assert!(!pending.can_release(time(180), Some(true)));
+        assert!(pending.can_release(time(180), None));
+        pending.requested_at = Some(requested_at);
+        assert!(!pending.can_release(time(40), Some(false)));
+        assert!(!pending.can_release(time(259), Some(false)));
+        assert!(pending.can_release(time(260), Some(false)));
+        assert!(!pending.can_release(time(649), Some(true)));
+        assert!(pending.can_release(time(650), Some(true)));
+    }
+
+    #[test]
+    fn normal_bounds_include_the_work_area_offset_on_the_correct_monitor() {
+        let monitor = RECT { left: -1920, top: -1080, right: 0, bottom: 0 };
+        let work = RECT { left: -1920, top: -1040, right: 0, bottom: 0 };
+        let normal = RECT { left: -1750, top: -1000, right: -550, bottom: -260 };
+        let actual = RECT { left: -1750, top: -960, right: -550, bottom: -220 };
+        assert_eq!(placement_frame_in_screen(normal, monitor, work, false), actual);
+        assert_eq!(placement_frame_in_screen(normal, monitor, work, true), normal);
+        assert!(!rects_align(normal, actual));
+    }
+
+    #[test]
+    fn vertical_edges_approach_the_restore_endpoint_without_reversing() {
+        let window = (160.0, 110.0, 1060.0, 850.0);
+        for icon in [(20.0, 1010.0, 60.0, 1050.0), (20.0, 0.0, 60.0, 40.0)] {
+            for style in [WindowAnimStyle::MacGenie, WindowAnimStyle::MacSuck, WindowAnimStyle::DockScale] {
+                let mut previous = [f32::INFINITY; 5];
+                for step in 0..=100 {
+                    let (collapse, _) = transition_visuals(false, step as f32 / 100.0);
+                    for (index, distance) in previous.iter_mut().enumerate() {
+                        let u = index as f32 / 4.0;
+                        let y = if style == WindowAnimStyle::DockScale {
+                            let rect = compute_dock_scale_rect(collapse, window, icon);
+                            rect.top + (rect.bottom - rect.top) * u
+                        } else {
+                            eval_warp_edges_ex(style, collapse, u, window, icon, icon.1 > window.1, true).2
+                        };
+                        let remaining = (y - (window.1 + (window.3 - window.1) * u)).abs();
+                        assert!(remaining <= *distance + 0.001);
+                        *distance = remaining;
+                    }
+                }
+                assert!(previous.iter().all(|distance| *distance < 0.001));
+            }
+        }
+    }
+
+    #[test]
+    fn newer_foreground_cancels_pending_restore() {
+        let local = HWND(1usize as *mut _);
+        let remote = HWND(2usize as *mut _);
+        let target = HWND(3usize as *mut _);
+        let mut route = TransitionForeground { last: local, handed_off: false };
+
+        assert!(route.accepts_change(HWND::default(), false, false));
+        assert!(route.accepts_change(local, false, false));
+        assert!(!route.accepts_change(remote, false, false));
+        assert!(route.accepts_change(target, true, false));
+        assert!(!route.accepts_change(local, false, false));
+    }
+
+    #[test]
+    fn minimize_allows_one_ordinary_handoff_but_yields_to_remote_foreground() {
+        let target = HWND(1usize as *mut _);
+        let next_app = HWND(2usize as *mut _);
+        let remote = HWND(3usize as *mut _);
+        let mut route = TransitionForeground { last: target, handed_off: false };
+
+        assert!(!route.accepts_change(remote, false, false));
+        assert!(route.accepts_change(next_app, false, true));
+        assert!(route.accepts_change(next_app, false, true));
+        assert!(!route.accepts_change(remote, false, false));
+        assert!(!route.accepts_change(HWND(4usize as *mut _), false, true));
+    }
+
+    #[test]
+    fn restore_reaches_window_bounds_at_full_opacity() {
+        assert_eq!(transition_visuals(false, 0.0), (1.0, 0.0));
+        assert_eq!(transition_visuals(false, 0.75), (0.25, 1.0));
+        assert_eq!(transition_visuals(false, 1.0), (0.0, 1.0));
+        assert_eq!(transition_visuals(true, 1.0), (1.0, 0.0));
+    }
+
+    #[test]
+    fn mac_genie_restore_keeps_moving_through_tail_and_unpinches_before_pretrigger() {
+        let window = (160.0, 110.0, 1060.0, 850.0);
+        let icon = (20.0, 1010.0, 60.0, 1050.0);
+        let win_w = window.2 - window.0;
+
+        // At progress = 0.80 (collapse = 0.20), vertical edges must still be advancing smoothly.
+        let (collapse_80, _) = transition_visuals(false, 0.80);
+        let (_, _, top_80) = eval_warp_edges_ex(WindowAnimStyle::MacGenie, collapse_80, 0.0, window, icon, true, true);
+        let (_, _, bot_80) = eval_warp_edges_ex(WindowAnimStyle::MacGenie, collapse_80, 1.0, window, icon, true, true);
+        assert!((top_80 - window.1).abs() > 0.02 * (icon.1 - window.1).abs());
+        assert!((bot_80 - window.3).abs() > 0.02 * (icon.3 - window.3).abs());
+
+        // By RESTORE_PRETRIGGER_PROGRESS (0.94), bottom funnel edges must be < 1% away from full width.
+        let (collapse_94, _) = transition_visuals(false, RESTORE_PRETRIGGER_PROGRESS);
+        let (bot_l, bot_r, _) = eval_warp_edges_ex(WindowAnimStyle::MacGenie, collapse_94, 1.0, window, icon, true, true);
+        assert!((bot_l - window.0).abs() < 0.01 * win_w);
+        assert!((bot_r - window.2).abs() < 0.01 * win_w);
+
+        // Mid-transition preserves authentic Genie funnel (bottom narrower than top for bottom dock).
+        let (top_mid_l, top_mid_r, _) = eval_warp_edges_ex(WindowAnimStyle::MacGenie, 0.5, 0.0, window, icon, true, true);
+        let (bot_mid_l, bot_mid_r, _) = eval_warp_edges_ex(WindowAnimStyle::MacGenie, 0.5, 1.0, window, icon, true, true);
+        assert!(bot_mid_r - bot_mid_l < top_mid_r - top_mid_l);
+    }
+
+    #[test]
+    fn restore_handoff_waits_for_a_stable_window_and_has_a_deadline() {
+        let requested_at = Instant::now();
+        let time = |ms| requested_at + Duration::from_millis(ms);
+        let mut handoff = RestoreHandoff::new(requested_at);
+        // Activation nudge fires only after 8ms when unminimized but not yet foreground, and only once.
+        assert!(!handoff.should_nudge_activation(time(7), true, false));
+        assert!(!handoff.should_nudge_activation(time(8), false, false));
+        assert!(!handoff.should_nudge_activation(time(8), true, true));
+        assert!(handoff.should_nudge_activation(time(8), true, false));
+        handoff.activation_nudged = true;
+        assert!(!handoff.should_nudge_activation(time(20), true, false));
+
+        // High-refresh ready ticks before RESTORE_HANDOFF_SETTLE (8ms) stay open.
+        assert!(!handoff.complete(time(4), false));
+        assert!(!handoff.complete(time(8), true));
+        assert!(!handoff.complete(time(12), true));
+        assert!(!handoff.complete(time(15), true));
+        // Dropping readiness resets the settle timer.
+        assert!(!handoff.complete(time(16), false));
+        assert!(!handoff.complete(time(20), true));
+        assert!(!handoff.complete(time(27), true));
+        assert!(handoff.complete(time(28), true));
+
+        let mut stalled = RestoreHandoff::new(requested_at);
+        assert!(!stalled.complete(time(139), false));
+        assert!(stalled.complete(time(140), false));
+    }
+
+    #[test]
+    fn snapshot_size_bounds_4k_and_portrait_uploads() {
+        for (source, expected) in [
+            ((3840, 2160), (1600, 900)),
+            ((2160, 3840), (900, 1600)),
+            ((1280, 720), (1280, 720)),
+        ] {
+            let size = snapshot_size(source.0, source.1).unwrap();
+            assert_eq!((size.width, size.height), expected);
+        }
+        assert!(snapshot_size(1, 1).is_none());
+    }
+
+    #[test]
+    fn window_dc_crop_scales_for_virtualized_dpi_and_stays_inside_the_clip() {
+        let crop = RECT { left: 12, top: 12, right: 1188, bottom: 788 };
+        let virtualized = RECT { left: 0, top: 0, right: 800, bottom: 533 };
+        assert_eq!(
+            crop_for_window_dc(crop, 1200, 800, virtualized),
+            RECT { left: 8, top: 8, right: 792, bottom: 525 },
+        );
+
+        let clipped = RECT { left: 100, top: 0, right: 1200, bottom: 760 };
+        assert_eq!(
+            crop_for_window_dc(crop, 1200, 800, clipped),
+            RECT { left: 100, top: 12, right: 1188, bottom: 760 },
+        );
+    }
+
+    #[test]
+    fn animation_rendering_and_interruption_on_a_private_desktop() {
+        use windows::core::HSTRING;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::StationsAndDesktops::{
+            CloseDesktop, CreateDesktopW, SetThreadDesktop, DESKTOP_CONTROL_FLAGS,
+            DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, HDESK,
+        };
+
+        let desktop = unsafe {
+            CreateDesktopW(
+                &HSTRING::from(format!("BattenWindowAnimation-{}", std::process::id())),
+                PCWSTR::null(),
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                DESKTOP_READOBJECTS.0 | DESKTOP_CREATEWINDOW.0 | DESKTOP_WRITEOBJECTS.0,
+                None,
+            )
+        }
+        .unwrap();
+        let handle = desktop.0 as usize;
+        let result = std::thread::spawn(move || {
+            unsafe {
+                SetThreadDesktop(HDESK(handle as *mut _)).unwrap();
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            }
+            {
+                let engine = Arc::new(RenderEngine::new().unwrap());
+                assert!(WindowAnimator::self_test_render_styles(&engine));
+                check_restore_interruption(engine);
+            }
+            unsafe { CoUninitialize() };
+        })
+        .join();
+        unsafe { CloseDesktop(desktop).unwrap() };
+        result.unwrap();
+    }
+
+    fn check_restore_interruption(engine: Arc<RenderEngine>) {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE};
+
+        struct TestWindow(HWND);
+
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+
+        let create_window = || unsafe {
+            let hwnd = CreateWindowExW(
+                Default::default(), windows::core::w!("STATIC"), PCWSTR::null(), WS_POPUP,
+                50, 50, 200, 150, None, None, GetModuleHandleW(PCWSTR::null()).unwrap(), None,
+            )
+            .unwrap();
+            TestWindow(hwnd)
+        };
+        let windows = [create_window(), create_window(), create_window()];
+        let [source, target, newer] = windows.each_ref().map(|window| window.0);
+        unsafe {
+            let _ = ShowWindow(target, SW_SHOWNOACTIVATE);
+        }
+        let placement = RestorePlacement::for_snapshot(target).unwrap();
+        let win = WindowAnimator::effective_win_rect(target).unwrap();
+        unsafe {
+            let _ = ShowWindow(target, SW_SHOWMINNOACTIVE);
+        }
+        assert!(unsafe { IsIconic(target).as_bool() });
+        assert_eq!(RestorePlacement::read(target), Some(placement));
+
+        let mut animator = WindowAnimator::new(engine).unwrap();
+        let style = WindowAnimStyle::DockScale;
+        let icon = RECT { left: 60, top: 240, right: 100, bottom: 280 };
+        assert!(!animator.start_custom_animation(target, false, style, icon, source));
+
+        let surf = animator.warp_surface.as_ref().unwrap();
+        let size = D2D_SIZE_U { width: 200, height: 150 };
+        let pixels = vec![0x0011_2233u32; (size.width * size.height) as usize];
+        let bitmap = unsafe { create_snapshot_bitmap(surf, size, pixels.as_ptr().cast()) }.unwrap();
+        animator.store_snapshot(target.0 as isize, bitmap, win, surf.device_generation, placement);
+        assert!(animator.start_custom_animation(target, false, style, icon, source));
+        assert!(animator.is_pending_restore(target));
+        assert!(unsafe { IsWindowVisible(animator.overlay).as_bool() });
+        assert!(animator.pending_dwm_restores[&(target.0 as isize)].requested_at.is_none());
+
+        check_rapid_toggle_reuses_dwm_guard(&mut animator, target, style, icon, source);
+        animator.observe_foreground(newer, |_| true);
+        assert!(!animator.step_frame());
+        assert!(!unsafe { IsWindowVisible(animator.overlay).as_bool() });
+        assert!(unsafe { IsIconic(target).as_bool() });
+        assert!(!animator.pending_dwm_restores.contains_key(&(target.0 as isize)));
+
+        // A subsequent click can reuse the snapshot, and a second click cancels the pending restore.
+        assert!(animator.start_custom_animation(target, false, style, icon, newer));
+        assert!(animator.is_pending_restore(target));
+        animator.finish_active();
+        assert!(!animator.is_animating());
+        assert!(unsafe { IsIconic(target).as_bool() });
+
+        let mut moved = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetWindowPlacement(target, &mut moved).unwrap() };
+        moved.rcNormalPosition.top += 32;
+        moved.rcNormalPosition.bottom += 32;
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetWindowPlacement(target, &moved).unwrap();
+        }
+        assert!(unsafe { IsIconic(target).as_bool() });
+        assert!(!animator.start_custom_animation(target, false, style, icon, newer));
+        assert!(!unsafe { IsWindowVisible(animator.overlay).as_bool() });
+        let target_raw = target.0 as isize;
+        assert!(animator.prepare_without_system_animation(target, true));
+        animator.pending_dwm_restores.get_mut(&target_raw).unwrap().requested_at = Some(Instant::now());
+        animator.animate_toggle(target, false, style, icon, newer);
+        assert!(!animator.is_animating());
+        assert!(!animator.pending_dwm_restores.contains_key(&target_raw));
+    }
+
+    fn check_rapid_toggle_reuses_dwm_guard(
+        animator: &mut WindowAnimator, target: HWND, style: WindowAnimStyle, icon: RECT, source: HWND,
+    ) {
+        let key = target.0 as isize;
+        // Model an iconic target with its minimize overlay still on screen.
+        animator.active.as_mut().unwrap().minimize = true;
+        let entry = animator.pending_dwm_restores.get_mut(&key).unwrap();
+        entry.expect_minimized = true;
+        entry.requested_at = Some(Instant::now());
+        // Mark the existing record to detect a flush followed by reinsertion.
+        entry.hwnd = 0;
+        animator.animate_toggle(target, false, style, icon, source);
+        let entry = animator.pending_dwm_restores.get_mut(&key).unwrap();
+        let preserved = entry.hwnd == 0;
+        entry.hwnd = key;
+        assert!(preserved);
+        assert!(!entry.expect_minimized && entry.requested_at.is_none());
+        assert!(animator.is_pending_restore(target));
+    }
 
     #[test]
     fn mac_genie_and_suck_converge_to_bounds() {

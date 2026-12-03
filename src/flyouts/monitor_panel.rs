@@ -6,8 +6,8 @@ use crate::flyouts::{PopupCursor, PopupEvent, PopupHost};
 use crate::i18n::{strings, Lang};
 use crate::native::MonitorDesc;
 use crate::render::{
-    draw_flyout_surface, draw_text, fill_circle, fill_rect, fill_round_rect, stroke_circle,
-    stroke_round_rect, HitRect, RenderEngine, Rgba, ThemePalette,
+    draw_text, fill_circle, fill_rect, fill_round_rect, stroke_circle, stroke_round_rect,
+    HitRect, RenderEngine, Rgba, ThemePalette,
 };
 use crate::services::SystemState;
 use crate::taskbar::monitor::{
@@ -69,6 +69,14 @@ impl MonitorPanelFlyout {
             pressed: None,
             last_mon: None,
         })
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.host.is_animating()
+    }
+
+    pub fn tick_vsync(&mut self) -> bool {
+        self.host.tick_vsync()
     }
 
     fn compute_panel_height(engine: &RenderEngine, lang: Lang) -> i32 {
@@ -140,7 +148,7 @@ impl MonitorPanelFlyout {
         }
         self.hits.clear();
 
-        let pal = ThemePalette::from_config(cfg);
+        let pal = ThemePalette::for_flyout(cfg);
         let dark = cfg.is_dark();
         let lang = Lang::resolve(cfg.language);
         let s = strings(lang);
@@ -150,13 +158,14 @@ impl MonitorPanelFlyout {
         let hf = (self.host.height as f32 / self.host.scale.max(1.0)).max(200.0);
 
         self.host.surface.begin_draw(self.host.scale);
+        self.host.draw_surface(
+            wf,
+            hf,
+            pal.flyout_tint,
+            &pal,
+            cfg.effective_flyout_material(),
+        );
         let dc = &self.host.surface.dc;
-        let surf_tint = if dark {
-            Rgba::new(28, 30, 38, pal.flyout_tint.a.max(0.88))
-        } else {
-            Rgba::new(248, 250, 253, pal.flyout_tint.a.max(0.88))
-        };
-        draw_flyout_surface(dc, wf, hf, surf_tint, &pal, cfg.material);
 
         let pad = PANEL_PAD;
         let inner_w = (wf - pad * 2.0).max(160.0);

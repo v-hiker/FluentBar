@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, FILETIME, HMODULE, HWND, LPARAM, RECT, SYSTEMTIME};
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -132,7 +132,27 @@ impl Drop for SqliteSnapshot {
     }
 }
 
-const MAX_HISTORY_ITEMS: usize = 300;
+pub const DEFAULT_HISTORY_LIMIT: usize = crate::config::DEFAULT_NOTIF_HISTORY_LIMIT;
+static NOTIF_HISTORY_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_HISTORY_LIMIT);
+
+fn sanitize_history_limit(limit: usize) -> usize {
+    if limit == 0 {
+        0
+    } else {
+        limit.clamp(
+            crate::config::MIN_NOTIF_HISTORY_LIMIT,
+            crate::config::MAX_NOTIF_HISTORY_LIMIT,
+        )
+    }
+}
+
+pub fn history_limit() -> usize {
+    NOTIF_HISTORY_LIMIT.load(Ordering::Acquire)
+}
+
+pub fn set_history_limit(limit: usize) {
+    NOTIF_HISTORY_LIMIT.store(sanitize_history_limit(limit), Ordering::Release);
+}
 const MAX_STORED_DISMISSED_IDS: usize = 2048;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -192,6 +212,11 @@ pub struct NotificationRuntime {
 
 static NOTIF_RUNTIME: OnceLock<Mutex<NotificationRuntime>> = OnceLock::new();
 static NOTIF_MUTATION_GEN: AtomicU64 = AtomicU64::new(0);
+static WPN_DB_CACHE: OnceLock<Mutex<Option<(WpnDbMetaKey, Vec<NotificationItem>)>>> =
+    OnceLock::new();
+static LAST_APPLIED_REFRESH: Mutex<Option<(WpnDbMetaKey, u64, usize)>> = Mutex::new(None);
+// Keep the allocation reserved while its address identifies an applied refresh.
+static LAST_APPLIED_STATE: Mutex<Weak<Mutex<SystemState>>> = Mutex::new(Weak::new());
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct NotificationHistoryFile {
@@ -243,6 +268,29 @@ fn is_item_dismissed(
     read_history_by_id
         .get(&item.id)
         .is_some_and(|&hist_arr| hist_arr <= 0 || item.arrival_time <= 0 || item.arrival_time <= hist_arr)
+}
+
+fn trim_notification_history(items: &mut Vec<NotificationItem>, max_items: usize) {
+    if max_items > 0 && items.len() > max_items {
+        let mut pinned_count = 0usize;
+        let mut trimmed = Vec::with_capacity(max_items);
+        for item in items.iter() {
+            if item.pinned && pinned_count < max_items {
+                trimmed.push(item.clone());
+                pinned_count += 1;
+            }
+        }
+        for item in items.drain(..) {
+            if trimmed.len() >= max_items {
+                break;
+            }
+            if !item.pinned {
+                trimmed.push(item);
+            }
+        }
+        sort_notification_history(&mut trimmed);
+        *items = trimmed;
+    }
 }
 
 pub fn merge_notification_history_with_state(
@@ -303,28 +351,7 @@ pub fn merge_notification_history_with_state(
         }
     }
     sort_notification_history(&mut out);
-    if max_items > 0 && out.len() > max_items {
-        let mut pinned_count = 0usize;
-        let mut trimmed = Vec::with_capacity(max_items);
-        for item in &out {
-            if item.pinned {
-                if pinned_count < max_items {
-                    trimmed.push(item.clone());
-                    pinned_count += 1;
-                }
-            }
-        }
-        for item in out {
-            if trimmed.len() >= max_items {
-                break;
-            }
-            if !item.pinned {
-                trimmed.push(item);
-            }
-        }
-        sort_notification_history(&mut trimmed);
-        out = trimmed;
-    }
+    trim_notification_history(&mut out, max_items);
     out
 }
 
@@ -553,11 +580,19 @@ impl NotificationRuntime {
         &mut self,
         raw: &[NotificationItem],
     ) -> (Vec<NotificationItem>, Vec<NotificationItem>, bool, bool) {
+        self.apply_refresh_with_limit(raw, DEFAULT_HISTORY_LIMIT)
+    }
+
+    pub fn apply_refresh_with_limit(
+        &mut self,
+        raw: &[NotificationItem],
+        max_items: usize,
+    ) -> (Vec<NotificationItem>, Vec<NotificationItem>, bool, bool) {
         let dismissed_changed = prune_dismissed_state(&mut self.dismissed);
         let read_history_by_id = collect_read_history_by_id(&self.history);
         let before_fp = history_fingerprint(&self.history);
         let merged =
-            merge_notification_history_with_state(&self.history, raw, &self.dismissed, MAX_HISTORY_ITEMS);
+            merge_notification_history_with_state(&self.history, raw, &self.dismissed, max_items);
         let history_changed =
             history_fingerprint(&merged) != before_fp || merged.len() != self.history.len();
         self.history = merged;
@@ -579,6 +614,13 @@ impl NotificationRuntime {
             })
             .collect();
         (filtered, self.history.clone(), dismissed_changed, history_changed)
+    }
+
+    pub fn apply_history_limit(&mut self, max_items: usize) -> bool {
+        let before_fp = history_fingerprint(&self.history);
+        let before_len = self.history.len();
+        trim_notification_history(&mut self.history, max_items);
+        self.history.len() != before_len || history_fingerprint(&self.history) != before_fp
     }
 
     pub fn apply_dismiss(&mut self, id: i64) {
@@ -710,25 +752,39 @@ fn read_wpn_meta_key(db_src: &Path) -> Option<WpnDbMetaKey> {
     ))
 }
 
-pub fn read_windows_notifications_checked() -> Option<Vec<NotificationItem>> {
-    let Some(db_src) = wpn_db_path() else {
-        return Some(Vec::new());
+fn refresh_cache_is_current(meta_key: &WpnDbMetaKey, gen: u64, state_ptr: usize) -> bool {
+    let Some(cache) = WPN_DB_CACHE.get() else {
+        return false;
     };
-    static WPN_DB_CACHE: OnceLock<Mutex<Option<(WpnDbMetaKey, Vec<NotificationItem>)>>> =
-        OnceLock::new();
+    let Ok(cached) = cache.lock() else {
+        return false;
+    };
+    cached.as_ref().is_some_and(|(key, _)| key == meta_key)
+        && LAST_APPLIED_REFRESH.lock().is_ok_and(|last| {
+            last.as_ref().is_some_and(|(key, applied_gen, applied_ptr)| {
+                key == meta_key && *applied_gen == gen && *applied_ptr == state_ptr
+            })
+        })
+        && NOTIF_MUTATION_GEN.load(Ordering::Acquire) == gen
+}
+
+fn read_windows_notifications_with_meta() -> Option<(Vec<NotificationItem>, Option<WpnDbMetaKey>)> {
+    let Some(db_src) = wpn_db_path() else {
+        return Some((Vec::new(), None));
+    };
     let meta_now = read_wpn_meta_key(&db_src);
     if let Some(ref k) = meta_now {
         let cache = WPN_DB_CACHE.get_or_init(|| Mutex::new(None));
         if let Ok(guard) = cache.lock() {
             if let Some((ref prev_k, ref cached_items)) = *guard {
                 if prev_k == k {
-                    return Some(cached_items.clone());
+                    return Some((cached_items.clone(), Some(k.clone())));
                 }
             }
         }
     }
     let Some(sql) = winsqlite() else {
-        return Some(Vec::new());
+        return Some((Vec::new(), None));
     };
 
     let snapshot = SqliteSnapshot::open(&db_src, sql)?;
@@ -743,7 +799,7 @@ pub fn read_windows_notifications_checked() -> Option<Vec<NotificationItem>> {
              FROM Notification n \
              LEFT JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
              WHERE n.Type = 'toast' \
-             ORDER BY n.ArrivalTime DESC LIMIT 128";
+             ORDER BY n.ArrivalTime DESC, n.Id DESC LIMIT 128";
 
         let mut stmt: *mut c_void = std::ptr::null_mut();
         if (sql.prepare_v2)(snapshot.db, TOAST_QUERY.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == SQLITE_OK
@@ -811,13 +867,17 @@ pub fn read_windows_notifications_checked() -> Option<Vec<NotificationItem>> {
     if !query_ok {
         return None;
     }
-    if let Some(k) = meta_now {
+    if let Some(ref k) = meta_now {
         let cache = WPN_DB_CACHE.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = cache.lock() {
-            *guard = Some((k, items.clone()));
+            *guard = Some((k.clone(), items.clone()));
         }
     }
-    Some(items)
+    Some((items, meta_now))
+}
+
+pub fn read_windows_notifications_checked() -> Option<Vec<NotificationItem>> {
+    read_windows_notifications_with_meta().map(|(items, _)| items)
 }
 
 pub fn read_windows_notifications() -> Vec<NotificationItem> {
@@ -825,13 +885,24 @@ pub fn read_windows_notifications() -> Vec<NotificationItem> {
 }
 
 pub fn refresh(state: &Arc<Mutex<SystemState>>) {
-    let Some(raw) = read_windows_notifications_checked() else {
-        return;
-    };
+    refresh_changed(state);
+}
+
+pub(super) fn refresh_changed(state: &Arc<Mutex<SystemState>>) -> bool {
+    let state_ptr = Arc::as_ptr(state) as usize;
     let gen_before = NOTIF_MUTATION_GEN.load(Ordering::Acquire);
+    if let Some(meta_now) = wpn_db_path().and_then(|db_src| read_wpn_meta_key(&db_src)) {
+        if refresh_cache_is_current(&meta_now, gen_before, state_ptr) {
+            return false;
+        }
+    }
+    let Some((raw, loaded_meta_key)) = read_windows_notifications_with_meta() else {
+        return false;
+    };
     let (filtered, hist_snapshot, dismissed_snapshot, history_changed) =
         if let Ok(mut rt) = notif_runtime().lock() {
-            let (filtered, hist, dis_changed, hist_changed) = rt.apply_refresh(&raw);
+            let (filtered, hist, dis_changed, hist_changed) =
+                rt.apply_refresh_with_limit(&raw, history_limit());
             let dis_snap = if dis_changed {
                 Some(rt.dismissed.clone())
             } else {
@@ -839,23 +910,47 @@ pub fn refresh(state: &Arc<Mutex<SystemState>>) {
             };
             (filtered, hist, dis_snap, hist_changed)
         } else {
-            return;
+            return false;
         };
-    if NOTIF_MUTATION_GEN.load(Ordering::Acquire) == gen_before {
-        if let Ok(mut g) = state.lock() {
-            if NOTIF_MUTATION_GEN.load(Ordering::Acquire) == gen_before {
-                g.unread_notifications = filtered.len();
-                g.notifications = filtered;
-                g.notification_history = hist_snapshot.clone();
+    let mut changed = false;
+    let mut locked_state = if NOTIF_MUTATION_GEN.load(Ordering::Acquire) == gen_before {
+        state.lock().ok()
+    } else {
+        None
+    };
+    let applied = locked_state.as_mut().is_some_and(|g| {
+        if NOTIF_MUTATION_GEN.load(Ordering::Acquire) != gen_before {
+            return false;
+        }
+        changed = g.unread_notifications != filtered.len()
+            || g.notifications != filtered
+            || g.notification_history != hist_snapshot;
+        g.unread_notifications = filtered.len();
+        g.notifications = filtered;
+        g.notification_history = hist_snapshot.clone();
+        true
+    });
+    if applied {
+        if let (Ok(mut last), Ok(mut allocation)) =
+            (LAST_APPLIED_REFRESH.lock(), LAST_APPLIED_STATE.lock())
+        {
+            if let Some(key) = loaded_meta_key {
+                *allocation = Arc::downgrade(state);
+                *last = Some((key, gen_before, state_ptr));
+            } else if last.as_ref().is_some_and(|(_, _, ptr)| *ptr == state_ptr) {
+                *last = None;
+                *allocation = Weak::new();
             }
         }
     }
+    drop(locked_state);
     if let Some(dis) = dismissed_snapshot {
         save_dismissed_state(&dis);
     }
     if history_changed {
         save_notification_history(&hist_snapshot);
     }
+    changed
 }
 
 pub fn dismiss_in_memory(state: &Arc<Mutex<SystemState>>, id: i64) {
@@ -1125,6 +1220,29 @@ pub fn toggle_pin(state: &Arc<Mutex<SystemState>>, id: i64) {
         }
         save_notification_history(&hist_snap);
     }
+}
+
+pub fn apply_history_limit(state: &Arc<Mutex<SystemState>>, limit: usize) -> bool {
+    let sanitized = sanitize_history_limit(limit);
+    set_history_limit(sanitized);
+    let trimmed_snapshot = if let Ok(mut rt) = notif_runtime().lock() {
+        if rt.apply_history_limit(sanitized) {
+            Some(rt.history.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some(hist_snap) = trimmed_snapshot else {
+        return false;
+    };
+    NOTIF_MUTATION_GEN.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut g) = state.lock() {
+        g.notification_history = hist_snap.clone();
+    }
+    save_notification_history(&hist_snap);
+    true
 }
 
 pub fn disable_app_notifications(raw_app_id: &str) {
@@ -3864,6 +3982,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refresh_cache_requires_matching_db_generation_and_state() {
+        let key = build_wpn_meta_key(101, None, 202, None);
+        let other_key = build_wpn_meta_key(101, None, 303, None);
+        let state = Arc::new(Mutex::new(SystemState::default()));
+        let other_state = Arc::new(Mutex::new(SystemState::default()));
+        let ptr = Arc::as_ptr(&state) as usize;
+        let other_ptr = Arc::as_ptr(&other_state) as usize;
+        let gen = NOTIF_MUTATION_GEN.load(Ordering::Acquire);
+        let cache = WPN_DB_CACHE.get_or_init(|| Mutex::new(None));
+        let old_cache = cache.lock().unwrap().replace((key.clone(), Vec::new()));
+        let old_applied = LAST_APPLIED_REFRESH.lock().unwrap().take();
+
+        assert!(!refresh_cache_is_current(&key, gen, ptr));
+        *LAST_APPLIED_REFRESH.lock().unwrap() = Some((key.clone(), gen, ptr));
+        assert!(refresh_cache_is_current(&key, gen, ptr));
+        assert!(!refresh_cache_is_current(&key, gen.wrapping_add(1), ptr));
+        assert!(!refresh_cache_is_current(&key, gen, other_ptr));
+        assert!(!refresh_cache_is_current(&other_key, gen, ptr));
+        *cache.lock().unwrap() = Some((other_key.clone(), Vec::new()));
+        assert!(!refresh_cache_is_current(&other_key, gen, ptr));
+
+        *LAST_APPLIED_REFRESH.lock().unwrap() = old_applied;
+        *cache.lock().unwrap() = old_cache;
+    }
+
+    #[test]
     fn overlapping_sqlite_reads_own_and_release_only_their_copies() {
         let sql = winsqlite().expect("Windows SQLite");
         let src = std::env::temp_dir().join(format!("batten-source-{:?}.db", windows::core::GUID::new().unwrap()));
@@ -4354,5 +4498,33 @@ mod tests {
         assert!(pinned);
         assert!(rt.apply_set_pin(7001, pinned));
         assert!(rt.history[0].pinned);
+    }
+
+    #[test]
+    fn custom_and_unlimited_history_limits_preserve_pinned_items() {
+        let mut rt = NotificationRuntime::default();
+        let batch1: Vec<NotificationItem> = (1..=8)
+            .map(|id| make_test_notif(id, 5_000_000 + id * 100, "Codex"))
+            .collect();
+        let (_, hist_unlimited, _, _) = rt.apply_refresh_with_limit(&batch1, 0);
+        assert_eq!(hist_unlimited.len(), 8);
+
+        assert_eq!(rt.apply_toggle_pin(2), Some(true));
+        assert_eq!(rt.apply_toggle_pin(3), Some(true));
+
+        let batch2 = vec![
+            make_test_notif(9, 5_000_900, "Codex"),
+            make_test_notif(10, 5_001_000, "Codex"),
+        ];
+        let (_, hist_five, _, _) = rt.apply_refresh_with_limit(&batch2, 5);
+        assert_eq!(hist_five.len(), 5);
+        let ids: HashSet<i64> = hist_five.iter().map(|n| n.id).collect();
+        assert_eq!(ids, [2, 3, 8, 9, 10].into_iter().collect());
+
+        assert!(rt.apply_history_limit(3));
+        let trimmed_ids: HashSet<i64> = rt.history.iter().map(|n| n.id).collect();
+        assert_eq!(trimmed_ids, [2, 3, 10].into_iter().collect());
+        assert!(!rt.apply_history_limit(0));
+        assert!(!rt.apply_history_limit(100));
     }
 }

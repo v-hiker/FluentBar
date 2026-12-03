@@ -1,6 +1,7 @@
 mod controls;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
@@ -9,8 +10,8 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE};
 use windows::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_EXCLUDED_FROM_PEEK};
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, MonitorFromWindow, SetWindowRgn, ValidateRect, HRGN,
-    MONITOR_DEFAULTTONEAREST,
+    CombineRgn, CreateRectRgn, DeleteObject, MonitorFromWindow, SetWindowRgn, ValidateRect, HRGN,
+    MONITOR_DEFAULTTONEAREST, RGN_OR,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -18,30 +19,30 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    EnumThreadWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    KillTimer, LoadCursorW,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, EndMenu, EnumThreadWindows, GetAncestor, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow,
-    CREATESTRUCTW, CS_DBLCLKS, EVENT_SYSTEM_FOREGROUND, GA_ROOTOWNER, GWLP_USERDATA, GWL_EXSTYLE,
-    GW_HWNDNEXT,
-    HTCLIENT, HTTRANSPARENT, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDNO,
-    LWA_ALPHA, MA_ACTIVATE, MA_NOACTIVATE, MSGFLT_ALLOW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WINDOWPOS,
+    SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, ASFW_ANY, CREATESTRUCTW, CS_DBLCLKS, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOTOWNER,
+    GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDCANCEL, IDNO, LWA_ALPHA, MA_ACTIVATE,
+    MA_NOACTIVATE, MSGFLT_ALLOW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WINDOWPLACEMENT, WINDOWPOS,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
     WM_THEMECHANGED, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::config::{
     BackdropMaterial, BarEdge, BarStyle, Config, IconAlign, MiddleClickAction, MultiMonitorMode,
-    NotifBadgeStyle, TaskbarOverflowMode,
+    NotifBadgeStyle, NotificationIconEffect, TaskbarOverflowMode, TrayNotificationEffect,
 };
 use crate::flyouts::calendar::{lunar_day_label, lunar_full_string, solar_to_lunar};
 use crate::flyouts::context_menu::{
@@ -62,10 +63,10 @@ use crate::native::{
 };
 use crate::render::motion::Spring;
 use crate::render::{
-    draw_bitmap, draw_bitmap_alpha, draw_win11_search_icon, draw_win11_start_emblem, DCompSurface,
-    HitRect, RenderEngine, Rgba, ThemePalette,
+    draw_bitmap, draw_bitmap_alpha, draw_win11_search_icon_animated, draw_win11_start_emblem_animated,
+    draw_win11_task_view_icon_animated, DCompSurface, HitRect, RenderEngine, Rgba, ThemePalette,
 };
-use crate::services::SystemState;
+use crate::services::{NotificationItem, SystemState};
 use crate::settings_ui::SettingsTab;
 use crate::taskbar::app_overflow::{
     AppOverflowAction, AppOverflowPopup, WM_APP_APP_OVERFLOW_ACTION,
@@ -74,13 +75,14 @@ use crate::taskbar::ime::{
     cycle_input_method_win_space, list_ime_profiles_for_menu_ordered,
     notify_ime_foreground_changed, query_ime_status, request_ime_refresh_async,
     request_ime_toggle_async, set_ime_watcher_flags, start_ime_watcher, stop_ime_watcher,
-    take_latest_ime_status, try_native_tsf_right_click, ImeIconCache, ImeStatus,
-    TsfLangBarButton, TsfMenuItem, TsfRightClickOutcome,
+    take_latest_ime_status, ImeIconCache, ImeStatus, TsfRightClickRequest,
 };
 use crate::taskbar::plugins::{attached_drawings, native_attached_drawings, PluginHostManager};
 use super::native_order::{self, NativeAppOrder};
+use super::attention::{new_toasts, toast_clock, AttentionFrame, AttentionPulses, ToastAppMatch};
 use crate::taskbar::thumbnail::{
-    ThumbnailPopup, WM_APP_THUMB_CLOSED_WIN, WM_APP_THUMB_MOUSE_LEAVE, WM_APP_THUMB_RCLICK,
+    ThumbnailPopup, WM_APP_THUMB_ACTIVATE_WIN, WM_APP_THUMB_CLOSED_WIN, WM_APP_THUMB_MOUSE_LEAVE,
+    WM_APP_THUMB_RCLICK,
 };
 use crate::taskbar::tray::{
     combine_tray_overflow, cursor_inside_tray_owner_popup, draw_tray_icon_or_fallback,
@@ -94,10 +96,10 @@ use crate::taskbar::tray::{
 };
 use crate::taskbar::win_anim::WindowAnimator;
 use crate::taskbar::{
-    build_taskbar_entries, compute_dock_slots, compute_target_scales, enumerate_live_windows,
-    pick_notification_tray_match,
-    launch_new_instance, launch_pinned_entry, scan_pinned_apps, sync_running_order, DockAnimState,
-    IconCache, IconSlotLayout, LiveWindow, PinnedApp, TaskbarEntry,
+    build_taskbar_entries, compute_dock_slots_bounded, compute_target_scales_for_layout,
+    enumerate_live_windows, pick_notification_tray_match, launch_new_instance,
+    launch_pinned_entry, scan_pinned_apps, sync_running_order, DockAnimState, IconCache,
+    IconSlotLayout, LiveWindow, PinnedApp, TaskbarEntry,
 };
 
 const OVERFLOW_PAD: i32 = 56;
@@ -395,6 +397,407 @@ fn draw_control_plate(
     }
 }
 
+fn draw_control_plate_level(
+    surface: &DCompSurface,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    style: BarControlPlateStyle,
+    level: f32,
+) {
+    let lv = level.clamp(0.0, 1.0);
+    if lv <= 0.004 {
+        return;
+    }
+    let (fill, border) = if lv <= 0.5 {
+        let t = lv * 2.0;
+        (
+            style.hover_fill.with_alpha(style.hover_fill.a * t),
+            style.hover_border.with_alpha(style.hover_border.a * t),
+        )
+    } else {
+        let t = (lv - 0.5) * 2.0;
+        (
+            Rgba::lerp(style.hover_fill, style.active_fill, t),
+            Rgba::lerp(style.hover_border, style.active_border, t),
+        )
+    };
+    surface.fast_fill_round_rect(x, y, w, h, r, fill);
+    if border.a > 0.005 {
+        surface.fast_stroke_round_rect(
+            x + 0.5,
+            y + 0.5,
+            (w - 1.0).max(1.0),
+            (h - 1.0).max(1.0),
+            r,
+            1.0,
+            border,
+        );
+    }
+}
+
+#[inline]
+fn resolve_control_plate_active(active: bool, hovered: bool) -> Option<bool> {
+    if active {
+        Some(true)
+    } else if hovered {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+const FIXED_CONTROL_COUNT: usize = 12;
+
+fn fixed_control_slot_idx(kind: BarControlKind) -> Option<usize> {
+    match kind {
+        BarControlKind::Start => Some(0),
+        BarControlKind::Search => Some(1),
+        BarControlKind::TaskView => Some(2),
+        BarControlKind::AppOverflow => Some(3),
+        BarControlKind::TrayOverflow => Some(4),
+        BarControlKind::SysMonitor => Some(5),
+        BarControlKind::ImeMode => Some(6),
+        BarControlKind::ImeBrand => Some(7),
+        BarControlKind::QuickSettings => Some(8),
+        BarControlKind::Clock => Some(9),
+        BarControlKind::Notifications => Some(10),
+        BarControlKind::ShowDesktop => Some(11),
+        BarControlKind::TrayItem(_) => None,
+    }
+}
+
+/// Computes the centroid-locked rotation angle (degrees, 0° = down, 180° = up)
+/// for the Tray Overflow chevron given bar orientation and open progress `0.0..=1.0`.
+pub(crate) fn tray_chevron_angle_deg(expand_downward: bool, open_t: f32) -> f32 {
+    let t = open_t.clamp(0.0, 1.0);
+    if expand_downward {
+        180.0 * t
+    } else {
+        180.0 * (1.0 - t)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BarControlAnimTargets {
+    tray_chevron_open: f32,
+    app_overflow_open: f32,
+    start_hover: f32,
+    start_press: f32,
+    search_hover: f32,
+    search_press: f32,
+    task_view_spread: f32,
+    task_view_press: f32,
+    plate_levels: [f32; FIXED_CONTROL_COUNT],
+}
+
+#[derive(Clone, Debug)]
+struct BarControlAnimState {
+    tray_chevron_open: Spring,
+    app_overflow_open: Spring,
+    start_hover: Spring,
+    start_press: Spring,
+    search_hover: Spring,
+    search_press: Spring,
+    task_view_spread: Spring,
+    task_view_press: Spring,
+    plate_levels: [Spring; FIXED_CONTROL_COUNT],
+}
+
+impl Default for BarControlAnimState {
+    fn default() -> Self {
+        Self {
+            tray_chevron_open: Spring::new(0.0, 0.22, 0.08),
+            app_overflow_open: Spring::new(0.0, 0.20, 0.06),
+            start_hover: Spring::new(0.0, 0.16, 0.10),
+            start_press: Spring::new(0.0, 0.13, 0.04),
+            search_hover: Spring::new(0.0, 0.16, 0.08),
+            search_press: Spring::new(0.0, 0.13, 0.04),
+            task_view_spread: Spring::new(0.0, 0.18, 0.10),
+            task_view_press: Spring::new(0.0, 0.13, 0.04),
+            plate_levels: std::array::from_fn(|_| Spring::new(0.0, 0.15, 0.0)),
+        }
+    }
+}
+
+impl BarControlAnimState {
+    fn plate_level(&self, kind: BarControlKind) -> f32 {
+        fixed_control_slot_idx(kind)
+            .map(|i| self.plate_levels[i].value.clamp(0.0, 1.0))
+            .unwrap_or(0.0)
+    }
+
+    fn sync_targets(&mut self, targets: &BarControlAnimTargets, animate: bool) -> bool {
+        let mut snapped = false;
+        let mut apply = |sp: &mut Spring, t: f32| {
+            if animate {
+                sp.set_target(t);
+            } else {
+                if (sp.value - t).abs() >= 0.001 || sp.velocity.abs() >= 0.005 {
+                    snapped = true;
+                }
+                sp.snap(t);
+            }
+        };
+        apply(&mut self.tray_chevron_open, targets.tray_chevron_open);
+        apply(&mut self.app_overflow_open, targets.app_overflow_open);
+        apply(&mut self.start_hover, targets.start_hover);
+        apply(&mut self.start_press, targets.start_press);
+        apply(&mut self.search_hover, targets.search_hover);
+        apply(&mut self.search_press, targets.search_press);
+        apply(&mut self.task_view_spread, targets.task_view_spread);
+        apply(&mut self.task_view_press, targets.task_view_press);
+        for i in 0..FIXED_CONTROL_COUNT {
+            apply(&mut self.plate_levels[i], targets.plate_levels[i]);
+        }
+        snapped
+    }
+
+    fn step(&mut self, dt: f32) -> bool {
+        let mut moving = false;
+        moving |= self.tray_chevron_open.step(dt);
+        moving |= self.app_overflow_open.step(dt);
+        moving |= self.start_hover.step(dt);
+        moving |= self.start_press.step(dt);
+        moving |= self.search_hover.step(dt);
+        moving |= self.search_press.step(dt);
+        moving |= self.task_view_spread.step(dt);
+        moving |= self.task_view_press.step(dt);
+        for sp in &mut self.plate_levels {
+            moving |= sp.step(dt);
+        }
+        moving
+    }
+
+    fn is_settled_at(&self, targets: &BarControlAnimTargets) -> bool {
+        let settled = |sp: &Spring, t: f32| (sp.value - t).abs() < 0.002 && sp.velocity.abs() < 0.01;
+        settled(&self.tray_chevron_open, targets.tray_chevron_open)
+            && settled(&self.app_overflow_open, targets.app_overflow_open)
+            && settled(&self.start_hover, targets.start_hover)
+            && settled(&self.start_press, targets.start_press)
+            && settled(&self.search_hover, targets.search_hover)
+            && settled(&self.search_press, targets.search_press)
+            && settled(&self.task_view_spread, targets.task_view_spread)
+            && settled(&self.task_view_press, targets.task_view_press)
+            && self
+                .plate_levels
+                .iter()
+                .zip(targets.plate_levels.iter())
+                .all(|(sp, &t)| settled(sp, t))
+    }
+
+    fn snap_rest(&mut self) {
+        self.tray_chevron_open.snap(0.0);
+        self.app_overflow_open.snap(0.0);
+        self.start_hover.snap(0.0);
+        self.start_press.snap(0.0);
+        self.search_hover.snap(0.0);
+        self.search_press.snap(0.0);
+        self.task_view_spread.snap(0.0);
+        self.task_view_press.snap(0.0);
+        for sp in &mut self.plate_levels {
+            sp.snap(0.0);
+        }
+    }
+}
+
+fn compute_bar_control_anim_targets(
+    tray_open_here: bool,
+    tray_drag_over_overflow: bool,
+    app_overflow_open_here: bool,
+    open_flags: OpenFlyoutFlags,
+    hovered_control: Option<BarControlKind>,
+    pressed_control: Option<BarControlKind>,
+    ctx_locked_control: Option<BarControlKind>,
+) -> BarControlAnimTargets {
+    let tray_active = tray_open_here || tray_drag_over_overflow;
+    let is_hov = |k: BarControlKind| hovered_control == Some(k);
+    let is_press = |k: BarControlKind| pressed_control == Some(k);
+    let is_ctx = |k: BarControlKind| ctx_locked_control == Some(k);
+
+    let active_flags = [
+        open_flags.start || is_ctx(BarControlKind::Start),
+        open_flags.search || is_ctx(BarControlKind::Search),
+        open_flags.task_view || is_ctx(BarControlKind::TaskView),
+        app_overflow_open_here || is_ctx(BarControlKind::AppOverflow),
+        tray_active || is_ctx(BarControlKind::TrayOverflow),
+        open_flags.monitor_panel || is_ctx(BarControlKind::SysMonitor),
+        is_ctx(BarControlKind::ImeMode),
+        open_flags.ime_switcher || is_ctx(BarControlKind::ImeBrand),
+        open_flags.qs || is_ctx(BarControlKind::QuickSettings),
+        open_flags.cal || is_ctx(BarControlKind::Clock),
+        open_flags.notif || is_ctx(BarControlKind::Notifications),
+        is_ctx(BarControlKind::ShowDesktop),
+    ];
+    let kinds = [
+        BarControlKind::Start,
+        BarControlKind::Search,
+        BarControlKind::TaskView,
+        BarControlKind::AppOverflow,
+        BarControlKind::TrayOverflow,
+        BarControlKind::SysMonitor,
+        BarControlKind::ImeMode,
+        BarControlKind::ImeBrand,
+        BarControlKind::QuickSettings,
+        BarControlKind::Clock,
+        BarControlKind::Notifications,
+        BarControlKind::ShowDesktop,
+    ];
+    let mut plate_levels = [0.0f32; FIXED_CONTROL_COUNT];
+    for i in 0..FIXED_CONTROL_COUNT {
+        let k = kinds[i];
+        plate_levels[i] = if active_flags[i] || is_press(k) {
+            1.0
+        } else if is_hov(k) {
+            0.5
+        } else {
+            0.0
+        };
+    }
+
+    BarControlAnimTargets {
+        tray_chevron_open: if tray_active { 1.0 } else { 0.0 },
+        app_overflow_open: if app_overflow_open_here { 1.0 } else { 0.0 },
+        start_hover: if is_hov(BarControlKind::Start) || active_flags[0] { 1.0 } else { 0.0 },
+        start_press: if is_press(BarControlKind::Start) { 1.0 } else { 0.0 },
+        search_hover: if is_hov(BarControlKind::Search) || active_flags[1] { 1.0 } else { 0.0 },
+        search_press: if is_press(BarControlKind::Search) { 1.0 } else { 0.0 },
+        task_view_spread: if is_hov(BarControlKind::TaskView) || active_flags[2] { 1.0 } else { 0.0 },
+        task_view_press: if is_press(BarControlKind::TaskView) { 1.0 } else { 0.0 },
+        plate_levels,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_app_slot_plate_rect(
+    cx: f32,
+    plate_cy: f32,
+    draw_sz: f32,
+    rest_sz: f32,
+    bar_top: f32,
+    bar_h: f32,
+    expand_downward: bool,
+    is_running: bool,
+    neighbor_gap: f32,
+) -> (f32, f32, f32, f32, f32) {
+    let zoom_ratio = (draw_sz / rest_sz.max(16.0)).clamp(0.85, 2.2);
+    let rest_plate_w = (rest_sz + 10.0).max(28.0);
+    let rest_plate_h = (bar_h - 8.0).max(24.0);
+    let rest_cy = bar_top + bar_h * 0.5;
+    let lift_dy = plate_cy - rest_cy;
+
+    let (plate_w, plate_y, plate_h, plate_r) = if zoom_ratio <= 1.001 {
+        let w = rest_plate_w.max(draw_sz + 8.0);
+        let h = rest_plate_h.max(draw_sz + 6.0);
+        (w, plate_cy - h * 0.5, h, 6.0)
+    } else {
+        let rest_pad_x = (rest_plate_w - rest_sz).max(8.0);
+        let zoom_t = ((zoom_ratio - 1.0) / 0.25).clamp(0.0, 1.0);
+        let safe_mag_pad_x = rest_pad_x.min((neighbor_gap * 0.88).max(4.0));
+        let pad_x = rest_pad_x + (safe_mag_pad_x - rest_pad_x) * zoom_t;
+        let w = (draw_sz + pad_x).max(28.0);
+
+        let rest_pad_y = (rest_plate_h - rest_sz).max(8.0);
+        let pad_y = rest_pad_y + (zoom_ratio - 1.0).clamp(0.0, 1.2) * 3.0;
+        let half_h = (draw_sz + pad_y) * 0.5;
+        let mut top = plate_cy - half_h;
+        let mut bot = plate_cy + half_h;
+        if !expand_downward {
+            let max_bot = bar_top + bar_h - 4.0;
+            if is_running && zoom_ratio > 1.05 {
+                let pill_y = bar_top + bar_h - 5.0 + lift_dy * 0.35;
+                bot = bot.max(pill_y + 3.5);
+            }
+            bot = bot.min(max_bot);
+            top = top.min(plate_cy - draw_sz * 0.5 - 3.0);
+            bot = bot
+                .max(plate_cy + draw_sz * 0.5 + 3.0)
+                .min(bar_top + bar_h - 2.0);
+        } else {
+            let min_top = bar_top + 4.0;
+            if is_running && zoom_ratio > 1.05 {
+                let pill_y = bar_top + 2.5 + lift_dy * 0.35;
+                top = top.min(pill_y - 1.5);
+            }
+            top = top.max(min_top);
+            bot = bot.max(plate_cy + draw_sz * 0.5 + 3.0);
+            top = top
+                .min(plate_cy - draw_sz * 0.5 - 3.0)
+                .max(bar_top + 2.0);
+        }
+        let h = (bot - top).max(24.0);
+        let r = (6.0 + (zoom_ratio - 1.0).clamp(0.0, 1.2) * 4.2).clamp(5.0, 11.0);
+        (w, top, h, r)
+    };
+
+    let plate_x = cx - plate_w * 0.5;
+    (plate_x, plate_y, plate_w, plate_h, plate_r)
+}
+
+pub(crate) fn resolve_app_slot_plate_style(
+    slot_plate: BarControlPlateStyle,
+    is_dock: bool,
+    any_active: bool,
+    is_hov: bool,
+    zoom_ratio: f32,
+    bar_mag_enabled: bool,
+) -> Option<(BarControlPlateStyle, bool)> {
+    if !is_dock {
+        if any_active && is_hov {
+            return Some((
+                BarControlPlateStyle {
+                    active_fill: slot_plate
+                        .active_fill
+                        .with_alpha((slot_plate.active_fill.a * 1.12).min(0.86)),
+                    active_border: slot_plate
+                        .active_border
+                        .with_alpha((slot_plate.active_border.a * 1.16).min(0.42)),
+                    ..slot_plate
+                },
+                true,
+            ));
+        }
+        if any_active {
+            return Some((slot_plate, true));
+        }
+        if is_hov {
+            return Some((slot_plate, false));
+        }
+        return None;
+    }
+
+    let wave_fade = (1.0 - (zoom_ratio - 1.02) / 0.14).clamp(0.0, 1.0);
+    if any_active {
+        let floor = if is_hov { 0.78 } else { 0.0 };
+        let alpha_mul = wave_fade.max(floor);
+        if alpha_mul > 0.03 {
+            return Some((
+                BarControlPlateStyle {
+                    active_fill: slot_plate.active_fill.with_alpha(slot_plate.active_fill.a * alpha_mul),
+                    active_border: slot_plate.active_border.with_alpha(slot_plate.active_border.a * alpha_mul),
+                    ..slot_plate
+                },
+                true,
+            ));
+        }
+    } else if is_hov {
+        if !bar_mag_enabled || zoom_ratio <= 1.02 {
+            return Some((slot_plate, false));
+        }
+        return Some((
+            BarControlPlateStyle {
+                hover_fill: slot_plate.hover_fill.with_alpha(slot_plate.hover_fill.a * 0.78),
+                hover_border: slot_plate.hover_border.with_alpha(slot_plate.hover_border.a * 0.78),
+                ..slot_plate
+            },
+            false,
+        ));
+    }
+    None
+}
+
 /// Computes balanced end padding inside a Floating Dock pill so outer items respect the curved capsule ends.
 pub(crate) fn compute_dock_side_padding(
     dock_padding: f32,
@@ -417,6 +820,8 @@ const FOLLOWUP_REFRESH_TIMER_ID: usize = 6;
 const ELEV_FALLBACK_TIMER_ID: usize = 7;
 const IME_REFRESH_TIMER_ID: usize = 8;
 const DISPLAY_TOPOLOGY_TIMER_ID: usize = 9;
+const WINDOW_TOGGLE_VERIFY_TIMER_ID: usize = 10;
+const APP_SWITCH_SETTLE_TIME: Duration = Duration::from_millis(450);
 const DBT_DEVNODES_CHANGED: usize = 0x0007;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
@@ -436,7 +841,11 @@ const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_REDRAW: usize = 6;
 const HSHELL_FLASH: usize = 0x8006;
 
+const WM_APP_FS_STATE_HINT: u32 = WM_APP + 54;
+
 static FG_NOTIFY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static FS_HINT_PENDING: AtomicBool = AtomicBool::new(false);
+static TRACKED_FS_HWND: AtomicIsize = AtomicIsize::new(0);
 
 unsafe extern "system" fn fg_win_event_proc(
     _hook: HWINEVENTHOOK,
@@ -455,8 +864,43 @@ unsafe extern "system" fn fg_win_event_proc(
     }
 }
 
+unsafe extern "system" fn fs_state_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if id_object != 0 || id_child != 0 {
+        return;
+    }
+    let relevant = match event {
+        EVENT_OBJECT_LOCATIONCHANGE => {
+            !hwnd.0.is_null()
+                && (hwnd == GetForegroundWindow()
+                    || hwnd.0 as isize == TRACKED_FS_HWND.load(Ordering::Relaxed))
+        }
+        EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND => true,
+        _ => false,
+    };
+    if !relevant {
+        return;
+    }
+    let raw = FG_NOTIFY_HWND.load(Ordering::Relaxed);
+    if raw != 0
+        && FS_HINT_PENDING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        let _ = PostMessageW(HWND(raw as *mut _), WM_APP_FS_STATE_HINT, WPARAM(0), LPARAM(0));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum BarCommand {
+    RunTsfRightClick(TsfRightClickRequest),
     DisplayTopologyChanged,
     ToggleStart(POINT),
     ToggleSearch(POINT),
@@ -472,7 +916,6 @@ pub enum BarCommand {
     ToggleMute,
     AppOrderChanged(crate::config::AppOrderMove),
     ToggleTrayPin(String),
-    PromoteTrayIcon(String),
     PromoteTrayIconAt {
         id: String,
         tray_order: Vec<String>,
@@ -486,23 +929,25 @@ pub enum BarCommand {
     OverflowDragHighlight(bool),
     CloseOtherFlyouts,
     CloseAllFlyouts,
+    ActivateTaskbarEntry {
+        entry: Box<TaskbarEntry>,
+        icon_screen_rect: RECT,
+        shift: bool,
+        previous: Option<(isize, Instant)>,
+    },
     RefitMaximizedWorkarea,
     OpenTaskManager,
     ClockSecondTick,
     ShowContextMenu(ContextMenuRequest),
-    ShowTsfImeMenu {
-        anchor: POINT,
-        align_bottom: bool,
-        items: Vec<TsfMenuItem>,
-        button: TsfLangBarButton,
-    },
     ThemeChanged,
+    SyncSelfTray,
     ExplorerRestarted,
     SystemResumed,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenFlyoutFlags {
+    pub clock_second_tick: bool,
     pub start: bool,
     pub search: bool,
     pub task_view: bool,
@@ -512,6 +957,12 @@ pub struct OpenFlyoutFlags {
     pub ctx: bool,
     pub ime_switcher: bool,
     pub monitor_panel: bool,
+}
+
+impl OpenFlyoutFlags {
+    fn any_open(self) -> bool {
+        Self { clock_second_tick: false, ..self } != Self::default()
+    }
 }
 
 #[derive(Clone)]
@@ -527,6 +978,7 @@ struct IncomingPromoteDrag {
 #[derive(Clone)]
 struct PendingElevFallback {
     hwnd: isize,
+    prev_fg: isize,
     entry_key: String,
     entry_label: String,
     expect_minimize: bool,
@@ -546,20 +998,28 @@ struct BarViewState {
     last_drawn_tint: (f32, f32),
     last_backdrop_sample_at: Option<Instant>,
     backdrop_resample_requested: bool,
-    overlay_rgn_rect: Option<Option<RECT>>,
+    overlay_rgn_rects: Option<Option<Vec<RECT>>>,
+    icon_protrusions: Vec<RECT>,
+    tooltip_protrusions: Vec<RECT>,
     overlay_hwnd: HWND,
     surface: DCompSurface,
     surface_gen: u64,
-    icons: IconCache,
-    tray_bitmaps: HashMap<(String, bool), (u64, Option<ID2D1Bitmap>)>,
+    dock_surface_cache: crate::render::DockSurfaceCache,
     ime_icons: ImeIconCache,
+    recovered_icons: Option<IconCache>,
+    recovered_tray_bitmaps: HashMap<(String, bool), (u64, Option<ID2D1Bitmap>)>,
     entries: Vec<TaskbarEntry>,
     slots: Vec<IconSlotLayout>,
     anim: DockAnimState,
     cursor_local: Option<(f32, f32)>,
+    mouse_leave_tracked: bool,
+    thumb_click_suppressed: Option<String>,
     hovered_slot: Option<usize>,
     pressed_slot: Option<usize>,
     hovered_control: Option<BarControlKind>,
+    pressed_control: Option<BarControlKind>,
+    control_anim: BarControlAnimState,
+    ctx_locked_control: Option<BarControlKind>,
     ctx_locked_cursor_x: Option<f32>,
     ctx_locked_slot_key: Option<String>,
     ctx_locked_since: Option<Instant>,
@@ -584,13 +1044,15 @@ struct BarViewState {
     last_drag_poll_pt: Option<POINT>,
     pre_drag_btn_up_since: Option<Instant>,
     suppress_lbutton_up_until: Option<Instant>,
+    suppress_mbutton_up_until: Option<Instant>,
     last_frame: Instant,
     needs_render: bool,
+    attention_animating: bool,
     first_frame_presented: bool,
     present_gen: u64,
     visible_promoted_count: usize,
     cached_clock_key: (u16, u16, u16, u16, u16, u16),
-    cached_clock_sig: String,
+    cached_clock_sig: (Lang, bool, bool, bool, u64, u64),
     cached_time_str: String,
     cached_date_str: String,
     cached_clock_time_meas: (String, f32),
@@ -600,16 +1062,20 @@ struct BarViewState {
     last_fullscreen_hwnd: Option<isize>,
     fullscreen_summoned_for: Option<isize>,
     fullscreen_detected_since: Option<Instant>,
+    pre_hidden_for_fullscreen_until: Option<(isize, isize, Instant)>,
     auto_hidden: bool,
     auto_hide_hover_since: Option<Instant>,
     auto_hide_leave_since: Option<Instant>,
     auto_hide_slide: Spring,
+    auto_hiding_out: bool,
+    backdrop_slide_dy_px: i32,
+    cached_fs_active: bool,
     start_rect: HitRect,
     search_rect: HitRect,
     task_view_rect: HitRect,
     app_overflow_rect: HitRect,
     tray_overflow_rect: HitRect,
-    tray_rects: Vec<(HitRect, TrayIconEntry)>,
+    tray_rects: Vec<(HitRect, usize)>,
     sys_monitor_rect: HitRect,
     ime_mode_rect: HitRect,
     ime_brand_rect: HitRect,
@@ -630,6 +1096,46 @@ struct BarViewState {
     ov_h: i32,
     scale: f32,
     right_reserve_x: f32,
+}
+
+impl BarViewState {
+    fn sync_surface_generation(&mut self) -> bool {
+        let generation = self.surface.device_generation;
+        if generation == self.surface_gen {
+            return false;
+        }
+        self.surface_gen = generation;
+        self.first_frame_presented = false;
+        self.present_gen = 0;
+        self.dock_surface_cache.invalidate();
+        self.ime_icons.clear();
+        self.mica_wallpaper = None;
+        self.recovered_tray_bitmaps.clear();
+        if generation == 0 {
+            self.recovered_icons = None;
+        } else if let Some(icons) = &mut self.recovered_icons {
+            icons.sync_device_generation(generation);
+        }
+        true
+    }
+}
+
+fn app_icon_cache_for_bar<'a>(
+    generation: u64,
+    shared: &'a mut IconCache,
+    recovered: &'a mut Option<IconCache>,
+    main_hwnd: HWND,
+) -> &'a mut IconCache {
+    if generation == 0 {
+        shared
+    } else {
+        // Recovered bars own separate D2D devices even when their generations match.
+        recovered.get_or_insert_with(|| {
+            let mut icons = IconCache::new_async(main_hwnd, crate::taskbar::WM_APP_ICON_CACHE_READY);
+            icons.sync_device_generation(generation);
+            icons
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -780,6 +1286,51 @@ struct PendingToggleVerify {
     expect_minimize: bool,
     prev_fg: isize,
     retry_stage: u8,
+    native_restore: bool,
+}
+
+fn is_remote_desktop_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut class = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&class[..len]);
+    matches!(class.as_str(), "TscShellContainerClass" | "TscAxHostClass" | "RAIL_WINDOW")
+        || matches!(
+            crate::native::window_exe_name(hwnd).as_deref(),
+            Some("mstsc.exe" | "msrdc.exe" | "msrdcw.exe" | "rdclient.windows.exe")
+        )
+}
+
+fn uses_native_window_transition<'a>(
+    hwnd: HWND,
+    monitors: impl Iterator<Item = &'a MonitorDesc>,
+) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    is_remote_desktop_window(hwnd)
+        || monitors
+            .into_iter()
+            .any(|mon| crate::native::is_hwnd_still_fullscreen_on_monitor(hwnd, mon))
+}
+
+fn may_retry_window_toggle(target: HWND, previous: isize, minimize: bool, foreground: HWND) -> bool {
+    if foreground.0.is_null() {
+        return true;
+    }
+    unsafe {
+        let target_is_foreground = crate::native::hwnd_matches_target_or_owned(foreground, target);
+        if minimize {
+            target_is_foreground
+        } else if target_is_foreground {
+            IsIconic(target).as_bool()
+        } else {
+            previous != 0
+                && crate::native::hwnd_matches_target_or_owned(foreground, HWND(previous as *mut _))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -867,6 +1418,9 @@ pub(crate) fn should_activate_bar_for_click(
     if mouse_msg == WM_RBUTTONDOWN {
         return true;
     }
+    if mouse_msg == WM_MBUTTONDOWN && kind == BarClickActivationRegion::TrayIcon {
+        return false;
+    }
     if target_already_foreground
         && matches!(
             kind,
@@ -939,7 +1493,7 @@ pub(crate) fn compute_interact_timer_ms(
     {
         50
     } else {
-        500
+        0
     }
 }
 
@@ -970,6 +1524,79 @@ pub(crate) fn should_confirm_fullscreen_hide(
         return false;
     }
     detected_elapsed.is_some_and(|el| el >= confirm_delay)
+}
+
+pub(crate) fn fullscreen_confirm_delay_for_bar(
+    rude_activated: bool,
+    fg_matches_active_fs: bool,
+    is_rdp_fs: bool,
+    explicitly_activated_fs: bool,
+) -> Duration {
+    if fg_matches_active_fs && (rude_activated || is_rdp_fs || explicitly_activated_fs) {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(120)
+    }
+}
+
+pub(crate) fn should_hold_fullscreen_pre_hide(
+    target_matches_or_iconic: bool,
+    fg_is_chrome_or_target: bool,
+    within_deadline: bool,
+) -> bool {
+    within_deadline && target_matches_or_iconic && fg_is_chrome_or_target
+}
+
+pub(crate) fn update_outside_corridor_thumb_dwell(
+    current: Option<(usize, usize, Instant, Duration)>,
+    bar_idx: usize,
+    new_slot: Option<usize>,
+    now: Instant,
+) -> (Option<(usize, usize, Instant, Duration)>, bool) {
+    let dwell_delay = Duration::from_millis(55);
+    match new_slot {
+        Some(si) => {
+            if let Some((b, s, since, prev_delay)) = current {
+                if b == bar_idx && s == si {
+                    let next = (b, s, since, prev_delay.min(dwell_delay));
+                    return (Some(next), prev_delay > dwell_delay);
+                }
+            }
+            (Some((bar_idx, si, now, dwell_delay)), true)
+        }
+        None => (None, current.is_some()),
+    }
+}
+
+pub(crate) fn should_ignore_foreground_for_ime(
+    visible: bool,
+    width: i32,
+    height: i32,
+    style: u32,
+    ex_style: u32,
+    class_name: &str,
+    recent_tray_rclick_same_pid: bool,
+) -> bool {
+    matches!(
+        class_name,
+        "#32768"
+            | "SysShadow"
+            | "tooltips_class32"
+            | "ComboLBox"
+            | "DropDown"
+            | "NotifyIconOverflowWindow"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Xaml_WindowedPopupClass"
+    ) || !visible
+        || width <= 4
+        || height <= 4
+        || ((ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0)
+        || (ex_style & WS_EX_NOACTIVATE.0) != 0
+        || (recent_tray_rclick_same_pid
+            && (style & WS_CAPTION.0) == 0
+            && width <= 640
+            && height <= 960)
 }
 
 pub(crate) fn should_suppress_tray_hover(
@@ -1041,6 +1668,128 @@ pub(crate) fn point_in_vertical_aim_corridor(
     !(has_neg && has_pos)
 }
 
+fn normalized_exe_stem(path_or_name: &str) -> Option<String> {
+    let trimmed = path_or_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stem = std::path::Path::new(trimmed)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase();
+    if stem.is_empty()
+        || matches!(
+            stem.as_str(),
+            "applicationframehost"
+                | "explorer"
+                | "rundll32"
+                | "svchost"
+                | "javaw"
+                | "java"
+                | "pythonw"
+                | "python"
+                | "msedgewebview2"
+                | "cmd"
+                | "conhost"
+        )
+    {
+        return None;
+    }
+    Some(stem)
+}
+
+fn exe_paths_or_stems_match(a_path: &str, a_name: &str, b_path: &str) -> bool {
+    if !a_path.is_empty() && !b_path.is_empty() && a_path.eq_ignore_ascii_case(b_path) {
+        return true;
+    }
+    let Some(b_stem) = normalized_exe_stem(b_path) else {
+        return false;
+    };
+    normalized_exe_stem(a_path).as_deref() == Some(b_stem.as_str())
+        || normalized_exe_stem(a_name).as_deref() == Some(b_stem.as_str())
+}
+
+pub(crate) fn entry_matches_tray_icon(entry: &TaskbarEntry, icon: &TrayIconEntry) -> bool {
+    if icon.owner_pid != 0 && entry.windows.iter().any(|win| win.pid == icon.owner_pid) {
+        return true;
+    }
+    if entry
+        .windows
+        .iter()
+        .any(|win| exe_paths_or_stems_match(&icon.exe_path, &icon.exe_name, &win.exe_path))
+    {
+        return true;
+    }
+    if let Some(pin) = &entry.pinned {
+        if exe_paths_or_stems_match(&icon.exe_path, &icon.exe_name, &pin.target_exe) {
+            return true;
+        }
+    }
+    false
+}
+
+const USER_LAUNCH_FLASH_GRACE: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingLaunchTarget {
+    entry_key: Option<String>,
+    exe_stem: Option<String>,
+    expires_at: Instant,
+    promoted_hwnd: Option<isize>,
+}
+
+fn pending_launch_matches(
+    pending: &PendingLaunchTarget,
+    now: Instant,
+    entry_key: Option<&str>,
+    exe_path_or_name: &str,
+) -> bool {
+    if now >= pending.expires_at {
+        return false;
+    }
+    if pending
+        .entry_key
+        .as_deref()
+        .is_some_and(|key| entry_key == Some(key))
+    {
+        return true;
+    }
+    pending.exe_stem.as_deref().is_some_and(|stem| {
+        !exe_path_or_name.is_empty()
+            && normalized_exe_stem(exe_path_or_name).as_deref() == Some(stem)
+    })
+}
+
+fn update_pending_launch_on_foreground(
+    pending: &mut Option<PendingLaunchTarget>,
+    now: Instant,
+    matched_entry_key: Option<&str>,
+    fg_exe: &str,
+) {
+    let Some(cur) = pending.as_ref() else {
+        return;
+    };
+    if now >= cur.expires_at || pending_launch_matches(cur, now, matched_entry_key, fg_exe) {
+        *pending = None;
+    }
+}
+
+fn jumplist_launch_exe_stem(launch: &crate::taskbar::jumplist::JumpListLaunch) -> Option<String> {
+    let program = launch.program.trim();
+    if !program.is_empty() {
+        let expanded = crate::taskbar::expand_env_vars(program);
+        return normalized_exe_stem(&expanded);
+    }
+    let target = launch.target.trim();
+    if !target.is_empty() && target.to_ascii_lowercase().ends_with(".exe") {
+        let expanded = crate::taskbar::expand_env_vars(target);
+        return normalized_exe_stem(&expanded);
+    }
+    None
+}
+
 pub(crate) fn compute_auto_hide_band_margin_px(
     bar_h: i32,
     scale: f32,
@@ -1063,6 +1812,7 @@ pub struct TaskbarManager {
     engine: Arc<RenderEngine>,
     bars: Vec<BarViewState>,
     pub pinned: Vec<PinnedApp>,
+    pub(crate) start_pin_snapshot: Option<crate::flyouts::start_menu::StartPinSnapshot>,
     running_order: Vec<String>,
     taskbar_order: Vec<String>,
     native_app_order: NativeAppOrder,
@@ -1070,7 +1820,15 @@ pub struct TaskbarManager {
     native_order_requested_at: Instant,
     native_order_dirty: bool,
     live_windows: Vec<LiveWindow>,
-    flashing: HashSet<isize>,
+    flashing: HashMap<isize, Instant>,
+    app_attention: AttentionPulses,
+    tray_attention: AttentionPulses,
+    last_tray_attention_seen: HashMap<String, Instant>,
+    last_tray_balloon_seen: HashMap<String, Instant>,
+    toast_attention_since: i64,
+    icon_attention_since: Instant,
+    pending_launch_target: Option<PendingLaunchTarget>,
+    last_app_context_menu_target: Option<(String, Option<String>)>,
     tray_proxy: Option<TrayProxy>,
     tray_promoted: Vec<TrayIconEntry>,
     tray_overflow_list: Vec<TrayIconEntry>,
@@ -1081,12 +1839,19 @@ pub struct TaskbarManager {
     win_anim: Option<WindowAnimator>,
     plugins: PluginHostManager,
     plugin_width_px: i32,
+    icons: IconCache,
+    tray_bitmaps: HashMap<(String, bool), (u64, Option<ID2D1Bitmap>)>,
+    last_proxy_icon_rects: Vec<(String, RECT)>,
     last_proxy_geom: Option<(i32, i32, i32, i32, i32, i32, i32, i32)>,
+    last_proxy_placement: Option<(RECT, BarEdge, RECT, bool)>,
     proxy_rebroadcast_after_geom: bool,
     last_plugin_slot: Option<(i32, i32, i32, i32)>,
     pending_elev_fallback: Option<PendingElevFallback>,
     pending_toggle_verify: Option<PendingToggleVerify>,
     last_tray_click: Option<(String, Instant)>,
+    last_tray_mclick: Option<(String, Instant)>,
+    last_tray_rclick: Option<(u32, Instant)>,
+    native_modal_control: Option<(HWND, BarControlKind)>,
     ime_status: ImeStatus,
     shell_hook_msg: u32,
     taskbar_created_msg: u32,
@@ -1100,7 +1865,7 @@ pub struct TaskbarManager {
     thumb_aim_anchor: Option<POINT>,
     thumb_aim_until: Option<Instant>,
     thumb_aim_last_dist: Option<i32>,
-    thumb_neighbor_dwell: Option<(usize, usize, Instant)>,
+    thumb_neighbor_dwell: Option<(usize, usize, Instant, Duration)>,
     pending_workarea_refit_at: Option<Instant>,
     dock_auto_w_log: HashMap<usize, f32>,
     in_dock_resize: bool,
@@ -1112,7 +1877,9 @@ pub struct TaskbarManager {
     last_fg_exe_check_at: Instant,
     last_native_enforce_check_at: Instant,
     cached_fg_exe: HashMap<usize, Option<String>>,
-    last_sys_state: SystemState,
+    last_sys_state: Arc<SystemState>,
+    deferred_rebuild_pending: bool,
+    deferred_rebuild_invalidate_wallpaper: bool,
     open_flyouts: OpenFlyoutFlags,
     vol_osd_until: Option<Instant>,
     is_animating: bool,
@@ -1120,6 +1887,8 @@ pub struct TaskbarManager {
     incoming_promote_drag: Option<IncomingPromoteDrag>,
     incoming_promote_btn_up_since: Option<Instant>,
     fg_hook: isize,
+    fs_loc_hook: isize,
+    fs_min_hook: isize,
     last_effective_dark: bool,
     keep_native_preview: bool,
     edge_preview: EdgeTriggerPreviewOverlay,
@@ -1134,8 +1903,11 @@ pub struct TaskbarManager {
     app_overflow_prev_fg: Option<(isize, Instant)>,
     native_hide_enforce_until: Option<Instant>,
     fullscreen_transition_grace_until: Option<Instant>,
+    last_explicit_activate: Option<(isize, Instant)>,
+    known_fullscreen_monitors: HashMap<isize, Vec<isize>>,
     ime_refresh_stage: u8,
-    last_shell_redraw_at: Option<Instant>,
+    window_list_refresh_queued: bool,
+    last_app_switch_at: Option<Instant>,
     last_clock_second_key: (u16, u16, u16, u16, u16, u16),
     cfg: Config,
 }
@@ -1162,16 +1934,51 @@ fn leading_buttons_width(show_search: bool, show_task_view: bool) -> f32 {
         + 4.0
 }
 
-fn app_icon_draw_rect(cx: f32, cy: f32, size: f32, scale: f32, at_rest: bool) -> D2D_RECT_F {
-    let (left, top, width) = if at_rest {
-        let width_px = (size * scale).round().max(1.0);
+fn app_icon_draw_rect_ex(
+    cx: f32,
+    cy: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    at_rest: bool,
+) -> D2D_RECT_F {
+    let (left, top, width, height) = if at_rest {
+        let width_px = (w * scale).round().max(1.0);
+        let height_px = (h * scale).round().max(1.0);
         let left_px = (cx * scale - width_px * 0.5).round();
-        let top_px = (cy * scale - width_px * 0.5).round();
-        (left_px / scale, top_px / scale, width_px / scale)
+        let top_px = (cy * scale - height_px * 0.5).round();
+        (
+            left_px / scale,
+            top_px / scale,
+            width_px / scale,
+            height_px / scale,
+        )
     } else {
-        (cx - size * 0.5, cy - size * 0.5, size)
+        (cx - w * 0.5, cy - h * 0.5, w, h)
     };
-    D2D_RECT_F { left, top, right: left + width, bottom: top + width }
+    D2D_RECT_F {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+#[cfg(test)]
+fn app_icon_draw_rect(cx: f32, cy: f32, size: f32, scale: f32, at_rest: bool) -> D2D_RECT_F {
+    app_icon_draw_rect_ex(cx, cy, size, size, scale, at_rest)
+}
+
+fn bar_vsync_frame_decisions(
+    springs_moving: bool,
+    attention_active: bool,
+    attention_dirty: bool,
+    needs_render: bool,
+) -> (bool, bool) {
+    (
+        springs_moving || attention_dirty || needs_render,
+        springs_moving || attention_active,
+    )
 }
 
 #[cfg(test)]
@@ -1378,6 +2185,47 @@ unsafe fn enforce_bar_z_order(
     }
 }
 
+fn move_bar_backdrop_for_slide(bar: &mut BarViewState, dy: i32) {
+    if bar.backdrop_slide_dy_px != dy && !bar.backdrop_hwnd.0.is_null() {
+        bar.backdrop_slide_dy_px = dy;
+        unsafe {
+            let _ = SetWindowPos(
+                bar.backdrop_hwnd, HWND::default(), bar.bar_x, bar.bar_y + dy, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+}
+
+fn sync_bar_auto_hide_transform(bar: &mut BarViewState, cfg: &Config, commit_surface: bool) {
+    let dir = if cfg.bar_edge == BarEdge::Top { -1.0 } else { 1.0 };
+    let dy = bar.auto_hide_slide.value.clamp(0.0, 1.2) * (bar.bar_h as f32 + 12.0) * dir;
+    bar.surface.set_visual_transform(1.0, 0.0, dy, 1.0);
+    if commit_surface {
+        let _ = bar.surface.commit_transform();
+    }
+    move_bar_backdrop_for_slide(bar, dy.round() as i32);
+}
+
+fn reset_bar_auto_hide_transform(bar: &mut BarViewState, commit_surface: bool) {
+    bar.auto_hiding_out = false;
+    bar.auto_hide_slide.snap(0.0);
+    bar.auto_hide_slide.set_target(0.0);
+    bar.surface.set_visual_transform(1.0, 0.0, 0.0, 1.0);
+    if commit_surface {
+        let _ = bar.surface.commit_transform();
+    }
+    move_bar_backdrop_for_slide(bar, 0);
+}
+
+fn start_bar_auto_hide_reveal(bar: &mut BarViewState, cfg: &Config, animate: bool) {
+    bar.auto_hidden = false;
+    bar.auto_hiding_out = false;
+    bar.auto_hide_slide.snap(if animate { 1.0 } else { 0.0 });
+    bar.auto_hide_slide.set_target(0.0);
+    sync_bar_auto_hide_transform(bar, cfg, true);
+}
+
 fn bar_needs_backdrop_host(cfg: &Config) -> bool {
     crate::render::needs_glass_backdrop_host(
         cfg.material,
@@ -1519,22 +2367,7 @@ pub(crate) fn compute_magnified_app_menu_y(
     }
 }
 
-fn compute_overlay_clip_region_for_bar(
-    bar: &BarViewState,
-    cfg: &Config,
-    vol_osd_active: bool,
-) -> Option<RECT> {
-    let needs_headroom = bar.cursor_local.is_some()
-        || bar.ctx_locked_cursor_x.is_some()
-        || bar.hovered_slot.is_some()
-        || bar.hovered_control.is_some()
-        || bar.drag_active
-        || bar.tray_drag_active
-        || bar.tray_drag_over_overflow
-        || bar.drag_lift.value > 0.01
-        || bar.tray_drag_lift.value > 0.01
-        || bar.anim.has_above_bar_motion()
-        || vol_osd_active;
+fn compute_overlay_base_clip_rect(bar: &BarViewState, cfg: &Config) -> Option<RECT> {
     compute_overlay_clip_rect(
         cfg.bar_style,
         cfg.bar_edge,
@@ -1547,24 +2380,252 @@ fn compute_overlay_clip_region_for_bar(
         bar.ov_w,
         bar.ov_h,
         bar.scale,
-        needs_headroom,
+        false,
     )
 }
 
-fn sync_overlay_clip_region_for_bar(bar: &mut BarViewState, cfg: &Config, vol_osd_active: bool) {
+pub(crate) fn collect_protruding_rect(
+    base_rc: RECT,
+    elem_log: D2D_RECT_F,
+    pad_log: f32,
+    scale: f32,
+    ov_w: i32,
+    ov_h: i32,
+) -> Option<RECT> {
+    if ov_w <= 0 || ov_h <= 0 || elem_log.right <= elem_log.left || elem_log.bottom <= elem_log.top {
+        return None;
+    }
+    let sc = scale.max(1.0);
+    let raw_left = (elem_log.left * sc).floor() as i32;
+    let raw_top = (elem_log.top * sc).floor() as i32;
+    let raw_right = (elem_log.right * sc).ceil() as i32;
+    let raw_bottom = (elem_log.bottom * sc).ceil() as i32;
+    if raw_left >= base_rc.left
+        && raw_top >= base_rc.top
+        && raw_right <= base_rc.right
+        && raw_bottom <= base_rc.bottom
+    {
+        return None;
+    }
+    let left = ((elem_log.left - pad_log) * sc).floor() as i32;
+    let top = ((elem_log.top - pad_log) * sc).floor() as i32;
+    let right = ((elem_log.right + pad_log) * sc).ceil() as i32;
+    let bottom = ((elem_log.bottom + pad_log) * sc).ceil() as i32;
+    let clamped = RECT {
+        left: left.clamp(0, ov_w),
+        top: top.clamp(0, ov_h),
+        right: right.clamp(0, ov_w),
+        bottom: bottom.clamp(0, ov_h),
+    };
+    if clamped.right <= clamped.left || clamped.bottom <= clamped.top {
+        return None;
+    }
+    if clamped.left >= base_rc.left
+        && clamped.top >= base_rc.top
+        && clamped.right <= base_rc.right
+        && clamped.bottom <= base_rc.bottom
+    {
+        return None;
+    }
+    Some(clamped)
+}
+
+pub(crate) fn compute_overlay_clip_rects(
+    base_rc: Option<RECT>,
+    icon_protrusions: &[RECT],
+    tooltip_protrusions: &[RECT],
+    ov_w: i32,
+    ov_h: i32,
+) -> Option<Vec<RECT>> {
+    let base = base_rc?;
+    if ov_w <= 0 || ov_h <= 0 {
+        return None;
+    }
+    let mut rects = Vec::with_capacity(1 + icon_protrusions.len() + tooltip_protrusions.len());
+    rects.push(base);
+    for rc in icon_protrusions.iter().chain(tooltip_protrusions.iter()) {
+        let clamped = RECT {
+            left: rc.left.clamp(0, ov_w),
+            top: rc.top.clamp(0, ov_h),
+            right: rc.right.clamp(0, ov_w),
+            bottom: rc.bottom.clamp(0, ov_h),
+        };
+        if clamped.right <= clamped.left || clamped.bottom <= clamped.top {
+            continue;
+        }
+        if clamped.left >= base.left
+            && clamped.top >= base.top
+            && clamped.right <= base.right
+            && clamped.bottom <= base.bottom
+        {
+            continue;
+        }
+        rects.push(clamped);
+    }
+    rects[1..].sort_unstable_by_key(|rc| (rc.left, rc.top, rc.right, rc.bottom));
+    // Dedup exact duplicates in extra protrusion rects
+    let mut write = 1usize;
+    for read in 1..rects.len() {
+        if rects[read] != rects[write - 1] {
+            rects[write] = rects[read];
+            write += 1;
+        }
+    }
+    rects.truncate(write);
+    Some(rects)
+}
+
+fn compute_overlay_clip_rects_for_bar(bar: &BarViewState, cfg: &Config) -> Option<Vec<RECT>> {
+    let base_rc = compute_overlay_base_clip_rect(bar, cfg);
+    compute_overlay_clip_rects(
+        base_rc,
+        &bar.icon_protrusions,
+        &bar.tooltip_protrusions,
+        bar.ov_w,
+        bar.ov_h,
+    )
+}
+
+fn clear_bar_transient_hover(bar: &mut BarViewState) {
+    bar.hovered_control = None;
+    bar.pressed_control = None;
+    bar.hovered_slot = None;
+    bar.pressed_slot = None;
+    bar.cursor_local = None;
+    bar.mouse_leave_tracked = false;
+    bar.thumb_click_suppressed = None;
+    bar.ctx_locked_control = None;
+    bar.ctx_locked_cursor_x = None;
+    bar.ctx_locked_slot_key = None;
+    bar.ctx_locked_since = None;
+}
+
+fn reset_bar_hover_and_anim_to_rest(bar: &mut BarViewState) {
+    clear_bar_transient_hover(bar);
+    bar.mouse_leave_tracked = false;
+    bar.anim.reset_to_rest();
+    bar.control_anim.snap_rest();
+    for sp in &mut bar.tray_x_offsets {
+        sp.snap(0.0);
+    }
+    bar.icon_protrusions.clear();
+    bar.tooltip_protrusions.clear();
+    bar.needs_render = true;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_resting_proxy_apps_px(
+    group_left: f32,
+    apps_origin_x: f32,
+    apps_base_w: f32,
+    lead_w: f32,
+    has_overflow: bool,
+    overflow_btn_x: f32,
+    cap_x: f32,
+    scale: f32,
+    tl_px: i32,
+    plugin_width_px: i32,
+) -> (i32, i32) {
+    let apps_left_px = ((group_left - cap_x) * scale).round().max(0.0) as i32;
+    let apps_right_log = if has_overflow {
+        overflow_btn_x + 34.0
+    } else if apps_base_w > 0.0 {
+        apps_origin_x + apps_base_w
+    } else {
+        group_left + lead_w
+    };
+    let max_apps_r = (tl_px - (plugin_width_px.max(160) + 12)).max(apps_left_px + 40);
+    let apps_right_px = (((apps_right_log - cap_x) * scale).round() as i32)
+        .clamp(apps_left_px + 40, max_apps_r);
+    (apps_left_px, apps_right_px)
+}
+
+fn bar_has_unsettled_dock_motion(bar: &BarViewState) -> bool {
+    !bar.anim.is_settled()
+        || bar
+            .tray_x_offsets
+            .iter()
+            .any(|s| s.value.abs() >= 0.05 || s.velocity.abs() >= 0.2)
+}
+
+#[cfg(test)]
+pub(crate) fn is_cursor_outside_bar_rect(
+    ov_x: i32,
+    ov_y: i32,
+    ov_w: i32,
+    ov_h: i32,
+    pt: POINT,
+) -> bool {
+    pt.x < ov_x - 4 || pt.x > ov_x + ov_w + 4 || pt.y < ov_y - 4 || pt.y > ov_y + ov_h + 4
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_cursor_outside_bar_interactive_area(
+    bar_edge: BarEdge,
+    bar_x: i32,
+    bar_y: i32,
+    bar_w: i32,
+    bar_h: i32,
+    ov_x: i32,
+    ov_y: i32,
+    scale: f32,
+    slots: &[IconSlotLayout],
+    pt: POINT,
+) -> bool {
+    let in_bar_x = pt.x >= bar_x - 2 && pt.x <= bar_x + bar_w + 2;
+    let in_bar_y = if bar_edge == BarEdge::Top {
+        pt.y >= bar_y - 4 && pt.y <= bar_y + bar_h
+    } else {
+        pt.y >= bar_y && pt.y <= bar_y + bar_h + 4
+    };
+    if in_bar_x && in_bar_y {
+        return false;
+    }
+    let sc = scale.max(1.0);
+    let lx = (pt.x - ov_x) as f32 / sc;
+    let ly = (pt.y - ov_y) as f32 / sc;
+    !slots.iter().any(|slot| {
+        lx >= slot.hit_rect.left as f32
+            && lx <= slot.hit_rect.right as f32
+            && ly >= slot.hit_rect.top as f32
+            && ly <= slot.hit_rect.bottom as f32
+    })
+}
+
+fn sync_overlay_clip_region_for_bar(bar: &mut BarViewState, cfg: &Config) {
     if bar.overlay_hwnd.0.is_null() {
         return;
     }
-    let target_rgn = compute_overlay_clip_region_for_bar(bar, cfg, vol_osd_active);
-    if bar.overlay_rgn_rect == Some(target_rgn) {
+    let target_rgn = compute_overlay_clip_rects_for_bar(bar, cfg);
+    if bar.overlay_rgn_rects.as_ref() == Some(&target_rgn) {
         return;
     }
     unsafe {
         match target_rgn {
-            Some(rc) => {
-                let rgn = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
-                if !rgn.0.is_null() && SetWindowRgn(bar.overlay_hwnd, rgn, false) == 0 {
-                    let _ = DeleteObject(rgn);
+            Some(ref rects) => {
+                let Some(first) = rects.first() else {
+                    return;
+                };
+                let region = CreateRectRgn(first.left, first.top, first.right, first.bottom);
+                if region.0.is_null() {
+                    return;
+                }
+                for rc in &rects[1..] {
+                    let part = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
+                    if part.0.is_null() {
+                        let _ = DeleteObject(region);
+                        return;
+                    }
+                    let combined = CombineRgn(region, region, part, RGN_OR);
+                    let _ = DeleteObject(part);
+                    if combined.0 == 0 {
+                        let _ = DeleteObject(region);
+                        return;
+                    }
+                }
+                if SetWindowRgn(bar.overlay_hwnd, region, false) == 0 {
+                    let _ = DeleteObject(region);
+                    return;
                 }
             }
             None => {
@@ -1572,7 +2633,7 @@ fn sync_overlay_clip_region_for_bar(bar: &mut BarViewState, cfg: &Config, vol_os
             }
         }
     }
-    bar.overlay_rgn_rect = Some(target_rgn);
+    bar.overlay_rgn_rects = Some(target_rgn);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1731,9 +2792,10 @@ impl TaskbarManager {
     pub fn new(
         engine: Arc<RenderEngine>,
         cfg: &Config,
-        sys_state: SystemState,
+        sys_state: impl Into<Arc<SystemState>>,
         keep_native_preview: bool,
     ) -> windows::core::Result<Box<Self>> {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         let hinst = unsafe { GetModuleHandleW(PCWSTR::null()).unwrap_or_default() };
         unsafe {
             let bd_cls = to_wide("BattenBackdrop");
@@ -1760,7 +2822,8 @@ impl TaskbarManager {
 
         let pinned = scan_pinned_apps(&cfg.pinned_order);
         let live_windows = enumerate_live_windows(&HashSet::new());
-        let native_app_order = native_order::read();
+        let native_app_order = NativeAppOrder::default();
+        let native_order_refresh = native_order::request();
         let win_anim = WindowAnimator::new(Arc::clone(&engine));
 
         let mut mgr = Box::new(Self {
@@ -1768,14 +2831,23 @@ impl TaskbarManager {
             engine,
             bars: Vec::new(),
             pinned,
+            start_pin_snapshot: None,
             running_order: Vec::new(),
             taskbar_order: cfg.taskbar_order.clone(),
             native_app_order,
-            native_order_refresh: None,
+            native_order_refresh,
             native_order_requested_at: Instant::now(),
             native_order_dirty: false,
             live_windows,
-            flashing: HashSet::new(),
+            flashing: HashMap::new(),
+            app_attention: AttentionPulses::default(),
+            tray_attention: AttentionPulses::default(),
+            last_tray_attention_seen: HashMap::new(),
+            last_tray_balloon_seen: HashMap::new(),
+            toast_attention_since: toast_clock(),
+            icon_attention_since: Instant::now(),
+            pending_launch_target: None,
+            last_app_context_menu_target: None,
             tray_proxy: None,
             tray_promoted: Vec::new(),
             tray_overflow_list: Vec::new(),
@@ -1786,12 +2858,19 @@ impl TaskbarManager {
             win_anim,
             plugins: PluginHostManager::new(&cfg.disabled_taskbar_components),
             plugin_width_px: 0,
+            icons: IconCache::default(),
+            tray_bitmaps: HashMap::new(),
+            last_proxy_icon_rects: Vec::new(),
             last_proxy_geom: None,
+            last_proxy_placement: None,
             proxy_rebroadcast_after_geom: false,
             last_plugin_slot: None,
             pending_elev_fallback: None,
             pending_toggle_verify: None,
             last_tray_click: None,
+            last_tray_mclick: None,
+            last_tray_rclick: None,
+            native_modal_control: None,
             ime_status: query_ime_status(),
             shell_hook_msg: 0,
             taskbar_created_msg: 0,
@@ -1817,7 +2896,9 @@ impl TaskbarManager {
             last_fg_exe_check_at: Instant::now(),
             last_native_enforce_check_at: Instant::now(),
             cached_fg_exe: HashMap::new(),
-            last_sys_state: sys_state,
+            last_sys_state: sys_state.into(),
+            deferred_rebuild_pending: false,
+            deferred_rebuild_invalidate_wallpaper: false,
             open_flyouts: OpenFlyoutFlags::default(),
             vol_osd_until: None,
             is_animating: false,
@@ -1825,6 +2906,8 @@ impl TaskbarManager {
             incoming_promote_drag: None,
             incoming_promote_btn_up_since: None,
             fg_hook: 0,
+            fs_loc_hook: 0,
+            fs_min_hook: 0,
             last_effective_dark: cfg.is_dark(),
             keep_native_preview,
             edge_preview: EdgeTriggerPreviewOverlay { hwnds: Vec::new() },
@@ -1839,8 +2922,11 @@ impl TaskbarManager {
             app_overflow_prev_fg: None,
             native_hide_enforce_until: None,
             fullscreen_transition_grace_until: None,
+            last_explicit_activate: None,
+            known_fullscreen_monitors: HashMap::new(),
             ime_refresh_stage: 0,
-            last_shell_redraw_at: None,
+            window_list_refresh_queued: false,
+            last_app_switch_at: None,
             last_clock_second_key: (0, 0, 0, 0, 0, 99),
             cfg: cfg.clone(),
         });
@@ -1884,6 +2970,8 @@ impl TaskbarManager {
             h
         };
         mgr.main_hwnd = ctrl_hwnd;
+        MAIN_OVERLAY_HWND.store(ctrl_hwnd.0 as isize, Ordering::Relaxed);
+        mgr.icons = IconCache::new_async(mgr.main_hwnd, crate::taskbar::WM_APP_ICON_CACHE_READY);
         FG_NOTIFY_HWND.store(mgr.main_hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
         let tc_name = to_wide("TaskbarCreated");
         mgr.taskbar_created_msg = unsafe { RegisterWindowMessageW(PCWSTR(tc_name.as_ptr())) };
@@ -1907,6 +2995,26 @@ impl TaskbarManager {
                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
                 );
                 mgr.fg_hook = hook.0 as isize;
+                let loc_hook = SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    None,
+                    Some(fs_state_win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                mgr.fs_loc_hook = loc_hook.0 as isize;
+                let min_hook = SetWinEventHook(
+                    EVENT_SYSTEM_MINIMIZESTART,
+                    EVENT_SYSTEM_MINIMIZEEND,
+                    None,
+                    Some(fs_state_win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                mgr.fs_min_hook = min_hook.0 as isize;
                 let _ = RegisterShellHookWindow(mgr.main_hwnd);
                 let sh_name = to_wide("SHELLHOOK");
                 mgr.shell_hook_msg = RegisterWindowMessageW(PCWSTR(sh_name.as_ptr()));
@@ -2054,12 +3162,19 @@ impl TaskbarManager {
             || self.thumbnails.as_ref().is_some_and(|t| t.visible)
             || self.tray_tooltip.as_ref().is_some_and(|t| t.visible)
             || self.bars.iter().any(|b| {
-                b.hovered_slot.is_some()
+                b.cursor_local.is_some()
+                    || b.hovered_slot.is_some()
                     || b.hovered_control.is_some()
                     || b.drag_from.is_some()
                     || b.tray_drag_id.is_some()
+                    || (!b.hidden_for_fullscreen
+                        && !b.auto_hidden
+                        && b.pre_hidden_for_fullscreen_until.is_none()
+                        && bar_has_unsettled_dock_motion(b))
             });
-        let pending_fs_confirm = self.bars.iter().any(|b| b.fullscreen_detected_since.is_some());
+        let pending_fs_confirm = self.bars.iter().any(|b| {
+            b.fullscreen_detected_since.is_some() || b.pre_hidden_for_fullscreen_until.is_some()
+        });
         let desired = compute_interact_timer_ms(
             active_interaction,
             self.cfg.auto_hide,
@@ -2068,10 +3183,14 @@ impl TaskbarManager {
             self.native_hide_enforce_until.is_some(),
         );
         if desired != self.interact_timer_ms {
-            self.interact_timer_ms = desired;
             unsafe {
-                let _ = SetTimer(self.main_hwnd, INTERACT_TIMER_ID, desired, None);
+                if desired == 0 {
+                    let _ = KillTimer(self.main_hwnd, INTERACT_TIMER_ID);
+                } else {
+                    let _ = SetTimer(self.main_hwnd, INTERACT_TIMER_ID, desired, None);
+                }
             }
+            self.interact_timer_ms = desired;
         }
     }
 
@@ -2129,7 +3248,7 @@ impl TaskbarManager {
         let Some(hb) = self.bars.get(host_idx) else {
             return;
         };
-        if hb.hidden_for_fullscreen || hb.auto_hidden {
+        if hb.hidden_for_fullscreen || hb.auto_hidden || hb.pre_hidden_for_fullscreen_until.is_some() {
             return;
         }
         let Some(anchor) = self.host_overlay_above_anchor() else {
@@ -2174,11 +3293,43 @@ impl TaskbarManager {
         }
     }
 
+    fn queue_self_tray_sync_if_missing(&mut self) {
+        if !self
+            .pending_cmds
+            .iter()
+            .any(|c| matches!(c, BarCommand::SyncSelfTray))
+        {
+            self.pending_cmds.push(BarCommand::SyncSelfTray);
+        }
+    }
+
+    pub fn rescan_tray_icons(&mut self) -> bool {
+        if !self.cfg.hide_native_taskbar {
+            return false;
+        }
+        enforce_native_taskbar_hidden();
+        let sent = self
+            .tray_proxy
+            .as_ref()
+            .is_some_and(|proxy| proxy.rescan_tray_icons());
+        if sent {
+            self.proxy_rebroadcast_after_geom = true;
+        }
+        self.sync_tray_partition();
+        self.queue_self_tray_sync_if_missing();
+        for bar in &mut self.bars {
+            bar.needs_render = true;
+        }
+        self.render_dirty_bars();
+        sent
+    }
+
     pub fn last_takeover_error(&self) -> Option<&str> {
         self.last_takeover_error.as_deref()
     }
 
     pub fn release_hosted_windows(&mut self) -> bool {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         if !self.plugins.restore_all() {
             self.record_takeover_failure("plugin_restore_pending".to_owned());
             return false;
@@ -2210,6 +3361,7 @@ impl TaskbarManager {
     /// Commits native Explorer taskbar takeover ONLY after confirming all replacement bars exist
     /// and cleanly presented a frame on their current device generation (`EndDraw -> Present -> Commit`).
     pub fn commit_native_takeover(&mut self, want_hide: bool) -> bool {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         self.last_takeover_error = None;
         if !want_hide {
             if !self.release_hosted_windows() {
@@ -2227,6 +3379,8 @@ impl TaskbarManager {
             self.clear_tray_hover_immediately();
             self.tray_proxy = None;
             self.last_proxy_geom = None;
+            self.last_proxy_placement = None;
+            self.last_proxy_icon_rects.clear();
             self.proxy_rebroadcast_after_geom = false;
             if had_takeover {
                 let _ = restore_native_taskbar_shielded(shield_hwnd);
@@ -2286,6 +3440,7 @@ impl TaskbarManager {
             self.bars[idx].last_fullscreen_hwnd = active_fs.map(|h| h.0 as isize);
             self.bars[idx].fullscreen_summoned_for = None;
             self.bars[idx].fullscreen_detected_since = None;
+            self.bars[idx].pre_hidden_for_fullscreen_until = None;
             self.bars[idx].hidden_for_fullscreen = hide_fs;
             let vis = !hide_fs && !self.cfg.auto_hide;
             unsafe {
@@ -2366,7 +3521,10 @@ impl TaskbarManager {
             });
         if self.tray_proxy.is_none() {
             self.tray_proxy = TrayProxy::start(self.main_hwnd, &self.engine, init_rc, self.cfg.bar_edge);
+            self.sync_tray_blink_replacement();
             self.last_proxy_geom = None;
+            self.last_proxy_placement = None;
+            self.last_proxy_icon_rects.clear();
             self.proxy_rebroadcast_after_geom = false;
             if let Some(pop) = &mut self.tray_overflow {
                 if let Some(p) = &self.tray_proxy {
@@ -2415,6 +3573,7 @@ impl TaskbarManager {
             self.bars[idx].last_fullscreen_hwnd = active_fs.map(|h| h.0 as isize);
             self.bars[idx].fullscreen_summoned_for = None;
             self.bars[idx].fullscreen_detected_since = None;
+            self.bars[idx].pre_hidden_for_fullscreen_until = None;
             self.bars[idx].hidden_for_fullscreen = hide_fs;
             if !self.cfg.auto_hide {
                 self.bars[idx].auto_hidden = false;
@@ -2456,6 +3615,7 @@ impl TaskbarManager {
     /// Renders and reveals replacement bars using `real_cfg` BEFORE signaling an existing instance
     /// to hand off via `WM_APP_HANDOFF_QUIT`, ensuring zero visual flash across restarts.
     pub fn prepare_and_reveal_for_handoff(&mut self, real_cfg: &Config) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         let mut handoff_cfg = real_cfg.clone();
         handoff_cfg.hide_native_taskbar = false;
         self.update_config(&handoff_cfg);
@@ -2475,6 +3635,7 @@ impl TaskbarManager {
             self.bars[idx].last_fullscreen_hwnd = active_fs.map(|h| h.0 as isize);
             self.bars[idx].fullscreen_summoned_for = None;
             self.bars[idx].fullscreen_detected_since = None;
+            self.bars[idx].pre_hidden_for_fullscreen_until = None;
             self.bars[idx].hidden_for_fullscreen = hide_fs;
             let vis = !hide_fs && !handoff_cfg.auto_hide;
             unsafe {
@@ -2487,6 +3648,7 @@ impl TaskbarManager {
     }
 
     pub fn rebuild_monitors(&mut self, cfg: &Config) -> windows::core::Result<()> {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         struct HwndGuard(HWND);
         impl Drop for HwndGuard {
             fn drop(&mut self) {
@@ -2512,6 +3674,8 @@ impl TaskbarManager {
         if self.engine.is_device_lost() {
             if let Ok(fresh) = RenderEngine::new() {
                 self.engine = Arc::new(fresh);
+                self.icons.clear();
+                self.tray_bitmaps.clear();
             }
         }
 
@@ -2650,20 +3814,28 @@ impl TaskbarManager {
                     last_drawn_tint: (if cfg.is_dark() { 0.1 } else { 0.95 }, 0.05),
                     last_backdrop_sample_at: None,
                     backdrop_resample_requested: true,
-                    overlay_rgn_rect: None,
+                    overlay_rgn_rects: None,
+                    icon_protrusions: Vec::new(),
+                    tooltip_protrusions: Vec::new(),
                     overlay_hwnd,
                     surface,
                     surface_gen: 0,
-                    icons: IconCache::new(),
-                    tray_bitmaps: Default::default(),
+                    dock_surface_cache: crate::render::DockSurfaceCache::new(),
                     ime_icons: ImeIconCache::new(),
+                    recovered_icons: None,
+                    recovered_tray_bitmaps: HashMap::new(),
                     entries: Vec::new(),
                     slots: Vec::new(),
                     anim: DockAnimState::new(),
                     cursor_local: None,
+                    mouse_leave_tracked: false,
+                    thumb_click_suppressed: None,
                     hovered_slot: None,
                     pressed_slot: None,
                     hovered_control: None,
+                    pressed_control: None,
+                    control_anim: BarControlAnimState::default(),
+                    ctx_locked_control: None,
                     ctx_locked_cursor_x: None,
                     ctx_locked_slot_key: None,
                     ctx_locked_since: None,
@@ -2688,13 +3860,15 @@ impl TaskbarManager {
                     last_drag_poll_pt: None,
                     pre_drag_btn_up_since: None,
                     suppress_lbutton_up_until: None,
+                    suppress_mbutton_up_until: None,
                     last_frame: Instant::now(),
                     needs_render: true,
+                    attention_animating: false,
                     first_frame_presented: false,
                     present_gen: 0,
                     visible_promoted_count: 0,
                     cached_clock_key: (0, 0, 0, 0, 0, 99),
-                    cached_clock_sig: String::new(),
+                    cached_clock_sig: (Lang::resolve(cfg.language), false, false, false, 0, 0),
                     cached_time_str: String::new(),
                     cached_date_str: String::new(),
                     cached_clock_time_meas: (String::new(), 0.0),
@@ -2704,10 +3878,14 @@ impl TaskbarManager {
                     last_fullscreen_hwnd: None,
                     fullscreen_summoned_for: None,
                     fullscreen_detected_since: None,
+                    pre_hidden_for_fullscreen_until: None,
                     auto_hidden: false,
                     auto_hide_hover_since: None,
                     auto_hide_leave_since: None,
                     auto_hide_slide: Spring::new(0.0, 0.14, 0.02),
+                    auto_hiding_out: false,
+                    backdrop_slide_dy_px: 0,
+                    cached_fs_active: false,
                     layout_bounds: geom.layout_bounds,
                     start_rect: HitRect::new(0.0, 0.0, 0.0, 0.0),
                     search_rect: HitRect::new(0.0, 0.0, 0.0, 0.0),
@@ -2752,6 +3930,7 @@ impl TaskbarManager {
                     cfg.spring_response,
                     cfg.spring_bounce,
                 );
+                sync_overlay_clip_region_for_bar(&mut bar, cfg);
                 new_bars.0.push(bar);
             }
         }
@@ -2773,6 +3952,8 @@ impl TaskbarManager {
         }
 
         self.last_proxy_geom = None;
+        self.last_proxy_placement = None;
+        self.last_proxy_icon_rects.clear();
         self.last_plugin_slot = None;
         let bars_active = self.bars_active();
         let host_idx = self.tray_host_bar_idx().unwrap_or(0);
@@ -2806,6 +3987,9 @@ impl TaskbarManager {
                 }
             }
         }
+        if bars_active && cfg.hide_native_taskbar {
+            enforce_native_taskbar_hidden();
+        }
         unsafe {
             let _ = DwmFlush();
         }
@@ -2824,6 +4008,7 @@ impl TaskbarManager {
     }
 
     fn reposition_bars_in_place_ex(&mut self, cfg: &Config, allow_workarea_sync: bool) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         let mut geom_changed_any = false;
         let mut bd_toggled = Vec::new();
         let bars_active = self.bars_active();
@@ -2847,6 +4032,8 @@ impl TaskbarManager {
 
             if geom_changed {
                 geom_changed_any = true;
+                bar.dock_surface_cache.invalidate();
+                bar.backdrop_slide_dy_px = 0;
                 bar.bar_x = geom.bar_x;
                 bar.bar_y = geom.bar_y;
                 bar.bar_w = geom.bar_w;
@@ -2857,7 +4044,9 @@ impl TaskbarManager {
                 bar.ov_h = geom.ov_h;
                 bar.scale = geom.scale;
                 let _ = bar.surface.resize(geom.ov_w, geom.ov_h);
-                bar.overlay_rgn_rect = None;
+                bar.overlay_rgn_rects = None;
+                bar.icon_protrusions.clear();
+                bar.tooltip_protrusions.clear();
                 bar.first_frame_presented = false;
                 bar.present_gen = 0;
                 unsafe {
@@ -2880,10 +4069,14 @@ impl TaskbarManager {
                         SWP_NOACTIVATE | SWP_NOZORDER,
                     );
                 }
+                sync_overlay_clip_region_for_bar(bar, cfg);
             }
 
             let was_bd_vis = unsafe { IsWindowVisible(bar.backdrop_hwnd).as_bool() };
             sync_bar_backdrop(bar, &geom, cfg);
+            if geom_changed && cfg.auto_hide && !bar.auto_hidden && !bar.hidden_for_fullscreen {
+                sync_bar_auto_hide_transform(bar, cfg, true);
+            }
             let bar_vis = bars_active && !bar.hidden_for_fullscreen && !bar.auto_hidden;
             let want_bd_vis = bar_vis && bar_needs_backdrop_host(cfg) && bar.rounded_backdrop.is_some();
             if was_bd_vis != want_bd_vis {
@@ -2919,6 +4112,8 @@ impl TaskbarManager {
 
         if geom_changed_any {
             self.last_proxy_geom = None;
+            self.last_proxy_placement = None;
+            self.last_proxy_icon_rects.clear();
             self.last_plugin_slot = None;
         }
         if (geom_changed_any || !bd_toggled.is_empty()) && !crate::native::is_screenshot_overlay_active() {
@@ -2953,17 +4148,34 @@ impl TaskbarManager {
         }
     }
 
+    fn sync_tray_blink_replacement(&self) {
+        if let Some(proxy) = &self.tray_proxy {
+            proxy.set_replace_native_blink(self.cfg.tray_replaces_native_blink());
+        }
+    }
+
     pub fn update_config(&mut self, cfg: &Config) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         if !cfg.hide_native_taskbar && self.cfg.hide_native_taskbar && !self.release_hosted_windows() {
             return;
         }
         if self.cfg.disabled_taskbar_components != cfg.disabled_taskbar_components {
             self.plugins.set_disabled(&cfg.disabled_taskbar_components);
         }
+        for bar in &mut self.bars {
+            bar.dock_surface_cache.invalidate();
+        }
+        let clock_changed = self.cfg.show_clock_seconds != cfg.show_clock_seconds
+            || self.cfg.clock_time_format != cfg.clock_time_format
+            || self.cfg.clock_date_format != cfg.clock_date_format;
         if !self.bars.is_empty() && is_pure_visual_config_change(&self.cfg, cfg) {
             let reset_luma = cfg.theme_mode != self.cfg.theme_mode || cfg.material != self.cfg.material;
             self.last_effective_dark = cfg.is_dark();
             self.cfg = cfg.clone();
+            if clock_changed {
+                self.schedule_next_clock_timer();
+            }
+            self.sync_tray_blink_replacement();
             let bars_active = self.bars_active();
             let proxy_host_idx = self.tray_host_bar_idx().unwrap_or(0);
             let mut z_toggle_bars = Vec::new();
@@ -3019,6 +4231,7 @@ impl TaskbarManager {
                     }
                 }
             }
+            self.sync_interact_timer();
             return;
         }
         let prev_auto_hide = self.cfg.auto_hide;
@@ -3037,7 +4250,9 @@ impl TaskbarManager {
             || cfg.hide_native_taskbar != self.cfg.hide_native_taskbar;
 
         let need_in_place = !need_rebuild
-            && (cfg.bar_height != self.cfg.bar_height
+            && (overflow_pad_for_bar(cfg, true) != overflow_pad_for_bar(&self.cfg, true)
+                || overflow_pad_for_bar(cfg, false) != overflow_pad_for_bar(&self.cfg, false)
+                || cfg.bar_height != self.cfg.bar_height
                 || (cfg.dock_margin - self.cfg.dock_margin).abs() > 0.2
                 || (cfg.dock_corner_radius - self.cfg.dock_corner_radius).abs() > 0.2
                 || cfg.dock_auto_width != self.cfg.dock_auto_width
@@ -3063,7 +4278,44 @@ impl TaskbarManager {
         if cfg.taskbar_order != self.cfg.taskbar_order && !cfg.taskbar_order.is_empty() {
             self.taskbar_order = cfg.taskbar_order.clone();
         }
+        let prev_app_attention = self.cfg.effective_notification_icon_effect();
+        let next_app_attention = cfg.effective_notification_icon_effect();
+        let prev_tray_attention = self.cfg.effective_tray_notification_effect();
+        let next_tray_attention = cfg.effective_tray_notification_effect();
+        let prev_tray_synthetic = self.cfg.tray_replaces_native_blink();
+        let next_tray_synthetic = cfg.tray_replaces_native_blink();
+        if next_app_attention != prev_app_attention || next_tray_attention != prev_tray_attention {
+            if next_app_attention == NotificationIconEffect::Off {
+                self.app_attention.clear();
+            }
+            if !next_tray_synthetic {
+                self.tray_attention.clear();
+            }
+            if (prev_app_attention == NotificationIconEffect::Off && next_app_attention != NotificationIconEffect::Off)
+                || (!prev_tray_synthetic && next_tray_synthetic)
+            {
+                self.icon_attention_since = Instant::now();
+                self.toast_attention_since = toast_clock();
+                self.last_tray_attention_seen.clear();
+                self.last_tray_balloon_seen.clear();
+            } else if !self.app_attention.is_empty() || !self.tray_attention.is_empty() {
+                self.wake_vsync();
+            }
+        }
+        let zoom_changed = cfg.magnification_enabled != self.cfg.magnification_enabled
+            || cfg.secondary_magnification_enabled != self.cfg.secondary_magnification_enabled;
+        let tray_blink_mode_changed = prev_tray_synthetic != next_tray_synthetic;
         self.cfg = cfg.clone();
+        if tray_blink_mode_changed {
+            self.sync_tray_blink_replacement();
+            self.render_all();
+        }
+        if zoom_changed {
+            for bar in &mut self.bars {
+                bar.needs_render = true;
+            }
+            self.wake_vsync();
+        }
         if need_rebuild {
             let _ = self.rebuild_monitors(cfg);
             if cfg.hide_native_taskbar && self.tray_proxy.is_none() {
@@ -3105,22 +4357,32 @@ impl TaskbarManager {
                     }
                 }
                 self.last_proxy_geom = None;
+                self.last_proxy_placement = None;
+                self.last_proxy_icon_rects.clear();
                 self.proxy_rebroadcast_after_geom = false;
                 if let Some(pop) = &mut self.tray_overflow {
                     if let Some(p) = &self.tray_proxy {
                         pop.set_placement_store(p.placement_arc());
                     }
                 }
+                self.queue_self_tray_sync_if_missing();
             } else if !cfg.hide_native_taskbar {
                 self.tray_proxy = None;
                 self.last_proxy_geom = None;
+                self.last_proxy_placement = None;
+                self.last_proxy_icon_rects.clear();
                 self.proxy_rebroadcast_after_geom = false;
+                self.known_fullscreen_monitors.clear();
             }
         } else {
             if need_in_place {
                 self.reposition_bars_in_place_ex(cfg, false);
             }
             self.refresh_entries();
+        }
+        self.sync_tray_blink_replacement();
+        if prev_app_attention != next_app_attention || prev_tray_attention != next_tray_attention {
+            self.sync_tray_partition();
         }
         if spring_changed {
             for bar in &mut self.bars {
@@ -3162,15 +4424,14 @@ impl TaskbarManager {
             let proxy_host_idx = self.tray_host_bar_idx().unwrap_or(0);
             for b_idx in 0..self.bars.len() {
                 let was_hidden = self.bars[b_idx].auto_hidden;
-                let slide_off = self.bars[b_idx].auto_hide_slide.value.abs() > 0.001;
+                let slide_off = self.bars[b_idx].auto_hide_slide.value.abs() > 0.001
+                    || self.bars[b_idx].auto_hiding_out || self.bars[b_idx].backdrop_slide_dy_px != 0;
                 let b = &mut self.bars[b_idx];
                 b.auto_hidden = false;
                 b.auto_hide_hover_since = None;
                 b.auto_hide_leave_since = None;
                 if was_hidden || prev_auto_hide || slide_off {
-                    b.auto_hide_slide.snap(0.0);
-                    b.surface.set_visual_transform(1.0, 0.0, 0.0, 1.0);
-                    let _ = b.surface.commit_transform();
+                    reset_bar_auto_hide_transform(b, true);
                 }
                 if (was_hidden || unsafe { !IsWindowVisible(b.overlay_hwnd).as_bool() })
                     && !b.hidden_for_fullscreen
@@ -3198,10 +4459,7 @@ impl TaskbarManager {
             }
         } else if !cfg.animations_enabled {
             for b in &mut self.bars {
-                b.auto_hide_slide.snap(0.0);
-                b.auto_hide_slide.set_target(0.0);
-                b.surface.set_visual_transform(1.0, 0.0, 0.0, 1.0);
-                let _ = b.surface.commit_transform();
+                reset_bar_auto_hide_transform(b, true);
             }
         }
 
@@ -3234,6 +4492,9 @@ impl TaskbarManager {
             {
                 self.pending_workarea_refit_at = Some(Instant::now() + Duration::from_millis(250));
             }
+        }
+        if clock_changed {
+            self.schedule_next_clock_timer();
         }
         self.sync_interact_timer();
     }
@@ -3332,11 +4593,13 @@ impl TaskbarManager {
     }
 
     pub fn schedule_workarea_release_refit(&mut self) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         if self.cfg.hide_native_taskbar
             && (self.cfg.bar_style == BarStyle::FloatingDock || self.cfg.auto_hide)
         {
             unregister_appbar();
             self.pending_workarea_refit_at = Some(Instant::now() + Duration::from_millis(300));
+            self.sync_interact_timer();
         }
     }
 
@@ -3475,6 +4738,8 @@ impl TaskbarManager {
     }
 
     pub fn sync_tray_partition(&mut self) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
+        let mut attention_changed = false;
         if let Some(proxy) = &mut self.tray_proxy {
             if self.tray_reg_sync_at.elapsed() >= Duration::from_secs(2)
                 && !self.bars.iter().any(|b| b.tray_drag_active)
@@ -3491,19 +4756,113 @@ impl TaskbarManager {
                 &self.cfg.hidden_tray_apps,
                 &self.cfg.tray_order,
             );
-            let tray_changed = self.tray_promoted != prom || self.tray_overflow_list != over;
+            let visual_eq = |old: &[TrayIconEntry], new: &[TrayIconEntry]| {
+                old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.visual_eq(b))
+            };
+            let tray_changed = !visual_eq(&self.tray_promoted, &prom)
+                || !visual_eq(&self.tray_overflow_list, &over);
             if tray_changed {
                 proxy.retain_live_icon_rects(&all);
             }
+            if self.tray_promoted.len() != prom.len()
+                || self.tray_promoted.iter().zip(&prom).any(|(old, new)| old.key != new.key)
+            {
+                let new_indices: HashMap<_, _> = prom.iter().enumerate()
+                    .map(|(index, icon)| (icon.key.as_str(), index))
+                    .collect();
+                for bar in &mut self.bars {
+                    bar.tray_rects.retain_mut(|(_, index)| {
+                        let Some(&new_index) = self.tray_promoted.get(*index)
+                            .and_then(|icon| new_indices.get(icon.key.as_str()))
+                        else {
+                            return false;
+                        };
+                        *index = new_index;
+                        true
+                    });
+                }
+            }
             self.tray_promoted = prom;
             self.tray_overflow_list = over;
-            let n = self.tray_promoted.len();
             let live_keys: HashSet<&str> = self
                 .tray_promoted
                 .iter()
                 .chain(self.tray_overflow_list.iter())
                 .map(|ic| ic.key.as_str())
                 .collect();
+            let app_enabled = self.cfg.effective_notification_icon_effect() != NotificationIconEffect::Off;
+            let tray_synthetic = self.cfg.tray_replaces_native_blink();
+            if !tray_synthetic && !self.tray_attention.is_empty() {
+                self.tray_attention.clear();
+                attention_changed = true;
+            }
+            if !self.cfg.dnd_enabled && (app_enabled || tray_synthetic) {
+                let fg = self.external_foreground();
+                let mut fg_pid = 0u32;
+                if !fg.0.is_null() {
+                    unsafe {
+                        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                    }
+                }
+                let mut active_blink_keys: HashSet<&str> = HashSet::new();
+                let mut active_blink_app_keys: HashSet<String> = HashSet::new();
+                for icon in self.tray_promoted.iter().chain(&self.tray_overflow_list) {
+                    let is_fg_owner = fg_pid != 0 && icon.owner_pid == fg_pid;
+                    if !is_fg_owner {
+                        if let Some(balloon_at) = icon.attention.balloon_at.filter(|&at| at >= self.icon_attention_since) {
+                            if self.last_tray_balloon_seen.get(&icon.key).is_none_or(|&seen| balloon_at > seen) {
+                                self.last_tray_balloon_seen.insert(icon.key.clone(), balloon_at);
+                                if tray_synthetic {
+                                    attention_changed |= self.tray_attention.record_persistent(&icon.key, balloon_at);
+                                }
+                                if app_enabled {
+                                    for entry in self.bars.iter().flat_map(|bar| &bar.entries) {
+                                        if !entry.any_active && entry_matches_tray_icon(entry, icon) {
+                                            attention_changed |= self.app_attention.record_persistent(&entry.key, balloon_at);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if icon.attention.active_blink && !is_fg_owner {
+                        if tray_synthetic {
+                            active_blink_keys.insert(icon.key.as_str());
+                        }
+                        if app_enabled && icon.attention.blank_blink {
+                            for entry in self.bars.iter().flat_map(|bar| &bar.entries) {
+                                if !entry.any_active && entry_matches_tray_icon(entry, icon) {
+                                    active_blink_app_keys.insert(entry.key.clone());
+                                }
+                            }
+                        }
+                        if let Some(started) = icon.attention.started.filter(|&at| at >= self.icon_attention_since) {
+                            if self.last_tray_attention_seen.get(&icon.key).is_none_or(|&seen| started > seen) {
+                                self.last_tray_attention_seen.insert(icon.key.clone(), started);
+                                if tray_synthetic {
+                                    attention_changed |= self.tray_attention.record_tray_blink(&icon.key, started);
+                                }
+                                if app_enabled && icon.attention.blank_blink {
+                                    for entry in self.bars.iter().flat_map(|bar| &bar.entries) {
+                                        if !entry.any_active && entry_matches_tray_icon(entry, icon) {
+                                            attention_changed |= self.app_attention.record_tray_blink(&entry.key, started);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                attention_changed |= self.tray_attention.retain_keys(|k| live_keys.contains(k));
+                attention_changed |= self.tray_attention.retain_tray_blinks(|k| active_blink_keys.contains(k));
+                attention_changed |= self.app_attention.retain_tray_blinks(|k| active_blink_app_keys.contains(k));
+            } else {
+                attention_changed |= self.tray_attention.retain_tray_blinks(|_| false);
+                attention_changed |= self.app_attention.retain_tray_blinks(|_| false);
+            }
+            let n = self.tray_promoted.len();
+            self.last_tray_attention_seen.retain(|key, _| live_keys.contains(key.as_str()));
+            self.last_tray_balloon_seen.retain(|key, _| live_keys.contains(key.as_str()));
             if let Some(ref inc) = self.incoming_promote_drag {
                 if !live_keys.contains(inc.key.as_str()) {
                     self.incoming_promote_drag = None;
@@ -3511,6 +4870,7 @@ impl TaskbarManager {
                 }
             }
             for bar in &mut self.bars {
+                bar.recovered_tray_bitmaps.retain(|(k, _), _| live_keys.contains(k.as_str()));
                 if tray_changed && self.cfg.tray_scope.visible_on(bar.mon.is_primary) {
                     bar.needs_render = true;
                 }
@@ -3518,9 +4878,8 @@ impl TaskbarManager {
                     bar.tray_x_offsets.push(Spring::new(0.0, 0.16, 0.10));
                 }
                 bar.tray_x_offsets.truncate(n);
-                bar.tray_bitmaps
-                    .retain(|(k, _), _| live_keys.contains(k.as_str()));
             }
+            self.tray_bitmaps.retain(|(k, _), _| live_keys.contains(k.as_str()));
             let over_idx = self
                 .tray_overflow
                 .as_ref()
@@ -3534,19 +4893,29 @@ impl TaskbarManager {
         } else {
             self.tray_promoted.clear();
             self.tray_overflow_list.clear();
+            self.last_tray_attention_seen.clear();
+            self.last_tray_balloon_seen.clear();
+            if self.tray_attention.retain_keys(|_| false) {
+                attention_changed = true;
+            }
             self.incoming_promote_drag = None;
             self.overflow_drag_promote_active = false;
             if let Some(pop) = &mut self.tray_overflow {
                 let empty = HashSet::new();
                 pop.update_icons_if_visible(&[], &empty, self.cfg.tray_inner_gap);
             }
+            self.tray_bitmaps.clear();
             for bar in &mut self.bars {
+                bar.recovered_tray_bitmaps.clear();
                 bar.tray_x_offsets.clear();
-                bar.tray_bitmaps.clear();
+                bar.tray_rects.clear();
             }
             self.validate_active_tray_drags(false);
         }
         self.refresh_active_tray_hover_tooltip();
+        if attention_changed {
+            self.wake_vsync();
+        }
     }
 
     fn cancel_bar_tray_drag(&mut self, idx: usize) {
@@ -3586,7 +4955,7 @@ impl TaskbarManager {
                 || self.bars[idx]
                     .tray_rects
                     .iter()
-                    .any(|(_, ic)| ic.key == drag_key);
+                    .any(|(_, ti)| self.tray_promoted.get(*ti).is_some_and(|ic| ic.key == drag_key));
             let still_valid = ((self.bars[idx].tray_drag_in_overflow_popup
                 || self.bars[idx].tray_drag_over_overflow)
                 && popup_active)
@@ -3632,6 +5001,7 @@ impl TaskbarManager {
     }
 
     pub fn hide_thumbnails_immediately(&mut self) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         self.hover_thumb_since = None;
         self.thumb_grace_until = None;
         self.clear_thumb_tracking();
@@ -3641,12 +5011,72 @@ impl TaskbarManager {
     }
 
     fn any_flyout_blocks_thumbnails(&self) -> bool {
-        self.open_flyouts != OpenFlyoutFlags::default()
+        self.open_flyouts.any_open()
             || self.tray_overflow.as_ref().map(|p| p.visible).unwrap_or(false)
             || self.app_overflow.as_ref().map(|p| p.visible).unwrap_or(false)
     }
 
+    pub fn begin_native_modal_control(&mut self, hwnd: HWND, control: BarControlKind) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
+        self.native_modal_control = Some((hwnd, control));
+        let now = Instant::now();
+        let mut target_idx = None;
+        for (i, b) in self.bars.iter_mut().enumerate() {
+            if b.overlay_hwnd == hwnd {
+                b.ctx_locked_control = Some(control);
+                b.ctx_locked_since = Some(now);
+                b.hovered_control = None;
+                b.needs_render = true;
+                target_idx = Some(i);
+            } else if b.ctx_locked_control.take().is_some() {
+                b.ctx_locked_since = None;
+                b.needs_render = true;
+            }
+        }
+        if let Some(idx) = target_idx {
+            self.render_bar(idx);
+        }
+    }
+
+    pub fn end_native_modal_control(&mut self, keep_for_modern_ctx: bool) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
+        let prev = self.native_modal_control.take();
+        let mut changed = false;
+        let now = Instant::now();
+        for b in &mut self.bars {
+            if keep_for_modern_ctx
+                && prev.is_some_and(|(hwnd, ctrl)| hwnd == b.overlay_hwnd && b.ctx_locked_control == Some(ctrl))
+            {
+                b.ctx_locked_since = Some(now);
+                continue;
+            }
+            if keep_for_modern_ctx {
+                if let Some((hwnd, ctrl)) = prev {
+                    if b.overlay_hwnd == hwnd {
+                        b.ctx_locked_control = Some(ctrl);
+                        b.ctx_locked_since = Some(now);
+                        b.needs_render = true;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            if b.ctx_locked_control.take().is_some() {
+                b.ctx_locked_since = None;
+                b.needs_render = true;
+                changed = true;
+            }
+        }
+        if changed {
+            if !self.is_animating {
+                self.render_all();
+            }
+            self.wake_vsync();
+        }
+    }
+
     pub fn set_open_flyouts(&mut self, flags: OpenFlyoutFlags) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         let only_ctx_open = flags.ctx
             && !flags.start
             && !flags.search
@@ -3656,15 +5086,27 @@ impl TaskbarManager {
             && !flags.notif
             && !flags.ime_switcher
             && !flags.monitor_panel;
+        let mut released_lock = false;
         if !flags.ctx {
-            let mut released_lock = false;
             for b in &mut self.bars {
-                if b.ctx_locked_cursor_x.take().is_some()
-                    || b.ctx_locked_slot_key.take().is_some()
-                    || b.ctx_locked_since.take().is_some()
-                {
+                let modal_ctrl = next_ctx_locked_control_without_popup(
+                    self.native_modal_control,
+                    b.overlay_hwnd,
+                );
+                let mut bar_released = false;
+                if release_ctx_slot_lock(&mut b.ctx_locked_cursor_x, &mut b.ctx_locked_slot_key) {
                     b.hovered_slot = None;
                     b.cursor_local = None;
+                    bar_released = true;
+                }
+                if b.ctx_locked_control != modal_ctrl {
+                    b.ctx_locked_control = modal_ctrl;
+                    bar_released = true;
+                }
+                if modal_ctrl.is_none() {
+                    b.ctx_locked_since = None;
+                }
+                if bar_released {
                     b.needs_render = true;
                     released_lock = true;
                 }
@@ -3673,34 +5115,38 @@ impl TaskbarManager {
                 self.wake_vsync();
             }
         }
-        if flags != OpenFlyoutFlags::default() {
+        if flags.any_open() {
             if only_ctx_open {
                 self.clear_hover_and_tooltips_preserving_ctx_lock();
             } else {
                 self.clear_hover_and_tooltips();
             }
         }
-        if self.open_flyouts != flags {
-            self.open_flyouts = flags;
+        let clock_mode_changed = self.open_flyouts.cal != flags.cal
+            || self.open_flyouts.clock_second_tick != flags.clock_second_tick;
+        let flyouts_changed = OpenFlyoutFlags { clock_second_tick: false, ..self.open_flyouts }
+            != OpenFlyoutFlags { clock_second_tick: false, ..flags };
+        self.open_flyouts = flags;
+        if clock_mode_changed {
+            self.schedule_next_clock_timer();
+        }
+        if flyouts_changed || released_lock {
             for b in &mut self.bars {
                 b.needs_render = true;
             }
             if !self.is_animating {
                 self.render_all();
             }
+            self.wake_vsync();
         }
         self.ensure_host_overlay_below_anchor();
+        self.sync_interact_timer();
     }
 
     pub fn clear_hover_and_tooltips(&mut self) {
         for b in &mut self.bars {
-            b.hovered_control = None;
-            b.hovered_slot = None;
-            b.pressed_slot = None;
-            b.cursor_local = None;
-            b.ctx_locked_cursor_x = None;
-            b.ctx_locked_slot_key = None;
-            b.ctx_locked_since = None;
+            clear_bar_transient_hover(b);
+            b.mouse_leave_tracked = false;
             b.needs_render = true;
         }
         self.clear_tray_hover_immediately();
@@ -3718,6 +5164,8 @@ impl TaskbarManager {
             if b.ctx_locked_cursor_x.is_none() {
                 b.hovered_slot = None;
                 b.cursor_local = None;
+                b.mouse_leave_tracked = false;
+                b.thumb_click_suppressed = None;
             }
             b.needs_render = true;
         }
@@ -3730,7 +5178,24 @@ impl TaskbarManager {
     }
 
     pub fn hide_tray_overflow(&mut self) {
-        self.hide_bar_popups();
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
+        self.hide_bar_popups(false);
+    }
+
+    pub(crate) fn attach_tray_overflow_context_menu(&mut self, menu: HWND, point: POINT) -> bool {
+        self.tray_overflow
+            .as_mut()
+            .is_some_and(|popup| popup.attach_context_menu(menu, point))
+    }
+
+    pub(crate) fn tray_overflow_owns_context_menu(&self, menu: HWND) -> bool {
+        self.tray_overflow.as_ref().is_some_and(|popup| popup.owns_context_menu(menu))
+    }
+
+    pub fn finish_tray_overflow_context_menu(&mut self, menu_hwnd: HWND, return_focus: bool) {
+        if let Some(popup) = &mut self.tray_overflow {
+            popup.finish_context_menu(menu_hwnd, return_focus);
+        }
     }
 
     pub fn refresh_popups_theme(&mut self) {
@@ -3745,7 +5210,7 @@ impl TaskbarManager {
         }
         if self.tray_tooltip.as_ref().is_some_and(|t| t.visible) {
             if let (Some(tt), Some(sess)) = (&mut self.tray_tooltip, &self.tray_hover) {
-                let pal = ThemePalette::from_config(&self.cfg);
+                let pal = ThemePalette::for_flyout(&self.cfg);
                 tt.show_or_update(
                     &sess.entry.tooltip,
                     sess.anchor_rc,
@@ -3811,7 +5276,7 @@ impl TaskbarManager {
             sess.entry = fresh;
             if text_changed && self.tray_tooltip.as_ref().is_some_and(|t| t.visible) {
                 if let Some(tt) = &mut self.tray_tooltip {
-                    let pal = ThemePalette::from_config(&self.cfg);
+                    let pal = ThemePalette::for_flyout(&self.cfg);
                     tt.show_or_update(
                         &sess.entry.tooltip,
                         sess.anchor_rc,
@@ -3878,7 +5343,7 @@ impl TaskbarManager {
                     }
                     if tip_changed && self.tray_tooltip.as_ref().is_some_and(|t| t.visible) {
                         if let Some(tt) = &mut self.tray_tooltip {
-                            let pal = ThemePalette::from_config(&self.cfg);
+                            let pal = ThemePalette::for_flyout(&self.cfg);
                             tt.show_or_update(
                                 &entry.tooltip,
                                 anchor_rc,
@@ -3958,7 +5423,7 @@ impl TaskbarManager {
                 });
                 if is_warm && show_std && !entry.tooltip.trim().is_empty() {
                     if let Some(tt) = &mut self.tray_tooltip {
-                        let pal = ThemePalette::from_config(&self.cfg);
+                        let pal = ThemePalette::for_flyout(&self.cfg);
                         tt.show_or_update(
                             &entry.tooltip,
                             anchor_rc,
@@ -3992,13 +5457,15 @@ impl TaskbarManager {
                 }
             }
         }
+        self.sync_interact_timer();
     }
 
-    pub fn hide_bar_popups(&mut self) {
+    pub fn hide_bar_popups(&mut self, keep_tray_overflow: bool) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         self.clear_tray_hover_immediately();
         self.hide_thumbnails_immediately();
         let mut changed = false;
-        if let Some(pop) = &mut self.tray_overflow {
+        if let Some(pop) = self.tray_overflow.as_mut().filter(|_| !keep_tray_overflow) {
             if pop.visible {
                 pop.hide();
                 changed = true;
@@ -4017,18 +5484,20 @@ impl TaskbarManager {
             if !self.is_animating {
                 self.render_all();
             }
+            self.wake_vsync();
         }
     }
 
     fn close_all_open_flyouts(&mut self) {
-        self.hide_bar_popups();
+        self.hide_bar_popups(false);
         self.hide_thumbnails_immediately();
-        if self.open_flyouts != OpenFlyoutFlags::default() {
+        if self.open_flyouts.any_open() {
             self.pending_cmds.push(BarCommand::CloseAllFlyouts);
         }
     }
 
-    pub fn update_system_state(&mut self, sys: SystemState) {
+    pub fn update_system_state(&mut self, sys: Arc<SystemState>) {
+        self.route_toast_attention(&sys.notifications);
         let prev = &self.last_sys_state;
         let volume_changed = prev.master_muted != sys.master_muted
             || prev.master_volume != sys.master_volume;
@@ -4063,13 +5532,321 @@ impl TaskbarManager {
         }
     }
 
+    fn expire_stale_tray_blinks(&mut self) -> bool {
+        if !self.app_attention.has_tray_blink() && !self.tray_attention.has_tray_blink() {
+            return false;
+        }
+        let Some(proxy) = &self.tray_proxy else {
+            return false;
+        };
+        let all = proxy.snapshot();
+        let tray_synthetic = self.cfg.tray_replaces_native_blink();
+        let app_enabled = self.cfg.effective_notification_icon_effect() != NotificationIconEffect::Off;
+        let mut active_blink_keys: HashSet<String> = HashSet::new();
+        let mut active_blink_app_keys: HashSet<String> = HashSet::new();
+        if !self.cfg.dnd_enabled && (tray_synthetic || app_enabled) {
+            for icon in &all {
+                if !icon.attention.active_blink {
+                    continue;
+                }
+                if tray_synthetic {
+                    active_blink_keys.insert(icon.key.clone());
+                }
+                if app_enabled && icon.attention.blank_blink {
+                    for entry in self.bars.iter().flat_map(|bar| &bar.entries) {
+                        if !entry.any_active && entry_matches_tray_icon(entry, icon) {
+                            active_blink_app_keys.insert(entry.key.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let mut changed = self
+            .tray_attention
+            .retain_tray_blinks(|k| active_blink_keys.contains(k));
+        changed |= self
+            .app_attention
+            .retain_tray_blinks(|k| active_blink_app_keys.contains(k));
+        if changed {
+            for bar in &mut self.bars {
+                bar.needs_render = true;
+            }
+            self.wake_vsync();
+        }
+        changed
+    }
+
+    fn route_toast_attention(&mut self, current: &[NotificationItem]) {
+        let app_enabled = self.cfg.effective_notification_icon_effect() != NotificationIconEffect::Off;
+        let tray_synthetic = self.cfg.tray_replaces_native_blink();
+        let previous = &self.last_sys_state.notifications;
+        if current.len() == previous.len() && current.iter().zip(previous).all(|(a, b)| {
+            a.id == b.id && a.arrival_time == b.arrival_time && a.read == b.read
+        }) {
+            return;
+        }
+        let tray_icons: Vec<_> = self.tray_promoted.iter().chain(&self.tray_overflow_list).cloned().collect();
+        let mut attention_changed = false;
+        if !current.iter().all(|n| n.read) && current.len() < previous.len()
+            || previous.iter().any(|p| !p.read && !current.iter().any(|c| c.id == p.id && !c.read))
+        {
+            let mut still_toast_app_keys: HashSet<String> = HashSet::new();
+            let mut still_toast_tray_keys: HashSet<String> = HashSet::new();
+            for item in current.iter().filter(|n| !n.read) {
+                let matcher = ToastAppMatch::new(item);
+                for bar in &self.bars {
+                    if let Some(entry) = matcher.best_entry(&bar.entries) {
+                        still_toast_app_keys.insert(entry.key.clone());
+                    }
+                }
+                if let Some(icon) = matcher.best_tray(&tray_icons) {
+                    still_toast_tray_keys.insert(icon.key.clone());
+                    for entry in self.bars.iter().flat_map(|bar| &bar.entries) {
+                        if entry_matches_tray_icon(entry, icon) {
+                            still_toast_app_keys.insert(entry.key.clone());
+                        }
+                    }
+                }
+            }
+            attention_changed |= self
+                .app_attention
+                .retain_toasts(|k| still_toast_app_keys.contains(k));
+            attention_changed |= self
+                .tray_attention
+                .retain_toasts(|k| still_toast_tray_keys.contains(k));
+        }
+
+        if self.cfg.dnd_enabled || (!app_enabled && !tray_synthetic) {
+            if attention_changed {
+                self.wake_vsync();
+            }
+            return;
+        }
+        let mut toasts = new_toasts(
+            previous,
+            current,
+            self.toast_attention_since,
+            toast_clock(),
+        ).peekable();
+        if toasts.peek().is_none() {
+            if attention_changed {
+                self.wake_vsync();
+            }
+            return;
+        }
+        let fg = self.external_foreground();
+        let mut fg_pid = 0u32;
+        if !fg.0.is_null() {
+            unsafe {
+                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            }
+        }
+        let now = Instant::now();
+        for toast in toasts {
+            let app = ToastAppMatch::new(toast);
+            if app_enabled {
+                for bar in &self.bars {
+                    if let Some(entry) = app.best_entry(&bar.entries) {
+                        if !entry.any_active {
+                            attention_changed |= self.app_attention.record_toast(&entry.key, now);
+                        }
+                    }
+                }
+            }
+            if let Some(icon) = app.best_tray(&tray_icons) {
+                let tray_is_fg = fg_pid != 0 && icon.owner_pid == fg_pid;
+                if !tray_is_fg {
+                    if tray_synthetic {
+                        attention_changed |= self.tray_attention.record_toast(&icon.key, now);
+                    }
+                    if app_enabled {
+                        for entry in self.bars.iter().flat_map(|bar| &bar.entries) {
+                            if !entry.any_active && entry_matches_tray_icon(entry, icon) {
+                                attention_changed |= self.app_attention.record_toast(&entry.key, now);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if attention_changed {
+            self.wake_vsync();
+        }
+    }
+
+    fn clear_tray_attention_for_entry(&mut self, entry: &TaskbarEntry) -> bool {
+        if self.tray_attention.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for icon in self.tray_promoted.iter().chain(&self.tray_overflow_list) {
+            if entry_matches_tray_icon(entry, icon) {
+                changed |= self.tray_attention.remove(&icon.key);
+            }
+        }
+        changed
+    }
+
+    fn acknowledge_taskbar_entry(&mut self, entry: &TaskbarEntry) {
+        let mut changed = self.app_attention.remove(&entry.key);
+        changed |= self.clear_tray_attention_for_entry(entry);
+        let mut flash_removed = false;
+        for win in &entry.windows {
+            flash_removed |= self.flashing.remove(&win.hwnd).is_some();
+        }
+        if flash_removed {
+            self.sync_cached_app_state(None);
+        }
+        if changed {
+            self.wake_vsync();
+        }
+    }
+
+    fn entry_exe_stem(entry: &TaskbarEntry) -> Option<String> {
+        entry
+            .windows
+            .iter()
+            .find_map(|win| normalized_exe_stem(&win.exe_path))
+            .or_else(|| {
+                entry
+                    .pinned
+                    .as_ref()
+                    .and_then(|pin| normalized_exe_stem(&pin.target_exe))
+            })
+            .or_else(|| normalized_exe_stem(&entry.icon_source))
+    }
+
+    fn remember_app_context_menu_entry(&mut self, entry: &TaskbarEntry) {
+        self.last_app_context_menu_target =
+            Some((entry.key.clone(), Self::entry_exe_stem(entry)));
+    }
+
+    pub(crate) fn note_user_launched_entry(&mut self, entry: &TaskbarEntry) {
+        self.acknowledge_taskbar_entry(entry);
+        self.pending_launch_target = Some(PendingLaunchTarget {
+            entry_key: Some(entry.key.clone()),
+            exe_stem: Self::entry_exe_stem(entry),
+            expires_at: Instant::now() + USER_LAUNCH_FLASH_GRACE,
+            promoted_hwnd: None,
+        });
+    }
+
+    pub(crate) fn note_user_launched_jumplist(
+        &mut self,
+        launch: &crate::taskbar::jumplist::JumpListLaunch,
+    ) {
+        let mut exe_stem = jumplist_launch_exe_stem(launch);
+        let mut entry_key: Option<String> = None;
+
+        if let Some(aumid) = launch.aumid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            for entry in self.bars.iter().flat_map(|bar| &bar.entries) {
+                let matched_aumid = entry
+                    .windows
+                    .iter()
+                    .any(|w| w.app_user_model_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(aumid)))
+                    || entry
+                        .pinned
+                        .as_ref()
+                        .and_then(|p| p.app_user_model_id.as_deref())
+                        .is_some_and(|id| id.eq_ignore_ascii_case(aumid));
+                if matched_aumid {
+                    entry_key = Some(entry.key.clone());
+                    if exe_stem.is_none() {
+                        exe_stem = Self::entry_exe_stem(entry);
+                    }
+                    break;
+                }
+            }
+        }
+
+        if exe_stem.is_none() && entry_key.is_none() {
+            if let Some((last_key, last_stem)) = self.last_app_context_menu_target.clone() {
+                entry_key = Some(last_key);
+                exe_stem = last_stem;
+            }
+        } else if entry_key.is_none() {
+            if let Some((last_key, last_stem)) = &self.last_app_context_menu_target {
+                if last_stem.as_deref() == exe_stem.as_deref() {
+                    entry_key = Some(last_key.clone());
+                }
+            }
+        }
+
+        let mut attention_changed = false;
+        let mut flash_removed = false;
+        let mut matched_entries = Vec::new();
+        for entry in self.bars.iter().flat_map(|bar| &bar.entries) {
+            let key_hit = entry_key.as_deref().is_some_and(|k| entry.key == k);
+            let stem_hit = exe_stem
+                .as_deref()
+                .is_some_and(|stem| Self::entry_exe_stem(entry).as_deref() == Some(stem));
+            if key_hit || stem_hit {
+                matched_entries.push(entry.clone());
+            }
+        }
+        for entry in &matched_entries {
+            attention_changed |= self.app_attention.remove(&entry.key);
+            attention_changed |= self.clear_tray_attention_for_entry(entry);
+            for win in &entry.windows {
+                flash_removed |= self.flashing.remove(&win.hwnd).is_some();
+            }
+        }
+        if let Some(key) = entry_key.as_deref() {
+            attention_changed |= self.app_attention.remove(key);
+        }
+        if flash_removed {
+            self.sync_cached_app_state(None);
+        }
+        if attention_changed {
+            self.wake_vsync();
+        }
+
+        if entry_key.is_some() || exe_stem.is_some() {
+            self.pending_launch_target = Some(PendingLaunchTarget {
+                entry_key,
+                exe_stem,
+                expires_at: Instant::now() + USER_LAUNCH_FLASH_GRACE,
+                promoted_hwnd: None,
+            });
+        }
+    }
+
+    fn acknowledge_tray_icon(&mut self, key: &str, owner_pid: u32) {
+        let mut changed = self.tray_attention.remove(key);
+        let matched_icon = self
+            .tray_promoted
+            .iter()
+            .chain(&self.tray_overflow_list)
+            .find(|icon| icon.key == key)
+            .cloned();
+        for entry in self.bars.iter().flat_map(|bar| &bar.entries) {
+            let matches = matched_icon
+                .as_ref()
+                .is_some_and(|icon| entry_matches_tray_icon(entry, icon))
+                || (owner_pid != 0 && entry.windows.iter().any(|win| win.pid == owner_pid));
+            if matches {
+                changed |= self.app_attention.remove(&entry.key);
+            }
+        }
+        if changed {
+            self.wake_vsync();
+        }
+    }
+
     pub fn is_animating(&self) -> bool {
-        self.is_animating || self.win_anim.as_ref().is_some_and(|a| a.is_animating())
+        self.is_animating
+            || self.win_anim.as_ref().is_some_and(|a| a.is_animating())
+            || self.tray_overflow.as_ref().is_some_and(|p| p.is_animating())
+            || self.app_overflow.as_ref().is_some_and(|p| p.is_animating())
+            || self.thumbnails.as_ref().is_some_and(|p| p.is_animating())
     }
 
     fn wake_vsync(&mut self) {
         if !self.is_animating {
             self.is_animating = true;
+            if !self.main_hwnd.0.is_null() {
+                unsafe { let _ = PostMessageW(self.main_hwnd, WM_NULL, WPARAM(0), LPARAM(0)); }
+            }
             let now = Instant::now();
             let prep = now.checked_sub(Duration::from_millis(8)).unwrap_or(now);
             for b in &mut self.bars {
@@ -4223,12 +6000,6 @@ impl TaskbarManager {
                     });
                     need_render = true;
                 }
-                OverflowAction::Promote(id) => {
-                    self.incoming_promote_drag = None;
-                    self.overflow_drag_promote_active = false;
-                    self.pending_cmds.push(BarCommand::PromoteTrayIcon(id));
-                    need_render = true;
-                }
                 OverflowAction::RequestPinMenu { id, anchor } => {
                     let s = strings(Lang::resolve(self.cfg.language));
                     let is_top = self.cfg.bar_edge == BarEdge::Top;
@@ -4243,6 +6014,12 @@ impl TaskbarManager {
                             action: ContextMenuAction::PinTrayIcon(id),
                         }],
                     }));
+                }
+                OverflowAction::OpenIconMenu { entry, point } => {
+                    self.open_tray_icon_context_menu(&entry, point);
+                }
+                OverflowAction::IconClicked { key, owner_pid } => {
+                    self.acknowledge_tray_icon(&key, owner_pid);
                 }
                 OverflowAction::ReorderOverflow(over_items) => {
                     let full_order = assemble_deduped_tray_order(&self.tray_promoted, &over_items, None);
@@ -4285,6 +6062,7 @@ impl TaskbarManager {
             if !self.is_animating {
                 self.render_all();
             }
+            self.wake_vsync();
         }
     }
 
@@ -4294,7 +6072,7 @@ impl TaskbarManager {
         std::mem::take(&mut self.pending_cmds)
     }
 
-    fn resolve_prev_fg_for_slot_click(&self, entry: &TaskbarEntry) -> (Option<HWND>, isize) {
+    fn resolve_prev_fg_for_slot_click(&self, entry: &TaskbarEntry) -> Option<HWND> {
         let mut prev_fg_opt = self
             .fg_before_bar_click
             .filter(|(_, at)| at.elapsed() <= Duration::from_millis(1500))
@@ -4321,9 +6099,11 @@ impl TaskbarManager {
                     prev_fg_opt = Some(HWND(active_w.hwnd as *mut _));
                 }
             }
+            if !cur_is_chrome {
+                prev_fg_opt = Some(cur_fg);
+            }
         }
-        let prev_fg_raw = prev_fg_opt.map(|h| h.0 as isize).unwrap_or(0);
-        (prev_fg_opt, prev_fg_raw)
+        prev_fg_opt
     }
 
     fn probe_app_slot_click_plan(
@@ -4366,60 +6146,369 @@ impl TaskbarManager {
         decide_app_slot_click_target(&probes)
     }
 
-    fn activate_taskbar_entry(&mut self, entry: &TaskbarEntry, icon_screen_rect: RECT, shift: bool) {
-        let (prev_fg_opt, prev_fg_raw) = self.resolve_prev_fg_for_slot_click(entry);
+    fn cancel_window_toggle_retries(&mut self) {
+        self.pending_toggle_verify = None;
+        self.pending_elev_fallback = None;
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, WINDOW_TOGGLE_VERIFY_TIMER_ID);
+            let _ = KillTimer(self.main_hwnd, ELEV_FALLBACK_TIMER_ID);
+        }
+    }
+
+    pub(crate) fn finish_window_transition(&mut self) {
+        if let Some(animator) = &mut self.win_anim {
+            animator.finish_active();
+        }
+        self.cancel_window_toggle_retries();
+    }
+
+    fn open_tray_icon_context_menu(&mut self, entry: &TrayIconEntry, point: POINT) {
+        self.finish_window_transition();
+        self.acknowledge_tray_icon(&entry.key, entry.owner_pid);
+        self.last_tray_rclick = Some((entry.owner_pid, Instant::now()));
+        forward_tray_mouse(entry, WM_RBUTTONUP, point);
+    }
+
+    fn reset_window_transition_geometry(&mut self) {
+        self.finish_window_transition();
+        if let Some(animator) = &mut self.win_anim {
+            animator.invalidate_snapshots();
+        }
+    }
+
+    fn external_foreground(&self) -> HWND {
+        let foreground = unsafe { GetForegroundWindow() };
+        if self.is_bar_chrome_hwnd(foreground) {
+            return HWND::default();
+        }
+        foreground
+    }
+
+    fn window_transition_active(&self) -> bool {
+        self.win_anim.as_ref().is_some_and(|a| a.is_animating())
+    }
+
+    fn observe_window_transition_foreground(&mut self, foreground: HWND) {
+        if let Some(animator) = &mut self.win_anim {
+            let bars = &self.bars;
+            animator.observe_foreground(foreground, |hwnd| {
+                uses_native_window_transition(hwnd, bars.iter().map(|b| &b.mon))
+            });
+        }
+        if self.pending_toggle_verify.as_ref().is_some_and(|p| {
+            !may_retry_window_toggle(HWND(p.hwnd as *mut _), p.prev_fg, p.expect_minimize, foreground)
+        }) {
+            self.pending_toggle_verify = None;
+        }
+        if self.pending_elev_fallback.as_ref().is_some_and(|p| {
+            !may_retry_window_toggle(HWND(p.hwnd as *mut _), p.prev_fg, p.expect_minimize, foreground)
+        }) {
+            self.pending_elev_fallback = None;
+            unsafe {
+                let _ = KillTimer(self.main_hwnd, ELEV_FALLBACK_TIMER_ID);
+            }
+        }
+    }
+
+    fn bar_indices_for_fullscreen_entry_target(&self, target_hwnd: HWND) -> Vec<usize> {
+        if !self.cfg.fullscreen_avoidance || !self.bars_active() || target_hwnd.0.is_null() {
+            return Vec::new();
+        }
+        let live_matches: Vec<usize> = self
+            .bars
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, b)| {
+                crate::native::is_hwnd_still_fullscreen_on_monitor(target_hwnd, &b.mon)
+                    .then_some(idx)
+            })
+            .collect();
+        if !live_matches.is_empty() {
+            return live_matches;
+        }
+        if unsafe { IsIconic(target_hwnd).as_bool() } {
+            if let Some(mon_handles) = self.known_fullscreen_monitors.get(&(target_hwnd.0 as isize))
+            {
+                let mut matched = Vec::new();
+                for &mon_h in mon_handles {
+                    if let Some(idx) = self.bars.iter().position(|b| b.mon.handle == mon_h) {
+                        if !matched.contains(&idx) {
+                            matched.push(idx);
+                        }
+                    }
+                }
+                if !matched.is_empty() {
+                    return matched;
+                }
+            }
+            if is_remote_desktop_window(target_hwnd) {
+                let mut cls = [0u16; 64];
+                let len = unsafe { GetClassNameW(target_hwnd, &mut cls) }.max(0) as usize;
+                let class = String::from_utf16_lossy(&cls[..len]);
+                let mut wp = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { GetWindowPlacement(target_hwnd, &mut wp).is_ok() } {
+                    let mut cover_bars = Vec::new();
+                    let mut intersect_bars = Vec::new();
+                    for (idx, b) in self.bars.iter().enumerate() {
+                        let mon = &b.mon;
+                        let wa = mon.work_area();
+                        let dx = wa.left - mon.bounds.left;
+                        let dy = wa.top - mon.bounds.top;
+                        let screen_rc = RECT {
+                            left: wp.rcNormalPosition.left + dx,
+                            top: wp.rcNormalPosition.top + dy,
+                            right: wp.rcNormalPosition.right + dx,
+                            bottom: wp.rcNormalPosition.bottom + dy,
+                        };
+                        if crate::native::rect_covers_monitor_bounds(screen_rc, mon.bounds)
+                            || crate::native::rect_covers_monitor_bounds(
+                                wp.rcNormalPosition,
+                                mon.bounds,
+                            )
+                        {
+                            cover_bars.push(idx);
+                        } else if crate::native::rect_intersects_monitor_meaningfully(
+                            screen_rc,
+                            mon.bounds,
+                        ) || crate::native::rect_intersects_monitor_meaningfully(
+                            wp.rcNormalPosition,
+                            mon.bounds,
+                        ) {
+                            intersect_bars.push(idx);
+                        }
+                    }
+                    if !cover_bars.is_empty() {
+                        return cover_bars;
+                    }
+                    if (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0
+                        || class == "TscShellContainerClass"
+                    {
+                        if !intersect_bars.is_empty() {
+                            return intersect_bars;
+                        }
+                        if let Some(fallback_idx) = self
+                            .bars
+                            .iter()
+                            .position(|b| b.mon.is_primary)
+                            .or_else(|| (!self.bars.is_empty()).then_some(0))
+                        {
+                            return vec![fallback_idx];
+                        }
+                    }
+                } else if class == "TscShellContainerClass" {
+                    if let Some(fallback_idx) = self
+                        .bars
+                        .iter()
+                        .position(|b| b.mon.is_primary)
+                        .or_else(|| (!self.bars.is_empty()).then_some(0))
+                    {
+                        return vec![fallback_idx];
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn prepare_bar_for_fullscreen_entry(&mut self, target_hwnd: HWND, prev_fg: HWND) -> Vec<usize> {
+        let indices = self.bar_indices_for_fullscreen_entry_target(target_hwnd);
+        if indices.is_empty() {
+            return indices;
+        }
+        self.hide_thumbnails_immediately();
+        self.clear_tray_hover_immediately();
+        self.close_all_open_flyouts();
+        let proxy_host_idx = self.tray_host_bar_idx().unwrap_or(0);
+        let deadline = Instant::now() + Duration::from_millis(600);
+        unsafe {
+            let mut target_pid = 0u32;
+            GetWindowThreadProcessId(target_hwnd, Some(&mut target_pid));
+            if target_pid != 0 {
+                let _ = AllowSetForegroundWindow(target_pid);
+            }
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            for &idx in &indices {
+                if idx == proxy_host_idx {
+                    if let Some(proxy) = &self.tray_proxy {
+                        if IsWindowVisible(proxy.hwnd).as_bool() {
+                            proxy.set_visible(false);
+                        }
+                    }
+                }
+                if IsWindowVisible(self.bars[idx].backdrop_hwnd).as_bool() {
+                    let _ = ShowWindow(self.bars[idx].backdrop_hwnd, SW_HIDE);
+                }
+                if IsWindowVisible(self.bars[idx].overlay_hwnd).as_bool() {
+                    let _ = SetWindowPos(
+                        self.bars[idx].overlay_hwnd,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+        for &idx in &indices {
+            clear_bar_transient_hover(&mut self.bars[idx]);
+            self.bars[idx].pre_hidden_for_fullscreen_until =
+                Some((target_hwnd.0 as isize, prev_fg.0 as isize, deadline));
+            self.bars[idx].fullscreen_summoned_for = None;
+            self.bars[idx].fullscreen_detected_since = None;
+            self.bars[idx].needs_render = false;
+        }
+        self.sync_interact_timer();
+        indices
+    }
+
+    fn finalize_bar_after_fullscreen_entry(
+        &mut self,
+        indices: &[usize],
+        target_hwnd: HWND,
+        was_iconic: bool,
+    ) {
+        if was_iconic || indices.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for &idx in indices {
+            if idx >= self.bars.len() {
+                continue;
+            }
+            let target_active_or_fs =
+                crate::native::is_window_foreground_or_same_app(target_hwnd, None, &[])
+                    || crate::native::is_hwnd_still_fullscreen_on_monitor(
+                        target_hwnd,
+                        &self.bars[idx].mon,
+                    );
+            if target_active_or_fs {
+                self.bars[idx].hidden_for_fullscreen = true;
+                self.bars[idx].last_fullscreen_hwnd = Some(target_hwnd.0 as isize);
+                self.bars[idx].fullscreen_summoned_for = None;
+                self.bars[idx].fullscreen_detected_since = None;
+                self.bars[idx].pre_hidden_for_fullscreen_until = None;
+                reset_bar_hover_and_anim_to_rest(&mut self.bars[idx]);
+                unsafe {
+                    enforce_bar_z_order(&self.bars[idx], &self.cfg, false, None);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.clear_tray_hover_immediately();
+            self.sync_interact_timer();
+        }
+    }
+
+    pub(crate) fn activate_taskbar_entry(
+        &mut self,
+        entry: &TaskbarEntry,
+        icon_screen_rect: RECT,
+        shift: bool,
+        previous: Option<(isize, Instant)>,
+    ) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
+        self.acknowledge_taskbar_entry(entry);
+        self.last_app_switch_at = Some(Instant::now());
+        self.fg_before_bar_click = previous;
+        let prev_fg_opt = self.resolve_prev_fg_for_slot_click(entry);
         self.fg_before_bar_click = None;
         self.app_overflow_prev_fg = None;
         if shift {
+            self.finish_window_transition();
+            self.last_explicit_activate = None;
+            self.note_user_launched_entry(entry);
             if entry.windows.is_empty() {
                 launch_pinned_entry(entry);
             } else {
                 launch_new_instance(entry);
             }
+            self.queue_window_list_refresh();
             return;
         }
-        let plan = self.probe_app_slot_click_plan(entry, prev_fg_opt);
-        if plan == AppSlotClickPlan::Launch {
-            launch_pinned_entry(entry);
-            return;
-        }
-        let style = if self.cfg.animations_enabled {
-            self.cfg.window_anim_style
-        } else {
-            crate::config::WindowAnimStyle::None
-        };
-        let (target_hwnd, expect_minimize, win32_ok) = match plan {
+        let (target_hwnd, expect_minimize) = match self.probe_app_slot_click_plan(entry, prev_fg_opt) {
             AppSlotClickPlan::Minimize(h_raw) => {
-                let h = HWND(h_raw as *mut _);
-                let ok = if let Some(wa) = &mut self.win_anim {
-                    wa.animate_toggle(h, true, style, icon_screen_rect)
-                } else {
-                    minimize_task_window(h)
-                };
-                (h, true, ok)
+                self.last_explicit_activate = None;
+                (HWND(h_raw as *mut _), true)
             }
             AppSlotClickPlan::Activate(h_raw) => {
                 self.fullscreen_transition_grace_until = None;
                 for b in &mut self.bars {
                     b.fullscreen_summoned_for = None;
                 }
-                let h = HWND(h_raw as *mut _);
-                let ok = if let Some(wa) = &mut self.win_anim {
-                    wa.animate_toggle(h, false, style, icon_screen_rect)
-                } else {
-                    force_activate_window(h)
-                };
-                (h, false, ok)
+                self.last_explicit_activate = Some((h_raw, Instant::now()));
+                (HWND(h_raw as *mut _), false)
             }
-            AppSlotClickPlan::Launch => unreachable!(),
+            AppSlotClickPlan::Launch => {
+                self.finish_window_transition();
+                self.last_explicit_activate = None;
+                self.note_user_launched_entry(entry);
+                launch_pinned_entry(entry);
+                self.queue_window_list_refresh();
+                return;
+            }
         };
+        let foreground = self.external_foreground();
+        self.observe_window_transition_foreground(foreground);
+        self.cancel_window_toggle_retries();
+        if let Some(animator) = &mut self.win_anim {
+            if !expect_minimize && animator.is_pending_restore(target_hwnd) {
+                animator.finish_active();
+                return;
+            }
+        }
+        let foreground = if foreground.0.is_null() {
+            prev_fg_opt
+                .or_else(|| self.last_external_fg_hwnd())
+                .unwrap_or_default()
+        } else {
+            foreground
+        };
+        use crate::config::WindowAnimStyle;
+        let configured_style = if self.cfg.animations_enabled {
+            self.cfg.window_anim_style
+        } else {
+            WindowAnimStyle::None
+        };
+        let can_use_custom = !matches!(configured_style, WindowAnimStyle::Native | WindowAnimStyle::None)
+            && (expect_minimize || unsafe { IsIconic(target_hwnd).as_bool() });
+        let prefer_native = |hwnd| uses_native_window_transition(hwnd, self.bars.iter().map(|b| &b.mon));
+        let style = if can_use_custom && prefer_native(target_hwnd) {
+            WindowAnimStyle::Native
+        } else if can_use_custom && foreground != target_hwnd && prefer_native(foreground) {
+            if expect_minimize { WindowAnimStyle::Native } else { WindowAnimStyle::None }
+        } else {
+            configured_style
+        };
+        let was_iconic = unsafe { IsIconic(target_hwnd).as_bool() };
+        let pre_fs_indices = if expect_minimize {
+            Vec::new()
+        } else {
+            self.prepare_bar_for_fullscreen_entry(target_hwnd, foreground)
+        };
+        if let Some(animator) = &mut self.win_anim {
+            animator.animate_toggle(target_hwnd, expect_minimize, style, icon_screen_rect, foreground);
+        } else if expect_minimize {
+            minimize_task_window(target_hwnd);
+        } else {
+            force_activate_window(target_hwnd);
+        }
+        if !pre_fs_indices.is_empty() {
+            self.finalize_bar_after_fullscreen_entry(&pre_fs_indices, target_hwnd, was_iconic);
+        }
+        let prev_fg_raw = foreground.0 as isize;
 
         // If target app runs elevated (e.g. Windhawk) while Batten runs Standard IL, UIPI drops
         // async ShowWindowAsync/SetForegroundWindow; defer checking state before falling back once to tray click.
-        let _ = win32_ok;
         if !is_current_process_elevated() && is_window_elevated(target_hwnd) {
             self.pending_elev_fallback = Some(PendingElevFallback {
                 hwnd: target_hwnd.0 as isize,
+                prev_fg: prev_fg_raw,
                 entry_key: entry.key.clone(),
                 entry_label: entry.label.clone(),
                 expect_minimize,
@@ -4432,28 +6521,28 @@ impl TaskbarManager {
             unsafe {
                 SetTimer(self.main_hwnd, ELEV_FALLBACK_TIMER_ID, 150, None);
             }
-        } else {
-            self.pending_elev_fallback = None;
-            unsafe {
-                let _ = KillTimer(self.main_hwnd, ELEV_FALLBACK_TIMER_ID);
-            }
         }
-        self.pending_toggle_verify = Some(PendingToggleVerify {
+        self.schedule_window_toggle_verify(PendingToggleVerify {
             hwnd: target_hwnd.0 as isize,
             expect_minimize,
             prev_fg: prev_fg_raw,
             retry_stage: 0,
+            native_restore: style == WindowAnimStyle::Native,
         });
-        let animating = self.win_anim.as_ref().is_some_and(|a| a.is_animating());
+    }
+
+    fn schedule_window_toggle_verify(&mut self, pending: PendingToggleVerify) {
+        let animating = self.window_transition_active();
         let verify_delay = if animating {
-            380
-        } else if expect_minimize {
+            320
+        } else if pending.expect_minimize {
             90
         } else {
             280
         };
+        self.pending_toggle_verify = Some(pending);
         unsafe {
-            SetTimer(self.main_hwnd, FOLLOWUP_REFRESH_TIMER_ID, verify_delay, None);
+            SetTimer(self.main_hwnd, WINDOW_TOGGLE_VERIFY_TIMER_ID, verify_delay, None);
         }
         if animating {
             self.wake_vsync();
@@ -4464,7 +6553,7 @@ impl TaskbarManager {
         let Some(pop) = &mut self.app_overflow else {
             return;
         };
-        let acts: Vec<AppOverflowAction> = pop.pending_actions.drain(..).collect();
+        let acts = std::mem::take(&mut pop.pending_actions);
         if acts.is_empty() {
             return;
         }
@@ -4476,8 +6565,7 @@ impl TaskbarManager {
                     icon_screen_rect,
                     shift,
                 } => {
-                    self.activate_taskbar_entry(&entry, icon_screen_rect, shift);
-                    self.refresh_entries();
+                    self.activate_taskbar_entry(&entry, icon_screen_rect, shift, None);
                     need_render = true;
                 }
                 AppOverflowAction::LaunchNewInstance(entry) => {
@@ -4485,6 +6573,7 @@ impl TaskbarManager {
                 }
                 AppOverflowAction::RequestContextMenu { entry, anchor } => {
                     let is_top = self.cfg.bar_edge == BarEdge::Top;
+                    self.remember_app_context_menu_entry(&entry);
                     let req = self.build_app_context_menu(&entry, anchor, is_top);
                     self.pending_cmds.push(BarCommand::ShowContextMenu(req));
                 }
@@ -4500,11 +6589,13 @@ impl TaskbarManager {
             if !self.is_animating {
                 self.render_all();
             }
+            self.wake_vsync();
         }
     }
 
     pub fn refresh_entries(&mut self) {
-        self.live_windows = enumerate_live_windows(&self.flashing);
+        let flashing = self.flashing.keys().copied().collect();
+        self.live_windows = enumerate_live_windows(&flashing);
         sync_running_order(&self.pinned, &self.live_windows, &mut self.running_order);
         let scope = self.cfg.window_scope;
         let preset = self.cfg.dock_anim_preset;
@@ -4544,6 +6635,225 @@ impl TaskbarManager {
         if let (Some((bi, rem)), Some(apop)) = (overflow_sync, &mut self.app_overflow) {
             apop.update_entries_if_visible(bi, &rem);
         }
+        if !self.app_attention.is_empty() && !self.bars.is_empty() {
+            let live_entry_keys: HashSet<&str> = self
+                .bars
+                .iter()
+                .flat_map(|bar| bar.entries.iter().map(|entry| entry.key.as_str()))
+                .collect();
+            self.app_attention.retain_keys(|k| live_entry_keys.contains(k));
+        }
+    }
+
+    fn sync_cached_app_state(&mut self, foreground: Option<HWND>) {
+        let mut changed = false;
+        for win in &mut self.live_windows {
+            let hwnd = HWND(win.hwnd as *mut _);
+            let active = foreground.map_or(win.is_active, |fg| unsafe {
+                crate::native::hwnd_matches_target_or_owned(fg, hwnd)
+            });
+            let flashing = self.flashing.contains_key(&win.hwnd);
+            changed |= win.is_active != active || win.is_flashing != flashing;
+            win.is_active = active;
+            win.is_flashing = flashing;
+        }
+        if !changed {
+            return;
+        }
+        let states: HashMap<_, _> = self.live_windows
+            .iter()
+            .map(|win| (win.hwnd, (win.is_active, win.is_flashing)))
+            .collect();
+        let overflow_owner = self.app_overflow
+            .as_ref()
+            .filter(|p| p.visible)
+            .and_then(|p| p.owner_bar_idx);
+        for (index, bar) in self.bars.iter_mut().enumerate() {
+            if bar.drag_from.is_some() {
+                continue;
+            }
+            let mut dirty = false;
+            for entry in &mut bar.entries {
+                for win in &mut entry.windows {
+                    let (active, flashing) = states.get(&win.hwnd).copied().unwrap_or_default();
+                    dirty |= win.is_active != active || win.is_flashing != flashing;
+                    win.is_active = active;
+                    win.is_flashing = flashing;
+                }
+                entry.any_active = entry.windows.iter().any(|win| win.is_active);
+                entry.any_flashing = entry.windows.iter().any(|win| win.is_flashing);
+            }
+            if dirty {
+                bar.needs_render = true;
+                if overflow_owner == Some(index) {
+                    if let Some(popup) = &mut self.app_overflow {
+                        let visible = bar.visible_app_count.min(bar.entries.len());
+                        popup.update_entries_if_visible(index, &bar.entries[visible..]);
+                    }
+                }
+            }
+        }
+        if !self.is_animating {
+            self.render_dirty_bars();
+        }
+    }
+
+    fn is_transient_tray_or_menu_hwnd(&self, hwnd: HWND) -> bool {
+        if hwnd.0.is_null() {
+            return false;
+        }
+        unsafe {
+            let visible = IsWindowVisible(hwnd).as_bool();
+            let mut rc = RECT::default();
+            let (width, height) = if GetWindowRect(hwnd, &mut rc).is_ok() {
+                (rc.right - rc.left, rc.bottom - rc.top)
+            } else {
+                (0, 0)
+            };
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let mut cls = [0u16; 96];
+            let clen = GetClassNameW(hwnd, &mut cls).max(0) as usize;
+            let cname = String::from_utf16_lossy(&cls[..clen]);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let recent_tray_rclick_same_pid = self
+                .last_tray_rclick
+                .is_some_and(|(p, at)| p != 0 && p == pid && at.elapsed() <= Duration::from_millis(2500));
+            should_ignore_foreground_for_ime(
+                visible,
+                width,
+                height,
+                style,
+                ex_style,
+                &cname,
+                recent_tray_rclick_same_pid,
+            )
+        }
+    }
+
+    fn note_window_foreground(&mut self, foreground: HWND, was_flashing: bool, rude_activated: bool) {
+        let is_chrome = self.is_bar_chrome_hwnd(foreground);
+        let external = if is_chrome { HWND::default() } else { foreground };
+        self.observe_window_transition_foreground(external);
+        if !external.0.is_null() {
+            let hwnd = foreground.0 as isize;
+            let transient_tray_menu = self.is_transient_tray_or_menu_hwnd(foreground);
+            let matches_window = |raw| unsafe {
+                crate::native::hwnd_matches_target_or_owned(foreground, HWND(raw as *mut _))
+            };
+            if let Some(animator) = &mut self.win_anim {
+                animator.invalidate_snapshot_for(hwnd);
+                for win in &self.live_windows {
+                    if win.hwnd != hwnd && matches_window(win.hwnd) {
+                        animator.invalidate_snapshot_for(win.hwnd);
+                    }
+                }
+            }
+            let mut attention_changed = false;
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(foreground, Some(&mut pid));
+            }
+            let fg_exe = crate::native::window_exe_name(foreground).unwrap_or_default();
+            let now = Instant::now();
+            let mut matched_entry_key: Option<String> = None;
+            let _ = self.flashing.remove(&hwnd);
+            for win in &self.live_windows {
+                if win.hwnd != hwnd && matches_window(win.hwnd) {
+                    let _ = self.flashing.remove(&win.hwnd);
+                }
+            }
+            for entry in self.bars.iter().flat_map(|bar| &bar.entries) {
+                let matched = entry.windows.iter().any(|win| {
+                    matches_window(win.hwnd) || (pid != 0 && win.pid == pid)
+                }) || entry.pinned.as_ref().is_some_and(|pin| {
+                    !fg_exe.is_empty() && exe_paths_or_stems_match(&fg_exe, "", &pin.target_exe)
+                });
+                if matched {
+                    if matched_entry_key.is_none() {
+                        matched_entry_key = Some(entry.key.clone());
+                    }
+                    for win in &entry.windows {
+                        let _ = self.flashing.remove(&win.hwnd);
+                    }
+                    if self.app_attention.contains(&entry.key) {
+                        attention_changed |= self.app_attention.remove(&entry.key);
+                    }
+                }
+            }
+            update_pending_launch_on_foreground(
+                &mut self.pending_launch_target,
+                now,
+                matched_entry_key.as_deref(),
+                &fg_exe,
+            );
+            if !self.tray_attention.is_empty() {
+                for icon in self.tray_promoted.iter().chain(&self.tray_overflow_list) {
+                    let matched = (pid != 0 && icon.owner_pid == pid)
+                        || (!fg_exe.is_empty()
+                            && exe_paths_or_stems_match(&icon.exe_path, &icon.exe_name, &fg_exe));
+                    if matched {
+                        attention_changed |= self.tray_attention.remove(&icon.key);
+                    }
+                }
+            }
+            if attention_changed {
+                self.wake_vsync();
+            }
+            if !transient_tray_menu {
+                let now = Instant::now();
+                let changed = self.last_external_fg.is_none_or(|(previous, _)| previous != hwnd);
+                self.last_external_fg = Some((hwnd, now));
+                if changed {
+                    self.last_app_switch_at = Some(now);
+                    for bar in &mut self.bars {
+                        bar.backdrop_resample_requested = true;
+                    }
+                    notify_ime_foreground_changed(Some(foreground));
+                }
+                let any_fs_bar_hidden = self
+                    .bars
+                    .iter()
+                    .any(|b| b.hidden_for_fullscreen || b.pre_hidden_for_fullscreen_until.is_some());
+                if changed || rude_activated || is_remote_desktop_window(foreground) || any_fs_bar_hidden {
+                    let _ = self.sync_fullscreen_visibility_ex(rude_activated, true);
+                }
+            }
+            self.sync_cached_app_state(Some(foreground));
+        } else {
+            let _ = self.sync_fullscreen_visibility_ex(false, false);
+            if was_flashing {
+                self.sync_cached_app_state(None);
+            }
+        }
+    }
+
+    fn app_switch_is_settling(&self) -> bool {
+        self.window_transition_active()
+            || self.last_app_switch_at.is_some_and(|at| at.elapsed() < APP_SWITCH_SETTLE_TIME)
+    }
+
+    fn queue_window_list_refresh(&mut self) {
+        if !self.window_list_refresh_queued {
+            self.window_list_refresh_queued =
+                unsafe { SetTimer(self.main_hwnd, FOLLOWUP_REFRESH_TIMER_ID, 250, None) } != 0;
+        }
+    }
+
+    fn redraw_changed_window_metadata(&self, hwnd_raw: isize) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let Some(win) = self.live_windows.iter().find(|win| win.hwnd == hwnd_raw) else {
+            return !hwnd.0.is_null();
+        };
+        unsafe {
+            let mut title = [0u16; 256];
+            let len = GetWindowTextW(hwnd, &mut title).max(0) as usize;
+            win.monitor_handle != MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize
+                || !win.title.encode_utf16().eq(title[..len].iter().copied())
+        }
     }
 
     pub fn render_all(&mut self) {
@@ -4559,6 +6869,7 @@ impl TaskbarManager {
             let bar = &self.bars[idx];
             if !bar.hidden_for_fullscreen
                 && !bar.auto_hidden
+                && bar.pre_hidden_for_fullscreen_until.is_none()
                 && (bar.needs_render
                     || !bar.first_frame_presented
                     || bar.surface.needs_recover_redraw
@@ -4601,14 +6912,15 @@ impl TaskbarManager {
         )
     }
 
+    pub(crate) fn sync_start_pins(&mut self, cfg: &Config) {
+        self.cfg.sync_start_pins_from(cfg);
+    }
+
     fn is_entry_pinned_to_start(&self, entry: &TaskbarEntry) -> bool {
-        let exe_path = Self::best_entry_file_path(entry).unwrap_or_default().replace('/', "\\");
-        self.cfg.start_pinned_items.iter().any(|item| {
-            let p = item.path.replace('/', "\\");
-            (!exe_path.is_empty() && p.eq_ignore_ascii_case(&exe_path))
-                || (!entry.icon_source.is_empty() && p.eq_ignore_ascii_case(&entry.icon_source))
-                || item.name.eq_ignore_ascii_case(&entry.label)
-        })
+        use crate::flyouts::start_menu::{matching_taskbar_pin, merge_start_pins};
+        let cache = self.start_pin_snapshot.as_ref().and_then(|source| source.lock().ok());
+        let pins = merge_start_pins(&self.cfg, cache.as_deref().and_then(Option::as_deref));
+        matching_taskbar_pin(&pins, entry).is_some()
     }
 
     fn best_entry_file_path(entry: &TaskbarEntry) -> Option<String> {
@@ -4881,6 +7193,25 @@ impl TaskbarManager {
         }
     }
 
+    fn build_tray_overflow_menu_items(s: &crate::i18n::Strings) -> Vec<ContextMenuEntry> {
+        vec![
+            ContextMenuEntry::Item {
+                label: s.ctx_rescan_tray.to_string(),
+                icon: MenuIcon::Glyph("\u{E72C}"),
+                danger: false,
+                checked: false,
+                action: ContextMenuAction::RescanTrayIcons,
+            },
+            ContextMenuEntry::Item {
+                label: s.ctx_tray_settings.to_string(),
+                icon: MenuIcon::Glyph("\u{E713}"),
+                danger: false,
+                checked: false,
+                action: ContextMenuAction::OpenFluentSettings(SettingsTab::Tray),
+            },
+        ]
+    }
+
     fn build_taskbar_blank_menu_items(s: &crate::i18n::Strings) -> Vec<ContextMenuEntry> {
         vec![
             ContextMenuEntry::Item {
@@ -4934,29 +7265,49 @@ impl TaskbarManager {
     }
 
     fn render_bar_inner(&mut self, idx: usize, allow_hidden: bool) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         let cfg = &self.cfg;
+        let icon_effect = cfg.effective_notification_icon_effect();
+        let tray_effect = cfg.effective_tray_notification_effect();
+        let anims_enabled = cfg.animations_enabled;
+        let now = Instant::now();
+        let lift_direction = if cfg.bar_edge == BarEdge::Top { 1.0 } else { -1.0 };
         let lang = Lang::resolve(cfg.language);
         let s = strings(lang);
         let pal = ThemePalette::from_config(cfg);
         let engine = &self.engine;
         let sys = &self.last_sys_state;
         let ime = &self.ime_status;
+        let main_hwnd = self.main_hwnd;
         let expand_downward = cfg.bar_edge == BarEdge::Top;
 
         let mut proxy_geom: Option<(i32, i32, i32, i32, i32, i32)> = None;
         let mut proxy_apps_px: Option<(i32, i32)> = None;
         let mut proxy_chevron_rc = RECT::default();
         let mut proxy_bar_rc = RECT::default();
-        let mut proxy_icon_rects: Vec<(TrayIconEntry, RECT)> = Vec::new();
+        let mut device_recovered = false;
         let mut plugin_layout_changed = false;
         let right_reserve_for_apps: f32;
         let open_flags = self.open_flyouts;
-        let overflow_open = self.tray_overflow.as_ref().map(|p| p.visible).unwrap_or(false);
+        let tray_overflow_open_here = self.tray_overflow.as_ref()
+            .is_some_and(|popup| popup.visible && popup.owner_bar_idx == Some(idx));
         let app_overflow_open_here = self
             .app_overflow
             .as_ref()
             .map(|p| p.visible && p.owner_bar_idx == Some(idx))
             .unwrap_or(false);
+        if !anims_enabled {
+            let snap_targets = compute_bar_control_anim_targets(
+                tray_overflow_open_here,
+                self.bars[idx].tray_drag_over_overflow,
+                app_overflow_open_here,
+                open_flags,
+                self.bars[idx].hovered_control,
+                self.bars[idx].pressed_control,
+                self.bars[idx].ctx_locked_control,
+            );
+            self.bars[idx].control_anim.sync_targets(&snap_targets, false);
+        }
         let dark_mode = cfg.is_dark();
         let tray_host_idx = self.tray_host_bar_idx();
         let proxy_host_idx = tray_host_idx.unwrap_or(0);
@@ -5022,18 +7373,14 @@ impl TaskbarManager {
             ctrl_r,
         ) = {
             let bar = &mut self.bars[idx];
-            if (bar.hidden_for_fullscreen || bar.auto_hidden) && !allow_hidden {
+            if (bar.hidden_for_fullscreen
+                || bar.auto_hidden
+                || bar.pre_hidden_for_fullscreen_until.is_some())
+                && !allow_hidden
+            {
                 return;
             }
-            if bar.surface.device_generation != bar.surface_gen {
-                bar.surface_gen = bar.surface.device_generation;
-                bar.first_frame_presented = false;
-                bar.present_gen = 0;
-                bar.icons.clear();
-                bar.tray_bitmaps.clear();
-                bar.ime_icons.clear();
-                bar.mica_wallpaper = None;
-            }
+            device_recovered |= bar.sync_surface_generation();
             let sc = bar.scale;
             let bar_h = bar.bar_h as f32 / sc;
             let bar_top = (bar.bar_y - bar.ov_y) as f32 / sc;
@@ -5048,7 +7395,17 @@ impl TaskbarManager {
             } else {
                 cfg.material
             };
-            if eff_mat != BackdropMaterial::Solid && bar.wallpaper_luma.is_none() {
+            if matches!(eff_mat, BackdropMaterial::Mica | BackdropMaterial::MicaAlt) {
+                if bar.mica_wallpaper.is_none() {
+                    let (luma, mica) = crate::render::build_monitor_wallpaper_luma_and_mica(
+                        &bar.surface.dc, &bar.mon, bar.surface.device_generation,
+                    );
+                    bar.mica_wallpaper = Some(mica);
+                    if bar.wallpaper_luma.is_none() {
+                        bar.wallpaper_luma = Some(luma.map(std::rc::Rc::new));
+                    }
+                }
+            } else if eff_mat != BackdropMaterial::Solid && bar.wallpaper_luma.is_none() {
                 bar.wallpaper_luma = Some(
                     crate::render::sample_monitor_wallpaper_luma_grid(&bar.mon).map(std::rc::Rc::new)
                 );
@@ -5159,6 +7516,10 @@ impl TaskbarManager {
             p
         };
 
+        let base_clip_rc = compute_overlay_base_clip_rect(&self.bars[idx], cfg);
+        let mut icon_protrusions: Vec<RECT> = Vec::new();
+        let mut tooltip_protrusions: Vec<RECT> = Vec::new();
+
         {
             let bar = &mut self.bars[idx];
             let sc = bar.scale;
@@ -5169,13 +7530,6 @@ impl TaskbarManager {
             let cap_w = bar.bar_w as f32 / sc;
             let bar_top = (bar.bar_y - bar.ov_y) as f32 / sc;
 
-            if matches!(cfg.material, BackdropMaterial::Mica | BackdropMaterial::MicaAlt) && bar.mica_wallpaper.is_none() {
-                bar.mica_wallpaper = Some(crate::render::build_mica_wallpaper_cache(
-                    &bar.surface.dc,
-                    &bar.mon,
-                    bar.surface.device_generation,
-                ));
-            }
             let mica_crop = matches!(cfg.material, BackdropMaterial::Mica | BackdropMaterial::MicaAlt).then(|| (
                 D2D_RECT_F {
                     left: (bar.bar_x - bar.mon.bounds.left) as f32,
@@ -5199,8 +7553,10 @@ impl TaskbarManager {
 
             if is_dock {
                 let radius = cfg.dock_corner_radius.min(bar_h * 0.5);
-                crate::render::draw_atrium_dock_glass_ex(
+                bar.dock_surface_cache.draw(
                     dc,
+                    sc,
+                    bar.surface.device_generation,
                     cap_x,
                     bar_top,
                     cap_w,
@@ -5216,7 +7572,7 @@ impl TaskbarManager {
                     bar.surface.acrylic_noise_brush.as_ref(),
                 );
             } else {
-                bar.surface.draw_bar_material(
+                bar.surface.draw_bar_material_ex(
                     cap_x,
                     bar_top,
                     cap_w,
@@ -5227,6 +7583,7 @@ impl TaskbarManager {
                     eff_material,
                     bar.mica_wallpaper.as_ref(),
                     mica_crop,
+                    Some(cfg.bar_edge),
                 );
             }
 
@@ -5241,14 +7598,15 @@ impl TaskbarManager {
                 let (line_x, hit) = compute_show_desktop_rect(cap_x, cap_w, bar_top, bar_h, is_dock, right_pad);
                 bar.show_desktop_rect = hit;
                 let sd_ink = ink_for(hit.x, hit.w);
-                if bar.hovered_control == Some(BarControlKind::ShowDesktop) {
-                    let sd_x = line_x + 2.0;
-                    let sd_w = (hit.w - 4.0).max(6.0);
-                    draw_control_plate(&bar.surface, sd_x, ctrl_y, sd_w, ctrl_h, ctrl_r, plate_style_for(sd_x, sd_w), false);
-                    bar.surface.fast_fill_round_rect(line_x, bar_top + 10.0, 2.0, bar_h - 20.0, 1.0, sd_ink.text_secondary);
-                } else {
-                    bar.surface.fast_fill_rect(line_x, bar_top + 14.0, 1.0, bar_h - 28.0, sd_ink.border);
-                }
+                let sd_lv = bar.control_anim.plate_level(BarControlKind::ShowDesktop);
+                let sd_t = (sd_lv * 2.0).clamp(0.0, 1.0);
+                let sd_x = line_x + 2.0;
+                let sd_w = (hit.w - 4.0).max(6.0);
+                draw_control_plate_level(&bar.surface, sd_x, ctrl_y, sd_w, ctrl_h, ctrl_r, plate_style_for(sd_x, sd_w), sd_lv);
+                let line_w = 1.0 + sd_t;
+                let pad_v = 14.0 - 4.0 * sd_t;
+                let line_col = Rgba::lerp(sd_ink.border, sd_ink.text_secondary, sd_t);
+                bar.surface.fast_fill_round_rect(line_x, bar_top + pad_v, line_w, (bar_h - pad_v * 2.0).max(4.0), line_w * 0.5, line_col);
                 rx = line_x - 4.0;
             } else {
                 bar.show_desktop_rect = HitRect::new(0.0, 0.0, 0.0, 0.0);
@@ -5260,12 +7618,9 @@ impl TaskbarManager {
                 rx -= notif_w;
                 bar.notif_rect = HitRect::new(rx, ctrl_y, notif_w, ctrl_h);
                 let notif_ink = ink_for(rx, notif_w);
-                if open_flags.notif {
-                    draw_control_plate(&bar.surface, rx, ctrl_y, notif_w, ctrl_h, ctrl_r, plate_style_for(rx, notif_w), true);
-                } else if bar.hovered_control == Some(BarControlKind::Notifications) {
-                    draw_control_plate(&bar.surface, rx, ctrl_y, notif_w, ctrl_h, ctrl_r, plate_style_for(rx, notif_w), false);
-                }
-                let bell_col = if open_flags.notif { notif_ink.accent } else { notif_ink.text_primary };
+                draw_control_plate_level(&bar.surface, rx, ctrl_y, notif_w, ctrl_h, ctrl_r, plate_style_for(rx, notif_w), bar.control_anim.plate_level(BarControlKind::Notifications));
+                let bell_open_t = ((bar.control_anim.plate_level(BarControlKind::Notifications) - 0.5) * 2.0).clamp(0.0, 1.0);
+                let bell_col = Rgba::lerp(notif_ink.text_primary, notif_ink.accent, bell_open_t);
                 if cfg.dnd_enabled {
                     crate::render::draw_dnd_bell_zz(
                         engine,
@@ -5320,13 +7675,13 @@ impl TaskbarManager {
                 let st = unsafe { GetLocalTime() };
                 let time_fmt = taskbar_time_format(cfg);
                 let clock_key = taskbar_clock_key(cfg, &st);
-                let clock_sig = format!(
-                    "{lang:?}|{}|{}|{}|{}|{}",
+                let clock_sig = (
+                    lang,
                     cfg.show_clock_seconds,
-                    cfg.clock_time_format,
-                    cfg.clock_date_format,
                     cfg.clock_show_date,
                     cfg.clock_single_line,
+                    clock_format_hash(cfg.clock_time_format.as_bytes()),
+                    clock_format_hash(cfg.clock_date_format.as_bytes()),
                 );
                 if clock_key != bar.cached_clock_key || clock_sig != bar.cached_clock_sig {
                     bar.cached_clock_key = clock_key;
@@ -5370,11 +7725,16 @@ impl TaskbarManager {
                 rx -= clock_w;
                 bar.clock_rect = HitRect::new(rx, ctrl_y, clock_w, ctrl_h);
                 let clock_ink = ink_for(rx, clock_w);
-                if open_flags.cal {
-                    draw_control_plate(&bar.surface, rx, ctrl_y, clock_w, ctrl_h, ctrl_r, plate_style_for(rx, clock_w), true);
-                } else if bar.hovered_control == Some(BarControlKind::Clock) {
-                    draw_control_plate(&bar.surface, rx, ctrl_y, clock_w, ctrl_h, ctrl_r, plate_style_for(rx, clock_w), false);
-                }
+                draw_control_plate_level(
+                    &bar.surface,
+                    rx,
+                    ctrl_y,
+                    clock_w,
+                    ctrl_h,
+                    ctrl_r,
+                    plate_style_for(rx, clock_w),
+                    bar.control_anim.plate_level(BarControlKind::Clock),
+                );
                 if bar.cached_date_str.is_empty() {
                     bar.surface.fast_draw_text(&bar.cached_time_str, &engine.fonts.clock_bar, rx, ctrl_y, clock_w, ctrl_h, clock_ink.text_primary);
                 } else if cfg.clock_single_line {
@@ -5429,11 +7789,16 @@ impl TaskbarManager {
                     rx -= qs_w;
                     bar.qs_capsule_rect = HitRect::new(rx, ctrl_y, qs_w, ctrl_h);
                     let qs_ink = ink_for(rx, qs_w);
-                    if open_flags.qs {
-                        draw_control_plate(&bar.surface, rx, ctrl_y, qs_w, ctrl_h, ctrl_r, plate_style_for(rx, qs_w), true);
-                    } else if bar.hovered_control == Some(BarControlKind::QuickSettings) {
-                        draw_control_plate(&bar.surface, rx, ctrl_y, qs_w, ctrl_h, ctrl_r, plate_style_for(rx, qs_w), false);
-                    }
+                    draw_control_plate_level(
+                        &bar.surface,
+                        rx,
+                        ctrl_y,
+                        qs_w,
+                        ctrl_h,
+                        ctrl_r,
+                        plate_style_for(rx, qs_w),
+                        bar.control_anim.plate_level(BarControlKind::QuickSettings),
+                    );
                     for (gi, item) in qs_items.into_iter().enumerate() {
                         let gx = rx + 5.0 + gi as f32 * 22.0;
                         match item {
@@ -5484,11 +7849,9 @@ impl TaskbarManager {
                     rx -= qs_w;
                     bar.qs_capsule_rect = HitRect::new(rx, ctrl_y, qs_w, ctrl_h);
                     let qs_ink = ink_for(rx, qs_w);
-                    if open_flags.qs {
-                        draw_control_plate(&bar.surface, rx, ctrl_y, qs_w, ctrl_h, ctrl_r, plate_style_for(rx, qs_w), true);
-                    } else if bar.hovered_control == Some(BarControlKind::QuickSettings) {
-                        draw_control_plate(&bar.surface, rx, ctrl_y, qs_w, ctrl_h, ctrl_r, plate_style_for(rx, qs_w), false);
-                    }
+                    let qs_lv = bar.control_anim.plate_level(BarControlKind::QuickSettings);
+                    draw_control_plate_level(&bar.surface, rx, ctrl_y, qs_w, ctrl_h, ctrl_r, plate_style_for(rx, qs_w), qs_lv);
+                    let qs_open_t = ((qs_lv - 0.5) * 2.0).clamp(0.0, 1.0);
                     bar.surface.fast_draw_text(
                         "\u{E9E9}",
                         &engine.fonts.icon_md,
@@ -5496,7 +7859,7 @@ impl TaskbarManager {
                         ctrl_y,
                         qs_w,
                         ctrl_h,
-                        if open_flags.qs { qs_ink.accent } else { qs_ink.text_primary },
+                        Rgba::lerp(qs_ink.text_primary, qs_ink.accent, qs_open_t),
                     );
                     rx -= 4.0;
                 }
@@ -5510,9 +7873,16 @@ impl TaskbarManager {
                 rx -= brand_w;
                 bar.ime_brand_rect = HitRect::new(rx, ctrl_y, brand_w, ctrl_h);
                 let brand_ink = ink_for(rx, brand_w);
-                if bar.hovered_control == Some(BarControlKind::ImeBrand) {
-                    draw_control_plate(&bar.surface, rx, ctrl_y, brand_w, ctrl_h, ctrl_r, plate_style_for(rx, brand_w), false);
-                }
+                draw_control_plate_level(
+                    &bar.surface,
+                    rx,
+                    ctrl_y,
+                    brand_w,
+                    ctrl_h,
+                    ctrl_r,
+                    plate_style_for(rx, brand_w),
+                    bar.control_anim.plate_level(BarControlKind::ImeBrand),
+                );
                 if let Some(bmp) = bar.ime_icons.get(dc, &ime.icon_file, ime.icon_index) {
                     let dst = D2D_RECT_F {
                         left: rx + 5.0,
@@ -5539,9 +7909,16 @@ impl TaskbarManager {
                     rx -= mode_w;
                     bar.ime_mode_rect = HitRect::new(rx, ctrl_y, mode_w, ctrl_h);
                     let mode_ink = ink_for(rx, mode_w);
-                    if bar.hovered_control == Some(BarControlKind::ImeMode) {
-                        draw_control_plate(&bar.surface, rx, ctrl_y, mode_w, ctrl_h, ctrl_r, plate_style_for(rx, mode_w), false);
-                    }
+                    draw_control_plate_level(
+                        &bar.surface,
+                        rx,
+                        ctrl_y,
+                        mode_w,
+                        ctrl_h,
+                        ctrl_r,
+                        plate_style_for(rx, mode_w),
+                        bar.control_anim.plate_level(BarControlKind::ImeMode),
+                    );
                     if let Some(bmp) = ime
                         .mode_icon
                         .as_ref()
@@ -5574,11 +7951,17 @@ impl TaskbarManager {
                     if bar.hovered_control == Some(BarControlKind::ImeMode) {
                         bar.hovered_control = None;
                     }
+                    if bar.ctx_locked_control == Some(BarControlKind::ImeMode) {
+                        bar.ctx_locked_control = None;
+                    }
                 }
                 rx -= 4.0;
             } else {
                 bar.ime_brand_rect = HitRect::new(0.0, 0.0, 0.0, 0.0);
                 bar.ime_mode_rect = HitRect::new(0.0, 0.0, 0.0, 0.0);
+                if matches!(bar.ctx_locked_control, Some(BarControlKind::ImeBrand | BarControlKind::ImeMode)) {
+                    bar.ctx_locked_control = None;
+                }
             }
 
             let mon_w_est = crate::taskbar::monitor::compute_monitor_width(
@@ -5587,7 +7970,7 @@ impl TaskbarManager {
                 Lang::resolve(cfg.language),
             );
             let incoming_drag = if show_tray && incoming_target_idx == Some(idx) {
-                self.incoming_promote_drag.clone()
+                self.incoming_promote_drag.as_ref()
             } else {
                 None
             };
@@ -5596,7 +7979,8 @@ impl TaskbarManager {
             } else {
                 10.0
             };
-            let min_left_reserve = left_pad_min + lead_w + 34.0;
+            let desired_app_floor = ((rx - cap_x - left_pad_min - lead_w) * 0.30).clamp(56.0, 160.0);
+            let min_left_reserve = left_pad_min + lead_w + desired_app_floor;
             let plugin_res = if is_proxy_host && self.plugin_width_px > 0 {
                 self.plugin_width_px as f32 / sc + 10.0
             } else {
@@ -5628,14 +8012,16 @@ impl TaskbarManager {
 
             bar.tray_rects.clear();
             if show_tray {
-                let inc_drag_key = incoming_drag.as_ref().map(|inc| inc.key.as_str());
-                let promoted_view: Vec<&TrayIconEntry> = self
-                    .tray_promoted
-                    .iter()
+                let tray_bitmaps = if bar.surface.device_generation == 0 {
+                    &mut self.tray_bitmaps
+                } else {
+                    &mut bar.recovered_tray_bitmaps
+                };
+                let inc_drag_key = incoming_drag.map(|inc| inc.key.as_str());
+                let promoted_view = self.tray_promoted.iter().enumerate()
                     .take(budget.visible_promoted)
-                    .filter(|ic| inc_drag_key != Some(ic.key.as_str()))
-                    .collect();
-                let prom_count = promoted_view.len();
+                    .filter(|(_, ic)| inc_drag_key != Some(ic.key.as_str()));
+                let prom_count = promoted_view.clone().count();
                 while bar.tray_x_offsets.len() < prom_count {
                     bar.tray_x_offsets.push(Spring::new(0.0, 0.16, 0.10));
                 }
@@ -5645,7 +8031,7 @@ impl TaskbarManager {
                     0.0
                 };
 
-                let incoming_insert: Option<(usize, f32, IncomingPromoteDrag)> = if let Some(inc) = incoming_drag {
+                let incoming_insert = if let Some(inc) = incoming_drag {
                     let inc_lx = (inc.screen_x - bar.ov_x) as f32 / sc;
                     let gap_extra = tw + if prom_count > 0 { tgap } else { 0.0 };
                     let est_right = rx;
@@ -5667,7 +8053,7 @@ impl TaskbarManager {
                     None
                 };
 
-                let mut tray_floating_draw: Option<(HitRect, TrayIconEntry)> = None;
+                let mut tray_floating_draw = None;
                 let has_gap_slot = incoming_insert.is_some();
                 if prom_count > 0 || has_gap_slot {
                     let gap_extra = if has_gap_slot {
@@ -5676,12 +8062,12 @@ impl TaskbarManager {
                         0.0
                     };
                     rx -= base_total_tw + gap_extra;
-                    for (ti, &ic) in promoted_view.iter().enumerate() {
+                    for (slot, (ti, ic)) in promoted_view.enumerate() {
                         let ox = bar.tray_x_offsets.get(ti).map(|sp| sp.value).unwrap_or(0.0);
                         let shifted_slot = if let Some((ins_idx, _, _)) = &incoming_insert {
-                            if ti >= *ins_idx { ti + 1 } else { ti }
+                            if slot >= *ins_idx { slot + 1 } else { slot }
                         } else {
-                            ti
+                            slot
                         };
                         let base_tx = rx + shifted_slot as f32 * (tw + tgap);
                         let tr = HitRect::new(base_tx, ctrl_y, tw, ctrl_h);
@@ -5699,13 +8085,13 @@ impl TaskbarManager {
                                     } else {
                                         Rgba::new(0, 0, 0, 0.05)
                                     };
-                                    bar.surface.fast_fill_round_rect(tr.x, tr.y, tr.w, tr.h, 6.0, slot_fill);
+                                    bar.surface.fast_fill_round_rect(tr.x, tr.y, tr.w, tr.h, ctrl_r, slot_fill);
                                     bar.surface.fast_stroke_round_rect(
                                         tr.x + 0.5,
                                         tr.y + 0.5,
                                         tr.w - 1.0,
                                         tr.h - 1.0,
-                                        6.0,
+                                        (ctrl_r - 0.5).max(0.0),
                                         1.0,
                                         slot_ink.accent.with_alpha(0.32),
                                     );
@@ -5719,7 +8105,7 @@ impl TaskbarManager {
                                     draw_tray_icon_or_fallback_alpha(
                                         dc,
                                         engine,
-                                        &mut bar.tray_bitmaps,
+                                        tray_bitmaps,
                                         ic,
                                         slot_ink.dark_backdrop,
                                         &slot_pal,
@@ -5729,46 +8115,87 @@ impl TaskbarManager {
                                 }
                                 tray_floating_draw = Some((
                                     HitRect::new(bar.tray_drag_lx - tw * 0.5, tr.y, tw, tr.h),
-                                    ic.clone(),
+                                    ic,
                                 ));
                             }
                         } else {
                             let rect_idx = bar.tray_rects.len();
                             let item_ink = ink_for(draw_tx, tr.w);
-                            if is_drag {
-                                draw_control_plate(&bar.surface, draw_tx, ctrl_y, tr.w, ctrl_h, ctrl_r, plate_style_for(draw_tx, tr.w), true);
-                            } else if bar.hovered_control == Some(BarControlKind::TrayItem(rect_idx)) && !bar.tray_drag_active {
-                                draw_control_plate(&bar.surface, draw_tx, ctrl_y, tr.w, ctrl_h, ctrl_r, plate_style_for(draw_tx, tr.w), false);
-                            }
-                            let dst = D2D_RECT_F {
-                                left: draw_tx + (tw - 16.0) * 0.5,
-                                top: tr.y + (tr.h - 16.0) * 0.5,
-                                right: draw_tx + (tw + 16.0) * 0.5,
-                                bottom: tr.y + (tr.h + 16.0) * 0.5,
+                            let motion = if !is_drag {
+                                self.tray_attention.motion(&ic.key, now)
+                            } else {
+                                Default::default()
                             };
+                            if let Some(active) = resolve_control_plate_active(
+                                is_drag || bar.ctx_locked_control == Some(BarControlKind::TrayItem(rect_idx)),
+                                bar.hovered_control == Some(BarControlKind::TrayItem(rect_idx)) && !bar.tray_drag_active,
+                            ) {
+                                draw_control_plate(&bar.surface, draw_tx, ctrl_y, tr.w, ctrl_h, ctrl_r, plate_style_for(draw_tx, tr.w), active);
+                            }
+                            let attention = AttentionFrame::for_tray(
+                                tray_effect,
+                                motion,
+                                item_ink.dark_backdrop,
+                                anims_enabled,
+                            );
+                            if attention.plate_fill.a > 0.0 {
+                                bar.surface.fast_fill_round_rect(draw_tx, ctrl_y, tr.w, ctrl_h, ctrl_r, attention.plate_fill);
+                            }
+                            if attention.plate_border.a > 0.0 {
+                                bar.surface.fast_stroke_round_rect(
+                                    draw_tx + 0.5,
+                                    ctrl_y + 0.5,
+                                    tr.w - 1.0,
+                                    ctrl_h - 1.0,
+                                    ctrl_r,
+                                    1.0,
+                                    attention.plate_border,
+                                );
+                            }
+                            let tw_ico = 16.0 * attention.scale_x;
+                            let th_ico = 16.0 * attention.scale_y;
+                            let foot_anchor = (16.0 - th_ico) * 0.5 * (-lift_direction);
+                            let lift = 5.5 * attention.lift * lift_direction;
+                            let cx_ico = draw_tx + tw * 0.5;
+                            let cy_ico = tr.y + tr.h * 0.5 + lift + foot_anchor;
+                            let dst = D2D_RECT_F {
+                                left: cx_ico - tw_ico * 0.5,
+                                top: cy_ico - th_ico * 0.5,
+                                right: cx_ico + tw_ico * 0.5,
+                                bottom: cy_ico + th_ico * 0.5,
+                            };
+                            if let Some(r) = base_clip_rc.and_then(|brc| {
+                                collect_protruding_rect(brc, dst, 2.0, bar.scale, bar.ov_w, bar.ov_h)
+                            }) {
+                                icon_protrusions.push(r);
+                            }
                             let item_pal = pal_with_ink(item_ink);
-                            draw_tray_icon_or_fallback(
+                            draw_tray_icon_or_fallback_alpha(
                                 dc,
                                 engine,
-                                &mut bar.tray_bitmaps,
+                                tray_bitmaps,
                                 ic,
                                 item_ink.dark_backdrop,
                                 &item_pal,
                                 dst,
+                                attention.opacity,
                             );
                         }
-                        bar.tray_rects.push((tr, ic.clone()));
+                        bar.tray_rects.push((tr, ti));
                     }
 
                     // Render ghosted original icon preview at incoming target slot + crisp original icon under cursor
                     if let Some((ins_idx, inc_lx, inc)) = incoming_insert {
-                        let inc_entry = self
+                        let fallback;
+                        let inc_entry = if let Some(icon) = self
                             .tray_overflow_list
                             .iter()
                             .chain(self.tray_promoted.iter())
                             .find(|e| e.key == inc.key)
-                            .cloned()
-                            .unwrap_or_else(|| TrayIconEntry {
+                        {
+                            icon
+                        } else {
+                            fallback = TrayIconEntry {
                                 key: inc.key.clone(),
                                 stable_id: inc.id.clone(),
                                 owner_hwnd: 0,
@@ -5786,7 +8213,10 @@ impl TaskbarManager {
                                 hidden: false,
                                 version: 4,
                                 show_standard_tip: true,
-                            });
+                                attention: Default::default(),
+                            };
+                            &fallback
+                        };
                         let gx = rx + ins_idx as f32 * (tw + tgap);
                         let gy = bar_top + 5.0;
                         let gh = (bar_h - 10.0).max(20.0);
@@ -5795,13 +8225,13 @@ impl TaskbarManager {
                         } else {
                             Rgba::new(0, 0, 0, 0.05)
                         };
-                        bar.surface.fast_fill_round_rect(gx, gy, tw, gh, 6.0, slot_fill);
+                        bar.surface.fast_fill_round_rect(gx, gy, tw, gh, ctrl_r, slot_fill);
                         bar.surface.fast_stroke_round_rect(
                             gx + 0.5,
                             gy + 0.5,
                             tw - 1.0,
                             gh - 1.0,
-                            6.0,
+                            (ctrl_r - 0.5).max(0.0),
                             1.0,
                             pal.accent.with_alpha(0.32),
                         );
@@ -5814,8 +8244,8 @@ impl TaskbarManager {
                         draw_tray_icon_or_fallback_alpha(
                             dc,
                             engine,
-                            &mut bar.tray_bitmaps,
-                            &inc_entry,
+                            tray_bitmaps,
+                            inc_entry,
                             dark_mode,
                             &pal,
                             g_dst,
@@ -5830,11 +8260,16 @@ impl TaskbarManager {
                             right: fcx + isz * 0.5,
                             bottom: fcy + isz * 0.5,
                         };
+                        if let Some(r) = base_clip_rc.and_then(|brc| {
+                            collect_protruding_rect(brc, dst, 3.0, bar.scale, bar.ov_w, bar.ov_h)
+                        }) {
+                            icon_protrusions.push(r);
+                        }
                         draw_tray_icon_or_fallback(
                             dc,
                             engine,
-                            &mut bar.tray_bitmaps,
-                            &inc_entry,
+                            tray_bitmaps,
+                            inc_entry,
                             dark_mode,
                             &pal,
                             dst,
@@ -5843,28 +8278,80 @@ impl TaskbarManager {
                     rx -= 4.0;
                 }
 
-                // Tray Overflow ^ Chevron (flips when open!)
+                // Tray Overflow Chevron (rotates smoothly between closed and open)
                 let chev_w = 24.0;
                 rx -= chev_w;
                 bar.tray_overflow_rect = HitRect::new(rx, ctrl_y, chev_w, ctrl_h);
                 let chev_ink = ink_for(rx, chev_w);
-                if bar.tray_drag_over_overflow || overflow_open {
-                    draw_control_plate(&bar.surface, rx, ctrl_y, chev_w, ctrl_h, ctrl_r, plate_style_for(rx, chev_w), true);
-                } else if bar.hovered_control == Some(BarControlKind::TrayOverflow) {
-                    draw_control_plate(&bar.surface, rx, ctrl_y, chev_w, ctrl_h, ctrl_r, plate_style_for(rx, chev_w), false);
-                }
-                let chev_glyph = match (expand_downward, overflow_open) {
-                    (true, false) | (false, true) => "\u{E70D}",
-                    (false, false) | (true, true) => "\u{E70E}",
-                };
-                bar.surface.fast_draw_text(
-                    chev_glyph,
-                    &engine.fonts.icon_sm,
+                draw_control_plate_level(
+                    &bar.surface,
                     rx,
                     ctrl_y,
                     chev_w,
                     ctrl_h,
-                    if bar.tray_drag_over_overflow || overflow_open { chev_ink.accent } else { chev_ink.text_secondary },
+                    ctrl_r,
+                    plate_style_for(rx, chev_w),
+                    bar.control_anim.plate_level(BarControlKind::TrayOverflow),
+                );
+                let any_over_tray_attention = !tray_overflow_open_here
+                    && !self.tray_attention.is_empty()
+                    && self
+                        .tray_promoted
+                        .iter()
+                        .skip(budget.visible_promoted)
+                        .chain(&self.tray_overflow_list)
+                        .any(|icon| self.tray_attention.contains(&icon.key));
+                let overflow_motion = if any_over_tray_attention {
+                    self.tray_attention.strongest_motion(
+                        self.tray_promoted
+                            .iter()
+                            .skip(budget.visible_promoted)
+                            .chain(&self.tray_overflow_list)
+                            .map(|icon| icon.key.as_str()),
+                        now,
+                    )
+                } else {
+                    Default::default()
+                };
+                let attention = AttentionFrame::for_tray(
+                    tray_effect,
+                    overflow_motion,
+                    chev_ink.dark_backdrop,
+                    anims_enabled,
+                );
+                if attention.plate_fill.a > 0.0 {
+                    bar.surface.fast_fill_round_rect(rx, ctrl_y, chev_w, ctrl_h, ctrl_r, attention.plate_fill);
+                }
+                if attention.plate_border.a > 0.0 {
+                    bar.surface.fast_stroke_round_rect(
+                        rx + 0.5,
+                        ctrl_y + 0.5,
+                        chev_w - 1.0,
+                        ctrl_h - 1.0,
+                        ctrl_r,
+                        1.0,
+                        attention.plate_border,
+                    );
+                }
+                let open_t = bar.control_anim.tray_chevron_open.value.clamp(0.0, 1.0);
+                let angle_deg = tray_chevron_angle_deg(expand_downward, open_t);
+                let chev_col = if any_over_tray_attention {
+                    Rgba::new(251, 146, 60, 1.0)
+                } else {
+                    Rgba::lerp(chev_ink.text_secondary, chev_ink.accent, open_t)
+                };
+                let press_nudge = if bar.pressed_control == Some(BarControlKind::TrayOverflow) {
+                    if expand_downward { 1.0 } else { -1.0 }
+                } else {
+                    0.0
+                };
+                bar.surface.fast_draw_chevron(
+                    rx + chev_w * 0.5,
+                    ctrl_y + ctrl_h * 0.5 + 4.5 * attention.lift * lift_direction + press_nudge,
+                    9.5,
+                    1.35,
+                    angle_deg,
+                    chev_col,
                 );
 
                 // Render dragged outer tray icon cleanly above the chevron and neighbor icons
@@ -5882,13 +8369,18 @@ impl TaskbarManager {
                         right: fcx + isz * 0.5,
                         bottom: fcy + isz * 0.5,
                     };
+                    if let Some(r) = base_clip_rc.and_then(|brc| {
+                        collect_protruding_rect(brc, dst, 3.0, bar.scale, bar.ov_w, bar.ov_h)
+                    }) {
+                        icon_protrusions.push(r);
+                    }
                     let f_ink = ink_for(ftr.x, ftr.w);
                     let f_pal = pal_with_ink(f_ink);
                     draw_tray_icon_or_fallback(
                         dc,
                         engine,
-                        &mut bar.tray_bitmaps,
-                        &f_ic,
+                        tray_bitmaps,
+                        f_ic,
                         f_ink.dark_backdrop,
                         &f_pal,
                         dst,
@@ -5911,17 +8403,6 @@ impl TaskbarManager {
                         right: bar.ov_x + ((bar.tray_overflow_rect.x + bar.tray_overflow_rect.w) * sc).round() as i32,
                         bottom: bar.ov_y + ((bar.tray_overflow_rect.y + bar.tray_overflow_rect.h) * sc).round() as i32,
                     };
-                    for (tr, ic) in &bar.tray_rects {
-                        proxy_icon_rects.push((
-                            ic.clone(),
-                            RECT {
-                                left: bar.ov_x + (tr.x * sc).round() as i32,
-                                top: bar.ov_y + (tr.y * sc).round() as i32,
-                                right: bar.ov_x + ((tr.x + tr.w) * sc).round() as i32,
-                                bottom: bar.ov_y + ((tr.y + tr.h) * sc).round() as i32,
-                            },
-                        ));
-                    }
                 }
             } else {
                 bar.tray_overflow_rect = HitRect::new(0.0, 0.0, 0.0, 0.0);
@@ -5933,8 +8414,22 @@ impl TaskbarManager {
                     rx -= mon_w + 4.0;
                     bar.sys_monitor_rect = HitRect::new(rx, ctrl_y, mon_w, ctrl_h);
                     let hov = bar.hovered_control == Some(BarControlKind::SysMonitor);
+                    let mon_active = open_flags.monitor_panel;
                     let mon_plate = plate_style_for(rx, mon_w);
                     let mon_ink = ink_for(rx, mon_w);
+                    let mon_lv = bar.control_anim.plate_level(BarControlKind::SysMonitor);
+                    let mon_style = if mon_lv > 0.004 {
+                        let (fill, border) = if mon_lv <= 0.5 {
+                            let t = mon_lv * 2.0;
+                            (mon_plate.hover_fill.with_alpha(mon_plate.hover_fill.a * t), mon_plate.hover_border.with_alpha(mon_plate.hover_border.a * t))
+                        } else {
+                            let t = (mon_lv - 0.5) * 2.0;
+                            (Rgba::lerp(mon_plate.hover_fill, mon_plate.active_fill, t), Rgba::lerp(mon_plate.hover_border, mon_plate.active_border, t))
+                        };
+                        Some((fill, border))
+                    } else {
+                        None
+                    };
                     crate::taskbar::monitor::draw_monitor_strip(
                         &bar.surface.dc,
                         &engine,
@@ -5945,9 +8440,9 @@ impl TaskbarManager {
                         ctrl_y,
                         ctrl_h,
                         mon_ink.dark_backdrop,
-                        hov,
+                        mon_active || hov || mon_lv > 0.004,
                         ctrl_r,
-                        Some((mon_plate.hover_fill, mon_plate.hover_border)),
+                        mon_style,
                     );
                     rx -= 4.0;
                 } else {
@@ -6025,9 +8520,26 @@ impl TaskbarManager {
         bar.eff_icon_gap = layout.eff_icon_gap;
 
         // Dock App Slots for visible entries only (overflowed apps move cleanly to `···`)
+        let min_left_pad = if is_dock {
+            compute_dock_side_padding(cfg.dock_padding, cfg.dock_corner_radius, bar_h)
+        } else {
+            6.0
+        };
+        let min_apps_x = if layout.align_f > 0.0 {
+            cap_x + min_left_pad + lead_w
+        } else {
+            layout.apps_origin_x
+        };
+        let max_apps_right = if layout.has_overflow {
+            (bar.right_reserve_x - 40.0)
+                .max(layout.overflow_btn_x - 6.0)
+                .max(min_apps_x)
+        } else {
+            bar.right_reserve_x.max(min_apps_x)
+        };
         let vis_scales = &bar.anim.scales[..layout.visible_count.min(bar.anim.scales.len())];
         let vis_bounces = &bar.anim.bounces[..layout.visible_count.min(bar.anim.bounces.len())];
-        bar.slots = compute_dock_slots(
+        bar.slots = compute_dock_slots_bounded(
             vis_scales,
             vis_bounces,
             layout.eff_icon_size,
@@ -6037,7 +8549,61 @@ impl TaskbarManager {
             bar_h,
             layout.align_f,
             expand_downward,
+            min_apps_x,
+            max_apps_right,
         );
+        let eff_overflow_btn_x = if layout.has_overflow {
+            let last_right = bar
+                .slots
+                .last()
+                .map(|s| s.center_x + s.size * 0.5)
+                .unwrap_or(layout.apps_origin_x);
+            let max_ob_x = (bar.right_reserve_x - 34.0).max(layout.overflow_btn_x);
+            (last_right + 6.0).clamp(layout.overflow_btn_x, max_ob_x)
+        } else {
+            layout.overflow_btn_x
+        };
+        if layout.has_overflow {
+            bar.app_overflow_rect = HitRect::new(eff_overflow_btn_x, ctrl_y, 34.0, ctrl_h);
+        }
+        let first_slot_left = bar
+            .slots
+            .first()
+            .map(|s| s.center_x - s.size * 0.5)
+            .unwrap_or(layout.apps_origin_x);
+        let eff_group_left = if !bar.slots.is_empty() && layout.align_f > 0.0 {
+            (first_slot_left - lead_w).max(cap_x + min_left_pad)
+        } else {
+            layout.group_left
+        };
+        if !bar.drag_active && !bar.tray_drag_active && bar.ctx_locked_cursor_x.is_none() {
+            if let Some((lx, ly)) = bar.cursor_local {
+                let blocked_by_ctrl = lx < first_slot_left
+                    || lx > max_apps_right
+                    || (layout.has_overflow && lx >= eff_overflow_btn_x)
+                    || bar.control_at(lx, ly).is_some_and(|c| {
+                        !matches!(
+                            c,
+                            BarControlKind::Start
+                                | BarControlKind::Search
+                                | BarControlKind::TaskView
+                        )
+                    });
+                let live_slot = if blocked_by_ctrl {
+                    None
+                } else {
+                    bar.slots.iter().position(|slot| {
+                        lx >= slot.hit_rect.left as f32
+                            && lx <= slot.hit_rect.right as f32
+                            && ly >= slot.hit_rect.top as f32
+                            && ly <= slot.hit_rect.bottom as f32
+                    })
+                };
+                if live_slot != bar.hovered_slot {
+                    bar.hovered_slot = live_slot;
+                }
+            }
+        }
         if cfg.animations_enabled && cfg.hover_bounce_enabled {
             let max_bounce_pad = cfg.hover_bounce_height.max(0.0).ceil() as i32;
             if max_bounce_pad > 0 {
@@ -6058,53 +8624,46 @@ impl TaskbarManager {
             layout.visible_count as f32 * layout.eff_icon_size
                 + (layout.visible_count - 1) as f32 * layout.eff_icon_gap
         };
-        let apps_expanded_w = if bar.slots.is_empty() {
-            0.0
-        } else {
-            let sum_w: f32 = bar.slots.iter().map(|s| s.size).sum();
-            sum_w + (bar.slots.len().saturating_sub(1) as f32) * layout.eff_icon_gap
-        };
-        let expand_shift = (apps_expanded_w - apps_base_w).max(0.0) * layout.align_f;
-        let min_left_pad = if is_dock {
-            compute_dock_side_padding(cfg.dock_padding, cfg.dock_corner_radius, bar_h)
-        } else {
-            6.0
-        };
-        let eff_group_left = (layout.group_left - expand_shift).max(cap_x + min_left_pad);
 
         if let Some((_, _, _, _, tl_px, _)) = proxy_geom {
-            let apps_left_px = ((eff_group_left - cap_x) * bar.scale).round().max(0.0) as i32;
-            let apps_right_log = if layout.has_overflow {
-                layout.overflow_btn_x + 34.0
-            } else if let Some(last_s) = bar.slots.last() {
-                last_s.center_x + last_s.size * 0.5
-            } else {
-                eff_group_left + lead_w
-            };
-            let max_apps_r = (tl_px - (self.plugin_width_px.max(160) + 12)).max(apps_left_px + 40);
-            let apps_right_px = (((apps_right_log - cap_x) * bar.scale).round() as i32)
-                .clamp(apps_left_px + 40, max_apps_r);
-            proxy_apps_px = Some((apps_left_px, apps_right_px));
+            proxy_apps_px = Some(compute_resting_proxy_apps_px(
+                layout.group_left,
+                layout.apps_origin_x,
+                apps_base_w,
+                lead_w,
+                layout.has_overflow,
+                layout.overflow_btn_x,
+                cap_x,
+                bar.scale,
+                tl_px,
+                self.plugin_width_px,
+            ));
         }
 
         // Start Button
         let start_w = START_BUTTON_WIDTH;
         bar.start_rect = HitRect::new(eff_group_left, ctrl_y, start_w, ctrl_h);
-        let start_hov = bar.hovered_control == Some(BarControlKind::Start);
         let start_ink = ink_for(bar.start_rect.x, start_w);
-        if open_flags.start {
-            draw_control_plate(&bar.surface, bar.start_rect.x, ctrl_y, start_w, ctrl_h, ctrl_r, plate_style_for(bar.start_rect.x, start_w), true);
-        } else if start_hov {
-            draw_control_plate(&bar.surface, bar.start_rect.x, ctrl_y, start_w, ctrl_h, ctrl_r, plate_style_for(bar.start_rect.x, start_w), false);
-        }
-        draw_win11_start_emblem(
+        draw_control_plate_level(
+            &bar.surface,
+            bar.start_rect.x,
+            ctrl_y,
+            start_w,
+            ctrl_h,
+            ctrl_r,
+            plate_style_for(bar.start_rect.x, start_w),
+            bar.control_anim.plate_level(BarControlKind::Start),
+        );
+        let start_hover_t = bar.control_anim.start_hover.value.clamp(0.0, 1.0);
+        let start_press_t = bar.control_anim.start_press.value.clamp(0.0, 1.0);
+        draw_win11_start_emblem_animated(
             &bar.surface.dc,
             bar.start_rect.x + start_w * 0.5,
             bar_top + bar_h * 0.5,
             (bar_h * 0.47).clamp(18.0, 26.0),
             start_ink.dark_backdrop,
-            start_hov || open_flags.start,
-            false,
+            1.0 + 0.045 * start_hover_t - 0.14 * start_press_t,
+            start_hover_t,
         );
 
         // Search Button (per-monitor component scope)
@@ -6114,17 +8673,26 @@ impl TaskbarManager {
             let search_w = SEARCH_BUTTON_WIDTH;
             bar.search_rect = HitRect::new(search_x, ctrl_y, search_w, ctrl_h);
             let search_ink = ink_for(search_x, search_w);
-            if open_flags.search {
-                draw_control_plate(&bar.surface, search_x, ctrl_y, search_w, ctrl_h, ctrl_r, plate_style_for(search_x, search_w), true);
-            } else if bar.hovered_control == Some(BarControlKind::Search) {
-                draw_control_plate(&bar.surface, search_x, ctrl_y, search_w, ctrl_h, ctrl_r, plate_style_for(search_x, search_w), false);
-            }
-            draw_win11_search_icon(
+            let search_plate_lv = bar.control_anim.plate_level(BarControlKind::Search);
+            draw_control_plate_level(
+                &bar.surface,
+                search_x,
+                ctrl_y,
+                search_w,
+                ctrl_h,
+                ctrl_r,
+                plate_style_for(search_x, search_w),
+                search_plate_lv,
+            );
+            let search_open_t = ((search_plate_lv - 0.5) * 2.0).clamp(0.0, 1.0);
+            draw_win11_search_icon_animated(
                 &bar.surface.dc,
                 search_x + search_w * 0.5,
                 bar_top + bar_h * 0.5,
                 (bar_h * 0.40).clamp(16.0, 22.0),
-                if open_flags.search { search_ink.accent } else { search_ink.text_primary },
+                Rgba::lerp(search_ink.text_primary, search_ink.accent, search_open_t),
+                bar.control_anim.search_hover.value.clamp(0.0, 1.0),
+                bar.control_anim.search_press.value.clamp(0.0, 1.0),
             );
             next_control_x += search_w + LEADING_BUTTON_GAP;
         } else {
@@ -6135,18 +8703,26 @@ impl TaskbarManager {
             let r = HitRect::new(next_control_x, ctrl_y, TASK_VIEW_BUTTON_WIDTH, ctrl_h);
             bar.task_view_rect = r;
             let tv_ink = ink_for(r.x, r.w);
-            if bar.hovered_control == Some(BarControlKind::TaskView) {
-                draw_control_plate(&bar.surface, r.x, r.y, r.w, r.h, ctrl_r, plate_style_for(r.x, r.w), false);
-            }
-            let tv_hov = bar.hovered_control == Some(BarControlKind::TaskView);
-            crate::render::draw_win11_task_view_icon(
+            draw_control_plate_level(
+                &bar.surface,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                ctrl_r,
+                plate_style_for(r.x, r.w),
+                bar.control_anim.plate_level(BarControlKind::TaskView),
+            );
+            let tv_spread = bar.control_anim.task_view_spread.value.clamp(0.0, 1.0);
+            let tv_press = bar.control_anim.task_view_press.value.clamp(0.0, 1.0);
+            draw_win11_task_view_icon_animated(
                 &bar.surface.dc,
                 r.x + r.w * 0.5,
                 r.y + r.h * 0.5,
                 (bar_h * 0.46).clamp(18.0, 25.0),
                 tv_ink.dark_backdrop,
-                tv_hov,
-                false,
+                tv_spread,
+                1.0 + 0.04 * tv_spread - 0.10 * tv_press,
             );
         } else {
             bar.task_view_rect = HitRect::new(0.0, 0.0, 0.0, 0.0);
@@ -6154,8 +8730,15 @@ impl TaskbarManager {
 
         // Strict horizontal clip so Dock icons NEVER overlap `···` or right-side status icons on narrow displays
         let dc = &bar.surface.dc;
+        let generation = bar.surface.device_generation;
+        let icons = app_icon_cache_for_bar(
+            generation,
+            &mut self.icons,
+            &mut bar.recovered_icons,
+            main_hwnd,
+        );
         let app_clip_right = if layout.has_overflow {
-            layout.overflow_btn_x - 2.0
+            eff_overflow_btn_x - 2.0
         } else {
             right_reserve_for_apps
         };
@@ -6177,6 +8760,7 @@ impl TaskbarManager {
         } else {
             None
         };
+        let mut deferred_app_tooltip: Option<(String, f32, f32)> = None;
         for (i, entry) in bar.entries.iter().take(layout.visible_count).enumerate() {
             let Some(slot) = bar.slots.get(i) else {
                 continue;
@@ -6204,10 +8788,12 @@ impl TaskbarManager {
                     slot_ink.accent.with_alpha(0.32),
                 );
                 let g_sz = slot.size;
-                if let Some(bmp) = bar
-                    .icons
-                    .get_or_extract(dc, &entry.key, &entry.icon_source, entry.icon_hwnd)
-                {
+                if let Some(bmp) = icons.get_or_enqueue_for_generation(
+                    generation,
+                    &entry.key,
+                    &entry.icon_source,
+                    entry.icon_hwnd,
+                ) {
                     let dst = D2D_RECT_F {
                         left: slot.center_x - g_sz * 0.5,
                         top: slot.center_y - g_sz * 0.5,
@@ -6262,106 +8848,153 @@ impl TaskbarManager {
             let is_hov = bar.hovered_slot == Some(i) && !bar.drag_active;
             let multi_win = entry.windows.len() > 1;
             let (hb_lift, hb_scale) = bar.anim.hover_bounce_transform(i, self.cfg.hover_bounce_height);
+            let motion = if !bar.drag_active {
+                self.app_attention.motion(&entry.key, now)
+            } else {
+                Default::default()
+            };
             let press_mul = if bar.pressed_slot == Some(i) && !bar.drag_active { 0.90 } else { 1.0 };
             let draw_sz = slot.size * press_mul * (1.0 + hb_scale);
-            let draw_cy = slot.center_y + if expand_downward { hb_lift } else { -hb_lift };
-
+            let plate_cy = slot.center_y;
             let rest_sz = layout.eff_icon_size.max(16.0);
             let rest_cy = bar_top + bar_h * 0.5;
             let zoom_ratio = (draw_sz / rest_sz).clamp(0.85, 2.2);
-            let lift_dy = draw_cy - rest_cy;
-            let rest_plate_w = (rest_sz + 10.0).max(28.0);
-            let rest_plate_h = (bar_h - 8.0).max(24.0);
-            let plate_w = (rest_plate_w * zoom_ratio).max(draw_sz + 8.0);
-            let plate_h = (rest_plate_h * zoom_ratio).max(draw_sz + 6.0);
-            let plate_x = cx - plate_w * 0.5;
-            let plate_y = draw_cy - plate_h * 0.5;
+            let lift_dy = plate_cy - rest_cy;
+            let prev_gap = i
+                .checked_sub(1)
+                .and_then(|pi| bar.slots.get(pi))
+                .map(|p| (slot.center_x - slot.size * 0.5) - (p.center_x + p.size * 0.5));
+            let next_gap = bar
+                .slots
+                .get(i + 1)
+                .map(|n| (n.center_x - n.size * 0.5) - (slot.center_x + slot.size * 0.5));
+            let neighbor_gap = match (prev_gap, next_gap) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => layout.eff_icon_gap,
+            }
+            .max(0.0);
+            let (plate_x, plate_y, plate_w, plate_h, plate_r) = compute_app_slot_plate_rect(
+                cx,
+                plate_cy,
+                draw_sz,
+                rest_sz,
+                bar_top,
+                bar_h,
+                expand_downward,
+                entry.is_running(),
+                neighbor_gap,
+            );
             let slot_plate = plate_style_for(plate_x, plate_w);
             let slot_ink = ink_for(plate_x, plate_w);
-            if is_dock {
-                // Atrium-style Dock plates: concentric soft wash; fade out smoothly on hover wave.
-                let dock_plate_r = compute_dock_plate_radius(
-                    cfg.bar_style,
-                    cfg.dock_corner_radius,
-                    bar_h,
-                    4.0,
+            let dock_plate_r = compute_dock_plate_radius(
+                cfg.bar_style,
+                cfg.dock_corner_radius,
+                bar_h,
+                4.0,
+                plate_h,
+                7.0,
+            );
+            let slot_plate_r = if is_dock { dock_plate_r } else { plate_r };
+            let bar_mag_enabled = cfg.effective_magnification_enabled(is_primary);
+            let alert_active = !entry.any_active && (entry.any_flashing || self.app_attention.contains(&entry.key));
+            let attention = AttentionFrame::for_taskbar(
+                icon_effect,
+                motion,
+                alert_active,
+                slot_ink.dark_backdrop,
+                anims_enabled,
+            );
+            let draw_w = draw_sz * attention.scale_x;
+            let draw_h = draw_sz * attention.scale_y;
+            let foot_anchor_dy = (draw_sz - draw_h) * 0.5 * (-lift_direction);
+            let bounce_dy = (hb_lift + 9.0 * attention.lift) * lift_direction;
+            let icon_cy = plate_cy + bounce_dy + foot_anchor_dy;
+            if let Some((plate_style, active)) = resolve_app_slot_plate_style(
+                slot_plate,
+                is_dock,
+                entry.any_active,
+                is_hov,
+                zoom_ratio,
+                bar_mag_enabled,
+            ) {
+                draw_control_plate(
+                    &bar.surface,
+                    plate_x,
+                    plate_y,
+                    plate_w,
                     plate_h,
-                    7.0,
+                    slot_plate_r,
+                    plate_style,
+                    active,
                 );
-                let wave_fade = (1.0 - (zoom_ratio - 1.02) / 0.14).clamp(0.0, 1.0);
-                if entry.any_active && wave_fade > 0.03 {
-                    let active_style = BarControlPlateStyle {
-                        active_fill: slot_plate
-                            .active_fill
-                            .with_alpha(slot_plate.active_fill.a * wave_fade),
-                        active_border: slot_plate
-                            .active_border
-                            .with_alpha(slot_plate.active_border.a * wave_fade),
-                        ..slot_plate
-                    };
-                    draw_control_plate(
-                        &bar.surface,
-                        plate_x,
-                        plate_y,
-                        plate_w,
-                        plate_h,
-                        dock_plate_r,
-                        active_style,
-                        true,
-                    );
-                } else if is_hov && !cfg.magnification_enabled {
-                    draw_control_plate(
-                        &bar.surface,
-                        plate_x,
-                        plate_y,
-                        plate_w,
-                        plate_h,
-                        dock_plate_r,
-                        slot_plate,
-                        false,
-                    );
-                }
-            } else {
-                let plate_r = (6.0 * zoom_ratio).clamp(5.0, 11.0);
-                if entry.any_active {
-                    draw_control_plate(
-                        &bar.surface,
-                        plate_x,
-                        plate_y,
-                        plate_w,
-                        plate_h,
-                        plate_r,
-                        slot_plate,
-                        true,
-                    );
-                } else if is_hov && !cfg.magnification_enabled {
-                    draw_control_plate(
-                        &bar.surface,
-                        plate_x,
-                        plate_y,
-                        plate_w,
-                        plate_h,
-                        plate_r,
-                        slot_plate,
-                        false,
-                    );
-                }
             }
 
-            if let Some(bmp) = bar
-                .icons
-                .get_or_extract(dc, &entry.key, &entry.icon_source, entry.icon_hwnd)
-            {
+            if attention.plate_fill.a > 0.0 {
+                bar.surface.fast_fill_round_rect(plate_x, plate_y, plate_w, plate_h, slot_plate_r, attention.plate_fill);
+            }
+            if attention.plate_border.a > 0.0 {
+                bar.surface.fast_stroke_round_rect(
+                    plate_x + 0.5,
+                    plate_y + 0.5,
+                    plate_w - 1.0,
+                    plate_h - 1.0,
+                    slot_plate_r,
+                    1.0,
+                    attention.plate_border,
+                );
+            }
+            let clip_l = cap_x;
+            let clip_r = app_clip_right.max(cap_x + 10.0);
+            if let Some(brc) = base_clip_rc {
+                let mut elem_l = plate_x
+                    .min(cx - draw_w * 0.5)
+                    .max(clip_l);
+                let mut elem_r = (plate_x + plate_w)
+                    .max(cx + draw_w * 0.5)
+                    .min(clip_r);
+                let mut elem_t = plate_y.min(icon_cy - draw_h * 0.5);
+                let mut elem_b = (plate_y + plate_h).max(icon_cy + draw_h * 0.5);
+                let slot_protrudes = if expand_downward {
+                    (slot.hit_rect.bottom as f32) > bar_top + bar_h + 0.5
+                } else {
+                    (slot.hit_rect.top as f32) < bar_top - 0.5
+                };
+                if slot_protrudes {
+                    elem_l = elem_l.min(slot.hit_rect.left as f32).max(clip_l);
+                    elem_r = elem_r.max(slot.hit_rect.right as f32).min(clip_r);
+                    elem_t = elem_t.min(slot.hit_rect.top as f32);
+                    elem_b = elem_b.max(slot.hit_rect.bottom as f32);
+                }
+                if elem_r > elem_l {
+                    let union_log = D2D_RECT_F {
+                        left: elem_l,
+                        top: elem_t,
+                        right: elem_r,
+                        bottom: elem_b,
+                    };
+                    if let Some(r) = collect_protruding_rect(brc, union_log, 2.0, bar.scale, bar.ov_w, bar.ov_h) {
+                        icon_protrusions.push(r);
+                    }
+                }
+            }
+            if let Some(bmp) = icons.get_or_enqueue_for_generation(
+                generation,
+                &entry.key,
+                &entry.icon_source,
+                entry.icon_hwnd,
+            ) {
                 if is_dock {
                     // Subtle grounded elevation shadow behind each Dock icon so icons read crisply on transparent glass
                     let sh_pad = (draw_sz * 0.08).clamp(1.2, 3.0);
                     let sh_dy = (draw_sz * 0.045).clamp(0.8, 1.8);
                     let sh_r = (draw_sz * 0.24).clamp(4.0, 9.0);
                     bar.surface.fast_fill_round_rect(
-                        cx - draw_sz * 0.5 + sh_pad * 0.3,
-                        draw_cy - draw_sz * 0.5 + sh_dy + sh_pad * 0.3,
-                        draw_sz - sh_pad * 0.6,
-                        draw_sz - sh_pad * 0.6,
+                        cx - draw_w * 0.5 + sh_pad * 0.3,
+                        icon_cy - draw_h * 0.5 + sh_dy + sh_pad * 0.3,
+                        draw_w - sh_pad * 0.6,
+                        draw_h - sh_pad * 0.6,
                         sh_r,
                         Rgba::new(0, 0, 0, if dark_mode { 0.24 } else { 0.15 }),
                     );
@@ -6370,27 +9003,32 @@ impl TaskbarManager {
                 let at_rest = !bar.drag_active
                     && ((draw_sz - rest_sz) * scale).abs() < 0.25
                     && (lift_dy * scale).abs() < 0.25
-                    && ((cx - slot.center_x) * scale).abs() < 0.25;
-                let dst = app_icon_draw_rect(cx, draw_cy, draw_sz, scale, at_rest);
-                draw_bitmap(dc, &bmp, dst);
+                    && ((cx - slot.center_x) * scale).abs() < 0.25
+                    && attention.lift < 1e-3
+                    && (attention.scale_x - 1.0).abs() < 1e-3
+                    && (attention.scale_y - 1.0).abs() < 1e-3
+                    && hb_lift.abs() < 1e-3;
+                let dst = app_icon_draw_rect_ex(cx, icon_cy, draw_w, draw_h, scale, at_rest);
+                draw_bitmap_alpha(dc, &bmp, dst, attention.opacity);
             } else {
                 bar.surface.fast_fill_round_rect(
-                    cx - draw_sz * 0.45,
-                    draw_cy - draw_sz * 0.45,
-                    draw_sz * 0.9,
-                    draw_sz * 0.9,
+                    cx - draw_w * 0.45,
+                    icon_cy - draw_h * 0.45,
+                    draw_w * 0.9,
+                    draw_h * 0.9,
                     6.0,
-                    pal.card_active,
+                    pal.card_active.with_alpha(pal.card_active.a * attention.opacity),
                 );
             }
 
             if entry.is_running() {
+                let alert_pill = (!entry.any_active).then_some(attention.pill_color).flatten();
                 if is_dock {
                     // Atrium-style minimal circular / compact pill running indicator cleanly inset from the curved Dock rim
                     let dot_y = if expand_downward { bar_top + 2.4 } else { bar_top + bar_h - 5.2 } + lift_dy * 0.25;
                     let dot_h = 3.4;
-                    let dot_col = if entry.any_flashing {
-                        Rgba::new(251, 146, 60, 1.0)
+                    let dot_col = if let Some(col) = alert_pill {
+                        col
                     } else if entry.any_active {
                         slot_ink.accent
                     } else if slot_ink.dark_backdrop {
@@ -6398,13 +9036,13 @@ impl TaskbarManager {
                     } else {
                         Rgba::new(0, 0, 0, 0.46)
                     };
-                    if !entry.any_active && multi_win {
+                    if !entry.any_active && multi_win && alert_pill.is_none() {
                         let ds = 3.2;
                         let gap = 2.4;
                         bar.surface.fast_fill_round_rect(cx - ds - gap * 0.5, dot_y, ds, ds, ds * 0.5, dot_col);
                         bar.surface.fast_fill_round_rect(cx + gap * 0.5, dot_y, ds, ds, ds * 0.5, dot_col);
                     } else {
-                        let dot_w = if entry.any_active {
+                        let dot_w = if entry.any_active || alert_pill.is_some() {
                             if multi_win { 10.5 } else { 7.0 }
                         } else {
                             dot_h
@@ -6413,8 +9051,8 @@ impl TaskbarManager {
                             .fast_fill_round_rect(cx - dot_w * 0.5, dot_y, dot_w, dot_h, dot_h * 0.5, dot_col);
                     }
                 } else {
-                    let pill_col = if entry.any_flashing {
-                        Rgba::new(251, 146, 60, 1.0)
+                    let pill_col = if let Some(col) = alert_pill {
+                        col
                     } else if entry.any_active {
                         slot_ink.accent
                     } else {
@@ -6422,13 +9060,13 @@ impl TaskbarManager {
                     };
                     let rest_pill_y = if expand_downward { bar_top + 2.5 } else { bar_top + bar_h - 5.0 };
                     let pill_y = rest_pill_y + lift_dy * 0.35;
-                    if !entry.any_active && multi_win {
+                    if !entry.any_active && multi_win && alert_pill.is_none() {
                         bar.surface
                             .fast_fill_round_rect(cx - 6.0 * zoom_ratio, pill_y, 7.0 * zoom_ratio, 3.0, 1.5, pill_col);
                         bar.surface
                             .fast_fill_round_rect(cx + 3.0 * zoom_ratio, pill_y, 3.0 * zoom_ratio, 3.0, 1.5, pill_col);
                     } else {
-                        let pill_w = if entry.any_active {
+                        let pill_w = if entry.any_active || alert_pill.is_some() {
                             if multi_win { 18.0 } else { 16.0 }
                         } else {
                             6.0
@@ -6453,16 +9091,7 @@ impl TaskbarManager {
                     .map(|w| w.title.as_str())
                     .filter(|t| !t.is_empty())
                     .unwrap_or(entry.label.as_str());
-                bar.surface.fast_draw_tooltip(
-                    engine,
-                    tip_lbl,
-                    cx,
-                    anchor_y,
-                    !expand_downward,
-                    4.0,
-                    log_w - 4.0,
-                    &pal,
-                );
+                deferred_app_tooltip = Some((tip_lbl.to_string(), cx, anchor_y));
             }
         }
 
@@ -6476,31 +9105,57 @@ impl TaskbarManager {
             let any_over_active = over_slice.iter().any(|e| e.any_active);
             let any_over_flashing = over_slice.iter().any(|e| e.any_flashing);
             let ob_w = 34.0f32;
-            let ob_x = layout.overflow_btn_x;
+            let ob_x = eff_overflow_btn_x;
             bar.app_overflow_rect = HitRect::new(ob_x, ctrl_y, ob_w, ctrl_h);
             let ov_ink = ink_for(ob_x, ob_w);
-            if app_overflow_open_here || any_over_active {
-                draw_control_plate(&bar.surface, ob_x, ctrl_y, ob_w, ctrl_h, ctrl_r, plate_style_for(ob_x, ob_w), true);
-            } else if bar.hovered_control == Some(BarControlKind::AppOverflow) {
-                draw_control_plate(&bar.surface, ob_x, ctrl_y, ob_w, ctrl_h, ctrl_r, plate_style_for(ob_x, ob_w), false);
+            let app_ov_lv = bar.control_anim.plate_level(BarControlKind::AppOverflow);
+            let eff_app_ov_lv = if any_over_active { 1.0f32.max(app_ov_lv) } else { app_ov_lv };
+            draw_control_plate_level(&bar.surface, ob_x, ctrl_y, ob_w, ctrl_h, ctrl_r, plate_style_for(ob_x, ob_w), eff_app_ov_lv);
+            let overflow_motion = if !app_overflow_open_here && !self.app_attention.is_empty() {
+                self.app_attention
+                    .strongest_motion(over_slice.iter().map(|entry| entry.key.as_str()), now)
+            } else {
+                Default::default()
+            };
+            let over_alert = !app_overflow_open_here
+                && !any_over_active
+                && (any_over_flashing || over_slice.iter().any(|entry| self.app_attention.contains(&entry.key)));
+            let attention = AttentionFrame::for_taskbar(
+                icon_effect,
+                overflow_motion,
+                over_alert,
+                ov_ink.dark_backdrop,
+                anims_enabled,
+            );
+            if attention.plate_fill.a > 0.0 {
+                bar.surface.fast_fill_round_rect(ob_x, ctrl_y, ob_w, ctrl_h, ctrl_r, attention.plate_fill);
+            }
+            if attention.plate_border.a > 0.0 {
+                bar.surface.fast_stroke_round_rect(
+                    ob_x + 0.5,
+                    ctrl_y + 0.5,
+                    ob_w - 1.0,
+                    ctrl_h - 1.0,
+                    ctrl_r,
+                    1.0,
+                    attention.plate_border,
+                );
             }
             bar.surface.fast_draw_text(
                 "\u{E712}",
                 &engine.fonts.icon_md,
                 ob_x,
-                ctrl_y,
+                ctrl_y + 4.5 * attention.lift * lift_direction,
                 ob_w,
                 ctrl_h,
                 if app_overflow_open_here || any_over_active { ov_ink.accent } else { ov_ink.text_primary },
             );
-            if any_over_flashing || any_over_active {
-                let pcol = if any_over_flashing {
-                    Rgba::new(251, 146, 60, 1.0)
-                } else {
-                    ov_ink.accent
-                };
+            if let Some(alert_col) = (!any_over_active).then_some(attention.pill_color).flatten() {
                 let pill_y = if expand_downward { bar_top + 2.5 } else { bar_top + bar_h - 5.0 };
-                bar.surface.fast_fill_round_rect(ob_x + (ob_w - 12.0) * 0.5, pill_y, 12.0, 3.0, 1.5, pcol);
+                bar.surface.fast_fill_round_rect(ob_x + (ob_w - 12.0) * 0.5, pill_y, 12.0, 3.0, 1.5, alert_col);
+            } else if any_over_active {
+                let pill_y = if expand_downward { bar_top + 2.5 } else { bar_top + bar_h - 5.0 };
+                bar.surface.fast_fill_round_rect(ob_x + (ob_w - 12.0) * 0.5, pill_y, 12.0, 3.0, 1.5, ov_ink.accent);
             }
         } else {
             bar.app_overflow_rect = HitRect::new(0.0, 0.0, 0.0, 0.0);
@@ -6514,16 +9169,23 @@ impl TaskbarManager {
                 let lift_y = if expand_downward { 4.0 * lift } else { -4.0 * lift };
                 let fcx = bar.drag_visual_x.value;
                 let fcy = slot.center_y + lift_y;
-                if let Some(bmp) = bar
-                    .icons
-                    .get_or_extract(dc, &entry.key, &entry.icon_source, entry.icon_hwnd)
-                {
+                if let Some(bmp) = icons.get_or_enqueue_for_generation(
+                    generation,
+                    &entry.key,
+                    &entry.icon_source,
+                    entry.icon_hwnd,
+                ) {
                     let dst = D2D_RECT_F {
                         left: fcx - fsize * 0.5,
                         top: fcy - fsize * 0.5,
                         right: fcx + fsize * 0.5,
                         bottom: fcy + fsize * 0.5,
                     };
+                    if let Some(r) = base_clip_rc.and_then(|brc| {
+                        collect_protruding_rect(brc, dst, 3.0, bar.scale, bar.ov_w, bar.ov_h)
+                    }) {
+                        icon_protrusions.push(r);
+                    }
                     draw_bitmap(dc, &bmp, dst);
                 } else {
                     bar.surface.fast_fill_round_rect(
@@ -6566,20 +9228,40 @@ impl TaskbarManager {
             }
         }
 
-        // Tray Demote Tooltip, Volume OSD Tooltip or Control Tooltip
+        // Tooltips draw above the entire app lane, including the floating drag icon.
         let vol_osd_active = self.vol_osd_until.map(|u| Instant::now() < u).unwrap_or(false);
+        let tooltip_y = |anchor_y: f32| {
+            // A compact surface may have no space outside the bar for the 26-DIP bubble.
+            if expand_downward { anchor_y.min((log_h - 32.0).max(0.0)) } else { anchor_y.max(32.0) }
+        };
+        if let Some((label, cx, y)) = deferred_app_tooltip.filter(|_| {
+            !bar.tray_drag_over_overflow && !vol_osd_active && !bar.drag_active
+                && !bar.tray_drag_active && !any_flyout_open
+        }) {
+            let tip_rc = bar.surface.fast_draw_tooltip(engine, &label, cx, tooltip_y(y), !expand_downward, 4.0, log_w - 4.0, &pal);
+            if let Some(r) = base_clip_rc.and_then(|brc| {
+                collect_protruding_rect(brc, tip_rc, 2.0, bar.scale, bar.ov_w, bar.ov_h)
+            }) {
+                tooltip_protrusions.push(r);
+            }
+        }
         if bar.tray_drag_over_overflow {
             let ay = if expand_downward { bar_top + bar_h } else { bar_top };
-            bar.surface.fast_draw_tooltip(
+            let tip_rc = bar.surface.fast_draw_tooltip(
                 engine,
                 s.tray_drag_demote_hint,
                 bar.tray_overflow_rect.x + bar.tray_overflow_rect.w * 0.5,
-                ay,
+                tooltip_y(ay),
                 !expand_downward,
                 4.0,
                 log_w - 4.0,
                 &pal,
             );
+            if let Some(r) = base_clip_rc.and_then(|brc| {
+                collect_protruding_rect(brc, tip_rc, 2.0, bar.scale, bar.ov_w, bar.ov_h)
+            }) {
+                tooltip_protrusions.push(r);
+            }
         } else if vol_osd_active && bar.qs_capsule_rect.w > 0.0 {
             let ay = if expand_downward { bar_top + bar_h } else { bar_top };
             let vol_pct = (sys.master_volume * 100.0).round() as i32;
@@ -6590,16 +9272,21 @@ impl TaskbarManager {
             } else {
                 format!("Volume · {vol_pct}%")
             };
-            bar.surface.fast_draw_tooltip(
+            let tip_rc = bar.surface.fast_draw_tooltip(
                 engine,
                 &osd_txt,
                 bar.qs_capsule_rect.x + bar.qs_capsule_rect.w * 0.5,
-                ay,
+                tooltip_y(ay),
                 !expand_downward,
                 4.0,
                 log_w - 4.0,
                 &pal,
             );
+            if let Some(r) = base_clip_rc.and_then(|brc| {
+                collect_protruding_rect(brc, tip_rc, 2.0, bar.scale, bar.ov_w, bar.ov_h)
+            }) {
+                tooltip_protrusions.push(r);
+            }
         } else if should_draw_bar_control_tooltip(
             bar.drag_active,
             bar.tray_drag_active,
@@ -6694,45 +9381,51 @@ impl TaskbarManager {
             if let Some((hr, label)) = ctrl_tip {
                 if !label.is_empty() && hr.w > 0.0 {
                     let ay = if expand_downward { bar_top + bar_h } else { bar_top };
-                    bar.surface.fast_draw_tooltip(
+                    let tip_rc = bar.surface.fast_draw_tooltip(
                         engine,
                         &label,
                         hr.x + hr.w * 0.5,
-                        ay,
+                        tooltip_y(ay),
                         !expand_downward,
                         4.0,
                         log_w - 4.0,
                         &pal,
                     );
+                    if let Some(r) = base_clip_rc.and_then(|brc| {
+                        collect_protruding_rect(brc, tip_rc, 2.0, bar.scale, bar.ov_w, bar.ov_h)
+                    }) {
+                        tooltip_protrusions.push(r);
+                    }
                 }
             }
         }
 
         bar.segment_dark_backdrop = seg_dark_cell.into_inner();
-        bar.draw_keyboard_focus();
+        bar.draw_keyboard_focus(ctrl_y, ctrl_h, ctrl_r, &pal, &self.tray_promoted);
         let present_ok = bar.surface.present_clean();
-        if bar.surface.device_generation != bar.surface_gen {
-            bar.surface_gen = bar.surface.device_generation;
-            bar.first_frame_presented = false;
-            bar.present_gen = 0;
-            bar.icons.clear();
-            bar.tray_bitmaps.clear();
-            bar.ime_icons.clear();
-        }
+        device_recovered |= bar.sync_surface_generation();
         if present_ok {
+            let first_present = !bar.first_frame_presented;
             bar.first_frame_presented = true;
             bar.present_gen = bar.surface.device_generation;
-            bar.publish_controls(lang, ime, sys);
+            if first_present
+                || (!bar.anim.has_moving_springs() && !bar.drag_active && !bar.tray_drag_active)
+                || crate::accessibility::focused_key(bar.overlay_hwnd).is_some()
+            {
+                bar.publish_controls(lang, ime, sys, &self.tray_promoted);
+            }
         } else {
             bar.first_frame_presented = false;
             bar.present_gen = 0;
             bar.surface.needs_recover_redraw = false;
             bar.needs_render = true;
+            bar.dock_surface_cache.invalidate();
             bar.mica_wallpaper = None;
         }
-        let vol_osd_active = self.vol_osd_until.map(|u| Instant::now() < u).unwrap_or(false);
+        bar.icon_protrusions = icon_protrusions;
+        bar.tooltip_protrusions = tooltip_protrusions;
         let _ = (is_dock, self.tray_hover.is_some());
-        sync_overlay_clip_region_for_bar(bar, cfg, vol_osd_active);
+        sync_overlay_clip_region_for_bar(bar, cfg);
         let want_dock_w = if is_dock && cfg.dock_auto_width && !self.in_dock_resize {
         if let Some(bar) = self.bars.get(idx) {
             let cap_x_now = (bar.bar_x - bar.ov_x) as f32 / bar.scale;
@@ -6771,14 +9464,27 @@ impl TaskbarManager {
     if let Some((bx, by, bw, bh, tl, tw)) = proxy_geom {
         let (al, ar) = proxy_apps_px.unwrap_or((84, (tl - 180).max(124)));
         if let Some(proxy) = &self.tray_proxy {
-            proxy.update_bar_placement(
-                proxy_bar_rc,
-                self.cfg.bar_edge,
-                proxy_chevron_rc,
-                self.cfg.auto_hide,
-            );
-            for (ic, rc) in proxy_icon_rects {
-                proxy.update_icon_rect(&ic, rc);
+            let next_placement = (proxy_bar_rc, self.cfg.bar_edge, proxy_chevron_rc, self.cfg.auto_hide);
+            if self.last_proxy_placement != Some(next_placement) {
+                proxy.update_bar_placement(
+                    proxy_bar_rc,
+                    self.cfg.bar_edge,
+                    proxy_chevron_rc,
+                    self.cfg.auto_hide,
+                );
+                self.last_proxy_placement = Some(next_placement);
+            }
+            let bar = &self.bars[idx];
+            let entry_rects = || bar.tray_rects.iter().filter_map(|(r, ti)| {
+                self.tray_promoted.get(*ti).map(|icon| (icon, Self::bar_tray_icon_screen_rect(bar, *r)))
+            });
+            if bar.tray_rects.len() != self.last_proxy_icon_rects.len()
+                || entry_rects().zip(&self.last_proxy_icon_rects)
+                    .any(|((icon, rect), (key, previous))| icon.key != *key || rect != *previous)
+            {
+                self.last_proxy_icon_rects.clear();
+                self.last_proxy_icon_rects.extend(entry_rects().map(|(icon, rect)| (icon.key.clone(), rect)));
+                proxy.update_entry_rects_batch(entry_rects());
             }
             if self.last_proxy_geom != Some((bx, by, bw, bh, al, ar, tl, tw)) {
                 let ext_attached = self.plugins.attached_drawing_rects().next().is_some();
@@ -6803,6 +9509,9 @@ impl TaskbarManager {
         }
     }
 
+    if device_recovered {
+        self.queue_deferred_rebuild(false);
+    }
     if let Some(want_w) = want_dock_w {
         self.dock_auto_w_log.insert(idx, want_w);
         self.in_dock_resize = true;
@@ -6869,7 +9578,7 @@ impl TaskbarManager {
             };
             self.bars[idx].last_drag_poll_pt = Some(cur_scr);
         }
-        let (lx, ly, bar_h_log, is_dragging, drag_start, drag_grab_off, tray_drag_id, tray_drag_key, tray_drag_start, ov_x, ov_y) = {
+        let (lx, ly, bar_h_log, is_dragging, drag_start, drag_grab_off, tray_drag_id, tray_drag_key, tray_drag_start, ov_x, ov_y, was_tracked) = {
             let b = &self.bars[idx];
             (
                 x_px as f32 / b.scale,
@@ -6883,35 +9592,40 @@ impl TaskbarManager {
                 b.tray_drag_start,
                 b.ov_x,
                 b.ov_y,
+                b.mouse_leave_tracked,
             )
         };
 
-        unsafe {
-            let mut tme = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
-                dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
-                hwndTrack: hwnd,
-                dwHoverTime: 0,
-            };
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme);
+        if !was_tracked {
+            unsafe {
+                let mut tme = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
+                    dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme).is_ok() {
+                    self.bars[idx].mouse_leave_tracked = true;
+                }
+            }
         }
 
-        {
+        let in_bar_band = {
             let bar = &mut self.bars[idx];
-            let log_h = bar.ov_h as f32 / bar.scale;
             let expand_downward = self.cfg.bar_edge == BarEdge::Top;
-            let bar_top = if expand_downward { 0.0 } else { log_h - bar_h_log };
+            let bar_top = (bar.bar_y - bar.ov_y) as f32 / bar.scale;
             let in_bar_band = if expand_downward {
-                ly <= bar_top + bar_h_log + 2.0
+                ly >= bar_top - 4.0 && ly <= bar_top + bar_h_log + 2.0
             } else {
-                ly >= bar_top - 2.0
+                ly >= bar_top - 2.0 && ly <= bar_top + bar_h_log + 4.0
             };
             bar.cursor_local = if in_bar_band || bar.hovered_slot.is_some() {
                 Some((lx, ly))
             } else {
                 None
             };
-        }
+            in_bar_band
+        };
 
         // Smooth promoted tray icon drag reorder & auto-open overflow panel for continuous 2D placement
         if let (Some(drag_id), Some(drag_key), Some(ts)) = (tray_drag_id, tray_drag_key, tray_drag_start) {
@@ -7031,7 +9745,7 @@ impl TaskbarManager {
                 bar.tray_drag_over_overflow = in_overflow_pop || keep_overflow_open;
 
                 if !bar.tray_drag_over_overflow {
-                    if let Some(mut cur_vis) = bar.tray_rects.iter().position(|(_, ic)| ic.key == drag_key) {
+                    if let Some(mut cur_vis) = bar.tray_rects.iter().position(|(_, ti)| self.tray_promoted.get(*ti).is_some_and(|ic| ic.key == drag_key)) {
                         let drag_x = bar.tray_drag_lx;
                         let mut swapped_now = false;
                         loop {
@@ -7053,17 +9767,11 @@ impl TaskbarManager {
                             let Some(ti) = swap_to else {
                                 break;
                             };
-                            let target_key = bar.tray_rects[ti].1.key.clone();
-                            let (Some(p_cur), Some(p_ti)) = (
-                                self.tray_promoted.iter().position(|ic| ic.key == drag_key),
-                                self.tray_promoted.iter().position(|ic| ic.key == target_key),
-                            ) else {
-                                break;
-                            };
+                            let p_cur = bar.tray_rects[cur_vis].1;
+                            let p_ti = bar.tray_rects[ti].1;
                             let from_cx = bar.tray_rects[cur_vis].0.x + bar.tray_rects[cur_vis].0.w * 0.5;
                             let to_cx = bar.tray_rects[ti].0.x + bar.tray_rects[ti].0.w * 0.5;
                             self.tray_promoted.swap(p_cur, p_ti);
-                            swap_tray_rect_entries(&mut bar.tray_rects, cur_vis, ti);
                             while bar.tray_x_offsets.len() <= p_cur.max(p_ti) {
                                 bar.tray_x_offsets.push(Spring::new(0.0, 0.16, 0.10));
                             }
@@ -7185,12 +9893,21 @@ impl TaskbarManager {
         };
 
         let slot_changed = bar.hovered_slot != new_slot;
+        if slot_changed {
+            bar.thumb_click_suppressed = None;
+            if let Some(entry) = new_slot.and_then(|slot| bar.entries.get(slot)) {
+                crate::taskbar::jumplist::prewarm_jumplist_async(entry, Lang::resolve(self.cfg.language));
+            }
+        }
         let ctrl_changed = bar.hovered_control != new_ctrl;
         bar.hovered_slot = new_slot;
         bar.hovered_control = new_ctrl;
+        if !in_bar_band && bar.hovered_slot.is_none() && !did_app_drag && !bar.tray_drag_active {
+            bar.cursor_local = None;
+        }
         let tray_press_or_drag = bar.tray_drag_key.is_some() || bar.tray_drag_active;
         let hovered_tray_key = if let Some(BarControlKind::TrayItem(ti)) = new_ctrl {
-            bar.tray_rects.get(ti).map(|(_, ic)| ic.key.as_str())
+            bar.tray_rects.get(ti).and_then(|(_, index)| self.tray_promoted.get(*index)).map(|ic| ic.key.as_str())
         } else {
             None
         };
@@ -7207,16 +9924,17 @@ impl TaskbarManager {
                 .is_some_and(|k| Some(k) != hovered_tray_key);
         let next_tray_hover = if !suppress_hover {
             if let Some(BarControlKind::TrayItem(ti)) = new_ctrl {
-                bar.tray_rects.get(ti).map(|(r, ic)| {
+                bar.tray_rects.get(ti).and_then(|(r, index)| {
+                    let ic = self.tray_promoted.get(*index)?;
                     let rc = Self::bar_tray_icon_screen_rect(bar, *r);
-                    (
+                    Some((
                         ic.clone(),
                         rc,
                         bar.mon.bounds,
                         bar.scale,
                         self.cfg.bar_edge != BarEdge::Top,
                         false,
-                    )
+                    ))
                 })
             } else {
                 None
@@ -7226,6 +9944,12 @@ impl TaskbarManager {
         };
         if slot_changed || ctrl_changed || bar.cursor_local.is_some() {
             bar.needs_render = true;
+        }
+        if ctrl_changed {
+            if bar.pressed_control != new_ctrl {
+                bar.pressed_control = None;
+            }
+            self.wake_vsync();
         }
         if clear_suppressed_hover {
             self.suppressed_tray_hover_key = None;
@@ -7300,9 +10024,10 @@ impl TaskbarManager {
                         if let Some(si) = new_slot {
                             let same_dwell = self
                                 .thumb_neighbor_dwell
-                                .is_some_and(|(b, s, _)| b == idx && s == si);
+                                .is_some_and(|(b, s, _, _)| b == idx && s == si);
                             if !same_dwell {
-                                self.thumb_neighbor_dwell = Some((idx, si, now));
+                                self.thumb_neighbor_dwell =
+                                    Some((idx, si, now, Duration::from_millis(140)));
                             }
                         } else {
                             self.thumb_neighbor_dwell = None;
@@ -7312,21 +10037,17 @@ impl TaskbarManager {
                         self.thumb_aim_anchor = None;
                         self.thumb_aim_until = None;
                         self.thumb_aim_last_dist = None;
-                        let had_dwell = self.thumb_neighbor_dwell.take().is_some();
-                        if slot_changed || had_dwell {
-                            if let Some(si) = new_slot {
+                        let (next_dwell, changed_dwell) = update_outside_corridor_thumb_dwell(
+                            self.thumb_neighbor_dwell,
+                            idx,
+                            new_slot,
+                            now,
+                        );
+                        self.thumb_neighbor_dwell = next_dwell;
+                        if slot_changed || changed_dwell {
+                            if new_slot.is_some() {
                                 self.thumb_grace_until = None;
-                                let can_preview = self.cfg.show_thumbnails
-                                    && self.bars[idx]
-                                        .entries
-                                        .get(si)
-                                        .is_some_and(|e| !e.windows.is_empty());
-                                if !can_preview {
-                                    self.hide_thumbnails_immediately();
-                                } else {
-                                    self.hover_thumb_since = None;
-                                    self.show_thumbnail_for_slot(idx, si);
-                                }
+                                self.hover_thumb_since = None;
                             } else {
                                 self.hover_thumb_since = None;
                                 self.thumb_grace_until = Some(now + Duration::from_millis(140));
@@ -7334,26 +10055,46 @@ impl TaskbarManager {
                         }
                     }
                 }
-            } else if slot_changed {
-                if let Some(si) = new_slot {
-                    self.thumb_grace_until = None;
-                    let can_preview = self.cfg.show_thumbnails
-                        && self.bars[idx]
-                            .entries
-                            .get(si)
-                            .is_some_and(|e| !e.windows.is_empty());
-                    if !can_preview {
-                        self.hide_thumbnails_immediately();
-                    } else {
-                        self.hover_thumb_since = Some((idx, si, now));
-                    }
-                } else {
+            } else if let Some(si) = new_slot {
+                self.thumb_grace_until = None;
+                let entry_key = self.bars[idx].entries.get(si).map(|e| e.key.as_str());
+                let can_preview = self.cfg.show_thumbnails
+                    && self.bars[idx]
+                        .entries
+                        .get(si)
+                        .is_some_and(|e| !e.windows.is_empty());
+                let click_suppressed = self.bars[idx].thumb_click_suppressed.as_deref() == entry_key
+                    && entry_key.is_some();
+                if !can_preview {
                     self.hover_thumb_since = None;
+                    if slot_changed {
+                        self.hide_thumbnails_immediately();
+                    }
+                } else if !click_suppressed
+                    && (slot_changed
+                        || self
+                            .hover_thumb_since
+                            .is_none_or(|(b, s, _)| b != idx || s != si))
+                {
+                    self.hover_thumb_since = Some((idx, si, now));
                 }
+            } else if slot_changed {
+                self.hover_thumb_since = None;
             }
         }
 
-        self.sync_interact_timer();
+        if slot_changed
+            || ctrl_changed
+            || !was_tracked
+            || did_app_drag
+            || self.bars[idx].tray_drag_active
+            || self.interact_timer_ms == 0
+            || self.hover_thumb_since.is_some()
+            || self.thumb_grace_until.is_some()
+            || self.thumb_neighbor_dwell.is_some()
+        {
+            self.sync_interact_timer();
+        }
         self.wake_vsync();
     }
 
@@ -7362,6 +10103,8 @@ impl TaskbarManager {
             return;
         };
         let bar = &mut self.bars[idx];
+        bar.mouse_leave_tracked = false;
+        bar.thumb_click_suppressed = None;
         if bar.drag_from.is_some() || bar.tray_drag_id.is_some() {
             return;
         }
@@ -7374,6 +10117,12 @@ impl TaskbarManager {
         bar.hovered_slot = None;
         bar.pressed_slot = None;
         bar.hovered_control = None;
+        bar.pressed_control = None;
+        let vol_osd_active = self.vol_osd_until.map(|u| Instant::now() < u).unwrap_or(false);
+        if !vol_osd_active && !bar.tray_drag_over_overflow {
+            bar.tooltip_protrusions.clear();
+            sync_overlay_clip_region_for_bar(bar, &self.cfg);
+        }
         bar.needs_render = true;
         self.suppressed_tray_hover_key = None;
         if self.tray_hover.as_ref().is_some_and(|h| !h.from_overflow) {
@@ -7407,6 +10156,7 @@ impl TaskbarManager {
             let grace_ms = if in_corridor { 300 } else { 100 };
             self.thumb_grace_until = Some(now + Duration::from_millis(grace_ms));
         }
+        self.sync_interact_timer();
     }
 
     fn handle_capture_changed(&mut self, hwnd: HWND) {
@@ -7420,6 +10170,7 @@ impl TaskbarManager {
             self.fg_before_bar_click = None;
         }
         bar.pressed_slot = None;
+        bar.pressed_control = None;
         if bar.drag_from.is_some() || bar.tray_drag_id.is_some() || bar.drag_active || bar.tray_drag_active {
             bar.drag_from = None;
             bar.drag_start_pt = None;
@@ -7457,6 +10208,7 @@ impl TaskbarManager {
             bar.tray_rects
                 .iter()
                 .find(|(r, _)| r.contains(lx, ly))
+                .and_then(|(r, ti)| self.tray_promoted.get(*ti).map(|ic| (r, ic)))
                 .map(|(r, ic)| {
                     let icon_rc = RECT {
                         left: bar.ov_x + (r.x * bar.scale).round() as i32,
@@ -7472,6 +10224,7 @@ impl TaskbarManager {
                 })
         };
         if let Some((ic, icon_rc, forward_pt)) = hit_tray {
+            self.acknowledge_tray_icon(&ic.key, ic.owner_pid);
             self.suppressed_tray_hover_key = Some(ic.key.clone());
             self.clear_tray_hover_immediately();
             self.last_tray_click = None;
@@ -7549,7 +10302,8 @@ impl TaskbarManager {
             .tray_rects
             .iter()
             .find(|(r, _)| r.contains(lx, ly))
-            .map(|(_, ic)| (ic.stable_id.clone(), ic.key.clone()));
+            .and_then(|(_, ti)| self.tray_promoted.get(*ti))
+            .map(|ic| (ic.stable_id.clone(), ic.key.clone()));
         if let Some((sid, key)) = hit_tray_item {
             self.clear_tray_hover_immediately();
             let bar = &mut self.bars[idx];
@@ -7569,8 +10323,18 @@ impl TaskbarManager {
             unsafe {
                 SetCapture(hwnd);
             }
+            self.sync_interact_timer();
             self.wake_vsync();
             return;
+        }
+        if let Some(ctrl) = self.bars[idx].control_at(lx, ly) {
+            if !matches!(ctrl, BarControlKind::TrayItem(_)) {
+                let bar = &mut self.bars[idx];
+                bar.pressed_control = Some(ctrl);
+                bar.needs_render = true;
+                self.wake_vsync();
+                return;
+            }
         }
         let bar = &mut self.bars[idx];
         for (i, slot) in bar.slots.iter().enumerate() {
@@ -7580,6 +10344,7 @@ impl TaskbarManager {
                 && ly <= slot.hit_rect.bottom as f32
             {
                 bar.pressed_slot = Some(i);
+                bar.thumb_click_suppressed = bar.entries.get(i).map(|e| e.key.clone());
                 bar.drag_from = Some(i);
                 bar.drag_start_pt = Some(scr_pt);
                 bar.drag_active = false;
@@ -7594,6 +10359,7 @@ impl TaskbarManager {
                 unsafe {
                     SetCapture(hwnd);
                 }
+                self.sync_interact_timer();
                 self.wake_vsync();
                 return;
             }
@@ -7626,6 +10392,9 @@ impl TaskbarManager {
             let b = &mut self.bars[idx];
             let af = b.drag_from.take();
             let app_start = b.pressed_slot.take();
+            if b.pressed_control.take().is_some() {
+                b.needs_render = true;
+            }
             let aa = b.drag_active;
             let avx = b.drag_visual_x.value;
             b.drag_start_pt = None;
@@ -7677,7 +10446,7 @@ impl TaskbarManager {
                 || self.bars[idx]
                     .tray_rects
                     .iter()
-                    .any(|(_, ic)| ic.key == drag_key);
+                    .any(|(_, ti)| self.tray_promoted.get(*ti).is_some_and(|ic| ic.key == drag_key));
             if !still_valid {
                 if let Some(pop) = &mut self.tray_overflow {
                     pop.finish_incoming_drag(false);
@@ -7732,11 +10501,8 @@ impl TaskbarManager {
             }
             if tray_active {
                 let bar = &mut self.bars[idx];
-                if let Some(ti) = bar.tray_rects.iter().position(|(_, ic)| ic.key == drag_key) {
-                    if let (Some((tr, _)), Some(p_idx)) = (
-                        bar.tray_rects.get(ti),
-                        self.tray_promoted.iter().position(|ic| ic.key == drag_key),
-                    ) {
+                if let Some(ti) = bar.tray_rects.iter().position(|(_, ti)| self.tray_promoted.get(*ti).is_some_and(|ic| ic.key == drag_key)) {
+                    if let Some(&(tr, p_idx)) = bar.tray_rects.get(ti) {
                         if let Some(sp) = bar.tray_x_offsets.get_mut(p_idx) {
                             let slot_cx = tr.x + tr.w * 0.5;
                             sp.value += tray_drag_lx - slot_cx;
@@ -7785,7 +10551,9 @@ impl TaskbarManager {
             return;
         }
 
-        let target = self.bars[idx].pointer_target(lx, ly, clicked_tray_key.as_deref(), app_drag_start_idx);
+        let target = self.bars[idx].pointer_target(
+            lx, ly, clicked_tray_key.as_deref(), app_drag_start_idx, &self.tray_promoted,
+        );
         self.activate_target(idx, target, anchor_y, click_prev_fg);
     }
 
@@ -7879,9 +10647,17 @@ impl TaskbarManager {
                 y: if is_top { bar.bar_y + bar.bar_h + 4 } else { bar.bar_y - 4 },
             };
             self.close_all_open_flyouts();
+            let req_opt = self.build_ime_menu_request(pt, !is_top);
             self.bars[idx].hovered_control = None;
+            if req_opt.is_some() {
+                self.bars[idx].ctx_locked_control = Some(BarControlKind::ImeBrand);
+                self.bars[idx].ctx_locked_since = Some(Instant::now());
+            } else {
+                self.bars[idx].ctx_locked_control = None;
+                self.bars[idx].ctx_locked_since = None;
+            }
             self.render_bar(idx);
-            if let Some(req) = self.build_ime_menu_request(pt, !is_top) {
+            if let Some(req) = req_opt {
                 self.pending_cmds.push(BarCommand::ShowContextMenu(req));
             } else {
                 cycle_input_method_win_space();
@@ -7923,6 +10699,8 @@ impl TaskbarManager {
             self.bars[idx].hovered_control = None;
             self.bars[idx].hovered_slot = None;
             self.bars[idx].cursor_local = None;
+            self.bars[idx].mouse_leave_tracked = false;
+            self.bars[idx].thumb_click_suppressed = None;
             self.clear_tray_hover_immediately();
             if let Some(pop) = &mut self.tray_overflow {
                 pop.hide();
@@ -7968,6 +10746,8 @@ impl TaskbarManager {
             self.bars[idx].hovered_control = None;
             self.bars[idx].hovered_slot = None;
             self.bars[idx].cursor_local = None;
+            self.bars[idx].mouse_leave_tracked = false;
+            self.bars[idx].thumb_click_suppressed = None;
             self.clear_tray_hover_immediately();
             if let Some(apop) = &mut self.app_overflow {
                 apop.hide();
@@ -8000,12 +10780,16 @@ impl TaskbarManager {
                     pop.render_and_show(&over, anchor_x, anchor_y, &mon, &self.cfg);
                 }
             }
-            self.render_all();
+            if let Some(bar) = self.bars.get_mut(idx) {
+                bar.needs_render = true;
+            }
+            self.wake_vsync();
             return;
         }
 
         if let Some(BarControlKind::TrayItem(i)) = control {
-            let (r, ic) = &bar.tray_rects[i];
+            let Some((r, ti)) = bar.tray_rects.get(i) else { return };
+            let Some(ic) = self.tray_promoted.get(*ti) else { return };
             let icon_rc = RECT {
                 left: bar.ov_x + (r.x * bar.scale).round() as i32,
                 top: bar.ov_y + (r.y * bar.scale).round() as i32,
@@ -8017,6 +10801,7 @@ impl TaskbarManager {
                 y: (icon_rc.top + icon_rc.bottom) / 2,
             };
             let ic = ic.clone();
+            self.acknowledge_tray_icon(&ic.key, ic.owner_pid);
             self.suppressed_tray_hover_key = Some(ic.key.clone());
             self.clear_tray_hover_immediately();
             let now = Instant::now();
@@ -8064,11 +10849,16 @@ impl TaskbarManager {
                 self.wake_vsync();
             }
             let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
-            self.fg_before_bar_click = click_prev_fg;
-            self.activate_taskbar_entry(&entry, icon_screen_rect, shift);
-            self.refresh_entries();
-            if !self.is_animating {
-                self.render_all();
+            if !self.open_flyouts.any_open() {
+                self.activate_taskbar_entry(&entry, icon_screen_rect, shift, click_prev_fg);
+            } else {
+                // The controller closes its flyouts before the activation samples foreground.
+                self.pending_cmds.push(BarCommand::ActivateTaskbarEntry {
+                    entry: Box::new(entry),
+                    icon_screen_rect,
+                    shift,
+                    previous: click_prev_fg,
+                });
             }
             return;
         }
@@ -8077,8 +10867,13 @@ impl TaskbarManager {
     }
 
     fn handle_entry_middle_click(&mut self, entry: &TaskbarEntry) {
+        if self.cfg.taskbar_middle_click != MiddleClickAction::None {
+            self.finish_window_transition();
+            self.acknowledge_taskbar_entry(entry);
+        }
         match self.cfg.taskbar_middle_click {
             MiddleClickAction::LaunchNew => {
+                self.note_user_launched_entry(entry);
                 launch_new_instance(entry);
             }
             MiddleClickAction::CloseWindow => {
@@ -8105,7 +10900,9 @@ impl TaskbarManager {
                             }
                         }
                     } else {
-                        crate::native::force_activate_window(HWND(entry.windows[0].hwnd as *mut _));
+                        self.activate_from_taskbar_without_overlay(
+                            HWND(entry.windows[0].hwnd as *mut _),
+                        );
                     }
                 }
             }
@@ -8113,10 +10910,124 @@ impl TaskbarManager {
         }
     }
 
+    fn activate_from_taskbar_without_overlay(&mut self, target: HWND) {
+        self.fullscreen_transition_grace_until = None;
+        for b in &mut self.bars {
+            b.fullscreen_summoned_for = None;
+        }
+        self.last_explicit_activate = Some((target.0 as isize, Instant::now()));
+        let foreground = self.external_foreground();
+        let native = self.cfg.animations_enabled
+            && (self.cfg.window_anim_style == crate::config::WindowAnimStyle::Native
+                || uses_native_window_transition(target, self.bars.iter().map(|b| &b.mon)));
+        let was_iconic = unsafe { IsIconic(target).as_bool() };
+        let pre_fs_indices = self.prepare_bar_for_fullscreen_entry(target, foreground);
+        if let Some(animator) = &mut self.win_anim {
+            animator.activate_without_overlay(target, native);
+        } else {
+            force_activate_window(target);
+        }
+        if !pre_fs_indices.is_empty() {
+            self.finalize_bar_after_fullscreen_entry(&pre_fs_indices, target, was_iconic);
+        }
+        self.schedule_window_toggle_verify(PendingToggleVerify {
+            hwnd: target.0 as isize,
+            expect_minimize: false,
+            prev_fg: foreground.0 as isize,
+            retry_stage: 0,
+            native_restore: native,
+        });
+    }
+
+    fn hit_test_bar_tray_icon(
+        &self,
+        bar: &BarViewState,
+        x_px: i32,
+        y_px: i32,
+    ) -> Option<(TrayIconEntry, RECT, POINT)> {
+        let sc = bar.scale.max(1.0);
+        let lx = x_px as f32 / sc;
+        let ly = y_px as f32 / sc;
+        bar.tray_rects
+            .iter()
+            .find(|(r, _)| r.contains(lx, ly))
+            .and_then(|(r, ti)| self.tray_promoted.get(*ti).map(|ic| (*r, ic)))
+            .map(|(r, ic)| {
+                let icon_rc = Self::bar_tray_icon_screen_rect(bar, r);
+                let forward_pt = POINT {
+                    x: (icon_rc.left + icon_rc.right) / 2,
+                    y: (icon_rc.top + icon_rc.bottom) / 2,
+                };
+                (ic.clone(), icon_rc, forward_pt)
+            })
+    }
+
+    fn handle_mbutton_down(&mut self, hwnd: HWND, x_px: i32, y_px: i32) {
+        let Some(idx) = self.bars.iter().position(|b| b.overlay_hwnd == hwnd) else {
+            return;
+        };
+        self.bars[idx].suppress_mbutton_up_until = None;
+        if self.hit_test_bar_tray_icon(&self.bars[idx], x_px, y_px).is_some() {
+            self.clear_tray_hover_immediately();
+        }
+    }
+
+    fn handle_mbutton_dblclk(&mut self, hwnd: HWND, x_px: i32, y_px: i32) {
+        let Some(idx) = self.bars.iter().position(|b| b.overlay_hwnd == hwnd) else {
+            return;
+        };
+        if let Some((ic, icon_rc, forward_pt)) =
+            self.hit_test_bar_tray_icon(&self.bars[idx], x_px, y_px)
+        {
+            self.acknowledge_tray_icon(&ic.key, ic.owner_pid);
+            self.suppressed_tray_hover_key = Some(ic.key.clone());
+            self.clear_tray_hover_immediately();
+            self.last_tray_mclick = None;
+            self.bars[idx].suppress_mbutton_up_until =
+                Some(Instant::now() + Duration::from_millis(300));
+            if let Some(proxy) = &self.tray_proxy {
+                proxy.update_icon_rect(&ic, icon_rc);
+                proxy.forward_mouse(&ic, WM_MBUTTONDBLCLK, forward_pt);
+            }
+            self.close_all_open_flyouts();
+            self.render_bar(idx);
+        }
+    }
+
     fn handle_mbutton_up(&mut self, hwnd: HWND, x_px: i32, y_px: i32) {
         let Some(idx) = self.bars.iter().position(|b| b.overlay_hwnd == hwnd) else {
             return;
         };
+        if let Some((ic, icon_rc, forward_pt)) =
+            self.hit_test_bar_tray_icon(&self.bars[idx], x_px, y_px)
+        {
+            self.acknowledge_tray_icon(&ic.key, ic.owner_pid);
+            self.suppressed_tray_hover_key = Some(ic.key.clone());
+            self.clear_tray_hover_immediately();
+            let now = Instant::now();
+            let sys_dbl = unsafe {
+                windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime()
+            }
+            .clamp(250, 1000) as u64;
+            let is_dbl = self
+                .last_tray_mclick
+                .as_ref()
+                .is_some_and(|(k, at)| k == &ic.key && now.duration_since(*at) <= Duration::from_millis(sys_dbl));
+            let forward_msg = if is_dbl {
+                self.last_tray_mclick = None;
+                WM_MBUTTONDBLCLK
+            } else {
+                self.last_tray_mclick = Some((ic.key.clone(), now));
+                WM_MBUTTONUP
+            };
+            if let Some(proxy) = &self.tray_proxy {
+                proxy.update_icon_rect(&ic, icon_rc);
+                proxy.forward_mouse(&ic, forward_msg, forward_pt);
+            }
+            self.close_all_open_flyouts();
+            self.render_bar(idx);
+            return;
+        }
         let (on_qs, entry_opt) = {
             let bar = &self.bars[idx];
             let lx = x_px as f32 / bar.scale;
@@ -8148,6 +11059,52 @@ impl TaskbarManager {
         }
     }
 
+    pub fn on_tsf_native_menu_handled(&mut self) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
+        self.ime_status = self.query_current_ime_status();
+        self.render_all();
+        self.schedule_ime_refresh();
+    }
+
+    pub fn build_ime_fallback_context_menu(&self, anchor: POINT, is_top: bool) -> ContextMenuRequest {
+        let s = strings(Lang::resolve(self.cfg.language));
+        let mut items = Vec::new();
+        if self.ime_status.has_mode_button {
+            items.push(ContextMenuEntry::Item {
+                label: s.ime_switch_mode.to_string(),
+                icon: MenuIcon::Glyph("\u{E765}"),
+                danger: false,
+                checked: false,
+                action: ContextMenuAction::ToggleImeZhEn,
+            });
+        }
+        items.extend([
+            ContextMenuEntry::Item {
+                label: s.ime_menu_manage.to_string(),
+                icon: MenuIcon::Glyph("\u{E713}"),
+                danger: false,
+                checked: false,
+                action: ContextMenuAction::OpenFluentSettings(SettingsTab::Ime),
+            },
+            ContextMenuEntry::Separator,
+            ContextMenuEntry::Item {
+                label: s.ime_settings_lang.to_string(),
+                icon: MenuIcon::Glyph("\u{E774}"),
+                danger: false,
+                checked: false,
+                action: ContextMenuAction::OpenUri("ms-settings:regionlanguage"),
+            },
+            ContextMenuEntry::Item {
+                label: s.ime_settings_typing.to_string(),
+                icon: MenuIcon::Glyph("\u{E713}"),
+                danger: false,
+                checked: false,
+                action: ContextMenuAction::OpenUri("ms-settings:typing"),
+            },
+        ]);
+        ContextMenuRequest { anchor, align_bottom: !is_top, items }
+    }
+
     fn handle_rbutton_up(&mut self, hwnd: HWND, x_px: i32, y_px: i32) {
         self.clear_tray_hover_immediately();
         self.hide_thumbnails_immediately();
@@ -8158,7 +11115,10 @@ impl TaskbarManager {
         let lang = Lang::resolve(self.cfg.language);
         let s = strings(lang);
 
-        let (lx, ly, hit_slot) = {
+        let shift = unsafe {
+            (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) as u16 & 0x8000) != 0
+        };
+        let (lx, ly, hit_slot, clicked_ctx_control) = {
             let bar = &self.bars[idx];
             let lx = x_px as f32 / bar.scale;
             let ly = y_px as f32 / bar.scale;
@@ -8168,10 +11128,33 @@ impl TaskbarManager {
                     && ly >= slot.hit_rect.top as f32
                     && ly <= slot.hit_rect.bottom as f32
             });
-            (lx, ly, hit_slot)
+            let clicked_ctx_control = if bar.sys_monitor_rect.w > 0.0 && bar.sys_monitor_rect.contains(lx, ly) {
+                None
+            } else if bar.ime_brand_rect.w > 0.0 && bar.ime_brand_rect.contains(lx, ly) {
+                Some(BarControlKind::ImeBrand)
+            } else if bar.ime_mode_rect.w > 0.0 && bar.ime_mode_rect.contains(lx, ly) {
+                Some(BarControlKind::ImeMode)
+            } else if let Some(ri) = bar.tray_rects.iter().enumerate().find_map(|(ri, (r, ti))| {
+                (r.contains(lx, ly) && self.tray_promoted.get(*ti).is_some()).then_some(ri)
+            }) {
+                shift.then_some(BarControlKind::TrayItem(ri))
+            } else if bar.tray_overflow_rect.w > 0.0 && bar.tray_overflow_rect.contains(lx, ly) {
+                Some(BarControlKind::TrayOverflow)
+            } else if hit_slot.is_some() {
+                None
+            } else if bar.start_rect.contains(lx, ly) {
+                Some(BarControlKind::Start)
+            } else if bar.clock_rect.contains(lx, ly) {
+                Some(BarControlKind::Clock)
+            } else if bar.notif_rect.w > 0.0 && bar.notif_rect.contains(lx, ly) {
+                Some(BarControlKind::Notifications)
+            } else {
+                None
+            };
+            (lx, ly, hit_slot, clicked_ctx_control)
         };
         let keep_magnified = hit_slot.is_some_and(|si| {
-            self.cfg.magnification_enabled
+            self.cfg.effective_magnification_enabled(self.bars[idx].mon.is_primary)
                 && self.bars[idx]
                     .anim
                     .scales
@@ -8183,6 +11166,7 @@ impl TaskbarManager {
         for (bi, b) in self.bars.iter_mut().enumerate() {
             b.hovered_control = None;
             b.pressed_slot = None;
+            b.ctx_locked_control = None;
             if bi == idx && keep_magnified {
                 if let Some(si) = hit_slot {
                     let cx = b
@@ -8196,15 +11180,24 @@ impl TaskbarManager {
                     b.ctx_locked_slot_key = b.entries.get(si).map(|e| e.key.clone());
                     b.ctx_locked_since = Some(Instant::now());
                 }
+            } else if bi == idx && clicked_ctx_control.is_some() {
+                b.cursor_local = None;
+                b.mouse_leave_tracked = false;
+                b.hovered_slot = None;
+                b.ctx_locked_cursor_x = None;
+                b.ctx_locked_slot_key = None;
+                b.ctx_locked_control = clicked_ctx_control;
+                b.ctx_locked_since = Some(Instant::now());
             } else {
                 b.cursor_local = None;
+                b.mouse_leave_tracked = false;
                 b.hovered_slot = None;
                 b.ctx_locked_cursor_x = None;
                 b.ctx_locked_slot_key = None;
                 b.ctx_locked_since = None;
             }
         }
-        let (pt, menu_y, ime_mode_r, ime_brand_r, mon_rect, tray_rects) = {
+        let (pt, menu_y, ime_mode_r, ime_brand_r, mon_rect) = {
             let bar = &mut self.bars[idx];
             bar.anim.sync_len_params(
                 bar.entries.len(),
@@ -8243,7 +11236,6 @@ impl TaskbarManager {
                 bar.ime_mode_rect,
                 bar.ime_brand_rect,
                 bar.sys_monitor_rect,
-                bar.tray_rects.clone(),
             )
         };
         self.render_bar(idx);
@@ -8265,7 +11257,8 @@ impl TaskbarManager {
         if (ime_mode_r.w > 0.0 && ime_mode_r.contains(lx, ly))
             || (ime_brand_r.w > 0.0 && ime_brand_r.contains(lx, ly))
         {
-            let target_r = if ime_brand_r.w > 0.0 && ime_brand_r.contains(lx, ly) {
+            let is_brand = ime_brand_r.w > 0.0 && ime_brand_r.contains(lx, ly);
+            let target_r = if is_brand {
                 ime_brand_r
             } else {
                 ime_mode_r
@@ -8318,107 +11311,75 @@ impl TaskbarManager {
                     top_tid
                 })
                 .unwrap_or(0);
-            match try_native_tsf_right_click(hwnd, icon_rc, click_pt, is_top, extra_tid, ext_fg) {
-                TsfRightClickOutcome::ModernMenu { items, button } => {
-                    self.pending_cmds.push(BarCommand::ShowTsfImeMenu {
-                        anchor: anchor_pt,
-                        align_bottom: !is_top,
-                        items,
-                        button,
-                    });
-                    return;
-                }
-                TsfRightClickOutcome::HandledNative => {
-                    self.ime_status = self.query_current_ime_status();
-                    self.render_all();
-                    self.schedule_ime_refresh();
-                    return;
-                }
-                TsfRightClickOutcome::NotHandled => {}
-            }
-            let mut items = Vec::new();
-            if self.ime_status.has_mode_button {
-                items.push(ContextMenuEntry::Item {
-                    label: s.ime_switch_mode.to_string(),
-                    icon: MenuIcon::Glyph("\u{E765}"),
-                    danger: false,
-                    checked: false,
-                    action: ContextMenuAction::ToggleImeZhEn,
-                });
-            }
-            items.extend([
-                ContextMenuEntry::Item {
-                    label: s.ime_menu_manage.to_string(),
-                    icon: MenuIcon::Glyph("\u{E713}"),
-                    danger: false,
-                    checked: false,
-                    action: ContextMenuAction::OpenFluentSettings(SettingsTab::Ime),
-                },
-                ContextMenuEntry::Separator,
-                ContextMenuEntry::Item {
-                    label: s.ime_settings_lang.to_string(),
-                    icon: MenuIcon::Glyph("\u{E774}"),
-                    danger: false,
-                    checked: false,
-                    action: ContextMenuAction::OpenUri("ms-settings:regionlanguage"),
-                },
-                ContextMenuEntry::Item {
-                    label: s.ime_settings_typing.to_string(),
-                    icon: MenuIcon::Glyph("\u{E713}"),
-                    danger: false,
-                    checked: false,
-                    action: ContextMenuAction::OpenUri("ms-settings:typing"),
-                },
-            ]);
-            self.pending_cmds.push(BarCommand::ShowContextMenu(ContextMenuRequest {
-                anchor: anchor_pt,
-                align_bottom: !is_top,
-                items,
+            self.pending_cmds.push(BarCommand::RunTsfRightClick(TsfRightClickRequest {
+                hwnd,
+                icon_rect: icon_rc,
+                click_pt,
+                anchor_pt,
+                is_top,
+                is_brand,
+                last_external_fg_tid: extra_tid,
+                restore_fg_hwnd: ext_fg,
             }));
             return;
         }
 
-        for (r, ic) in &tray_rects {
+        let tray_hit = self.bars[idx].tray_rects.iter().find_map(|(r, ti)| {
             if r.contains(lx, ly) {
-                let icon_rc = {
-                    let bar = &self.bars[idx];
-                    Self::bar_tray_icon_screen_rect(bar, *r)
-                };
-                self.suppressed_tray_hover_key = Some(ic.key.clone());
-                self.clear_tray_hover_immediately();
-                let shift = unsafe {
-                    (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) as u16 & 0x8000) != 0
-                };
-                if shift {
-                    self.pending_cmds.push(BarCommand::ShowContextMenu(ContextMenuRequest {
-                        anchor: POINT { x: icon_rc.left, y: menu_y },
-                        align_bottom: !is_top,
-                        items: vec![ContextMenuEntry::Item {
-                            label: s.tray_ctx_unpin.to_string(),
-                            icon: MenuIcon::Glyph("\u{E77A}"),
-                            danger: false,
-                            checked: false,
-                            action: ContextMenuAction::UnpinTrayIcon(ic.stable_id.clone()),
-                        }],
-                    }));
-                } else if let Some(proxy) = &self.tray_proxy {
-                    let forward_pt = POINT {
-                        x: (icon_rc.left + icon_rc.right) / 2,
-                        y: (icon_rc.top + icon_rc.bottom) / 2,
-                    };
-                    proxy.update_icon_rect(ic, icon_rc);
-                    proxy.forward_mouse(ic, WM_RBUTTONUP, forward_pt);
-                }
-                return;
+                self.tray_promoted.get(*ti).map(|ic| (*r, ic.clone()))
+            } else {
+                None
             }
+        });
+        if let Some((r, ic)) = tray_hit {
+            let icon_rc = {
+                let bar = &self.bars[idx];
+                Self::bar_tray_icon_screen_rect(bar, r)
+            };
+            self.suppressed_tray_hover_key = Some(ic.key.clone());
+            self.clear_tray_hover_immediately();
+            if shift {
+                self.pending_cmds.push(BarCommand::ShowContextMenu(ContextMenuRequest {
+                    anchor: POINT { x: icon_rc.left, y: menu_y },
+                    align_bottom: !is_top,
+                    items: vec![ContextMenuEntry::Item {
+                        label: s.tray_ctx_unpin.to_string(),
+                        icon: MenuIcon::Glyph("\u{E77A}"),
+                        danger: false,
+                        checked: false,
+                        action: ContextMenuAction::UnpinTrayIcon(ic.stable_id.clone()),
+                    }],
+                }));
+            } else if let Some(proxy) = &self.tray_proxy {
+                let bar = &self.bars[idx];
+                let forward_pt = POINT {
+                    x: bar.ov_x + x_px,
+                    y: bar.ov_y + y_px,
+                };
+                proxy.update_icon_rect(&ic, icon_rc);
+                self.open_tray_icon_context_menu(&ic, forward_pt);
+            }
+            return;
         }
 
         let bar = &self.bars[idx];
+        if bar.tray_overflow_rect.w > 0.0 && bar.tray_overflow_rect.contains(lx, ly) {
+            let anchor_x = (bar.ov_x + (bar.tray_overflow_rect.x * bar.scale) as i32)
+                .min(bar.mon.bounds.right - 220);
+            self.pending_cmds.push(BarCommand::ShowContextMenu(ContextMenuRequest {
+                anchor: POINT { x: anchor_x, y: menu_y },
+                align_bottom: !is_top,
+                items: Self::build_tray_overflow_menu_items(s),
+            }));
+            return;
+        }
+
         // 1. Taskbar App Icon Menu (Focused strictly on App actions matching Modern Win11)
         if let Some(si) = hit_slot {
             let entry = bar.entries[si].clone();
             let slot = &bar.slots[si];
             let anchor_x = bar.ov_x + ((slot.center_x - slot.size * 0.5) * bar.scale) as i32;
+            self.remember_app_context_menu_entry(&entry);
             let req = self.build_app_context_menu(&entry, POINT { x: anchor_x, y: menu_y }, is_top);
             self.pending_cmds.push(BarCommand::ShowContextMenu(req));
             return;
@@ -8514,6 +11475,7 @@ impl TaskbarManager {
             let step = if delta > 0 { 0.04 } else { -0.04 };
             self.pending_cmds.push(BarCommand::VolumeDelta(step));
             self.vol_osd_until = Some(Instant::now() + Duration::from_millis(1200));
+            self.schedule_next_clock_timer();
             for b in &mut self.bars {
                 b.needs_render = true;
             }
@@ -8647,47 +11609,156 @@ impl TaskbarManager {
     }
 
     pub fn tick_vsync_frame(&mut self) -> bool {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
+        let now = Instant::now();
         let mut any_moving = self.poll_active_drags_global();
+        if self.window_transition_active() {
+            let foreground = self.external_foreground();
+            self.observe_window_transition_foreground(foreground);
+        }
         if let Some(wa) = &mut self.win_anim {
             if wa.step_frame() {
                 any_moving = true;
             }
         }
         for idx in 0..self.bars.len() {
-            if self.step_and_render_bar_if_needed(idx) {
+            if self.step_and_render_bar_if_needed(idx, now) {
                 any_moving = true;
             }
+        }
+        let effect = self.cfg.effective_notification_icon_effect();
+        let tray_effect = self.cfg.effective_tray_notification_effect();
+        let anims_enabled = self.cfg.animations_enabled;
+        if let Some(popup) = &mut self.app_overflow {
+            any_moving |= popup.tick_vsync();
+            any_moving |= popup.tick_attention(&self.app_attention, effect, anims_enabled);
+        }
+        if let Some(popup) = &mut self.tray_overflow {
+            any_moving |= popup.tick_vsync();
+            any_moving |= popup.tick_attention(&self.tray_attention, tray_effect, anims_enabled);
+        }
+        self.tick_thumbnail_timers(now, self.last_screenshot_active);
+        if let Some(popup) = &mut self.thumbnails {
+            any_moving |= popup.tick_vsync();
         }
         self.is_animating = any_moving;
         any_moving
     }
 
-    fn step_and_render_bar_if_needed(&mut self, idx: usize) -> bool {
+    fn step_and_render_bar_if_needed(&mut self, idx: usize, now: Instant) -> bool {
+        let bar = &mut self.bars[idx];
+        if bar.hidden_for_fullscreen || bar.pre_hidden_for_fullscreen_until.is_some() {
+            bar.attention_animating = false;
+            return false;
+        }
+        let app_overflow_open = self.app_overflow.as_ref()
+            .is_some_and(|popup| popup.visible && popup.owner_bar_idx == Some(idx));
+        let tray_overflow_open = self.tray_overflow.as_ref()
+            .is_some_and(|popup| popup.visible && popup.owner_bar_idx == Some(idx));
+        let ctrl_targets = compute_bar_control_anim_targets(
+            tray_overflow_open,
+            bar.tray_drag_over_overflow,
+            app_overflow_open,
+            self.open_flyouts,
+            bar.hovered_control,
+            bar.pressed_control,
+            bar.ctx_locked_control,
+        );
+        let app_count = if app_overflow_open { bar.visible_app_count } else { bar.entries.len() };
+        let tray_count = if tray_overflow_open { bar.visible_promoted_count } else { self.tray_promoted.len() };
+        let attention_effect = self.cfg.effective_notification_icon_effect();
+        let tray_effect = self.cfg.effective_tray_notification_effect();
+        let anims_enabled = self.cfg.animations_enabled;
+        let tray_visible_here = self.cfg.tray_scope.visible_on(bar.mon.is_primary);
+        let app_attention_active = attention_effect != NotificationIconEffect::Off
+            && !bar.hidden_for_fullscreen
+            && !bar.auto_hidden
+            && !self.app_attention.is_empty()
+            && bar.entries.iter().take(app_count).any(|entry| {
+                self.app_attention
+                    .needs_vsync_for_taskbar(&entry.key, attention_effect, anims_enabled, now)
+            });
+        let tray_attention_active = !matches!(tray_effect, TrayNotificationEffect::NativeBlink | TrayNotificationEffect::Off)
+            && !bar.hidden_for_fullscreen
+            && !bar.auto_hidden
+            && !self.tray_attention.is_empty()
+            && tray_visible_here
+            && (self.tray_promoted.iter().take(tray_count).any(|icon| {
+                self.tray_attention
+                    .needs_vsync_for_tray(&icon.key, tray_effect, anims_enabled, now)
+            }) || (!tray_overflow_open
+                && self.tray_overflow_list.iter().any(|icon| {
+                    self.tray_attention
+                        .needs_vsync_for_tray(&icon.key, tray_effect, anims_enabled, now)
+                })));
+        let attention_active = app_attention_active || tray_attention_active;
+        let attention_wave_nonzero = attention_active
+            && (bar.entries.iter().take(app_count).any(|entry| {
+                self.app_attention
+                    .is_animating_for_taskbar(&entry.key, attention_effect, anims_enabled, now)
+            }) || (tray_visible_here
+                && (self.tray_promoted.iter().take(tray_count).any(|icon| {
+                    self.tray_attention
+                        .is_animating_for_tray(&icon.key, tray_effect, anims_enabled, now)
+                }) || (!tray_overflow_open
+                    && self.tray_overflow_list.iter().any(|icon| {
+                        self.tray_attention
+                            .is_animating_for_tray(&icon.key, tray_effect, anims_enabled, now)
+                    })))));
+        let attention_dirty = attention_wave_nonzero || bar.attention_animating;
+        bar.attention_animating = attention_wave_nonzero;
         let vol_osd_active = self.vol_osd_until.map(|u| Instant::now() < u).unwrap_or(false);
+        if !bar.drag_active
+            && !bar.tray_drag_active
+            && !bar.tray_drag_over_overflow
+            && !bar.anim.has_above_bar_motion()
+            && !bar.attention_animating
+            && bar.hovered_slot.is_none()
+            && bar.hovered_control.is_none()
+            && !vol_osd_active
+        {
+            bar.icon_protrusions.clear();
+            bar.tooltip_protrusions.clear();
+        }
         let clip_dirty = if let Some(bar) = self.bars.get(idx) {
-            let desired_rgn = compute_overlay_clip_region_for_bar(bar, &self.cfg, vol_osd_active);
-            bar.overlay_rgn_rect != Some(desired_rgn)
+            let desired_rgn = compute_overlay_clip_rects_for_bar(bar, &self.cfg);
+            bar.overlay_rgn_rects.as_ref() != Some(&desired_rgn)
         } else {
             false
         };
-        let (apps_origin_x, base_pitch, vis_count) = {
+        let (
+            eff_icon_size,
+            eff_icon_gap,
+            anchor_x,
+            align_f,
+            min_apps_x,
+            max_apps_right,
+            vis_count,
+        ) = {
             let bar = &self.bars[idx];
             let tray_settled = bar
                 .tray_x_offsets
                 .iter()
                 .all(|s| s.value.abs() < 0.05 && s.velocity.abs() < 0.2);
-            if !bar.needs_render
+            if !attention_dirty
+                && !bar.needs_render
                 && !clip_dirty
                 && bar.cursor_local.is_none()
                 && bar.ctx_locked_cursor_x.is_none()
+                && bar.ctx_locked_slot_key.is_none()
+                && (bar.ctx_locked_control.is_none()
+                    || self.open_flyouts.ctx
+                    || self.native_modal_control.is_some())
                 && bar.anim.is_settled()
+                && bar.control_anim.is_settled_at(&ctrl_targets)
                 && tray_settled
-                && bar.auto_hide_slide.value.abs() < 0.003
+                && (bar.auto_hide_slide.value - bar.auto_hide_slide.target).abs() < 0.003
+                && !bar.auto_hiding_out
                 && bar.auto_hide_slide.velocity.abs() < 0.01
                 && !bar.drag_active
                 && !bar.tray_drag_active
             {
-                return false;
+                return attention_active;
             }
             let rx = if bar.right_reserve_x > 80.0 {
                 bar.right_reserve_x
@@ -8695,70 +11766,129 @@ impl TaskbarManager {
                 (bar.ov_w as f32 / bar.scale - 140.0).max(160.0)
             };
             let layout = self.compute_bar_layout(bar, rx);
-            (layout.apps_origin_x, layout.base_pitch, layout.visible_count)
+            let cap_x = (bar.bar_x - bar.ov_x) as f32 / bar.scale;
+            let bar_h = bar.bar_h as f32 / bar.scale;
+            let lead_w = leading_buttons_width(
+                self.cfg.effective_show_search(bar.mon.is_primary),
+                self.cfg.effective_show_task_view(bar.mon.is_primary),
+            );
+            let min_left_pad = if self.cfg.bar_style == BarStyle::FloatingDock {
+                compute_dock_side_padding(self.cfg.dock_padding, self.cfg.dock_corner_radius, bar_h)
+            } else {
+                6.0
+            };
+            let min_apps_x = if layout.align_f > 0.0 {
+                cap_x + min_left_pad + lead_w
+            } else {
+                layout.apps_origin_x
+            };
+            let max_apps_right = if layout.has_overflow {
+                (rx - 40.0)
+                    .max(layout.overflow_btn_x - 6.0)
+                    .max(min_apps_x)
+            } else {
+                rx.max(min_apps_x)
+            };
+            (
+                layout.eff_icon_size,
+                layout.eff_icon_gap,
+                layout.anchor_x,
+                layout.align_f,
+                min_apps_x,
+                max_apps_right,
+                layout.visible_count,
+            )
         };
 
         let preset = self.cfg.dock_anim_preset;
         let resp = self.cfg.spring_response;
         let bounce = self.cfg.spring_bounce;
-        let now = Instant::now();
         let thumb_vis_here =
             self.thumbnails.as_ref().is_some_and(|t| t.visible) && self.thumb_source_bar == Some(idx);
-        let (moving, dirty, force_commit_transform) = {
+        let proxy_host_idx = self.tray_host_bar_idx().unwrap_or(0);
+        let (need_draw, keep_vsync, force_commit_transform) = {
             let bar = &mut self.bars[idx];
             let dt = (now - bar.last_frame).as_secs_f32().clamp(0.002, 0.033);
             bar.last_frame = now;
-            if bar.ctx_locked_cursor_x.is_some()
-                && !self.open_flyouts.ctx
-                && bar
-                    .ctx_locked_since
-                    .is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(300))
-            {
+            let modal_lock_here = self
+                .native_modal_control
+                .is_some_and(|(h, _)| h == bar.overlay_hwnd);
+            if should_expire_ctx_lock(
+                self.open_flyouts.ctx,
+                modal_lock_here,
+                bar.ctx_locked_cursor_x.is_some() || bar.ctx_locked_slot_key.is_some(),
+                bar.ctx_locked_control.is_some(),
+                bar.ctx_locked_since,
+                now,
+            ) {
+                bar.ctx_locked_control = None;
                 bar.ctx_locked_cursor_x = None;
                 bar.ctx_locked_slot_key = None;
                 bar.ctx_locked_since = None;
                 bar.hovered_slot = None;
                 bar.cursor_local = None;
+                bar.mouse_leave_tracked = false;
+                bar.thumb_click_suppressed = None;
                 bar.needs_render = true;
             }
             if !bar.drag_active
                 && !bar.tray_drag_active
                 && bar.ctx_locked_cursor_x.is_none()
-                && (bar.cursor_local.is_some() || bar.hovered_slot.is_some())
+                && (bar.cursor_local.is_some()
+                    || bar.hovered_slot.is_some()
+                    || bar.hovered_control.is_some())
                 && !bar.overlay_hwnd.0.is_null()
             {
                 let mut cur_pt = POINT::default();
-                if unsafe { GetCursorPos(&mut cur_pt).is_ok() } {
-                    let inside = cur_pt.x >= bar.ov_x - 4
-                        && cur_pt.x <= bar.ov_x + bar.ov_w + 4
-                        && cur_pt.y >= bar.ov_y - 4
-                        && cur_pt.y <= bar.ov_y + bar.ov_h + 4;
-                    if !inside {
-                        bar.cursor_local = None;
-                        bar.hovered_slot = None;
-                        bar.hovered_control = None;
-                        bar.needs_render = true;
+                if unsafe { GetCursorPos(&mut cur_pt).is_ok() }
+                    && is_cursor_outside_bar_interactive_area(
+                        self.cfg.bar_edge,
+                        bar.bar_x,
+                        bar.bar_y,
+                        bar.bar_w,
+                        bar.bar_h,
+                        bar.ov_x,
+                        bar.ov_y,
+                        bar.scale,
+                        &bar.slots,
+                        cur_pt,
+                    )
+                {
+                    bar.cursor_local = None;
+                    bar.mouse_leave_tracked = false;
+                    bar.hovered_slot = None;
+                    bar.hovered_control = None;
+                    bar.thumb_click_suppressed = None;
+                    if !vol_osd_active && !bar.tray_drag_over_overflow {
+                        bar.tooltip_protrusions.clear();
+                    }
+                    bar.needs_render = true;
+                }
+            }
+            if bar.ctx_locked_cursor_x.is_some() {
+                if let Some(ref key) = bar.ctx_locked_slot_key {
+                    if let Some(si) = bar.entries.iter().position(|e| &e.key == key) {
+                        bar.hovered_slot = Some(si);
                     }
                 }
             }
-            if let Some(ref key) = bar.ctx_locked_slot_key {
-                if let Some(si) = bar.entries.iter().position(|e| &e.key == key) {
-                    bar.hovered_slot = Some(si);
-                }
-            }
             let cursor_x = bar.ctx_locked_cursor_x.or_else(|| {
-                if bar.drag_active {
+                if bar.drag_active || bar.hovered_control == Some(BarControlKind::AppOverflow) {
                     None
                 } else {
                     bar.cursor_local.map(|(cx, _)| cx)
                 }
             });
-            let mut targets = compute_target_scales(
+            let mut targets = compute_target_scales_for_layout(
                 vis_count.min(bar.entries.len()),
-                base_pitch,
-                apps_origin_x,
+                eff_icon_size,
+                eff_icon_gap,
+                min_apps_x,
+                max_apps_right,
+                anchor_x,
+                align_f,
                 cursor_x,
-                self.cfg.magnification_enabled,
+                self.cfg.effective_magnification_enabled(bar.mon.is_primary),
                 self.cfg.max_zoom_scale,
                 self.cfg.zoom_radius,
                 preset,
@@ -8768,8 +11898,8 @@ impl TaskbarManager {
             let active_hover_slot = if should_allow_hover_bounce(
                 bar.drag_active,
                 bar.tray_drag_active,
-                self.open_flyouts != OpenFlyoutFlags::default(),
-                bar.ctx_locked_cursor_x.is_some() || thumb_vis_here,
+                self.open_flyouts.any_open(),
+                bar.ctx_locked_cursor_x.is_some() || bar.ctx_locked_slot_key.is_some() || thumb_vis_here,
             ) {
                 bar.hovered_slot
             } else {
@@ -8805,37 +11935,55 @@ impl TaskbarManager {
                     sp.snap(0.0);
                 }
             }
-            let mut force_commit_transform = false;
-            if self.cfg.auto_hide && self.cfg.animations_enabled && !self.keep_native_preview {
-                let slide_moving = bar.auto_hide_slide.step(dt);
-                if slide_moving {
-                    m = true;
-                }
-                let dir = if self.cfg.bar_edge == BarEdge::Top { -1.0 } else { 1.0 };
-                let dy = bar.auto_hide_slide.value.clamp(0.0, 1.2) * (bar.bar_h as f32 + 12.0) * dir;
-                bar.surface.set_visual_transform(1.0, 0.0, dy, 1.0);
-            } else if bar.auto_hide_slide.value.abs() > 0.002 || !self.cfg.animations_enabled {
-                if bar.auto_hide_slide.value.abs() > 0.002 || !self.cfg.animations_enabled {
-                    force_commit_transform = true;
-                }
-                bar.auto_hide_slide.snap(0.0);
-                bar.auto_hide_slide.set_target(0.0);
-                bar.surface.set_visual_transform(1.0, 0.0, 0.0, 1.0);
+            if bar.control_anim.sync_targets(&ctrl_targets, self.cfg.animations_enabled) {
+                m = true;
             }
-            (m, bar.needs_render, force_commit_transform)
+            if self.cfg.animations_enabled && bar.control_anim.step(dt) {
+                m = true;
+            }
+            let mut force_commit_transform = false;
+            if !bar.auto_hidden && self.cfg.auto_hide && self.cfg.animations_enabled && !self.keep_native_preview {
+                let was_sliding = bar.auto_hide_slide.value != bar.auto_hide_slide.target
+                    || bar.auto_hide_slide.velocity != 0.0;
+                let slide_moving = bar.auto_hide_slide.step(dt);
+                if bar.auto_hiding_out && (bar.auto_hide_slide.value >= 0.992 || !slide_moving) {
+                    bar.auto_hiding_out = false;
+                    bar.auto_hidden = true;
+                    bar.auto_hide_slide.snap(1.0);
+                    bar.auto_hide_slide.set_target(1.0);
+                    reset_bar_hover_and_anim_to_rest(bar);
+                    unsafe { enforce_bar_z_order(bar, &self.cfg, false, None); }
+                    if idx == proxy_host_idx {
+                        if let Some(proxy) = &self.tray_proxy {
+                            proxy.set_visible(false);
+                        }
+                    }
+                    move_bar_backdrop_for_slide(bar, 0);
+                    return false;
+                }
+                force_commit_transform = was_sliding || slide_moving || bar.auto_hiding_out;
+                if force_commit_transform {
+                    sync_bar_auto_hide_transform(bar, &self.cfg, false);
+                }
+                m |= slide_moving;
+            } else if !bar.auto_hidden && (bar.auto_hiding_out || bar.auto_hide_slide.value.abs() > 0.002) {
+                reset_bar_auto_hide_transform(bar, false);
+                force_commit_transform = true;
+            }
+            let (need_draw, keep_vsync) =
+                bar_vsync_frame_decisions(m, attention_active, attention_dirty, bar.needs_render);
+            (need_draw, keep_vsync, force_commit_transform)
         };
 
-        if moving || dirty {
+        if force_commit_transform && !need_draw {
+            let _ = self.bars[idx].surface.commit_transform();
+        }
+        if need_draw {
             self.render_bar(idx);
         } else {
-            if let Some(bar) = self.bars.get_mut(idx) {
-                if force_commit_transform {
-                    let _ = bar.surface.commit_transform();
-                }
-                sync_overlay_clip_region_for_bar(bar, &self.cfg, vol_osd_active);
-            }
+            sync_overlay_clip_region_for_bar(&mut self.bars[idx], &self.cfg);
         }
-        moving
+        keep_vsync
     }
 
     fn show_thumbnail_for_slot(&mut self, b_idx: usize, s_idx: usize) {
@@ -8865,9 +12013,9 @@ impl TaskbarManager {
             y: bar.ov_y + (slot.center_y * bar.scale) as i32,
         };
         let dark = self.cfg.is_dark();
-        let op = self.cfg.glass_opacity;
-        let mat = self.cfg.material;
-        let pal = ThemePalette::from_config(&self.cfg);
+        let op = self.cfg.effective_flyout_glass_opacity();
+        let mat = self.cfg.effective_flyout_material();
+        let pal = ThemePalette::for_flyout(&self.cfg);
         let peek = self.cfg.aero_peek_enabled;
         let thumb_mid_close = self.cfg.middle_click_thumb_close;
         let edge = self.cfg.bar_edge;
@@ -8875,6 +12023,9 @@ impl TaskbarManager {
         let sc = bar.scale;
         let key = entry.key.clone();
         let windows = entry.windows.clone();
+        if self.thumbnails.is_none() && !self.main_hwnd.0.is_null() {
+            self.thumbnails = ThumbnailPopup::new(Arc::clone(&self.engine), self.main_hwnd);
+        }
         let mut shown_rc = None;
         if let Some(th) = &mut self.thumbnails {
             th.bind_ptr();
@@ -8909,13 +12060,20 @@ impl TaskbarManager {
             vertical_dist_to_rect_edge(cur_pt, rc, self.cfg.bar_edge != BarEdge::Top)
         });
         self.thumb_neighbor_dwell = None;
+        self.wake_vsync();
     }
 
     fn sync_fullscreen_visibility(&mut self) -> bool {
+        self.sync_fullscreen_visibility_ex(false, false)
+    }
+
+    fn sync_fullscreen_visibility_ex(&mut self, rude_activated: bool, immediate_fg_fs: bool) -> bool {
         if !self.bars_active() {
             for idx in 0..self.bars.len() {
                 self.bars[idx].fullscreen_summoned_for = None;
                 self.bars[idx].fullscreen_detected_since = None;
+                self.bars[idx].pre_hidden_for_fullscreen_until = None;
+                reset_bar_hover_and_anim_to_rest(&mut self.bars[idx]);
                 unsafe {
                     enforce_bar_z_order(&self.bars[idx], &self.cfg, false, None);
                 }
@@ -8923,9 +12081,19 @@ impl TaskbarManager {
             if let Some(proxy) = &self.tray_proxy {
                 proxy.set_visible(false);
             }
+            self.sync_interact_timer();
             return false;
         }
         let now = Instant::now();
+        if self.cfg.fullscreen_avoidance {
+            self.last_fs_check_at = now;
+        }
+        if self
+            .last_explicit_activate
+            .is_some_and(|(_, at)| now.duration_since(at) > Duration::from_millis(1200))
+        {
+            self.last_explicit_activate = None;
+        }
         let in_grace = self
             .fullscreen_transition_grace_until
             .is_some_and(|until| now < until);
@@ -8960,10 +12128,12 @@ impl TaskbarManager {
         let mut need_render = false;
         let proxy_host_idx = self.tray_host_bar_idx().unwrap_or(0);
         let mut entered_fs = false;
+        let mut tracked_fs_raw = 0isize;
         for idx in 0..self.bars.len() {
+            let mon_handle = self.bars[idx].mon.handle;
             let allow_bg_z_scan = !((fg_is_our || fg_is_excluded_shell)
                 && (self.bars[idx].fullscreen_summoned_for.is_some()
-                    || fg_mon_handle == Some(self.bars[idx].mon.handle)));
+                    || fg_mon_handle == Some(mon_handle)));
             let active_fs = if self.cfg.fullscreen_avoidance {
                 crate::native::active_fullscreen_hwnd_on_monitor_ex(
                     &self.bars[idx].mon,
@@ -8972,33 +12142,112 @@ impl TaskbarManager {
             } else {
                 None
             };
+            if self.cfg.fullscreen_avoidance {
+                self.bars[idx].cached_fs_active = active_fs.is_some();
+            }
+            let was_known_fs = active_fs.is_some_and(|fs_h| {
+                self.known_fullscreen_monitors
+                    .get(&(fs_h.0 as isize))
+                    .is_some_and(|mons| mons.contains(&mon_handle))
+            });
             if let Some(fs_h) = active_fs {
+                if tracked_fs_raw == 0 {
+                    tracked_fs_raw = fs_h.0 as isize;
+                }
                 self.bars[idx].last_fullscreen_hwnd = Some(fs_h.0 as isize);
-            } else if self.bars[idx].hidden_for_fullscreen {
-                if let Some(prev_fs) = self.bars[idx].last_fullscreen_hwnd {
-                    if (fg_is_our || fg_is_excluded_shell)
-                        && (crate::native::is_hwnd_still_fullscreen_on_monitor(
-                            HWND(prev_fs as *mut _),
+                let tracked = self
+                    .known_fullscreen_monitors
+                    .entry(fs_h.0 as isize)
+                    .or_default();
+                if !tracked.contains(&mon_handle) {
+                    tracked.push(mon_handle);
+                }
+            } else {
+                let mon = &self.bars[idx].mon;
+                self.known_fullscreen_monitors.retain(|&raw_h, tracked_mons| {
+                    if !tracked_mons.contains(&mon_handle) {
+                        return !tracked_mons.is_empty();
+                    }
+                    let hw = HWND(raw_h as *mut _);
+                    let valid_or_iconic =
+                        unsafe { IsWindow(hw).as_bool() && IsIconic(hw).as_bool() };
+                    let still_fs = unsafe { IsWindow(hw).as_bool() }
+                        && crate::native::is_hwnd_still_fullscreen_on_monitor(hw, mon);
+                    if !(valid_or_iconic || still_fs) {
+                        tracked_mons.retain(|&m| m != mon_handle);
+                    }
+                    !tracked_mons.is_empty()
+                });
+                if self.bars[idx].hidden_for_fullscreen {
+                    if let Some(prev_fs) = self.bars[idx].last_fullscreen_hwnd {
+                        if (fg_is_our || fg_is_excluded_shell)
+                            && (crate::native::is_hwnd_still_fullscreen_on_monitor(
+                                HWND(prev_fs as *mut _),
+                                &self.bars[idx].mon,
+                            ) || crate::native::is_summoned_fullscreen_hwnd_alive_on_monitor(
+                                HWND(prev_fs as *mut _),
+                                &self.bars[idx].mon,
+                            ))
+                        {
+                            self.bars[idx].fullscreen_summoned_for = Some(prev_fs);
+                        }
+                    }
+                } else if let Some(summoned_h) = self.bars[idx].fullscreen_summoned_for {
+                    let still_alive = if summoned_h != 0 {
+                        crate::native::is_summoned_fullscreen_hwnd_alive_on_monitor(
+                            HWND(summoned_h as *mut _),
                             &self.bars[idx].mon,
-                        ) || crate::native::is_summoned_fullscreen_hwnd_alive_on_monitor(
-                            HWND(prev_fs as *mut _),
-                            &self.bars[idx].mon,
-                        ))
-                    {
-                        self.bars[idx].fullscreen_summoned_for = Some(prev_fs);
+                        )
+                    } else {
+                        fg_is_our || fg_is_excluded_shell
+                    };
+                    if !still_alive || (!cur_fg.0.is_null() && !fg_is_our && !fg_is_excluded_shell) {
+                        self.bars[idx].fullscreen_summoned_for = None;
+                    }
+                } else if let Some(prev_fs) = self.bars[idx].last_fullscreen_hwnd {
+                    if !crate::native::is_hwnd_still_fullscreen_on_monitor(
+                        HWND(prev_fs as *mut _),
+                        &self.bars[idx].mon,
+                    ) {
+                        self.bars[idx].last_fullscreen_hwnd = None;
                     }
                 }
-            } else if let Some(summoned_h) = self.bars[idx].fullscreen_summoned_for {
-                let still_alive = if summoned_h != 0 {
-                    crate::native::is_summoned_fullscreen_hwnd_alive_on_monitor(
-                        HWND(summoned_h as *mut _),
-                        &self.bars[idx].mon,
-                    )
+            }
+
+            let mut restore_topmost_after_pre_hide = false;
+            if let Some((target_raw, prev_fg_raw, until)) =
+                self.bars[idx].pre_hidden_for_fullscreen_until
+            {
+                if active_fs.is_some() || now >= until {
+                    self.bars[idx].pre_hidden_for_fullscreen_until = None;
+                    restore_topmost_after_pre_hide = active_fs.is_none();
                 } else {
-                    fg_is_our || fg_is_excluded_shell
-                };
-                if !still_alive || (!cur_fg.0.is_null() && !fg_is_our && !fg_is_excluded_shell) {
-                    self.bars[idx].fullscreen_summoned_for = None;
+                    let target_h = HWND(target_raw as *mut _);
+                    let still_restoring = unsafe {
+                        IsWindow(target_h).as_bool()
+                            && (IsIconic(target_h).as_bool() || is_remote_desktop_window(target_h))
+                    };
+                    let fg_ok = cur_fg.0.is_null()
+                        || fg_is_our
+                        || (prev_fg_raw != 0
+                            && unsafe {
+                                crate::native::hwnd_matches_target_or_owned(
+                                    cur_fg,
+                                    HWND(prev_fg_raw as *mut _),
+                                )
+                            })
+                        || unsafe {
+                            crate::native::hwnd_matches_target_or_owned(cur_fg, target_h)
+                                || crate::native::is_window_foreground_or_same_app(
+                                    target_h,
+                                    None,
+                                    &[],
+                                )
+                        };
+                    if !should_hold_fullscreen_pre_hide(still_restoring, fg_ok, now < until) {
+                        self.bars[idx].pre_hidden_for_fullscreen_until = None;
+                        restore_topmost_after_pre_hide = true;
+                    }
                 }
             }
 
@@ -9010,24 +12259,72 @@ impl TaskbarManager {
                 self.bars[idx].fullscreen_detected_since = None;
                 None
             };
+            let fg_matches_active_fs = active_fs.is_some_and(|fs_h| {
+                (!cur_fg.0.is_null()
+                    && unsafe { crate::native::hwnd_matches_target_or_owned(cur_fg, fs_h) })
+                    || crate::native::is_window_foreground_or_same_app(fs_h, None, &[])
+            });
+            let is_rdp_fs = active_fs.is_some_and(is_remote_desktop_window);
+            let explicitly_activated_fs = active_fs.is_some_and(|fs_h| {
+                self.last_explicit_activate.is_some_and(|(act_raw, at)| {
+                    now.duration_since(at) <= Duration::from_millis(1200)
+                        && unsafe {
+                            crate::native::hwnd_matches_target_or_owned(
+                                fs_h,
+                                HWND(act_raw as *mut _),
+                            )
+                        }
+                })
+            });
+            let confirm_delay = fullscreen_confirm_delay_for_bar(
+                rude_activated,
+                fg_matches_active_fs,
+                is_rdp_fs,
+                explicitly_activated_fs || was_known_fs || immediate_fg_fs,
+            );
             let hide_fs = should_confirm_fullscreen_hide(
                 self.bars[idx].hidden_for_fullscreen,
                 active_fs.is_some(),
                 in_grace,
                 cursor_pressing_on_bar,
                 detected_elapsed,
-                Duration::from_millis(120),
+                confirm_delay,
             );
             if hide_fs {
                 self.bars[idx].fullscreen_summoned_for = None;
+                self.bars[idx].fullscreen_detected_since = None;
+                self.bars[idx].pre_hidden_for_fullscreen_until = None;
             }
-            if hide_fs != self.bars[idx].hidden_for_fullscreen {
+            if hide_fs != self.bars[idx].hidden_for_fullscreen || restore_topmost_after_pre_hide {
+                let changed_hide = hide_fs != self.bars[idx].hidden_for_fullscreen;
                 self.bars[idx].hidden_for_fullscreen = hide_fs;
-                if hide_fs {
+                if changed_hide && hide_fs {
                     entered_fs = true;
+                    reset_bar_hover_and_anim_to_rest(&mut self.bars[idx]);
                 }
-                let vis = !hide_fs && !self.bars[idx].auto_hidden;
-                if vis {
+                let pre_hidden = self.bars[idx].pre_hidden_for_fullscreen_until.is_some();
+                let vis = !hide_fs && !self.bars[idx].auto_hidden && !pre_hidden;
+                if vis && (changed_hide || restore_topmost_after_pre_hide) {
+                    let b = &mut self.bars[idx];
+                    if has_cur
+                        && !b.drag_active
+                        && !b.tray_drag_active
+                        && b.ctx_locked_cursor_x.is_none()
+                        && is_cursor_outside_bar_interactive_area(
+                            self.cfg.bar_edge,
+                            b.bar_x,
+                            b.bar_y,
+                            b.bar_w,
+                            b.bar_h,
+                            b.ov_x,
+                            b.ov_y,
+                            b.scale,
+                            &b.slots,
+                            cur_pt,
+                        )
+                    {
+                        clear_bar_transient_hover(b);
+                    }
                     self.render_bar(idx);
                 }
                 if idx == proxy_host_idx {
@@ -9049,20 +12346,27 @@ impl TaskbarManager {
                 unsafe {
                     enforce_bar_z_order(&self.bars[idx], &self.cfg, vis, above_anchor);
                 }
-                if !hide_fs {
+                if changed_hide && hide_fs {
+                    reset_bar_auto_hide_transform(&mut self.bars[idx], true);
+                }
+                if (changed_hide || restore_topmost_after_pre_hide) && !hide_fs {
                     need_render = true;
                 }
             }
         }
+        TRACKED_FS_HWND.store(tracked_fs_raw, Ordering::Relaxed);
         if entered_fs {
             self.hide_thumbnails_immediately();
+            self.clear_tray_hover_immediately();
             self.close_all_open_flyouts();
         }
         if let (Some(proxy), Some(host_bar)) = (
             &self.tray_proxy,
             self.bars.get(proxy_host_idx).or_else(|| self.bars.first()),
         ) {
-            let host_vis = !host_bar.hidden_for_fullscreen && !host_bar.auto_hidden;
+            let host_vis = !host_bar.hidden_for_fullscreen
+                && !host_bar.auto_hidden
+                && host_bar.pre_hidden_for_fullscreen_until.is_none();
             let was_vis = unsafe { IsWindowVisible(proxy.hwnd).as_bool() };
             proxy.set_visible(host_vis);
             if host_vis && !was_vis {
@@ -9072,6 +12376,22 @@ impl TaskbarManager {
                     enforce_bar_z_order(host_bar, &self.cfg, true, host_anchor);
                 }
             }
+        }
+        self.sync_interact_timer();
+        let any_vis_motion = self.bars.iter().any(|b| {
+            !b.hidden_for_fullscreen
+                && !b.auto_hidden
+                && b.pre_hidden_for_fullscreen_until.is_none()
+                && (bar_has_unsettled_dock_motion(b)
+                    || b.cursor_local.is_some()
+                    || b.hovered_slot.is_some())
+        });
+        if need_render
+            && (any_vis_motion
+                || !self.app_attention.is_empty() && self.cfg.effective_notification_icon_effect() != NotificationIconEffect::Off
+                || !self.tray_attention.is_empty() && self.cfg.tray_replaces_native_blink())
+        {
+            self.wake_vsync();
         }
         need_render
     }
@@ -9084,13 +12404,83 @@ impl TaskbarManager {
                 self.pending_cmds.push(BarCommand::RefitMaximizedWorkarea);
             }
         }
-        let _ = self.sync_clock_if_changed(false);
 
-        let pending_fs_confirm = self.bars.iter().any(|b| b.fullscreen_detected_since.is_some());
-        let fs_period = Duration::from_millis(if pending_fs_confirm { 150 } else { 1000 });
+        let pending_fs_confirm = self.bars.iter().any(|b| {
+            b.fullscreen_detected_since.is_some() || b.pre_hidden_for_fullscreen_until.is_some()
+        });
+        let fs_period = Duration::from_millis(if pending_fs_confirm { 50 } else { 1000 });
         if self.cfg.fullscreen_avoidance && now.duration_since(self.last_fs_check_at) >= fs_period {
             self.last_fs_check_at = now;
             let _ = self.sync_fullscreen_visibility();
+        } else if self.cfg.auto_hide && !self.cfg.fullscreen_avoidance
+            && now.duration_since(self.last_fs_check_at) >= Duration::from_secs(1)
+        {
+            self.last_fs_check_at = now;
+            for bar in &mut self.bars {
+                bar.cached_fs_active = is_fullscreen_active_on_monitor(&bar.mon);
+            }
+        }
+
+        if self.bars_active() && !self.is_animating {
+            let vol_osd_active = self.vol_osd_until.map(|u| Instant::now() < u).unwrap_or(false);
+            let mut wake_stale_hover = false;
+            let mut cur_pt: Option<POINT> = None;
+            for bar in &mut self.bars {
+                if bar.hidden_for_fullscreen
+                    || bar.auto_hidden
+                    || bar.pre_hidden_for_fullscreen_until.is_some()
+                {
+                    continue;
+                }
+                if !bar.drag_active
+                    && !bar.tray_drag_active
+                    && bar.ctx_locked_cursor_x.is_none()
+                    && (bar.cursor_local.is_some()
+                        || bar.hovered_slot.is_some()
+                        || bar.hovered_control.is_some())
+                    && !bar.overlay_hwnd.0.is_null()
+                {
+                    let pt = *cur_pt.get_or_insert_with(|| {
+                        let mut p = POINT::default();
+                        unsafe {
+                            let _ = GetCursorPos(&mut p);
+                        }
+                        p
+                    });
+                    if is_cursor_outside_bar_interactive_area(
+                        self.cfg.bar_edge,
+                        bar.bar_x,
+                        bar.bar_y,
+                        bar.bar_w,
+                        bar.bar_h,
+                        bar.ov_x,
+                        bar.ov_y,
+                        bar.scale,
+                        &bar.slots,
+                        pt,
+                    ) {
+                        bar.cursor_local = None;
+                        bar.mouse_leave_tracked = false;
+                        bar.hovered_slot = None;
+                        bar.hovered_control = None;
+                        bar.pressed_control = None;
+                        bar.thumb_click_suppressed = None;
+                        if !vol_osd_active && !bar.tray_drag_over_overflow {
+                            bar.tooltip_protrusions.clear();
+                            sync_overlay_clip_region_for_bar(bar, &self.cfg);
+                        }
+                        bar.needs_render = true;
+                        wake_stale_hover = true;
+                    }
+                }
+                if bar_has_unsettled_dock_motion(bar) {
+                    bar.needs_render = true;
+                    wake_stale_hover = true;
+                }
+            }
+            if wake_stale_hover {
+                self.wake_vsync();
+            }
         }
 
         let any_hovered_ctrl = self.bars.iter().any(|b| b.hovered_control.is_some());
@@ -9183,7 +12573,7 @@ impl TaskbarManager {
                 if show_std {
                     if now.duration_since(entered_at) >= Duration::from_millis(250) {
                         if let Some(tt) = &mut self.tray_tooltip {
-                            let pal = ThemePalette::from_config(&self.cfg);
+                            let pal = ThemePalette::for_flyout(&self.cfg);
                             tt.show_or_update(
                                 &entry_snap.tooltip,
                                 anchor_rc,
@@ -9232,7 +12622,7 @@ impl TaskbarManager {
                                 }
                             } else if !entry_snap.tooltip.trim().is_empty() {
                                 if let Some(tt) = &mut self.tray_tooltip {
-                                    let pal = ThemePalette::from_config(&self.cfg);
+                                    let pal = ThemePalette::for_flyout(&self.cfg);
                                     tt.show_or_update(
                                         &entry_snap.tooltip,
                                         anchor_rc,
@@ -9320,93 +12710,7 @@ impl TaskbarManager {
             }
         }
 
-        if self.cfg.show_thumbnails {
-            if screenshot_active || self.any_flyout_blocks_thumbnails() {
-                if self.hover_thumb_since.is_some()
-                    || self.thumbnails.as_ref().map(|t| t.visible).unwrap_or(false)
-                {
-                    self.hide_thumbnails_immediately();
-                }
-            } else {
-                if let Some((b_idx, s_idx, since)) = self.hover_thumb_since {
-                    let delay = Duration::from_millis(self.cfg.thumb_hover_delay_ms.clamp(50, 1500).into());
-                    if now.duration_since(since) >= delay {
-                        self.hover_thumb_since = None;
-                        if self.bars.get(b_idx).is_some_and(|b| b.hovered_slot == Some(s_idx)) {
-                            self.show_thumbnail_for_slot(b_idx, s_idx);
-                        }
-                    }
-                }
-                if let Some((b_idx, s_idx, since)) = self.thumb_neighbor_dwell {
-                    if now.duration_since(since) >= Duration::from_millis(140) {
-                        let mut pt = POINT::default();
-                        unsafe {
-                            let _ = GetCursorPos(&mut pt);
-                        }
-                        let in_thumb = self
-                            .thumbnails
-                            .as_ref()
-                            .is_some_and(|t| t.contains_or_near_screen_pt(pt, 14));
-                        if in_thumb {
-                            self.thumb_neighbor_dwell = None;
-                        } else if self.bars.get(b_idx).is_some_and(|b| b.hovered_slot == Some(s_idx)) {
-                            self.thumb_neighbor_dwell = None;
-                            let can_preview = self
-                                .bars
-                                .get(b_idx)
-                                .and_then(|b| b.entries.get(s_idx))
-                                .is_some_and(|e| !e.windows.is_empty());
-                            if can_preview {
-                                self.show_thumbnail_for_slot(b_idx, s_idx);
-                            } else {
-                                self.hide_thumbnails_immediately();
-                            }
-                        } else {
-                            self.thumb_neighbor_dwell = None;
-                        }
-                    }
-                }
-                if let Some(grace_until) = self.thumb_grace_until {
-                    if now >= grace_until {
-                        self.thumb_grace_until = None;
-                        let mut pt = POINT::default();
-                        unsafe {
-                            let _ = GetCursorPos(&mut pt);
-                        }
-                        let in_thumb = self
-                            .thumbnails
-                            .as_ref()
-                            .map(|t| t.contains_or_near_screen_pt(pt, 14))
-                            .unwrap_or(false);
-                        let hovering_source_slot = self.bars.iter().enumerate().any(|(bi, b)| {
-                            self.thumb_source_bar == Some(bi)
-                                && b.hovered_slot.is_some_and(|si| {
-                                    b.entries.get(si).map(|e| &e.key) == self.thumb_source_key.as_ref()
-                                })
-                        });
-                        let toward_up = self.cfg.bar_edge != BarEdge::Top;
-                        let in_active_corridor = !in_thumb
-                            && self
-                                .thumbnails
-                                .as_ref()
-                                .and_then(|t| t.screen_rect())
-                                .zip(self.thumb_aim_anchor)
-                                .is_some_and(|(rc, anchor)| {
-                                    self.thumb_aim_until.is_some_and(|u| now <= u)
-                                        && point_in_vertical_aim_corridor(pt, anchor, rc, toward_up, 14)
-                                });
-                        if in_active_corridor {
-                            self.thumb_grace_until = Some(now + Duration::from_millis(140));
-                        } else if !in_thumb && !hovering_source_slot {
-                            self.clear_thumb_tracking();
-                            if let Some(th) = &mut self.thumbnails {
-                                th.hide();
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.tick_thumbnail_timers(now, screenshot_active);
 
         if self.cfg.auto_hide && self.bars_active() && !screenshot_active {
             let animate_reveal = self.cfg.animations_enabled && !self.keep_native_preview;
@@ -9415,7 +12719,7 @@ impl TaskbarManager {
             if refresh_fg {
                 self.last_fg_exe_check_at = now;
             }
-            let any_flyout_open = self.open_flyouts != OpenFlyoutFlags::default()
+            let any_flyout_open = self.open_flyouts.any_open()
                 || self.tray_overflow.as_ref().map(|p| p.visible).unwrap_or(false)
                 || self.app_overflow.as_ref().map(|p| p.visible).unwrap_or(false)
                 || self.thumbnails.as_ref().map(|t| t.visible).unwrap_or(false)
@@ -9456,7 +12760,9 @@ impl TaskbarManager {
                             .any(|x| x.eq_ignore_ascii_case(exe))
                     })
                     .unwrap_or(false);
-                let fs_active_here = is_fullscreen_active_on_monitor(&self.bars[idx].mon);
+                let fs_active_here = self.bars[idx].hidden_for_fullscreen
+                    || self.bars[idx].fullscreen_detected_since.is_some()
+                    || self.bars[idx].cached_fs_active;
 
                 let above_anchor = if idx == proxy_host_idx {
                     above_anchor_host
@@ -9464,7 +12770,7 @@ impl TaskbarManager {
                     None
                 };
                 let bar = &mut self.bars[idx];
-                if bar.hidden_for_fullscreen {
+                if bar.hidden_for_fullscreen || bar.pre_hidden_for_fullscreen_until.is_some() {
                     bar.auto_hide_hover_since = None;
                     bar.auto_hide_leave_since = None;
                     continue;
@@ -9479,7 +12785,7 @@ impl TaskbarManager {
                 let band_margin = compute_auto_hide_band_margin_px(
                     bar.bar_h,
                     bar.scale,
-                    self.cfg.magnification_enabled,
+                    self.cfg.effective_magnification_enabled(bar.mon.is_primary),
                     self.cfg.max_zoom_scale,
                     bar.cursor_local.is_some() || bar.hovered_slot.is_some(),
                 );
@@ -9505,15 +12811,7 @@ impl TaskbarManager {
                     }
                     if keep_shown {
                         bar.auto_hide_hover_since = None;
-                        bar.auto_hidden = false;
-                        if animate_reveal {
-                            bar.auto_hide_slide.snap(1.0);
-                            bar.auto_hide_slide.set_target(0.0);
-                        } else {
-                            bar.auto_hide_slide.snap(0.0);
-                            bar.auto_hide_slide.set_target(0.0);
-                            bar.surface.set_visual_transform(1.0, 0.0, 0.0, 1.0);
-                        }
+                        start_bar_auto_hide_reveal(bar, &self.cfg, animate_reveal);
                         if idx == proxy_host_idx {
                             if let Some(proxy) = &self.tray_proxy {
                                 proxy.set_visible(true);
@@ -9529,15 +12827,7 @@ impl TaskbarManager {
                         let started = *bar.auto_hide_hover_since.get_or_insert(now);
                         if now.duration_since(started) >= show_delay {
                             bar.auto_hide_hover_since = None;
-                            bar.auto_hidden = false;
-                            if animate_reveal {
-                                bar.auto_hide_slide.snap(1.0);
-                                bar.auto_hide_slide.set_target(0.0);
-                            } else {
-                                bar.auto_hide_slide.snap(0.0);
-                                bar.auto_hide_slide.set_target(0.0);
-                                bar.surface.set_visual_transform(1.0, 0.0, 0.0, 1.0);
-                            }
+                            start_bar_auto_hide_reveal(bar, &self.cfg, animate_reveal);
                             if idx == proxy_host_idx {
                                 if let Some(proxy) = &self.tray_proxy {
                                     proxy.set_visible(true);
@@ -9555,19 +12845,35 @@ impl TaskbarManager {
                     }
                 } else {
                     bar.auto_hide_hover_since = None;
-                    if keep_shown || near_bar_band {
+                    if keep_shown || near_bar_band || (bar.auto_hiding_out && near_trigger) {
                         bar.auto_hide_leave_since = None;
-                    } else {
+                        if bar.auto_hiding_out {
+                            bar.auto_hiding_out = false;
+                            bar.auto_hide_slide.set_target(0.0);
+                            any_revealed = true;
+                        }
+                    } else if !bar.auto_hiding_out {
                         let left_at = *bar.auto_hide_leave_since.get_or_insert(now);
                         if now.duration_since(left_at) >= hide_delay {
                             bar.auto_hide_leave_since = None;
-                            bar.auto_hidden = true;
-                            unsafe {
-                                enforce_bar_z_order(bar, &self.cfg, false, None);
-                            }
-                            if idx == proxy_host_idx {
-                                if let Some(proxy) = &self.tray_proxy {
-                                    proxy.set_visible(false);
+                            if animate_reveal {
+                                bar.auto_hiding_out = true;
+                                bar.hovered_slot = None;
+                                bar.hovered_control = None;
+                                bar.cursor_local = None;
+                                bar.mouse_leave_tracked = false;
+                                bar.thumb_click_suppressed = None;
+                                bar.auto_hide_slide.set_target(1.0);
+                                any_revealed = true;
+                            } else {
+                                bar.auto_hidden = true;
+                                bar.auto_hiding_out = false;
+                                reset_bar_hover_and_anim_to_rest(bar);
+                                unsafe { enforce_bar_z_order(bar, &self.cfg, false, None); }
+                                if idx == proxy_host_idx {
+                                    if let Some(proxy) = &self.tray_proxy {
+                                        proxy.set_visible(false);
+                                    }
                                 }
                             }
                         }
@@ -9591,6 +12897,7 @@ impl TaskbarManager {
     fn refresh_live_backdrop_luma(&mut self, screenshot_active: bool) -> bool {
         if screenshot_active
             || self.is_animating
+            || self.app_switch_is_settling()
             || !matches!(
                 self.cfg.material,
                 BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic
@@ -9598,7 +12905,7 @@ impl TaskbarManager {
         {
             return false;
         }
-        let any_flyout_open = self.open_flyouts != OpenFlyoutFlags::default()
+        let any_flyout_open = self.open_flyouts.any_open()
             || self.tray_overflow.as_ref().is_some_and(|p| p.visible)
             || self.app_overflow.as_ref().is_some_and(|p| p.visible)
             || self.thumbnails.as_ref().is_some_and(|t| t.visible);
@@ -9618,9 +12925,9 @@ impl TaskbarManager {
                 continue;
             }
             let wait = if bar.backdrop_resample_requested {
-                Duration::from_millis(160)
+                Duration::ZERO
             } else {
-                Duration::from_millis(700)
+                Duration::from_secs(4)
             };
             if bar
                 .last_backdrop_sample_at
@@ -9696,7 +13003,12 @@ impl TaskbarManager {
             return;
         }
         let st = unsafe { GetLocalTime() };
-        let delay = compute_next_clock_timer_delay_ms(&st);
+        let displays_seconds = taskbar_time_format(&self.cfg).contains("ss") || self.cfg.clock_date_format.contains("ss");
+        let needs_second_tick = displays_seconds || self.open_flyouts.cal || self.open_flyouts.clock_second_tick;
+        let mut delay = compute_next_clock_timer_delay_for_mode_ms(&st, needs_second_tick);
+        if let Some(until) = self.vol_osd_until {
+            delay = until.saturating_duration_since(Instant::now()).as_millis().clamp(25, delay as u128) as u32;
+        }
         unsafe {
             let _ = SetTimer(self.main_hwnd, CLOCK_TIMER_ID, delay, None);
         }
@@ -9723,6 +13035,121 @@ impl TaskbarManager {
         clock_dirty
     }
 
+    fn tick_thumbnail_timers(&mut self, now: Instant, screenshot_active: bool) {
+        if !self.cfg.show_thumbnails {
+            return;
+        }
+        if screenshot_active || self.any_flyout_blocks_thumbnails() {
+            if self.hover_thumb_since.is_some()
+                || self.thumbnails.as_ref().is_some_and(|t| t.visible)
+            {
+                self.hide_thumbnails_immediately();
+            }
+            return;
+        }
+        let thumb_visible = self.thumbnails.as_ref().is_some_and(|t| t.visible);
+        if !thumb_visible {
+            if let Some((b_idx, s_idx, entry_key)) = self.bars.iter().enumerate().find_map(|(bi, b)| {
+                let si = b.hovered_slot?;
+                if b.cursor_local.is_none() || b.drag_active || b.tray_drag_active {
+                    return None;
+                }
+                let entry = b.entries.get(si)?;
+                if entry.windows.is_empty()
+                    || b.thumb_click_suppressed.as_deref() == Some(entry.key.as_str())
+                {
+                    return None;
+                }
+                Some((bi, si, entry.key.as_str()))
+            }) {
+                let _ = entry_key;
+                if self
+                    .hover_thumb_since
+                    .is_none_or(|(hb, hs, _)| hb != b_idx || hs != s_idx)
+                {
+                    self.hover_thumb_since = Some((b_idx, s_idx, now));
+                }
+            }
+        }
+        if let Some((b_idx, s_idx, since)) = self.hover_thumb_since {
+            let delay = Duration::from_millis(self.cfg.thumb_hover_delay_ms.clamp(50, 1500).into());
+            if now.duration_since(since) >= delay {
+                self.hover_thumb_since = None;
+                if self.bars.get(b_idx).is_some_and(|b| b.hovered_slot == Some(s_idx)) {
+                    self.show_thumbnail_for_slot(b_idx, s_idx);
+                }
+            }
+        }
+        if let Some((b_idx, s_idx, since, delay)) = self.thumb_neighbor_dwell {
+            if now.duration_since(since) >= delay {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                let in_thumb = self
+                    .thumbnails
+                    .as_ref()
+                    .is_some_and(|t| t.contains_or_near_screen_pt(pt, 14));
+                if in_thumb {
+                    self.thumb_neighbor_dwell = None;
+                } else if self.bars.get(b_idx).is_some_and(|b| b.hovered_slot == Some(s_idx)) {
+                    self.thumb_neighbor_dwell = None;
+                    let can_preview = self
+                        .bars
+                        .get(b_idx)
+                        .and_then(|b| b.entries.get(s_idx))
+                        .is_some_and(|e| !e.windows.is_empty());
+                    if can_preview {
+                        self.show_thumbnail_for_slot(b_idx, s_idx);
+                    } else {
+                        self.hide_thumbnails_immediately();
+                    }
+                } else {
+                    self.thumb_neighbor_dwell = None;
+                }
+            }
+        }
+        if let Some(grace_until) = self.thumb_grace_until {
+            if now >= grace_until {
+                self.thumb_grace_until = None;
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                let in_thumb = self
+                    .thumbnails
+                    .as_ref()
+                    .map(|t| t.contains_or_near_screen_pt(pt, 14))
+                    .unwrap_or(false);
+                let hovering_source_slot = self.bars.iter().enumerate().any(|(bi, b)| {
+                    self.thumb_source_bar == Some(bi)
+                        && b.hovered_slot.is_some_and(|si| {
+                            b.entries.get(si).map(|e| &e.key) == self.thumb_source_key.as_ref()
+                        })
+                });
+                let toward_up = self.cfg.bar_edge != BarEdge::Top;
+                let in_active_corridor = !in_thumb
+                    && self
+                        .thumbnails
+                        .as_ref()
+                        .and_then(|t| t.screen_rect())
+                        .zip(self.thumb_aim_anchor)
+                        .is_some_and(|(rc, anchor)| {
+                            self.thumb_aim_until.is_some_and(|u| now <= u)
+                                && point_in_vertical_aim_corridor(pt, anchor, rc, toward_up, 14)
+                        });
+                if in_active_corridor {
+                    self.thumb_grace_until = Some(now + Duration::from_millis(140));
+                } else if !in_thumb && !hovering_source_slot {
+                    self.clear_thumb_tracking();
+                    if let Some(th) = &mut self.thumbnails {
+                        th.hide();
+                    }
+                }
+            }
+        }
+    }
+
     fn slow_tick(&mut self) {
         crate::native::poll_hotkey_resync();
         if !self.cfg.hide_native_taskbar && crate::native::has_active_native_takeover_state() {
@@ -9734,27 +13161,43 @@ impl TaskbarManager {
             false
         };
         self.ensure_host_overlay_below_anchor_with_screenshot(screenshot_active);
-        if self.is_animating {
-            return;
-        }
         if !self.bars_active() {
             return;
         }
         let mut need_render = self.sync_fullscreen_visibility();
+        if self.expire_stale_tray_blinks() {
+            need_render = true;
+        }
+        if self.cfg.hide_native_taskbar {
+            enforce_native_taskbar_hidden();
+            if !screenshot_active {
+                if let Some(proxy) = &self.tray_proxy {
+                    if !proxy.is_findwindow_winner() {
+                        let _ = proxy.ensure_findwindow_over_hidden_explorer();
+                    }
+                }
+            }
+        }
+        if self.is_animating {
+            return;
+        }
         let host_idx = self.tray_host_bar_idx().unwrap_or(0);
         let any_visible = self
             .bars
             .get(host_idx)
             .or_else(|| self.bars.first())
-            .is_some_and(|b| !b.hidden_for_fullscreen && !b.auto_hidden);
+            .is_some_and(|b| {
+                !b.hidden_for_fullscreen && !b.auto_hidden && b.pre_hidden_for_fullscreen_until.is_none()
+            });
 
         if self.cfg.hide_native_taskbar {
-            enforce_native_taskbar_hidden();
+            let mut need_self_tray_sync = false;
             if !self.proxy_rebroadcast_after_geom {
                 if let Some(proxy) = &self.tray_proxy {
                     let _ = proxy.rebroadcast_taskbar_created_once();
                     if proxy.is_startup_broadcast_done() {
                         self.proxy_rebroadcast_after_geom = true;
+                        need_self_tray_sync = true;
                     }
                 }
             }
@@ -9762,6 +13205,14 @@ impl TaskbarManager {
                 if let Some(proxy) = &self.tray_proxy {
                     let _ = proxy.retry_missing_promoted_icons();
                 }
+            }
+            if self.tray_proxy.as_ref().is_some_and(|proxy| {
+                proxy.is_findwindow_winner() && !proxy.has_icon_for_pid(std::process::id())
+            }) {
+                need_self_tray_sync = true;
+            }
+            if need_self_tray_sync {
+                self.queue_self_tray_sync_if_missing();
             }
             let pmon = self.bars.get(host_idx).or_else(|| self.bars.first()).map(|b| b.mon.clone());
             let proxy_hwnd = self.tray_proxy.as_ref().map(|p| p.hwnd);
@@ -9789,10 +13240,11 @@ impl TaskbarManager {
             }
         }
 
-        let _ = self.sync_clock_if_changed(false);
 
         self.refresh_native_app_order();
-        self.refresh_entries();
+        if !self.app_switch_is_settling() {
+            self.refresh_entries();
+        }
         self.sync_tray_partition();
         if self.refresh_live_backdrop_luma(screenshot_active) {
             need_render = true;
@@ -9803,7 +13255,7 @@ impl TaskbarManager {
             self.render_dirty_bars();
         }
         let above_anchor_now = self.host_overlay_above_anchor();
-        let any_flyout_open = self.open_flyouts != OpenFlyoutFlags::default()
+        let any_flyout_open = self.open_flyouts.any_open()
             || self.tray_overflow.as_ref().map(|p| p.visible).unwrap_or(false)
             || self.app_overflow.as_ref().map(|p| p.visible).unwrap_or(false);
         if any_visible && !screenshot_active && !any_flyout_open && self.bars_active() {
@@ -9897,10 +13349,48 @@ impl TaskbarManager {
                 }
             }
         }
+        if !screenshot_active && self.bars_active() {
+            let want_bd = bar_needs_backdrop_host(&self.cfg);
+            for (idx, bar) in self.bars.iter().enumerate() {
+                if idx == host_idx
+                    || bar.hidden_for_fullscreen
+                    || bar.auto_hidden
+                    || bar.pre_hidden_for_fullscreen_until.is_some()
+                {
+                    continue;
+                }
+                let bar_rc = RECT {
+                    left: bar.bar_x,
+                    top: bar.bar_y,
+                    right: bar.bar_x + bar.bar_w,
+                    bottom: bar.bar_y + bar.bar_h,
+                };
+                if crate::native::has_protected_topmost_above(bar.overlay_hwnd, bar_rc) {
+                    continue;
+                }
+                let ov_vis = unsafe { IsWindowVisible(bar.overlay_hwnd).as_bool() };
+                let ov_topmost = unsafe {
+                    (GetWindowLongPtrW(bar.overlay_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0
+                };
+                let bd_mismatch = want_bd
+                    && bar.rounded_backdrop.is_some()
+                    && unsafe {
+                        !IsWindowVisible(bar.backdrop_hwnd).as_bool()
+                            || GetWindow(bar.overlay_hwnd, GW_HWNDNEXT).unwrap_or_default()
+                                != bar.backdrop_hwnd
+                    };
+                if !ov_vis || !ov_topmost || bd_mismatch {
+                    unsafe {
+                        enforce_bar_z_order(bar, &self.cfg, true, None);
+                    }
+                }
+            }
+        }
     }
 
     pub fn invalidate_wallpaper_cache(&mut self) {
         for b in &mut self.bars {
+            b.dock_surface_cache.invalidate();
             b.mica_wallpaper = None;
             b.wallpaper_luma = None;
             b.live_backdrop_luma = None;
@@ -9958,6 +13448,7 @@ impl TaskbarManager {
     }
 
     pub fn activate_bar_overlay(&mut self, bar_ov: HWND) -> bool {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         if bar_ov.0.is_null()
             || !unsafe { IsWindow(bar_ov).as_bool() && IsWindowVisible(bar_ov).as_bool() }
         {
@@ -10008,6 +13499,7 @@ impl TaskbarManager {
     }
 
     pub fn wake_for_shell_hotkey(&mut self, target_mon: Option<&MonitorDesc>) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         self.reveal_for_hotkey(target_mon, self.cfg.auto_hide_wake_on_win_key);
     }
 
@@ -10052,24 +13544,18 @@ impl TaskbarManager {
 
             if is_fs_target {
                 let was_hidden = self.bars[idx].hidden_for_fullscreen || self.bars[idx].auto_hidden;
+                if was_hidden {
+                    reset_bar_hover_and_anim_to_rest(&mut self.bars[idx]);
+                }
                 self.bars[idx].last_fullscreen_hwnd = fs_hwnd;
                 self.bars[idx].fullscreen_summoned_for = fs_hwnd.or(Some(0));
                 self.bars[idx].hidden_for_fullscreen = false;
                 self.bars[idx].fullscreen_detected_since = None;
                 self.bars[idx].auto_hide_hover_since = None;
                 self.bars[idx].auto_hide_leave_since = Some(now);
-                self.bars[idx].auto_hidden = false;
-                if was_hidden && self.cfg.auto_hide && self.cfg.animations_enabled {
-                    self.bars[idx].auto_hide_slide.snap(1.0);
-                    self.bars[idx].auto_hide_slide.set_target(0.0);
-                } else {
-                    self.bars[idx].auto_hide_slide.snap(0.0);
-                    self.bars[idx].auto_hide_slide.set_target(0.0);
-                    self.bars[idx]
-                        .surface
-                        .set_visual_transform(1.0, 0.0, 0.0, 1.0);
-                    let _ = self.bars[idx].surface.commit_transform();
-                }
+                let animate = was_hidden && self.cfg.auto_hide && self.cfg.animations_enabled
+                    && !self.keep_native_preview;
+                start_bar_auto_hide_reveal(&mut self.bars[idx], &self.cfg, animate);
                 if was_hidden || active_fs.is_some() {
                     indices_to_render.push(idx);
                     any_revealed = true;
@@ -10079,16 +13565,13 @@ impl TaskbarManager {
                 bar.auto_hide_hover_since = None;
                 bar.auto_hide_leave_since = Some(now);
                 if bar.auto_hidden {
-                    bar.auto_hidden = false;
-                    if self.cfg.animations_enabled {
-                        bar.auto_hide_slide.snap(1.0);
-                        bar.auto_hide_slide.set_target(0.0);
-                    } else {
-                        bar.auto_hide_slide.snap(0.0);
-                        bar.auto_hide_slide.set_target(0.0);
-                        bar.surface.set_visual_transform(1.0, 0.0, 0.0, 1.0);
-                    }
+                    reset_bar_hover_and_anim_to_rest(bar);
+                    start_bar_auto_hide_reveal(bar, &self.cfg, self.cfg.animations_enabled);
                     indices_to_render.push(idx);
+                    any_revealed = true;
+                } else if bar.auto_hiding_out {
+                    bar.auto_hiding_out = false;
+                    bar.auto_hide_slide.set_target(0.0);
                     any_revealed = true;
                 }
             }
@@ -10294,7 +13777,8 @@ impl TaskbarManager {
                                 .tray_rects
                                 .iter()
                                 .find(|(r, _)| r.contains(lx, ly))
-                                .is_some_and(|(_, ic)| unsafe {
+                                .and_then(|(_, ti)| self.tray_promoted.get(*ti))
+                                .is_some_and(|ic| unsafe {
                                     if ic.owner_hwnd == 0 {
                                         return false;
                                     }
@@ -10369,7 +13853,62 @@ impl TaskbarManager {
         }
     }
 
+    fn queue_deferred_rebuild(&mut self, invalidate_wallpaper: bool) {
+        self.deferred_rebuild_invalidate_wallpaper |= invalidate_wallpaper;
+        if !self.deferred_rebuild_pending {
+            self.deferred_rebuild_pending = unsafe {
+                PostMessageW(self.main_hwnd, WM_APP_DEFERRED_REBUILD, WPARAM(0), LPARAM(0)).is_ok()
+            };
+        }
+    }
+
+    pub fn run_deferred_rebuild(&mut self) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
+        if !std::mem::take(&mut self.deferred_rebuild_pending) {
+            return;
+        }
+        if std::mem::take(&mut self.deferred_rebuild_invalidate_wallpaper) {
+            self.invalidate_wallpaper_cache();
+        }
+        let cfg = self.cfg.clone();
+        let _ = self.rebuild_monitors(&cfg);
+    }
+
     pub fn handle_message(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        if msg == crate::taskbar::WM_APP_ICON_CACHE_READY {
+            let shared_ready = self
+                .bars
+                .iter()
+                .find(|bar| bar.surface.device_generation == 0)
+                .is_some_and(|bar| self.icons.drain_ready_for_generation(&bar.surface.dc, 0));
+            let mut any_dirty = false;
+            for bar in &mut self.bars {
+                let generation = bar.surface.device_generation;
+                let ready_for_bar = if generation == 0 {
+                    shared_ready
+                } else {
+                    bar.recovered_icons.as_mut().is_some_and(|icons| {
+                        icons.drain_ready_for_generation(&bar.surface.dc, generation)
+                    })
+                };
+                if ready_for_bar
+                    && !bar.hidden_for_fullscreen
+                    && !bar.auto_hidden
+                    && bar.pre_hidden_for_fullscreen_until.is_none()
+                {
+                    bar.needs_render = true;
+                    any_dirty = true;
+                }
+            }
+            if any_dirty {
+                self.wake_vsync();
+            }
+            return Some(LRESULT(0));
+        }
+        if msg == WM_APP_DEFERRED_REBUILD {
+            self.run_deferred_rebuild();
+            return Some(LRESULT(0));
+        }
         if let Some(result) = self.keyboard_message(hwnd, msg, wparam, lparam) {
             return Some(result);
         }
@@ -10382,13 +13921,18 @@ impl TaskbarManager {
             return Some(LRESULT(0));
         }
         if msg == WM_APP_THUMB_CLOSED_WIN {
-            self.refresh_entries();
-            self.render_all();
-            if self.pending_toggle_verify.is_none() {
-                unsafe {
-                    let _ = SetTimer(self.main_hwnd, FOLLOWUP_REFRESH_TIMER_ID, 150, None);
+            if !self.app_switch_is_settling() {
+                self.refresh_entries();
+                if !self.is_animating {
+                    self.render_dirty_bars();
                 }
             }
+            self.queue_window_list_refresh();
+            return Some(LRESULT(0));
+        }
+        if msg == WM_APP_THUMB_ACTIVATE_WIN {
+            self.finish_window_transition();
+            self.activate_from_taskbar_without_overlay(HWND(lparam.0 as *mut _));
             return Some(LRESULT(0));
         }
         if msg == WM_APP_THUMB_MOUSE_LEAVE {
@@ -10466,20 +14010,30 @@ impl TaskbarManager {
             return Some(LRESULT(0));
         }
         if msg == WM_APP_FG_CHANGED {
-            let fg_now = unsafe { GetForegroundWindow() };
-            if !fg_now.0.is_null() && !self.is_bar_chrome_hwnd(fg_now) {
-                self.last_external_fg = Some((fg_now.0 as isize, Instant::now()));
-            }
-            for b in &mut self.bars {
-                b.backdrop_resample_requested = true;
-            }
-            notify_ime_foreground_changed(self.last_external_fg_hwnd());
-            let _ = self.sync_fullscreen_visibility();
+            self.note_window_foreground(unsafe { GetForegroundWindow() }, false, false);
+            return Some(LRESULT(0));
+        }
+        if msg == WM_APP_FS_STATE_HINT && hwnd == self.main_hwnd {
+            FS_HINT_PENDING.store(false, Ordering::Release);
+            let _ = self.sync_fullscreen_visibility_ex(false, true);
             return Some(LRESULT(0));
         }
         if msg == WM_APP_BAR_CB && hwnd == self.main_hwnd {
-            // ABN_POSCHANGED == 1: re-assert our AppBar band ONLY if another AppBar changed WorkArea.
-            if wparam.0 == 1 && is_appbar_registered() && self.is_native_taken_over() {
+            // ABN_FULLSCREENAPP == 2: shell notifies immediate fullscreen enter/exit
+            if wparam.0 == 2 {
+                let _ = self.sync_fullscreen_visibility_ex(lparam.0 != 0, true);
+                return Some(LRESULT(0));
+            }
+            // ABN_POSCHANGED == 1: re-assert our AppBar band ONLY if another AppBar changed WorkArea
+            // and no bar is hidden/pre-hidden for a fullscreen transition.
+            if wparam.0 == 1
+                && is_appbar_registered()
+                && self.is_native_taken_over()
+                && !self
+                    .bars
+                    .iter()
+                    .any(|b| b.hidden_for_fullscreen || b.pre_hidden_for_fullscreen_until.is_some())
+            {
                 if let Some(b0) = self.bars.first() {
                     let rc = RECT {
                         left: b0.bar_x,
@@ -10501,18 +14055,20 @@ impl TaskbarManager {
             if !recently_recovered {
                 self.last_explorer_recovery_at = Some(Instant::now());
                 if self.is_native_taken_over() {
+                    crate::native::invalidate_appbar_registration();
                     let has_visible_native = crate::native::find_native_taskbars()
                         .iter()
                         .any(|&b| unsafe { IsWindowVisible(b).as_bool() });
                     if has_visible_native {
                         let _ = self.commit_native_takeover(true);
                     }
+                    self.sync_workarea_for_config(&self.cfg);
                     if let Some(proxy) = &self.tray_proxy {
                         proxy.reset_harvest_for_explorer_restart();
                     }
                     let cfg = self.cfg.clone();
                     if self.engine.is_device_lost() || self.monitors_layout_changed(&cfg) {
-                        let _ = self.rebuild_monitors(&cfg);
+                        self.queue_deferred_rebuild(false);
                     } else {
                         self.refresh_in_place_after_system_event();
                     }
@@ -10527,26 +14083,86 @@ impl TaskbarManager {
                 self.native_order_dirty = true;
             }
             if code == HSHELL_FLASH {
-                self.flashing.insert(lparam.0);
-                self.refresh_entries();
-                self.render_all();
-            } else if code == HSHELL_REDRAW {
-                const SHELL_REDRAW_COALESCE_MS: u64 = 250;
-                if self
-                    .last_shell_redraw_at
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(SHELL_REDRAW_COALESCE_MS))
-                {
-                    if self.pending_toggle_verify.is_none() {
-                        unsafe {
-                            let _ = SetTimer(self.main_hwnd, FOLLOWUP_REFRESH_TIMER_ID, 250, None);
+                let now = Instant::now();
+                let fg_hwnd = self.external_foreground();
+                let is_active_fg = lparam.0 != 0 && lparam.0 == fg_hwnd.0 as isize;
+                if is_active_fg {
+                    return Some(LRESULT(0));
+                }
+                if lparam.0 != 0 {
+                    let expired = self
+                        .pending_launch_target
+                        .as_ref()
+                        .is_some_and(|pending| now >= pending.expires_at);
+                    if expired {
+                        self.pending_launch_target = None;
+                    }
+                    if self.pending_launch_target.is_some() {
+                        let flash_exe =
+                            crate::native::window_exe_name(HWND(lparam.0 as *mut _)).unwrap_or_default();
+                        let find_entry_key = |bars: &[BarViewState]| -> Option<String> {
+                            bars.iter()
+                                .flat_map(|bar| &bar.entries)
+                                .find(|entry| entry.windows.iter().any(|win| win.hwnd == lparam.0))
+                                .map(|entry| entry.key.clone())
+                        };
+                        let mut known_entry_key = find_entry_key(&self.bars);
+                        let need_refresh = known_entry_key.is_none()
+                            && self
+                                .pending_launch_target
+                                .as_ref()
+                                .is_some_and(|p| p.entry_key.is_some() && p.exe_stem.is_none());
+                        if need_refresh {
+                            self.refresh_entries();
+                            known_entry_key = find_entry_key(&self.bars);
+                        }
+                        if let Some(pending) = self.pending_launch_target.as_mut() {
+                            if pending_launch_matches(
+                                pending,
+                                now,
+                                known_entry_key.as_deref(),
+                                &flash_exe,
+                            ) {
+                                if pending.promoted_hwnd != Some(lparam.0) {
+                                    pending.promoted_hwnd = Some(lparam.0);
+                                    let _ = crate::native::force_activate_window(HWND(lparam.0 as *mut _));
+                                }
+                                self.queue_window_list_refresh();
+                                return Some(LRESULT(0));
+                            }
                         }
                     }
-                } else {
-                    self.last_shell_redraw_at = Some(Instant::now());
-                    self.refresh_entries();
-                    if !self.is_animating {
-                        self.render_dirty_bars();
+                }
+                let mut attention_changed = false;
+                if lparam.0 != 0 {
+                    self.flashing.insert(lparam.0, now);
+                }
+                self.refresh_entries();
+                let app_enabled = self.cfg.effective_notification_icon_effect() != NotificationIconEffect::Off;
+                let tray_synthetic = self.cfg.tray_replaces_native_blink();
+                if lparam.0 != 0 && (app_enabled || tray_synthetic) {
+                    for entry in self.bars.iter().flat_map(|bar| &bar.entries) {
+                        if !entry.any_active && entry.windows.iter().any(|win| win.hwnd == lparam.0) {
+                            if app_enabled {
+                                attention_changed |= self.app_attention.record_persistent(&entry.key, now);
+                            }
+                            if tray_synthetic {
+                                for icon in self.tray_promoted.iter().chain(&self.tray_overflow_list) {
+                                    if entry_matches_tray_icon(entry, icon) {
+                                        attention_changed |= self.tray_attention.record_persistent(&icon.key, now);
+                                    }
+                                }
+                            }
+                        }
                     }
+                    if attention_changed {
+                        self.wake_vsync();
+                    }
+                }
+                self.render_all();
+            } else if code == HSHELL_REDRAW {
+                if !self.app_switch_is_settling() || self.redraw_changed_window_metadata(lparam.0) {
+                    self.queue_window_list_refresh();
                 }
             } else if matches!(
                 code,
@@ -10557,17 +14173,39 @@ impl TaskbarManager {
                     | HSHELL_RUDEAPPACTIVATED
             ) {
                 if code == HSHELL_WINDOWACTIVATED || code == HSHELL_RUDEAPPACTIVATED {
-                    self.flashing.remove(&lparam.0);
-                    let fg_now = unsafe { GetForegroundWindow() };
-                    if !fg_now.0.is_null() && !self.is_bar_chrome_hwnd(fg_now) {
-                        self.last_external_fg = Some((fg_now.0 as isize, Instant::now()));
+                    let was_flashing = self.flashing.remove(&lparam.0).is_some();
+                    let mut fg = unsafe { GetForegroundWindow() };
+                    if fg.0.is_null() && lparam.0 != 0 {
+                        let cand = HWND(lparam.0 as *mut _);
+                        if unsafe { IsWindow(cand).as_bool() } {
+                            fg = cand;
+                        }
                     }
-                    notify_ime_foreground_changed(self.last_external_fg_hwnd());
-                    let _ = self.sync_fullscreen_visibility();
+                    self.note_window_foreground(
+                        fg,
+                        was_flashing,
+                        code == HSHELL_RUDEAPPACTIVATED,
+                    );
                 }
-                self.refresh_entries();
-                if !self.is_animating {
-                    self.render_all();
+                if code == HSHELL_WINDOWDESTROYED {
+                    self.flashing.remove(&lparam.0);
+                    let was_tracked_fs = self.known_fullscreen_monitors.remove(&lparam.0).is_some()
+                        || self
+                            .bars
+                            .iter()
+                            .any(|b| b.hidden_for_fullscreen || b.last_fullscreen_hwnd == Some(lparam.0));
+                    if let Some(animator) = &mut self.win_anim {
+                        animator.invalidate_snapshot_for(lparam.0);
+                    }
+                    if was_tracked_fs {
+                        let _ = self.sync_fullscreen_visibility_ex(false, false);
+                    }
+                }
+                if code == HSHELL_ACTIVATESHELLWINDOW {
+                    self.note_window_foreground(unsafe { GetForegroundWindow() }, false, false);
+                }
+                if matches!(code, HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED) {
+                    self.queue_window_list_refresh();
                 }
             }
             return Some(LRESULT(0));
@@ -10587,11 +14225,11 @@ impl TaskbarManager {
                 } else if wparam.0 == SLOW_TIMER_ID {
                     self.slow_tick();
                 } else if wparam.0 == CLOCK_TIMER_ID {
-                    self.schedule_next_clock_timer();
                     let volume_osd_expired = self.vol_osd_until.is_some_and(|until| Instant::now() >= until);
                     if volume_osd_expired {
                         self.vol_osd_until = None;
                     }
+                    self.schedule_next_clock_timer();
                     let _ = self.sync_clock_if_changed(true);
                     if volume_osd_expired {
                         for bar in &mut self.bars {
@@ -10605,18 +14243,43 @@ impl TaskbarManager {
                     unsafe {
                         let _ = KillTimer(hwnd, FOLLOWUP_REFRESH_TIMER_ID);
                     }
+                    self.window_list_refresh_queued = false;
+                    if self.app_switch_is_settling() {
+                        self.queue_window_list_refresh();
+                    } else {
+                        self.refresh_entries();
+                        if !self.is_animating {
+                            self.render_dirty_bars();
+                        }
+                    }
+                } else if wparam.0 == WINDOW_TOGGLE_VERIFY_TIMER_ID {
+                    unsafe {
+                        let _ = KillTimer(hwnd, WINDOW_TOGGLE_VERIFY_TIMER_ID);
+                    }
                     if let Some(pv) = self.pending_toggle_verify.take() {
                         let th = HWND(pv.hwnd as *mut _);
-                        if unsafe { IsWindow(th).as_bool() } {
+                        if self.window_transition_active() {
+                            self.pending_toggle_verify = Some(pv);
+                            unsafe { SetTimer(self.main_hwnd, WINDOW_TOGGLE_VERIFY_TIMER_ID, 80, None); }
+                            return Some(LRESULT(0));
+                        }
+                        if unsafe { IsWindow(th).as_bool() }
+                            && may_retry_window_toggle(
+                                th, pv.prev_fg, pv.expect_minimize, self.external_foreground(),
+                            )
+                        {
+                            let is_iconic = unsafe { IsIconic(th).as_bool() };
                             let need_retry = if pv.expect_minimize {
-                                unsafe { IsWindowVisible(th).as_bool() && !IsIconic(th).as_bool() }
+                                !is_iconic && unsafe { IsWindowVisible(th).as_bool() }
                             } else {
-                                let cur_fg = unsafe { GetForegroundWindow() };
-                                let still_stuck_fg = cur_fg.0.is_null()
-                                    || self.is_bar_chrome_hwnd(cur_fg)
-                                    || (pv.prev_fg != 0 && cur_fg.0 as isize == pv.prev_fg);
-                                (unsafe { IsIconic(th).as_bool() })
-                                    || (still_stuck_fg && !crate::native::is_window_foreground_or_owned(th))
+                                let already_fg = crate::native::is_window_foreground_or_owned(th)
+                                    || (is_remote_desktop_window(th)
+                                        && crate::native::is_window_foreground_or_same_app(
+                                            th,
+                                            None,
+                                            &[],
+                                        ));
+                                is_iconic || !already_fg
                             };
                             if need_retry {
                                 if pv.expect_minimize && pv.retry_stage < 2 {
@@ -10629,27 +14292,37 @@ impl TaskbarManager {
                                         expect_minimize: true,
                                         prev_fg: pv.prev_fg,
                                         retry_stage: next_stage,
+                                        native_restore: pv.native_restore,
                                     });
                                     unsafe {
-                                        SetTimer(self.main_hwnd, FOLLOWUP_REFRESH_TIMER_ID, next_delay, None);
+                                        SetTimer(self.main_hwnd, WINDOW_TOGGLE_VERIFY_TIMER_ID, next_delay, None);
                                     }
                                 } else if !pv.expect_minimize && pv.retry_stage == 0 {
-                                    force_activate_window(th);
+                                    if is_iconic {
+                                        force_activate_window(th);
+                                    } else if let Some(animator) = &mut self.win_anim {
+                                        animator.activate_without_overlay(th, pv.native_restore);
+                                    } else {
+                                        force_activate_window(th);
+                                    }
                                     self.pending_toggle_verify = Some(PendingToggleVerify {
                                         hwnd: pv.hwnd,
                                         expect_minimize: false,
                                         prev_fg: pv.prev_fg,
                                         retry_stage: 1,
+                                        native_restore: pv.native_restore,
                                     });
                                     unsafe {
-                                        SetTimer(self.main_hwnd, FOLLOWUP_REFRESH_TIMER_ID, 160, None);
+                                        SetTimer(self.main_hwnd, WINDOW_TOGGLE_VERIFY_TIMER_ID, 160, None);
                                     }
                                 }
                             }
                         }
                     }
-                    self.refresh_entries();
-                    self.render_all();
+                    let foreground = unsafe { GetForegroundWindow() };
+                    if !self.is_bar_chrome_hwnd(foreground) {
+                        self.sync_cached_app_state(Some(foreground));
+                    }
                 } else if wparam.0 == ELEV_FALLBACK_TIMER_ID {
                     unsafe {
                         let _ = KillTimer(hwnd, ELEV_FALLBACK_TIMER_ID);
@@ -10671,7 +14344,9 @@ impl TaskbarManager {
                                 IsIconic(th).as_bool() || (fg != th && root_fg != th)
                             }
                         };
-                        if target_failed {
+                        if target_failed && may_retry_window_toggle(
+                            th, pe.prev_fg, pe.expect_minimize, self.external_foreground(),
+                        ) {
                             if pe.attempts < 1 {
                                 self.pending_elev_fallback = Some(PendingElevFallback {
                                     attempts: pe.attempts + 1,
@@ -10685,14 +14360,12 @@ impl TaskbarManager {
                                 if let Some(ti_idx) =
                                     pick_notification_tray_match(&pe.entry_key, &pe.entry_label, &snap)
                                 {
-                                    forward_tray_mouse(&snap[ti_idx], WM_LBUTTONUP, pe.click_pt);
+                                    let icon = &snap[ti_idx];
+                                    self.acknowledge_tray_icon(&icon.key, icon.owner_pid);
+                                    forward_tray_mouse(icon, WM_LBUTTONUP, pe.click_pt);
                                 }
-                                self.refresh_entries();
-                                self.render_all();
+                                self.queue_window_list_refresh();
                             }
-                        } else {
-                            self.refresh_entries();
-                            self.render_all();
                         }
                     }
                 } else if wparam.0 == IME_REFRESH_TIMER_ID {
@@ -10734,6 +14407,7 @@ impl TaskbarManager {
             }
             WM_CAPTURECHANGED | WM_CANCELMODE => {
                 self.handle_capture_changed(hwnd);
+                self.sync_interact_timer();
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
@@ -10761,9 +14435,31 @@ impl TaskbarManager {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 self.handle_lbutton_up(hwnd, x, y);
+                self.sync_interact_timer();
+                Some(LRESULT(0))
+            }
+            WM_MBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                self.handle_mbutton_down(hwnd, x, y);
+                Some(LRESULT(0))
+            }
+            WM_MBUTTONDBLCLK => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                self.handle_mbutton_dblclk(hwnd, x, y);
                 Some(LRESULT(0))
             }
             WM_MBUTTONUP => {
+                if let Some(bar) = self.bars.iter_mut().find(|b| b.overlay_hwnd == hwnd) {
+                    if bar
+                        .suppress_mbutton_up_until
+                        .take()
+                        .is_some_and(|u| Instant::now() < u)
+                    {
+                        return Some(LRESULT(0));
+                    }
+                }
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 self.handle_mbutton_up(hwnd, x, y);
@@ -10792,11 +14488,11 @@ impl TaskbarManager {
                 if hwnd != self.main_hwnd {
                     return Some(LRESULT(0));
                 }
+                self.reset_window_transition_geometry();
                 self.queue_topology_refresh();
                 let cfg = self.cfg.clone();
                 if self.engine.is_device_lost() || self.monitors_layout_changed(&cfg) {
-                    self.invalidate_wallpaper_cache();
-                    let _ = self.rebuild_monitors(&cfg);
+                    self.queue_deferred_rebuild(true);
                 } else {
                     self.refresh_in_place_after_system_event();
                 }
@@ -10810,10 +14506,9 @@ impl TaskbarManager {
                         .iter()
                         .any(|b| b.overlay_hwnd == hwnd && b.mon.dpi != new_dpi);
                 if dpi_changed {
+                    self.reset_window_transition_geometry();
                     self.queue_topology_refresh();
-                    self.invalidate_wallpaper_cache();
-                    let cfg = self.cfg.clone();
-                    let _ = self.rebuild_monitors(&cfg);
+                    self.queue_deferred_rebuild(true);
                 }
                 Some(LRESULT(0))
             }
@@ -10823,8 +14518,7 @@ impl TaskbarManager {
                 {
                     let cfg = self.cfg.clone();
                     if self.engine.is_device_lost() || self.monitors_layout_changed(&cfg) {
-                        self.invalidate_wallpaper_cache();
-                        let _ = self.rebuild_monitors(&cfg);
+                        self.queue_deferred_rebuild(true);
                     } else {
                         self.refresh_in_place_after_system_event();
                     }
@@ -10841,8 +14535,7 @@ impl TaskbarManager {
                 {
                     let cfg = self.cfg.clone();
                     if self.engine.is_device_lost() || self.monitors_layout_changed(&cfg) {
-                        self.invalidate_wallpaper_cache();
-                        let _ = self.rebuild_monitors(&cfg);
+                        self.queue_deferred_rebuild(true);
                     } else {
                         self.refresh_in_place_after_system_event();
                     }
@@ -10868,6 +14561,7 @@ impl TaskbarManager {
 
 impl Drop for TaskbarManager {
     fn drop(&mut self) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         stop_ime_watcher();
         sync_tray_popup_layers(false, None, None, false, |_| false);
         FG_NOTIFY_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -10881,6 +14575,20 @@ impl Drop for TaskbarManager {
             }
             self.fg_hook = 0;
         }
+        if self.fs_loc_hook != 0 {
+            unsafe {
+                let _ = UnhookWinEvent(HWINEVENTHOOK(self.fs_loc_hook as *mut _));
+            }
+            self.fs_loc_hook = 0;
+        }
+        if self.fs_min_hook != 0 {
+            unsafe {
+                let _ = UnhookWinEvent(HWINEVENTHOOK(self.fs_min_hook as *mut _));
+            }
+            self.fs_min_hook = 0;
+        }
+        TRACKED_FS_HWND.store(0, Ordering::Relaxed);
+        FS_HINT_PENDING.store(false, Ordering::Relaxed);
         if let Some(t) = &mut self.thumbnails {
             t.hide();
         }
@@ -10898,6 +14606,7 @@ impl Drop for TaskbarManager {
             unsafe {
                 let _ = DestroyWindow(self.main_hwnd);
             }
+            MAIN_OVERLAY_HWND.store(0, Ordering::Relaxed);
             self.main_hwnd = HWND::default();
         }
     }
@@ -10966,6 +14675,46 @@ pub fn compute_sys_monitor_width(cfg: &Config) -> f32 {
     )
 }
 
+fn overflow_pad_for_bar(cfg: &Config, is_primary: bool) -> i32 {
+    const TOOLTIP_OVERFLOW_PAD: i32 = 32;
+    let mag_enabled = cfg.effective_magnification_enabled(is_primary);
+
+    if !mag_enabled
+        && !cfg.hover_bounce_enabled
+        && !cfg.launch_bounce
+        && cfg.notification_icon_effect != NotificationIconEffect::Bounce
+    {
+        match cfg.bar_style {
+            BarStyle::Windows11 => TOOLTIP_OVERFLOW_PAD,
+            BarStyle::FloatingDock => 0,
+        }
+    } else {
+        let zoom_extra = if mag_enabled {
+            ((cfg.max_zoom_scale.max(1.0) - 1.0) * cfg.icon_size.max(16.0) * 1.18).ceil() as i32
+        } else {
+            0
+        };
+        let hover_extra = if cfg.hover_bounce_enabled {
+            cfg.hover_bounce_height.max(0.0).ceil() as i32
+        } else {
+            0
+        };
+        let bounce_extra = if cfg.launch_bounce
+            || cfg.notification_icon_effect == NotificationIconEffect::Bounce
+        {
+            12
+        } else {
+            0
+        };
+        OVERFLOW_PAD.max(zoom_extra + hover_extra.max(bounce_extra) + 12)
+    }
+}
+
+#[cfg(test)]
+fn overflow_pad_for_config(cfg: &Config) -> i32 {
+    overflow_pad_for_bar(cfg, true)
+}
+
 fn compute_bar_geometry(
     mon: &MonitorDesc,
     cfg: &Config,
@@ -10976,7 +14725,7 @@ fn compute_bar_geometry(
     let width = layout_bounds.right - layout_bounds.left;
     let scale = mon.scale();
     let bar_h = ((cfg.bar_height as f32) * scale).round() as i32;
-    let overflow = ((OVERFLOW_PAD as f32) * scale).round() as i32;
+    let overflow = (overflow_pad_for_bar(cfg, mon.is_primary) as f32 * scale).round() as i32;
 
     if cfg.bar_style == BarStyle::FloatingDock {
         let sh_pad = (DOCK_SHADOW_PAD_LOG * scale).round() as i32;
@@ -11002,11 +14751,10 @@ fn compute_bar_geometry(
         };
         let ov_x = bar_x - sh_pad;
         let ov_w = bar_w + sh_pad * 2;
-        let ov_h = bar_h + overflow + sh_pad;
-        let ov_y = match cfg.bar_edge {
-            BarEdge::Top => bar_y - sh_pad,
-            BarEdge::Bottom => bar_y - overflow,
-        };
+        let top_pad = if cfg.bar_edge == BarEdge::Bottom { overflow.max(sh_pad) } else { sh_pad };
+        let bot_pad = if cfg.bar_edge == BarEdge::Top { overflow.max(sh_pad) } else { sh_pad };
+        let ov_h = bar_h + top_pad + bot_pad;
+        let ov_y = bar_y - top_pad;
         BarGeom {
             layout_bounds,
             bar_x,
@@ -11058,6 +14806,12 @@ fn taskbar_time_format(cfg: &Config) -> &str {
     }
 }
 
+fn clock_format_hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
 fn taskbar_clock_key(cfg: &Config, time: &SYSTEMTIME) -> (u16, u16, u16, u16, u16, u16) {
     let displays_seconds = taskbar_time_format(cfg).contains("ss") || cfg.clock_date_format.contains("ss");
     (time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, if displays_seconds { time.wSecond } else { 0 })
@@ -11066,6 +14820,15 @@ fn taskbar_clock_key(cfg: &Config, time: &SYSTEMTIME) -> (u16, u16, u16, u16, u1
 fn compute_next_clock_timer_delay_ms(time: &SYSTEMTIME) -> u32 {
     let ms = (time.wMilliseconds as u32).min(999);
     (1000 - ms + 15).clamp(25, 1020)
+}
+
+fn compute_next_clock_timer_delay_for_mode_ms(time: &SYSTEMTIME, per_second: bool) -> u32 {
+    if per_second {
+        return compute_next_clock_timer_delay_ms(time);
+    }
+    let secs_left = 60u32.saturating_sub((time.wSecond as u32).min(59));
+    let ms = (time.wMilliseconds as u32).min(999);
+    ((secs_left * 1000).saturating_sub(ms) + 20).clamp(50, 60_050)
 }
 
 fn normalize_clock_measure_template(text: &str) -> String {
@@ -11200,6 +14963,20 @@ unsafe extern "system" fn backdrop_wndproc(
 }
 
 /// Returns whether `overlay_wndproc` should dispatch `msg` to `TaskbarManager::handle_message`.
+pub const WM_APP_DEFERRED_REBUILD: u32 = WM_APP + 53;
+
+thread_local! {
+    static OVERLAY_LOCK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+static PENDING_HANDOFF_QUIT: AtomicBool = AtomicBool::new(false);
+static SESSION_END_RESTORED: AtomicBool = AtomicBool::new(false);
+static MAIN_OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn take_pending_handoff_quit() -> bool {
+    PENDING_HANDOFF_QUIT.swap(false, Ordering::SeqCst)
+}
+
 pub(crate) fn should_forward_overlay_wndproc_message(
     msg: u32,
     shell_hook_msg: u32,
@@ -11210,11 +14987,15 @@ pub(crate) fn should_forward_overlay_wndproc_message(
         || msg == WM_APP_OVERFLOW_ACTION
         || msg == WM_APP_APP_OVERFLOW_ACTION
         || msg == WM_APP_THUMB_CLOSED_WIN
+        || msg == WM_APP_THUMB_ACTIVATE_WIN
         || msg == WM_APP_THUMB_MOUSE_LEAVE
         || msg == WM_APP_THUMB_RCLICK
         || msg == WM_APP_FG_CHANGED
+        || msg == WM_APP_FS_STATE_HINT
         || msg == WM_APP_IME_UPDATED
         || msg == WM_APP_BAR_CB
+        || msg == WM_APP_DEFERRED_REBUILD
+        || msg == crate::taskbar::WM_APP_ICON_CACHE_READY
         || (msg == shell_hook_msg && shell_hook_msg != 0)
         || (msg == taskbar_created_msg && taskbar_created_msg != 0)
 }
@@ -11242,6 +15023,36 @@ unsafe extern "system" fn overlay_wndproc(
     }
     if msg == WM_NCDESTROY {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    if msg == WM_QUERYENDSESSION {
+        return LRESULT(1);
+    }
+    if msg == WM_ENDSESSION {
+        let main_hwnd = MAIN_OVERLAY_HWND.load(Ordering::Relaxed);
+        if wparam.0 != 0 && (main_hwnd == 0 || main_hwnd == hwnd.0 as isize)
+            && !SESSION_END_RESTORED.swap(true, Ordering::SeqCst)
+        {
+            crate::services::stop_all_service_delivery();
+            crate::native::restore_native_taskbar_if_taken_over();
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_APP_HANDOFF_QUIT {
+        PENDING_HANDOFF_QUIT.store(true, Ordering::SeqCst);
+        let _ = EndMenu();
+        SendMessageW(hwnd, WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        unsafe extern "system" fn cancel_dialog(h: HWND, _: LPARAM) -> BOOL {
+            let mut class = [0u16; 32];
+            let len = GetClassNameW(h, &mut class);
+            if len > 0 && class[..len as usize].iter().copied().eq("#32770".encode_utf16()) {
+                let _ = PostMessageW(h, WM_COMMAND, WPARAM(IDCANCEL.0 as usize), LPARAM(0));
+                let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            BOOL(1)
+        }
+        let _ = EnumThreadWindows(GetCurrentThreadId(), Some(cancel_dialog), LPARAM(0));
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        return LRESULT(1);
     }
     if msg == WM_APP_EMERGENCY_RESTORE {
         crate::services::stop_all_service_delivery();
@@ -11281,19 +15092,9 @@ unsafe extern "system" fn overlay_wndproc(
         return res;
     }
 
-    thread_local! {
-        static OVERLAY_REENTRANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    struct ReentryReset(&'static std::thread::LocalKey<std::cell::Cell<bool>>);
-    impl Drop for ReentryReset {
-        fn drop(&mut self) {
-            self.0.with(|c| c.set(false));
-        }
-    }
-    if OVERLAY_REENTRANT.with(|c| c.replace(true)) {
+    let Some(_guard) = crate::native::compat::try_enter_wndproc_lock(&OVERLAY_LOCK) else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let _reset = ReentryReset(&OVERLAY_REENTRANT);
+    };
 
     let mgr_raw = MANAGER_PTR.load(std::sync::atomic::Ordering::Relaxed);
     if mgr_raw != 0 {
@@ -11328,6 +15129,123 @@ unsafe extern "system" fn overlay_wndproc(
 mod tests {
     use super::*;
     use crate::config::SysMonitorLayout;
+
+    #[test]
+    fn entry_matches_tray_icon_links_running_pids_pinned_apps_and_skips_generic_hosts() {
+        let pinned_wechat = PinnedApp {
+            id: "wechat".into(),
+            name: "WeChat".into(),
+            lnk_path: Default::default(),
+            target_exe: r"C:\Program Files\Tencent\WeChat\WeChat.exe".into(),
+            app_user_model_id: None,
+        };
+        let pinned_only_entry = TaskbarEntry {
+            key: "wechat".into(),
+            label: "WeChat".into(),
+            icon_source: pinned_wechat.target_exe.clone(),
+            icon_hwnd: 0,
+            windows: Vec::new(),
+            pinned: Some(pinned_wechat),
+            any_active: false,
+            any_flashing: false,
+        };
+        let mut tray_wechat = crate::taskbar::tray::TrayIconEntry {
+            key: "100:1".into(),
+            stable_id: "wechat".into(),
+            owner_hwnd: 100,
+            owner_pid: 4242,
+            u_id: 1,
+            callback_msg: 0,
+            hicon: 0,
+            hicon_owner: None,
+            icon_pixels: None,
+            icon_rev: 1,
+            tooltip: "WeChat".into(),
+            exe_name: "WeChat.exe".into(),
+            exe_path: r"D:\Portable\WeChat\WeChat.exe".into(),
+            guid_str: String::new(),
+            hidden: false,
+            version: 0,
+            show_standard_tip: false,
+            attention: Default::default(),
+        };
+        assert!(entry_matches_tray_icon(&pinned_only_entry, &tray_wechat));
+
+        let running_entry = TaskbarEntry {
+            key: "app".into(),
+            label: "Custom".into(),
+            icon_source: r"C:\App\worker.exe".into(),
+            icon_hwnd: 200,
+            windows: vec![LiveWindow {
+                hwnd: 200,
+                pid: 4242,
+                process_image: r"C:\App\worker.exe".into(),
+                process_creation_time: 1,
+                title: "Worker".into(),
+                exe_path: r"C:\App\worker.exe".into(),
+                exe_name: "worker.exe".into(),
+                app_user_model_id: None,
+                monitor_handle: 1,
+                is_active: false,
+                is_flashing: false,
+            }],
+            pinned: None,
+            any_active: false,
+            any_flashing: false,
+        };
+        tray_wechat.exe_name = "different.exe".into();
+        tray_wechat.exe_path = r"C:\Other\different.exe".into();
+        assert!(entry_matches_tray_icon(&running_entry, &tray_wechat));
+
+        let explorer_entry = TaskbarEntry {
+            key: "exp".into(),
+            label: "Files".into(),
+            icon_source: r"C:\Windows\explorer.exe".into(),
+            icon_hwnd: 300,
+            windows: vec![LiveWindow {
+                hwnd: 300,
+                pid: 9999,
+                process_image: r"C:\Windows\explorer.exe".into(),
+                process_creation_time: 2,
+                title: "Files".into(),
+                exe_path: r"C:\Windows\explorer.exe".into(),
+                exe_name: "explorer.exe".into(),
+                app_user_model_id: None,
+                monitor_handle: 1,
+                is_active: false,
+                is_flashing: false,
+            }],
+            pinned: None,
+            any_active: false,
+            any_flashing: false,
+        };
+        let mut generic_tray = tray_wechat;
+        generic_tray.owner_pid = 8888;
+        generic_tray.exe_name = "explorer.exe".into();
+        generic_tray.exe_path = r"D:\Copy\explorer.exe".into();
+        assert!(!entry_matches_tray_icon(&explorer_entry, &generic_tray));
+    }
+
+    #[test]
+    fn app_icon_caches_stay_isolated_across_alternating_bars() {
+        let mut shared = IconCache::default();
+        let mut recovered = [None, None, None, None];
+        let hwnd = HWND::default();
+        let key = "test-app";
+
+        for (bar, generation) in [(0, 0), (1, 1), (2, 1)] {
+            let icons = app_icon_cache_for_bar(generation, &mut shared, &mut recovered[bar], hwnd);
+            assert_eq!(icons.device_generation(), generation);
+            assert!(icons.get_cached(key, "", 0).is_none());
+            // An empty source and HWND record a cache miss without starting a worker.
+            let _ = icons.get_or_enqueue_for_generation(generation, key, "", 0);
+        }
+        for (bar, generation) in [(1, 1), (3, 0), (2, 1), (0, 0)] {
+            let icons = app_icon_cache_for_bar(generation, &mut shared, &mut recovered[bar], hwnd);
+            assert!(matches!(icons.get_cached(key, "", 0), Some(None)));
+        }
+        assert!(recovered[0].is_none() && recovered[3].is_none());
+    }
 
     #[test]
     fn resting_app_icon_bounds_align_to_physical_pixels() {
@@ -11380,6 +15298,16 @@ mod tests {
     }
 
     #[test]
+    fn idle_clock_timer_targets_next_minute() {
+        let time = SYSTEMTIME { wSecond: 42, wMilliseconds: 250, ..Default::default() };
+        assert_eq!(compute_next_clock_timer_delay_for_mode_ms(&time, false), 17_770);
+        assert_eq!(compute_next_clock_timer_delay_for_mode_ms(&time, true), 765);
+        assert_eq!(compute_next_clock_timer_delay_for_mode_ms(&SYSTEMTIME::default(), false), 60_020);
+        let almost_boundary = SYSTEMTIME { wSecond: 59, wMilliseconds: 999, ..Default::default() };
+        assert_eq!(compute_next_clock_timer_delay_for_mode_ms(&almost_boundary, false), 50);
+    }
+
+    #[test]
     fn clock_timer_delay_and_measure_template_prevent_drift_and_jitter() {
         let mut st = SYSTEMTIME { wMilliseconds: 0, ..Default::default() };
         assert_eq!(compute_next_clock_timer_delay_ms(&st), 1015);
@@ -11409,7 +15337,7 @@ mod tests {
         // Right align: rightmost icon right edge sits flush at right_reserve_x
         let group_left_r = (right_reserve_x - full_group_w).max(10.0);
         let anchor_r = group_left_r + lead_w + apps_base_w;
-        let slots_r = compute_dock_slots(&vec![1.0; count], &vec![0.0; count], icon_size, gap, anchor_r, 0.0, 48.0, 1.0, false);
+        let slots_r = crate::taskbar::compute_dock_slots(&vec![1.0; count], &vec![0.0; count], icon_size, gap, anchor_r, 0.0, 48.0, 1.0, false);
         let rightmost_edge = slots_r.last().unwrap().center_x + icon_size * 0.5;
         assert!((rightmost_edge - right_reserve_x).abs() < 0.01);
 
@@ -11600,6 +15528,7 @@ mod tests {
             hidden: false,
             version: 4,
             show_standard_tip: true,
+            attention: Default::default(),
         };
         let promoted = vec![
             mk("1:1", "p0.exe:1"),
@@ -11642,6 +15571,7 @@ mod tests {
             hidden: false,
             version: 4,
             show_standard_tip: true,
+            attention: Default::default(),
         };
         let folded = vec![mk("3:1", "folded.exe:1")];
         let over = vec![mk("5:1", "over.exe:1")];
@@ -11685,6 +15615,7 @@ mod tests {
             hidden: false,
             version: 4,
             show_standard_tip: true,
+            attention: Default::default(),
         };
         let a1 = mk("10:1", 1, "app.exe:1", "app.exe");
         let a2 = mk("10:2", 2, "app.exe:2", "app.exe");
@@ -11752,71 +15683,30 @@ mod tests {
     }
 
     #[test]
-    fn swap_tray_rect_entries_preserves_positional_hit_rects_on_multi_slot_sweep() {
-        let mk = |key: &str| TrayIconEntry {
-            key: key.into(),
-            stable_id: key.into(),
-            owner_hwnd: 1,
-            owner_pid: 0,
-            u_id: 1,
-            callback_msg: 0,
-            hicon: 0,
-            hicon_owner: None,
-            icon_pixels: None,
-            icon_rev: 1,
-            tooltip: key.into(),
-            exe_name: key.into(),
-            exe_path: String::new(),
-            guid_str: String::new(),
-            hidden: false,
-            version: 4,
-            show_standard_tip: true,
-        };
-        let mut rects = vec![
-            (HitRect::new(100.0, 10.0, 28.0, 38.0), mk("a")),
-            (HitRect::new(134.0, 10.0, 28.0, 38.0), mk("b")),
-            (HitRect::new(168.0, 10.0, 28.0, 38.0), mk("c")),
+    fn tray_reorder_preserves_positional_hit_rects_on_multi_slot_sweep() {
+        // The filtered promoted view can skip indices during an incoming drag.
+        let rects = [
+            (HitRect::new(100.0, 10.0, 28.0, 38.0), 0),
+            (HitRect::new(134.0, 10.0, 28.0, 38.0), 2),
+            (HitRect::new(168.0, 10.0, 28.0, 38.0), 3),
         ];
-        swap_tray_rect_entries(&mut rects, 0, 1);
-        swap_tray_rect_entries(&mut rects, 1, 2);
-        assert_eq!(
-            rects.iter().map(|(r, _)| r.x as i32).collect::<Vec<_>>(),
-            vec![100, 134, 168]
-        );
-        assert_eq!(
-            rects.iter().map(|(_, ic)| ic.key.as_str()).collect::<Vec<_>>(),
-            vec!["b", "c", "a"]
-        );
+        let mut promoted = ["a", "filtered", "b", "c"];
+        promoted.swap(rects[0].1, rects[1].1);
+        promoted.swap(rects[1].1, rects[2].1);
+        assert_eq!(rects.map(|(r, _)| r.x as i32), [100, 134, 168]);
+        assert_eq!(rects.map(|(_, ti)| promoted[ti]), ["b", "c", "a"]);
+        assert_eq!(promoted[1], "filtered");
     }
 
     #[test]
     fn clamp_outer_tray_drag_lx_allows_swapping_into_rightmost_slot() {
-        let mk = |key: &str| TrayIconEntry {
-            key: key.into(),
-            stable_id: key.into(),
-            owner_hwnd: 1,
-            owner_pid: 0,
-            u_id: 1,
-            callback_msg: 0,
-            hicon: 0,
-            hicon_owner: None,
-            icon_pixels: None,
-            icon_rev: 1,
-            tooltip: key.into(),
-            exe_name: key.into(),
-            exe_path: String::new(),
-            guid_str: String::new(),
-            hidden: false,
-            version: 4,
-            show_standard_tip: true,
-        };
         let chev = HitRect::new(1500.0, 8.0, 24.0, 32.0);
         let last_rect = HitRect::new(1660.0, 5.0, 28.0, 38.0);
         let last_center = last_rect.x + last_rect.w * 0.5;
         let rects = vec![
-            (HitRect::new(1528.0, 5.0, 28.0, 38.0), mk("a")),
-            (HitRect::new(1594.0, 5.0, 28.0, 38.0), mk("b")),
-            (last_rect, mk("c")),
+            (HitRect::new(1528.0, 5.0, 28.0, 38.0), 0),
+            (HitRect::new(1594.0, 5.0, 28.0, 38.0), 1),
+            (last_rect, 2),
         ];
         let clamped_past_right = clamp_outer_tray_drag_lx(1720.0, chev, &rects);
         assert!(
@@ -11914,6 +15804,15 @@ mod tests {
         assert!(should_activate_bar_on_click(BarClickActivationRegion::Blank, WM_RBUTTONDOWN));
         assert!(should_activate_bar_for_click(BarClickActivationRegion::AppSlot, WM_RBUTTONDOWN, true));
         assert!(should_activate_bar_for_click(BarClickActivationRegion::TrayIcon, WM_RBUTTONDOWN, true));
+        // Middle-clicking a pinned tray icon preserves foreground focus; app slots and fullscreen-summoned bars still activate
+        assert!(!should_activate_bar_on_click(BarClickActivationRegion::TrayIcon, WM_MBUTTONDOWN));
+        assert!(should_activate_bar_on_click(BarClickActivationRegion::AppSlot, WM_MBUTTONDOWN));
+        assert!(should_activate_bar_for_click_ex(
+            BarClickActivationRegion::TrayIcon,
+            WM_MBUTTONDOWN,
+            false,
+            true,
+        ));
 
         // Pressing/dragging suppresses hover; clicking suppresses same-icon hover until pointer leaves
         assert!(should_suppress_tray_hover(None, Some("a:1"), true));
@@ -12033,6 +15932,27 @@ mod tests {
         // Shell hotkey on secondary monitor must not wake primary monitor's fullscreen bar
         assert!(!should_wake_bar_for_shell_hotkey(false, true, true, true));
         assert!(should_wake_bar_for_shell_hotkey(true, true, false, false));
+
+        // Immediate fullscreen confirmation (0ms) for explicit foreground transitions,
+        // Remote Desktop fullscreen windows, and HSHELL_RUDEAPPACTIVATED.
+        assert_eq!(fullscreen_confirm_delay_for_bar(true, true, false, false), Duration::ZERO);
+        assert_eq!(fullscreen_confirm_delay_for_bar(false, true, true, false), Duration::ZERO);
+        assert_eq!(fullscreen_confirm_delay_for_bar(false, true, false, true), Duration::ZERO);
+        // Incidental non-foreground Z-scan matches and ordinary foreground changes keep 120ms settle.
+        assert_eq!(
+            fullscreen_confirm_delay_for_bar(true, false, true, true),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            fullscreen_confirm_delay_for_bar(false, true, false, false),
+            Duration::from_millis(120)
+        );
+
+        // Pre-hide demotion holds only while target is still restoring/RDP, foreground hasn't moved elsewhere, and deadline remains.
+        assert!(should_hold_fullscreen_pre_hide(true, true, true));
+        assert!(!should_hold_fullscreen_pre_hide(false, true, true));
+        assert!(!should_hold_fullscreen_pre_hide(true, false, true));
+        assert!(!should_hold_fullscreen_pre_hide(true, true, false));
     }
 
     #[test]
@@ -12077,10 +15997,33 @@ mod tests {
         assert!(!items.iter().any(|it| matches!(
             it,
             ContextMenuEntry::Item {
-                action: ContextMenuAction::OpenUri("ms-settings:taskbar"),
+                action: ContextMenuAction::OpenUri("ms-settings:taskbar") | ContextMenuAction::RescanTrayIcons,
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn tray_overflow_context_menu_exposes_rescan_and_tray_settings() {
+        let s = crate::i18n::strings(crate::i18n::Lang::ZhCn);
+        let items = TaskbarManager::build_tray_overflow_menu_items(s);
+        assert_eq!(items.len(), 2);
+        assert!(matches!(
+            &items[0],
+            ContextMenuEntry::Item {
+                label,
+                action: ContextMenuAction::RescanTrayIcons,
+                ..
+            } if label == s.ctx_rescan_tray
+        ));
+        assert!(matches!(
+            &items[1],
+            ContextMenuEntry::Item {
+                label,
+                action: ContextMenuAction::OpenFluentSettings(SettingsTab::Tray),
+                ..
+            } if label == s.ctx_tray_settings
+        ));
     }
 
     #[test]
@@ -12363,6 +16306,50 @@ mod tests {
     }
 
     #[test]
+    fn bar_geometry_omits_animation_padding_and_keeps_dock_shadow() {
+        let mon = MonitorDesc {
+            handle: 1,
+            bounds: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            dpi: 144,
+            is_primary: true,
+            device_name: "DISPLAY1".into(),
+            refresh_hz: 60,
+        };
+        let mut cfg = Config {
+            bar_style: BarStyle::Windows11,
+            magnification_enabled: false,
+            hover_bounce_enabled: false,
+            launch_bounce: false,
+            notification_icon_effect: NotificationIconEffect::Off,
+            ..Config::default()
+        };
+        let geom = compute_bar_geometry(&mon, &cfg, None, false);
+        assert_eq!(geom.ov_h - geom.bar_h, (32.0 * mon.scale()).round() as i32);
+        for (magnify, hover, launch, attention) in [
+            (true, false, false, NotificationIconEffect::Off),
+            (false, true, false, NotificationIconEffect::Off),
+            (false, false, true, NotificationIconEffect::Off),
+            (false, false, false, NotificationIconEffect::Bounce),
+        ] {
+            cfg.magnification_enabled = magnify;
+            cfg.hover_bounce_enabled = hover;
+            cfg.launch_bounce = launch;
+            cfg.notification_icon_effect = attention;
+            let geom = compute_bar_geometry(&mon, &cfg, None, false);
+            assert_eq!(geom.ov_h - geom.bar_h, (56.0 * mon.scale()).round() as i32);
+        }
+        cfg.bar_style = BarStyle::FloatingDock;
+        cfg.notification_icon_effect = NotificationIconEffect::Off;
+        let shadow = (DOCK_SHADOW_PAD_LOG * mon.scale()).round() as i32;
+        for edge in [BarEdge::Top, BarEdge::Bottom] {
+            cfg.bar_edge = edge;
+            let geom = compute_bar_geometry(&mon, &cfg, Some(640.0), false);
+            assert_eq!(geom.bar_y - geom.ov_y, shadow);
+            assert_eq!(geom.ov_h - geom.bar_h, 2 * shadow);
+        }
+    }
+
+    #[test]
     fn dock_concentric_plate_radius_and_full_margin_y_match_atrium_geometry() {
         let r_lead = compute_dock_plate_radius(BarStyle::FloatingDock, 26.0, 52.0, 4.0, 44.0, 6.0);
         assert!((r_lead - 22.0).abs() < 0.01);
@@ -12467,7 +16454,45 @@ mod tests {
     fn overlay_wndproc_forwards_ime_updated_and_fg_messages() {
         assert!(should_forward_overlay_wndproc_message(WM_APP_IME_UPDATED, 0, 0));
         assert!(should_forward_overlay_wndproc_message(WM_APP_FG_CHANGED, 0, 0));
+        assert!(should_forward_overlay_wndproc_message(WM_APP_FS_STATE_HINT, 0, 0));
+        assert!(should_forward_overlay_wndproc_message(WM_APP_DEFERRED_REBUILD, 0, 0));
+        assert!(should_forward_overlay_wndproc_message(crate::taskbar::WM_APP_ICON_CACHE_READY, 0, 0));
         assert!(!should_forward_overlay_wndproc_message(WM_APP + 99, 0, 0));
+    }
+
+    #[test]
+    fn overflow_pad_expands_for_high_zoom_and_keeps_default() {
+        let def_cfg = Config::default();
+        let def_pad = overflow_pad_for_config(&def_cfg);
+        assert_eq!(def_pad, 58);
+        let base_160 = Config {
+            max_zoom_scale: 1.60,
+            ..def_cfg.clone()
+        };
+        assert_eq!(overflow_pad_for_config(&base_160), 56);
+        let high_cfg = Config {
+            icon_size: 28.0,
+            hover_bounce_height: 4.5,
+            notification_icon_effect: NotificationIconEffect::Bounce,
+            ..def_cfg
+        };
+        assert!(overflow_pad_for_config(&high_cfg) > def_pad);
+    }
+
+    #[test]
+    fn outside_corridor_thumb_dwell_does_not_reset_on_same_slot_jitter() {
+        let t0 = Instant::now();
+        let (d1, changed1) = update_outside_corridor_thumb_dwell(None, 0, Some(3), t0);
+        assert!(changed1);
+        let t1 = t0 + Duration::from_millis(30);
+        let (d2, changed2) = update_outside_corridor_thumb_dwell(d1, 0, Some(3), t1);
+        assert!(!changed2, "same-slot jitter must not reset dwell");
+        assert_eq!(d2.unwrap().2, t0);
+        // Switching to a different slot resets `since`
+        let (d3, changed3) = update_outside_corridor_thumb_dwell(d2, 0, Some(4), t1);
+        assert!(changed3);
+        assert_eq!(d3.unwrap().1, 4);
+        assert_eq!(d3.unwrap().2, t1);
     }
 
     #[test]
@@ -12517,10 +16542,7 @@ mod tests {
 
     #[test]
     fn interact_timer_relaxes_when_idle_and_speeds_up_on_interaction() {
-        assert_eq!(
-            compute_interact_timer_ms(false, false, false, false, false),
-            500
-        );
+        assert_eq!(compute_interact_timer_ms(false, false, false, false, false), 0);
         assert_eq!(
             compute_interact_timer_ms(true, false, false, false, false),
             50
@@ -12699,6 +16721,400 @@ mod tests {
         assert_eq!(mag_off, 14);
         assert!(zoomed >= normal + 20);
     }
+
+    #[test]
+    fn tray_menus_and_transient_popups_do_not_switch_ime_foreground() {
+        assert!(should_ignore_foreground_for_ime(true, 200, 320, 0, 0, "#32768", false));
+        assert!(should_ignore_foreground_for_ime(
+            true,
+            280,
+            420,
+            0,
+            0,
+            "BorderlessTrayPopup",
+            true
+        ));
+        assert!(should_ignore_foreground_for_ime(
+            true,
+            260,
+            180,
+            0,
+            WS_EX_TOOLWINDOW.0,
+            "ToolPopup",
+            false
+        ));
+        assert!(!should_ignore_foreground_for_ime(
+            true,
+            1280,
+            800,
+            WS_CAPTION.0,
+            WS_EX_APPWINDOW.0,
+            "CabinetWClass",
+            true
+        ));
+        assert!(!should_ignore_foreground_for_ime(
+            true,
+            1280,
+            800,
+            WS_CAPTION.0,
+            WS_EX_APPWINDOW.0,
+            "TscShellContainerClass",
+            false
+        ));
+    }
+
+    #[test]
+    fn cursor_outside_bar_rect_checks_four_pixel_margin() {
+        assert!(!is_cursor_outside_bar_rect(100, 1000, 1720, 80, POINT { x: 96, y: 996 }));
+        assert!(!is_cursor_outside_bar_rect(100, 1000, 1720, 80, POINT { x: 1824, y: 1084 }));
+        assert!(is_cursor_outside_bar_rect(100, 1000, 1720, 80, POINT { x: 95, y: 1040 }));
+        assert!(is_cursor_outside_bar_rect(100, 1000, 1720, 80, POINT { x: 500, y: 995 }));
+        assert!(is_cursor_outside_bar_rect(100, 1000, 1720, 80, POINT { x: 500, y: 1085 }));
+    }
+
+    #[test]
+    fn attention_pause_keeps_vsync_alive_without_redundant_bar_redraw() {
+        // Active hop redraws and keeps VSync running
+        assert_eq!(bar_vsync_frame_decisions(false, true, true, false), (true, true));
+        // Pause segment skips GPU bar redraw when springs are settled, yet keeps VSync alive for next hop
+        assert_eq!(bar_vsync_frame_decisions(false, true, false, false), (false, true));
+        // Idle bar neither draws nor keeps VSync awake
+        assert_eq!(bar_vsync_frame_decisions(false, false, false, false), (false, false));
+
+        // Non-resting stretched rect skips integer rounding
+        let stretched = app_icon_draw_rect_ex(50.0, 20.0, 30.2, 26.4, 2.0, false);
+        assert!((stretched.right - stretched.left - 30.2).abs() < 1e-4);
+        assert!((stretched.bottom - stretched.top - 26.4).abs() < 1e-4);
+    }
+
+    #[test]
+    fn resting_proxy_apps_px_ignores_magnification_expansion() {
+        let base = compute_resting_proxy_apps_px(10.0, 120.0, 300.0, 96.0, false, 0.0, 0.0, 2.0, 1400, 0);
+        assert_eq!(base, (20, 840));
+        let overflow = compute_resting_proxy_apps_px(10.0, 120.0, 300.0, 96.0, true, 510.0, 0.0, 2.0, 1400, 0);
+        assert_eq!(overflow, (20, 1088));
+        let clamped = compute_resting_proxy_apps_px(10.0, 120.0, 800.0, 96.0, false, 0.0, 0.0, 2.0, 1000, 80);
+        assert_eq!(clamped, (20, 828));
+    }
+
+    #[test]
+    fn magnified_app_slot_plates_stay_compact_and_non_overlapping() {
+        let rest_sz = 28.0;
+        let bar_top = 56.0;
+        let bar_h = 48.0;
+        let active_draw_sz = 28.0 * 1.45;
+        let hover_draw_sz = 28.0 * 2.20;
+        let gap = 5.0;
+        let cx_active = 200.0;
+        let cx_hover = cx_active + active_draw_sz * 0.5 + gap + hover_draw_sz * 0.5;
+
+        let (ax, ay, aw, ah, _ar) = compute_app_slot_plate_rect(
+            cx_active,
+            bar_top + bar_h * 0.5 - 2.0,
+            active_draw_sz,
+            rest_sz,
+            bar_top,
+            bar_h,
+            false,
+            true,
+            gap,
+        );
+        let (hx, hy, _hw, hh, _hr) = compute_app_slot_plate_rect(
+            cx_hover,
+            bar_top + bar_h * 0.5 - 6.0,
+            hover_draw_sz,
+            rest_sz,
+            bar_top,
+            bar_h,
+            false,
+            false,
+            gap,
+        );
+        assert!(ax + aw <= hx + 0.1, "active plate right {} overlaps hover plate left {}", ax + aw, hx);
+        assert!(ay + ah <= bar_top + bar_h - 2.0 + 0.01);
+        assert!(hy + hh <= bar_top + bar_h - 2.0 + 0.01);
+    }
+
+    #[test]
+    fn hover_selection_plate_shows_with_and_without_magnification() {
+        let style = compute_control_plate_style(
+            BarStyle::Windows11,
+            BackdropMaterial::LiquidGlass,
+            false,
+            Some(0.75),
+        );
+        let hov_mag = resolve_app_slot_plate_style(style, false, false, true, 2.1, true);
+        assert!(matches!(hov_mag, Some((_, false))));
+        let hov_static = resolve_app_slot_plate_style(style, false, false, true, 1.0, false);
+        assert!(matches!(hov_static, Some((_, false))));
+        let active_hov = resolve_app_slot_plate_style(style, false, true, true, 1.8, true).unwrap();
+        assert!(active_hov.1);
+        assert!(active_hov.0.active_fill.a >= style.active_fill.a);
+
+        let dock_style = compute_control_plate_style(
+            BarStyle::FloatingDock,
+            BackdropMaterial::LiquidGlass,
+            false,
+            Some(0.75),
+        );
+        assert!(resolve_app_slot_plate_style(dock_style, true, false, true, 2.0, true).is_some());
+        assert!(resolve_app_slot_plate_style(dock_style, true, false, true, 1.0, false).is_some());
+    }
+
+    #[test]
+    fn secondary_magnification_toggle_controls_secondary_overflow_pad() {
+        let mut cfg = Config::default();
+        cfg.magnification_enabled = true;
+        cfg.secondary_magnification_enabled = false;
+        cfg.hover_bounce_enabled = false;
+        cfg.launch_bounce = false;
+        cfg.notification_icon_effect = NotificationIconEffect::Flash;
+        cfg.max_zoom_scale = 2.2;
+        assert!(overflow_pad_for_bar(&cfg, true) > 32);
+        assert_eq!(overflow_pad_for_bar(&cfg, false), 32);
+    }
+
+    #[test]
+    fn overlay_clip_rects_ignores_in_bar_bounce_and_tightly_bounds_protrusions() {
+        let base_rc = compute_overlay_clip_rect(
+            BarStyle::Windows11,
+            BarEdge::Bottom,
+            0,
+            2064,
+            3840,
+            96,
+            0,
+            1936,
+            3840,
+            224,
+            2.0,
+            false,
+        )
+        .expect("base clip rect");
+        assert_eq!(
+            base_rc,
+            RECT {
+                left: 0,
+                top: 128,
+                right: 3840,
+                bottom: 224,
+            }
+        );
+
+        // A notification icon bounce staying inside the 48 DIP bar (bar_top = 64 DIP) adds zero protrusions
+        let in_bar_bounce = D2D_RECT_F {
+            left: 300.0,
+            top: 66.0,
+            right: 328.0,
+            bottom: 94.0,
+        };
+        assert_eq!(
+            collect_protruding_rect(base_rc, in_bar_bounce, 2.0, 2.0, 3840, 224),
+            None
+        );
+        let idle_only = compute_overlay_clip_rects(Some(base_rc), &[], &[], 3840, 224).unwrap();
+        assert_eq!(idle_only, vec![base_rc]);
+
+        // Magnified icon around x=400 DIP + tooltip around x=1800 DIP yield tight rects, leaving x=1200 y=40 click-through
+        let mag_icon = collect_protruding_rect(
+            base_rc,
+            D2D_RECT_F {
+                left: 380.0,
+                top: 40.0,
+                right: 440.0,
+                bottom: 100.0,
+            },
+            2.0,
+            2.0,
+            3840,
+            224,
+        )
+        .expect("magnified icon protrudes");
+        let tip = collect_protruding_rect(
+            base_rc,
+            D2D_RECT_F {
+                left: 1740.0,
+                top: 32.0,
+                right: 1860.0,
+                bottom: 63.0,
+            },
+            2.0,
+            2.0,
+            3840,
+            224,
+        )
+        .expect("tooltip protrudes");
+        let region = compute_overlay_clip_rects(Some(base_rc), &[mag_icon], &[tip], 3840, 224)
+            .expect("multi-rect clip region");
+        assert_eq!(region.len(), 3);
+        let point_in_region = |x: i32, y: i32| {
+            region
+                .iter()
+                .any(|rc| x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom)
+        };
+        assert!(!point_in_region(1200, 40));
+        assert!(point_in_region(820, 100));
+        assert!(point_in_region(3550, 90));
+    }
+
+    #[test]
+    fn cursor_outside_bar_interactive_area_releases_above_bar_headroom_immediately() {
+        let slots = vec![IconSlotLayout {
+            center_x: 200.0,
+            center_y: 68.0,
+            size: 56.0,
+            hit_rect: RECT {
+                left: 170,
+                top: 36,
+                right: 230,
+                bottom: 112,
+            },
+        }];
+        // Cursor 10px above bar_y (y = 2054 inside 1936..2160 overlay) away from magnified slot is outside
+        assert!(is_cursor_outside_bar_interactive_area(
+            BarEdge::Bottom,
+            0,
+            2064,
+            3840,
+            96,
+            0,
+            1936,
+            2.0,
+            &slots,
+            POINT { x: 1200, y: 2054 },
+        ));
+        // Inside resting bar band is inside
+        assert!(!is_cursor_outside_bar_interactive_area(
+            BarEdge::Bottom,
+            0,
+            2064,
+            3840,
+            96,
+            0,
+            1936,
+            2.0,
+            &slots,
+            POINT { x: 1200, y: 2070 },
+        ));
+        // Inside protruding magnified slot hit_rect (400px x, 2020px y -> lx=200, ly=42) is inside
+        assert!(!is_cursor_outside_bar_interactive_area(
+            BarEdge::Bottom,
+            0,
+            2064,
+            3840,
+            96,
+            0,
+            1936,
+            2.0,
+            &slots,
+            POINT { x: 400, y: 2020 },
+        ));
+        // 2 DIP outside that magnified slot's hit_rect (x = 464px -> lx=232, ly=42) is outside
+        assert!(is_cursor_outside_bar_interactive_area(
+            BarEdge::Bottom,
+            0,
+            2064,
+            3840,
+            96,
+            0,
+            1936,
+            2.0,
+            &slots,
+            POINT { x: 464, y: 2020 },
+        ));
+    }
+
+    #[test]
+    fn jumplist_launch_exe_stem_extracts_app_and_skips_generic_hosts_and_docs() {
+        let chrome_incognito = crate::taskbar::jumplist::JumpListLaunch {
+            program: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+            args: "--incognito".into(),
+            working_dir: String::new(),
+            target: String::new(),
+            is_folder: false,
+            aumid: None,
+        };
+        assert_eq!(jumplist_launch_exe_stem(&chrome_incognito).as_deref(), Some("chrome"));
+
+        let doc_target = crate::taskbar::jumplist::JumpListLaunch {
+            program: String::new(),
+            args: String::new(),
+            working_dir: String::new(),
+            target: r"C:\Users\demo\Documents\notes.txt".into(),
+            is_folder: false,
+            aumid: None,
+        };
+        assert_eq!(jumplist_launch_exe_stem(&doc_target), None);
+
+        let generic_host = crate::taskbar::jumplist::JumpListLaunch {
+            program: r"C:\Windows\explorer.exe".into(),
+            args: "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".into(),
+            working_dir: String::new(),
+            target: String::new(),
+            is_folder: false,
+            aumid: None,
+        };
+        assert_eq!(jumplist_launch_exe_stem(&generic_host), None);
+    }
+
+    #[test]
+    fn pending_launch_matches_within_grace_and_keeps_unrelated_foreground_intact() {
+        let now = Instant::now();
+        let mut pending = Some(PendingLaunchTarget {
+            entry_key: Some("chrome.exe::profile::default".into()),
+            exe_stem: Some("chrome".into()),
+            expires_at: now + USER_LAUNCH_FLASH_GRACE,
+            promoted_hwnd: None,
+        });
+
+        // Unrelated app regaining focus when the context menu hides must NOT clear the guard.
+        update_pending_launch_on_foreground(
+            &mut pending,
+            now + Duration::from_millis(50),
+            Some("antigravity.exe"),
+            r"C:\Users\demo\AppData\Local\Programs\Antigravity\Antigravity.exe",
+        );
+        assert!(pending.is_some());
+
+        // Pending flash from another app is NOT suppressed.
+        assert!(!pending_launch_matches(
+            pending.as_ref().unwrap(),
+            now + Duration::from_millis(120),
+            Some("wechat.exe"),
+            r"C:\Program Files\Tencent\WeChat\WeChat.exe",
+        ));
+
+        // Chrome's HSHELL_FLASH within the grace window IS matched (by exe stem or entry key).
+        assert!(pending_launch_matches(
+            pending.as_ref().unwrap(),
+            now + Duration::from_millis(150),
+            None,
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        ));
+        assert!(pending_launch_matches(
+            pending.as_ref().unwrap(),
+            now + Duration::from_millis(150),
+            Some("chrome.exe::profile::default"),
+            "",
+        ));
+
+        // Expired guard no longer matches.
+        assert!(!pending_launch_matches(
+            pending.as_ref().unwrap(),
+            now + USER_LAUNCH_FLASH_GRACE,
+            Some("chrome.exe::profile::default"),
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        ));
+
+        // Once Chrome itself reaches foreground, the guard clears.
+        update_pending_launch_on_foreground(
+            &mut pending,
+            now + Duration::from_millis(200),
+            None,
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        );
+        assert!(pending.is_none());
+    }
 }
 
 fn should_handle_volume_wheel(
@@ -12733,6 +17149,10 @@ fn is_pure_visual_config_change(prev: &Config, next: &Config) -> bool {
     norm.material = prev.material;
     norm.glass_opacity = prev.glass_opacity;
     norm.glass_blur = prev.glass_blur;
+    norm.flyout_material_independent = prev.flyout_material_independent;
+    norm.flyout_material = prev.flyout_material;
+    norm.flyout_glass_opacity = prev.flyout_glass_opacity;
+    norm.flyout_glass_blur = prev.flyout_glass_blur;
     norm.glass_refraction = prev.glass_refraction;
     norm.glass_tint = prev.glass_tint;
     norm.liquid_specular = prev.liquid_specular;
@@ -12746,7 +17166,7 @@ fn is_pure_visual_config_change(prev: &Config, next: &Config) -> bool {
 fn clamp_outer_tray_drag_lx(
     lx: f32,
     chev_rect: HitRect,
-    tray_rects: &[(HitRect, TrayIconEntry)],
+    tray_rects: &[(HitRect, usize)],
 ) -> f32 {
     let min_lx = chev_rect.x + chev_rect.w * 0.5;
     let max_lx = tray_rects
@@ -12754,15 +17174,6 @@ fn clamp_outer_tray_drag_lx(
         .map(|(r, _)| r.x + r.w + 8.0)
         .unwrap_or(lx);
     lx.clamp(min_lx.min(max_lx), max_lx.max(min_lx))
-}
-
-fn swap_tray_rect_entries(rects: &mut [(HitRect, TrayIconEntry)], a: usize, b: usize) {
-    if a == b || a >= rects.len() || b >= rects.len() {
-        return;
-    }
-    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-    let (left, right) = rects.split_at_mut(hi);
-    std::mem::swap(&mut left[lo].1, &mut right[0].1);
 }
 
 fn assemble_deduped_tray_order(
@@ -12785,4 +17196,143 @@ fn assemble_deduped_tray_order(
         }
     }
     out
+}
+
+fn next_ctx_locked_control_without_popup(
+    native_modal: Option<(HWND, BarControlKind)>,
+    bar_hwnd: HWND,
+) -> Option<BarControlKind> {
+    native_modal
+        .filter(|(h, _)| *h == bar_hwnd)
+        .map(|(_, c)| c)
+}
+
+fn release_ctx_slot_lock(
+    ctx_locked_cursor_x: &mut Option<f32>,
+    ctx_locked_slot_key: &mut Option<String>,
+) -> bool {
+    let had_cursor = ctx_locked_cursor_x.take().is_some();
+    let had_slot_key = ctx_locked_slot_key.take().is_some();
+    had_cursor || had_slot_key
+}
+
+fn should_expire_ctx_lock(
+    ctx_open: bool,
+    modal_lock_here: bool,
+    has_locked_slot: bool,
+    has_locked_control: bool,
+    locked_since: Option<Instant>,
+    now: Instant,
+) -> bool {
+    !ctx_open
+        && !modal_lock_here
+        && (has_locked_slot || has_locked_control)
+        && locked_since.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(300))
+}
+
+#[cfg(test)]
+mod control_plate_tests {
+    use super::*;
+
+    #[test]
+    fn control_plate_resolution_prefers_active_for_locked_right_click_controls() {
+        assert_eq!(resolve_control_plate_active(true, false), Some(true));
+        assert_eq!(resolve_control_plate_active(true, true), Some(true));
+        assert_eq!(resolve_control_plate_active(false, true), Some(false));
+        assert_eq!(resolve_control_plate_active(false, false), None);
+    }
+
+    #[test]
+    fn ime_ctx_lock_persists_during_native_modal_and_expires_after_close() {
+        let bar_a = HWND(101 as *mut _);
+        let bar_b = HWND(202 as *mut _);
+        let modal = Some((bar_a, BarControlKind::ImeMode));
+
+        // While native modal menu is open on bar_a, syncing flyouts (!ctx) preserves bar_a's IME lock
+        // and clears any non-modal bar.
+        assert_eq!(
+            next_ctx_locked_control_without_popup(modal, bar_a),
+            Some(BarControlKind::ImeMode)
+        );
+        assert_eq!(
+            next_ctx_locked_control_without_popup(modal, bar_b),
+            None
+        );
+
+        let start = Instant::now();
+        let after_500ms = start + Duration::from_millis(500);
+        // Active native modal or open modern ctx never expires even after > 300ms.
+        assert!(!should_expire_ctx_lock(false, true, false, true, Some(start), after_500ms));
+        assert!(!should_expire_ctx_lock(true, false, false, true, Some(start), after_500ms));
+        // Once both close without cleanup, lock expires after 300ms.
+        assert!(!should_expire_ctx_lock(false, false, false, true, Some(after_500ms), after_500ms));
+        assert!(should_expire_ctx_lock(false, false, false, true, Some(start), after_500ms));
+    }
+
+    #[test]
+    fn releasing_ctx_slot_lock_clears_both_cursor_and_slot_key_without_short_circuit() {
+        let mut cursor_x = Some(120.0);
+        let mut slot_key = Some("chrome.exe".to_string());
+        assert!(release_ctx_slot_lock(&mut cursor_x, &mut slot_key));
+        assert!(cursor_x.is_none());
+        assert!(slot_key.is_none());
+
+        let mut cursor_x = None;
+        let mut slot_key = Some("chrome.exe".to_string());
+        assert!(release_ctx_slot_lock(&mut cursor_x, &mut slot_key));
+        assert!(cursor_x.is_none());
+        assert!(slot_key.is_none());
+
+        let mut cursor_x = Some(120.0);
+        let mut slot_key = None;
+        assert!(release_ctx_slot_lock(&mut cursor_x, &mut slot_key));
+        assert!(cursor_x.is_none());
+        assert!(slot_key.is_none());
+
+        let mut cursor_x = None;
+        let mut slot_key = None;
+        assert!(!release_ctx_slot_lock(&mut cursor_x, &mut slot_key));
+    }
+
+    #[test]
+    fn tray_chevron_angle_transitions_smoothly_for_both_edges() {
+        // Bottom edge: closed = 180° (^), midpoint = 90°, open = 0° (v)
+        assert!((tray_chevron_angle_deg(false, 0.0) - 180.0).abs() < 1e-5);
+        assert!((tray_chevron_angle_deg(false, 0.5) - 90.0).abs() < 1e-5);
+        assert!((tray_chevron_angle_deg(false, 1.0) - 0.0).abs() < 1e-5);
+
+        // Top edge: closed = 0° (v), midpoint = 90°, open = 180° (^)
+        assert!((tray_chevron_angle_deg(true, 0.0) - 0.0).abs() < 1e-5);
+        assert!((tray_chevron_angle_deg(true, 0.5) - 90.0).abs() < 1e-5);
+        assert!((tray_chevron_angle_deg(true, 1.0) - 180.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn bar_control_anim_state_interpolates_when_enabled_and_snaps_when_disabled() {
+        let targets = compute_bar_control_anim_targets(
+            true,
+            false,
+            false,
+            OpenFlyoutFlags::default(),
+            Some(BarControlKind::TrayOverflow),
+            None,
+            None,
+        );
+
+        let mut anim = BarControlAnimState::default();
+        assert!(!anim.is_settled_at(&targets));
+        anim.sync_targets(&targets, true);
+        assert!(anim.step(0.016));
+        assert!(anim.tray_chevron_open.value > 0.0 && anim.tray_chevron_open.value < 1.2);
+        for _ in 0..120 {
+            anim.step(0.016);
+        }
+        assert!(anim.is_settled_at(&targets));
+
+        // Disabled animations snap immediately without intermediate stepping
+        let mut instant = BarControlAnimState::default();
+        assert!(instant.sync_targets(&targets, false));
+        assert!(instant.is_settled_at(&targets));
+        assert!((instant.tray_chevron_open.value - 1.0).abs() < 1e-5);
+    }
 }

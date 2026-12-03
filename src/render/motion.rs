@@ -51,18 +51,46 @@ impl Spring {
 
     /// Advances spring by `dt` seconds. Returns `true` if still moving.
     pub fn step(&mut self, dt: f32) -> bool {
-        let dt = dt.clamp(0.001, 0.033);
-        let omega = (2.0 * std::f32::consts::PI) / self.response;
-        let k = omega * omega;
-        let c = 2.0 * (1.0 - self.bounce) * omega;
+        if !self.value.is_finite() || !self.velocity.is_finite() || !self.target.is_finite() {
+            self.value = if self.target.is_finite() { self.target } else { 0.0 };
+            self.velocity = 0.0;
+            return false;
+        }
 
-        // Semi-implicit Euler sub-stepped twice for crisp unconditional stability
-        let sub_dt = dt * 0.5;
-        for _ in 0..2 {
-            let disp = self.value - self.target;
-            let accel = -k * disp - c * self.velocity;
-            self.velocity += accel * sub_dt;
-            self.value += self.velocity * sub_dt;
+        if dt.is_finite() && dt > 0.0 {
+            let response = (self.response as f64).max(1e-4);
+            let omega = (2.0 * std::f64::consts::PI) / response;
+            let zeta = (1.0 - self.bounce as f64).max(0.0);
+            let x0 = self.value as f64 - self.target as f64;
+            let v0 = self.velocity as f64;
+            let t = dt as f64;
+
+            let (x, v) = if (zeta - 1.0).abs() < 1e-5 {
+                let decay = (-omega * t).exp();
+                let c2 = v0 + omega * x0;
+                (decay * (x0 + c2 * t), decay * (v0 - omega * c2 * t))
+            } else if zeta < 1.0 {
+                let omega_d = omega * (1.0 - zeta * zeta).sqrt();
+                let decay = (-zeta * omega * t).exp();
+                let (sin_wt, cos_wt) = (omega_d * t).sin_cos();
+                let b = (v0 + zeta * omega * x0) / omega_d;
+                (
+                    decay * (x0 * cos_wt + b * sin_wt),
+                    decay * (v0 * cos_wt
+                        - ((omega * omega * x0 + zeta * omega * v0) / omega_d) * sin_wt),
+                )
+            } else {
+                let s = (zeta * zeta - 1.0).sqrt();
+                let r2 = -omega * (zeta + s);
+                let r1 = -omega / (zeta + s);
+                let c1 = (v0 - r2 * x0) / (r1 - r2);
+                let c2 = x0 - c1;
+                let e1 = (r1 * t).exp();
+                let e2 = (r2 * t).exp();
+                (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
+            };
+            self.value = (self.target as f64 + x) as f32;
+            self.velocity = v as f32;
         }
 
         if (self.value - self.target).abs() < 0.0008 && self.velocity.abs() < 0.005 {
@@ -107,12 +135,7 @@ pub fn sample_spring_curve(response: f32, bounce: f32, samples: usize, duration:
         let t_frac = i as f32 / (count - 1) as f32;
         pts.push((t_frac, sp.value));
         if i + 1 < count {
-            // Sub-step if dt exceeds spring's step clamp for faithful preview across slow durations
-            let sub_steps = ((dt / 0.025).ceil() as usize).max(1);
-            let sdt = dt / sub_steps as f32;
-            for _ in 0..sub_steps {
-                let _ = sp.step(sdt);
-            }
+            sp.step(dt);
         }
     }
     pts
@@ -121,6 +144,77 @@ pub fn sample_spring_curve(response: f32, bounce: f32, samples: usize, duration:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spring_is_bounded_and_settles_across_presets() {
+        let target = 1.0;
+        for response in [0.06, 0.08, 0.10, 0.11, 0.16, 0.24, 0.36, 0.45] {
+            for bounce in [-0.5, -0.2, 0.0, 1e-6, -1e-6, 0.15, 0.4, 0.8] {
+                let mut sp = Spring::new(0.0, response, bounce);
+                sp.set_target(target);
+                for _ in 0..120 {
+                    sp.step(0.033);
+                    assert!(sp.value.is_finite() && sp.velocity.is_finite());
+                    assert!(sp.value.abs() < 10.0, "response={response}, bounce={bounce}");
+                }
+                assert!((sp.value - target).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn spring_agrees_across_frame_rates() {
+        for bounce in [-0.4, 0.0, 0.4] {
+            let mut full = Spring::new(0.14, 0.18, bounce);
+            full.set_target(1.0);
+            full.velocity = -0.7;
+            let mut halves = full;
+            let mut quarters = full;
+
+            assert!(full.step(0.032));
+            for _ in 0..2 {
+                assert!(halves.step(0.016));
+            }
+            for _ in 0..4 {
+                assert!(quarters.step(0.008));
+            }
+            for sp in [halves, quarters] {
+                assert!((sp.value - full.value).abs() < 1e-4, "bounce={bounce}");
+                assert!((sp.velocity - full.velocity).abs() < 1e-4, "bounce={bounce}");
+            }
+        }
+    }
+
+    #[test]
+    fn spring_settles_after_large_steps() {
+        for bounce in [-0.5, 0.0, 0.8] {
+            for dt in [10.0, f32::MAX] {
+                let mut sp = Spring::new(0.0, 0.45, bounce);
+                sp.set_target(1.0);
+                assert!(!sp.step(dt));
+                assert_eq!((sp.value, sp.velocity), (1.0, 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn spring_guards_invalid_state_and_skips_invalid_time() {
+        let mut sp = Spring::pop(0.0);
+        sp.set_target(1.0);
+        for dt in [0.0, -0.1, f32::NAN, f32::INFINITY] {
+            assert!(sp.step(dt));
+            assert_eq!((sp.value, sp.velocity), (0.0, 0.0));
+        }
+        sp.value = 0.9999;
+        assert!(!sp.step(0.0));
+        assert_eq!(sp.value, 1.0);
+        sp.velocity = f32::INFINITY;
+        assert!(!sp.step(0.016));
+        assert_eq!((sp.value, sp.velocity), (1.0, 0.0));
+        sp.set_target(f32::NAN);
+        assert!(!sp.step(0.016));
+        assert_eq!((sp.value, sp.velocity), (0.0, 0.0));
+    }
 
     #[test]
     fn spring_and_easings_converge_cleanly() {

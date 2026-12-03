@@ -1,5 +1,6 @@
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use windows::core::{Interface, PCSTR, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -25,7 +26,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, IsWindow,
     KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SetCursor, SetTimer, SetWindowPos,
-    ShowWindow, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    ShowWindow, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_SHOWWINDOW,
     SW_HIDE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
     WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
@@ -34,17 +36,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{BackdropMaterial, BarEdge};
 use crate::native::{
-    apply_window_material, enter_wndproc_lock, force_activate_window, to_wide, try_enter_wndproc_lock,
+    enter_wndproc_lock, force_activate_window, to_wide, try_enter_wndproc_lock,
 };
+use crate::render::motion::Spring;
 use crate::render::{
-    draw_bitmap, draw_flyout_surface, draw_text, draw_text_layout, fill_rect, fill_round_rect,
-    DCompSurface, HitRect, RenderEngine, Rgba, ThemePalette,
+    draw_bitmap, draw_flyout_surface_ex, draw_text, draw_text_layout, fill_rect, fill_round_rect,
+    DCompSurface, HitRect, PopupBackdrop, RenderEngine, Rgba, ThemePalette,
 };
 use crate::taskbar::{close_hwnd, IconCache, LiveWindow};
 
 pub const WM_APP_THUMB_CLOSED_WIN: u32 = WM_APP + 23;
 pub const WM_APP_THUMB_MOUSE_LEAVE: u32 = WM_APP + 48;
 pub const WM_APP_THUMB_RCLICK: u32 = WM_APP + 49;
+pub const WM_APP_THUMB_ACTIVATE_WIN: u32 = WM_APP + 71;
+
+fn can_peek_live_window(hwnd: HWND) -> bool {
+    unsafe {
+        IsWindow(hwnd).as_bool()
+            && !windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool()
+    }
+}
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const THUMB_PEEK_TIMER_ID: usize = 7101;
 const PEEK_ENTER_DELAY_MS: u32 = 400;
@@ -289,10 +300,21 @@ pub struct ThumbnailPopup {
     dragging_sb: bool,
     sb_grab_offset_y: f32,
     last_screen_bounds: RECT,
+    anim_x: Spring,
+    anim_w: Spring,
+    last_anim_tick: Option<Instant>,
+    cur_win_x: i32,
+    cur_win_y: i32,
+    cur_win_w: i32,
+    cur_win_h: i32,
+    target_win_x: i32,
+    target_win_y: i32,
+    target_win_w: i32,
+    target_win_h: i32,
     last_dark: bool,
     last_opacity: f32,
     last_material: BackdropMaterial,
-    last_mat_sig: Option<(bool, BackdropMaterial)>,
+    backdrop: PopupBackdrop,
     last_pal: ThemePalette,
     aero_peek_enabled: bool,
     middle_click_close: bool,
@@ -374,7 +396,6 @@ impl ThumbnailPopup {
                 std::mem::size_of::<BOOL>() as u32,
             );
             let surface = DCompSurface::new_popup(&engine, hwnd, 1, 1).ok()?;
-            apply_window_material(hwnd, true, BackdropMaterial::Mica, true);
             let _ = ShowWindow(hwnd, SW_HIDE);
             Some(Self {
                 hwnd,
@@ -404,10 +425,21 @@ impl ThumbnailPopup {
                     right: 1920,
                     bottom: 1080,
                 },
+                anim_x: Spring::new(0.0, 0.12, 0.0),
+                anim_w: Spring::new(240.0, 0.12, 0.0),
+                last_anim_tick: None,
+                cur_win_x: 0,
+                cur_win_y: 0,
+                cur_win_w: 0,
+                cur_win_h: 0,
+                target_win_x: 0,
+                target_win_y: 0,
+                target_win_w: 240,
+                target_win_h: 0,
                 last_dark: true,
                 last_opacity: 0.78,
                 last_material: BackdropMaterial::LiquidGlass,
-                last_mat_sig: None,
+                backdrop: PopupBackdrop::new(),
                 last_pal: ThemePalette::for_mode(true, 0.78, BackdropMaterial::LiquidGlass),
                 aero_peek_enabled: true,
                 middle_click_close: true,
@@ -444,7 +476,7 @@ impl ThumbnailPopup {
         if !self.aero_peek_enabled || target_hwnd == 0 {
             return;
         }
-        if !unsafe { IsWindow(HWND(target_hwnd as *mut _)).as_bool() } {
+        if !can_peek_live_window(HWND(target_hwnd as *mut _)) {
             self.end_peek_now();
             return;
         }
@@ -476,7 +508,7 @@ impl ThumbnailPopup {
         if !self.visible || !self.aero_peek_enabled {
             return;
         }
-        if !unsafe { IsWindow(HWND(target as *mut _)).as_bool() } {
+        if !can_peek_live_window(HWND(target as *mut _)) {
             self.end_peek_now();
             return;
         }
@@ -501,6 +533,30 @@ impl ThumbnailPopup {
         }
     }
 
+    fn active_render_w_log(&self) -> f32 {
+        if self.visible && self.cur_win_w > 0 && self.cur_win_w != self.target_win_w {
+            (self.cur_win_w as f32 / self.scale.max(0.5)).max(1.0)
+        } else {
+            self.total_w_log
+        }
+    }
+
+    fn active_x_scale(&self) -> f32 {
+        thumb_x_scale(self.active_render_w_log(), self.total_w_log)
+    }
+
+    fn active_close_rect(&self, slot: &ThumbSlot, render_w_log: f32, x_scale: f32) -> HitRect {
+        let mut rect = slot.close_rect;
+        rect.x = if self.list_mode {
+            let has_sb = self.max_scroll > 0.5 && self.content_h_log > self.total_h_log;
+            render_w_log - if has_sb { 38.0 } else { 28.0 }
+        } else {
+            let x = slot.card_rect.x * x_scale;
+            (x + slot.card_rect.w * x_scale - rect.w - 4.0).max(x)
+        };
+        rect
+    }
+
     fn redraw_cards(&mut self) -> bool {
         if self.slots.is_empty() {
             return false;
@@ -516,6 +572,8 @@ impl ThumbnailPopup {
         };
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
         let scroll_off = if list_mode { self.scroll_y } else { 0.0 };
+        let render_w_log = self.active_render_w_log();
+        let x_scale = self.active_x_scale();
         let engine = &self.engine;
         let mut presented_ok = false;
 
@@ -527,13 +585,14 @@ impl ThumbnailPopup {
             self.surface.begin_draw(self.scale);
             let dc = &self.surface.dc;
             let outer_r = 8.0f32;
-            draw_flyout_surface(
+            draw_flyout_surface_ex(
                 dc,
-                self.total_w_log,
+                render_w_log,
                 self.total_h_log,
                 pal.flyout_tint,
                 &pal,
                 self.last_material,
+                self.surface.acrylic_noise_brush.as_ref(),
             );
 
             let clip_geom = unsafe {
@@ -543,7 +602,7 @@ impl ThumbnailPopup {
                         rect: D2D_RECT_F {
                             left: 1.0,
                             top: 1.0,
-                            right: (self.total_w_log - 1.0).max(2.0),
+                            right: (render_w_log - 1.0).max(2.0),
                             bottom: (self.total_h_log - 1.0).max(2.0),
                         },
                         radiusX: (outer_r - 1.0).max(2.0),
@@ -559,7 +618,7 @@ impl ThumbnailPopup {
                         &D2D_RECT_F {
                             left: 0.0,
                             top: 0.0,
-                            right: self.total_w_log,
+                            right: render_w_log,
                             bottom: self.total_h_log,
                         },
                         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -569,6 +628,8 @@ impl ThumbnailPopup {
 
             for (i, slot) in self.slots.iter().enumerate() {
                 let mut r = slot.card_rect;
+                r.x *= x_scale;
+                r.w *= x_scale;
                 r.y -= scroll_off;
                 if list_mode && (r.y + r.h <= 0.0 || r.y >= self.total_h_log) {
                     continue;
@@ -583,7 +644,7 @@ impl ThumbnailPopup {
                             contentBounds: D2D_RECT_F {
                             left: 0.0,
                             top: 0.0,
-                            right: self.total_w_log,
+                            right: render_w_log,
                             bottom: self.total_h_log,
                         },
                         geometricMask: ManuallyDrop::new(Some(mask.clone())),
@@ -615,7 +676,7 @@ impl ThumbnailPopup {
             let icon_x = r.x + 10.0;
             let icon_y = if list_mode { r.y + 9.0 } else { r.y + 7.5 };
             let title_y = if list_mode { r.y + 6.0 } else { r.y + 4.0 };
-            let mut cr = slot.close_rect;
+            let mut cr = self.active_close_rect(slot, render_w_log, x_scale);
             cr.y -= scroll_off;
             let text_right = cr.x - 4.0;
 
@@ -683,7 +744,7 @@ impl ThumbnailPopup {
                     let ty = 6.0 + frac * (track_h - thumb_h);
                     fill_round_rect(
                         dc,
-                        self.total_w_log - 10.0,
+                        render_w_log - 10.0,
                         6.0,
                         6.0,
                         track_h,
@@ -692,7 +753,7 @@ impl ThumbnailPopup {
                     );
                     fill_round_rect(
                         dc,
-                        self.total_w_log - 9.0,
+                        render_w_log - 9.0,
                         ty,
                         4.0,
                         thumb_h,
@@ -718,14 +779,25 @@ impl ThumbnailPopup {
 
     pub fn refresh_theme_if_visible(&mut self, cfg: &crate::config::Config) {
         self.last_dark = cfg.is_dark();
-        self.last_opacity = cfg.glass_opacity;
-        self.last_material = cfg.material;
-        self.last_pal = ThemePalette::from_config(cfg);
+        self.last_opacity = cfg.effective_flyout_glass_opacity();
+        self.last_material = cfg.effective_flyout_material();
+        self.last_pal = ThemePalette::for_flyout(cfg);
         if self.visible {
-            let mat_sig = (self.last_dark, self.last_material);
-            if self.last_mat_sig != Some(mat_sig) {
-                apply_window_material(self.hwnd, self.last_dark, self.last_material, true);
-                self.last_mat_sig = Some(mat_sig);
+            {
+                let _lock = enter_wndproc_lock(&THUMB_LOCK);
+                self.backdrop.sync_from_params(
+                    self.hwnd,
+                    self.last_dark,
+                    self.last_material,
+                    self.last_pal.glass_blur,
+                    self.last_opacity,
+                    self.last_pal.glass_highlight,
+                    self.last_pal.liquid_specular,
+                    self.scale,
+                    self.cur_win_w,
+                    self.cur_win_h,
+                    true,
+                );
             }
             let _ = self.redraw_cards();
         }
@@ -752,6 +824,9 @@ impl ThumbnailPopup {
             self.hide();
             return;
         }
+        let was_visible = self.visible;
+        let prev_bounds = self.last_screen_bounds;
+        let prev_scale = self.scale;
         self.scale = scale;
         self.last_screen_bounds = screen_bounds;
         self.last_dark = dark;
@@ -792,21 +867,10 @@ impl ThumbnailPopup {
             self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
         }
 
-        let _ = self.surface.resize(total_w, total_h);
-        let mat_sig = (dark, material);
-        if self.last_mat_sig != Some(mat_sig) {
-            apply_window_material(self.hwnd, dark, material, true);
-            self.last_mat_sig = Some(mat_sig);
-        }
-
-        let wa_w_px = (screen_bounds.right - screen_bounds.left).max(0);
         let wa_h_px = (screen_bounds.bottom - screen_bounds.top).max(0);
-        let pad_x = ((pad_x_log * scale).round() as i32).min((wa_w_px - total_w).max(0) / 2);
+        let pad_x = (pad_x_log * scale).round() as i32;
         let pad_y = ((pad_y_log * scale).round() as i32).min((wa_h_px - total_h).max(0) / 2);
-        let px = (anchor_cx - total_w / 2).clamp(
-            screen_bounds.left + pad_x,
-            (screen_bounds.right - total_w - pad_x).max(screen_bounds.left + pad_x),
-        );
+        let px = clamp_thumb_x(anchor_cx - total_w / 2, total_w, screen_bounds, pad_x);
         let py = match edge {
             BarEdge::Top => (anchor_edge_y + pad_y).clamp(
                 screen_bounds.top + pad_y,
@@ -841,6 +905,35 @@ impl ThumbnailPopup {
                 self.slots[i].thumb_rect = thumb_rect;
             }
         }
+        let was_animating = self.is_animating();
+        let smooth_switch = was_visible
+            && prev_bounds == screen_bounds
+            && (prev_scale - scale).abs() < 0.01
+            && (self.cur_win_x != px || self.cur_win_w != total_w || was_animating);
+        self.target_win_x = px;
+        self.target_win_y = py;
+        self.target_win_w = total_w;
+        self.target_win_h = total_h;
+        if smooth_switch {
+            if !was_animating {
+                self.anim_x.snap(self.cur_win_x as f32);
+                self.anim_w.snap(self.cur_win_w as f32);
+            }
+            self.anim_x.set_target(px as f32);
+            self.anim_w.set_target(total_w as f32);
+            self.last_anim_tick = Some(Instant::now());
+        } else {
+            self.anim_x.snap(px as f32);
+            self.anim_w.snap(total_w as f32);
+            self.last_anim_tick = None;
+        }
+        let draw_w = self.anim_w.value.round().max(1.0) as i32;
+        let draw_x = clamp_thumb_x(self.anim_x.value.round() as i32, draw_w, screen_bounds, pad_x);
+        self.cur_win_x = draw_x;
+        self.cur_win_y = self.target_win_y;
+        self.cur_win_w = draw_w;
+        self.cur_win_h = self.target_win_h;
+        let _ = self.surface.resize(draw_w, total_h);
         self.sync_slot_dwm_thumbnails();
 
         if !self.redraw_cards() && !self.visible {
@@ -849,21 +942,103 @@ impl ThumbnailPopup {
         }
 
         let _lock = enter_wndproc_lock(&THUMB_LOCK);
+        self.backdrop.sync_from_params(
+            self.hwnd,
+            dark,
+            material,
+            pal.glass_blur,
+            opacity,
+            pal.glass_highlight,
+            pal.liquid_specular,
+            scale,
+            draw_w,
+            total_h,
+            true,
+        );
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
-                px,
+                draw_x,
                 py,
-                total_w,
+                draw_w,
                 total_h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             if !self.list_mode {
-                Self::update_all_dwm_thumbnails(&self.slots, scale);
+                Self::update_all_dwm_thumbnails(&self.slots, scale, self.active_x_scale(), draw_w);
             }
         }
         self.visible = true;
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.visible && [&self.anim_x, &self.anim_w].into_iter().any(|spring| {
+            (spring.value - spring.target).abs() > 0.01 || spring.velocity.abs() > 0.01
+        })
+    }
+
+    #[allow(dead_code)] // Driven by the Wave 2 VSync loop.
+    pub fn tick_vsync(&mut self) -> bool {
+        if !self.is_animating() {
+            self.last_anim_tick = None;
+            return false;
+        }
+        let now = Instant::now();
+        let dt = self.last_anim_tick.replace(now)
+            .map_or(0.016, |last| now.duration_since(last).as_secs_f32().clamp(0.001, 0.033));
+        for spring in [&mut self.anim_x, &mut self.anim_w] {
+            spring.step(dt);
+            if (spring.value - spring.target).abs() < 0.45 && spring.velocity.abs() < 15.0 {
+                spring.snap(spring.target);
+            }
+        }
+
+        let (_, _, pad_x_log, _) = compute_thumb_avail_bounds(self.last_screen_bounds, self.scale);
+        let pad_x = (pad_x_log * self.scale).round() as i32;
+        let next_w = self.anim_w.value.round().max(1.0) as i32;
+        let next_x = clamp_thumb_x(
+            self.anim_x.value.round() as i32, next_w, self.last_screen_bounds, pad_x,
+        );
+        let size_changed = next_w != self.cur_win_w;
+        let pos_changed = next_x != self.cur_win_x;
+        self.cur_win_x = next_x;
+        self.cur_win_w = next_w;
+        if size_changed {
+            let _ = self.surface.resize(next_w, self.cur_win_h);
+            self.backdrop.sync_from_params(
+                self.hwnd,
+                self.last_dark,
+                self.last_material,
+                self.last_pal.glass_blur,
+                self.last_opacity,
+                self.last_pal.glass_highlight,
+                self.last_pal.liquid_specular,
+                self.scale,
+                next_w,
+                self.cur_win_h,
+                true,
+            );
+            let _ = self.redraw_cards();
+        }
+        if pos_changed || size_changed {
+            let _lock = enter_wndproc_lock(&THUMB_LOCK);
+            let sizing = if size_changed { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOSIZE };
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd, HWND_TOPMOST, next_x, self.cur_win_y, next_w, self.cur_win_h,
+                    SWP_NOACTIVATE | sizing,
+                );
+                if size_changed && !self.list_mode {
+                    Self::update_all_dwm_thumbnails(&self.slots, self.scale, self.active_x_scale(), next_w);
+                }
+            }
+        }
+        let animating = self.is_animating();
+        if !animating {
+            self.last_anim_tick = None;
+        }
+        animating
     }
 
     fn sync_slot_dwm_thumbnails(&mut self) {
@@ -888,15 +1063,17 @@ impl ThumbnailPopup {
         }
     }
 
-    unsafe fn update_all_dwm_thumbnails(slots: &[ThumbSlot], scale: f32) {
+    unsafe fn update_all_dwm_thumbnails(slots: &[ThumbSlot], scale: f32, x_scale: f32, max_w_px: i32) {
         for slot in slots {
             if slot.thumb_handle == 0 {
                 continue;
             }
             let tr = slot.thumb_rect;
-            let avail_w = (tr.w * scale).round() as i32;
+            let tr_x = tr.x * x_scale;
+            let tr_w = (tr.w * x_scale).max(4.0);
+            let avail_w = ((tr_w * scale).round() as i32).clamp(1, max_w_px.max(1));
             let avail_h = (tr.h * scale).round() as i32;
-            if avail_w < 8 || avail_h < 8 {
+            if avail_h < 1 {
                 continue;
             }
             let src_sz = DwmQueryThumbnailSourceSize(slot.thumb_handle)
@@ -927,9 +1104,10 @@ impl ThumbnailPopup {
             let ratio = (avail_w as f32 / eff_w as f32)
                 .min(avail_h as f32 / eff_h as f32)
                 .min(1.0);
-            let dw = ((eff_w as f32 * ratio) as i32).max(20);
-            let dh = ((eff_h as f32 * ratio) as i32).max(20);
-            let dx = (tr.x * scale).round() as i32 + (avail_w - dw) / 2;
+            let dw = ((eff_w as f32 * ratio) as i32).clamp(1, avail_w);
+            let dh = ((eff_h as f32 * ratio) as i32).clamp(1, avail_h);
+            let dx = ((tr_x * scale).round() as i32 + (avail_w - dw) / 2)
+                .clamp(0, (max_w_px - dw).max(0));
             let dy = (tr.y * scale).round() as i32 + (avail_h - dh) / 2;
 
             let mut flags = DWM_TNP_RECTDESTINATION
@@ -987,18 +1165,17 @@ impl ThumbnailPopup {
             return;
         }
         let cy = if self.list_mode { y + self.scroll_y } else { y };
-        let in_sb = self.scrollbar_metrics().is_some() && x >= self.total_w_log - 14.0;
+        let render_w_log = self.active_render_w_log();
+        let x_scale = self.active_x_scale();
+        let layout_x = x / x_scale;
+        let in_sb = self.scrollbar_metrics().is_some() && x >= render_w_log - 14.0;
         let ni = if !in_sb && y >= 0.0 && y <= self.total_h_log {
-            self.slots.iter().position(|s| s.card_rect.contains(x, cy))
+            self.slots.iter().position(|s| s.card_rect.contains(layout_x, cy))
         } else {
             None
         };
-        let nc = ni.and_then(|i| {
-            if self.slots[i].close_rect.contains(x, cy) {
-                Some(i)
-            } else {
-                None
-            }
+        let nc = ni.filter(|&i| {
+            self.active_close_rect(&self.slots[i], render_w_log, x_scale).contains(x, cy)
         });
 
         if ni != self.hovered_idx || nc != self.hovered_close {
@@ -1022,8 +1199,11 @@ impl ThumbnailPopup {
     }
 
     pub fn handle_down(&mut self, x: f32, y: f32) {
+        let render_w_log = self.active_render_w_log();
+        let x_scale = self.active_x_scale();
+        let layout_x = x / x_scale;
         if let Some((track_h, thumb_h, ty)) = self.scrollbar_metrics() {
-            if x >= self.total_w_log - 14.0 && y >= 0.0 && y <= self.total_h_log {
+            if x >= render_w_log - 14.0 && y >= 0.0 && y <= self.total_h_log {
                 self.pressed_target = None;
                 self.dragging_sb = true;
                 if y >= ty && y <= ty + thumb_h {
@@ -1040,9 +1220,10 @@ impl ThumbnailPopup {
         }
         let cy = if self.list_mode { y + self.scroll_y } else { y };
         if y >= 0.0 && y <= self.total_h_log {
-            if let Some(i) = self.slots.iter().position(|s| s.card_rect.contains(x, cy)) {
+            if let Some(i) = self.slots.iter().position(|s| s.card_rect.contains(layout_x, cy)) {
                 let is_close =
-                    self.hovered_idx == Some(i) && self.slots[i].close_rect.contains(x, cy);
+                    self.hovered_idx == Some(i)
+                        && self.active_close_rect(&self.slots[i], render_w_log, x_scale).contains(x, cy);
                 self.pressed_target = Some((self.slots[i].hwnd, is_close));
             } else {
                 self.pressed_target = None;
@@ -1096,13 +1277,6 @@ impl ThumbnailPopup {
             let sc = self.scale.max(0.5);
             let w_px = (self.total_w_log * sc).round() as i32;
             let h_px = (self.total_h_log * sc).round() as i32;
-            let _ = self.surface.resize(w_px, h_px);
-            self.hovered_idx = None;
-            self.hovered_close = None;
-            if !self.redraw_cards() && !self.visible {
-                self.hide();
-                return;
-            }
             let wa_w_px = (sb.right - sb.left).max(0);
             let wa_h_px = (sb.bottom - sb.top).max(0);
             let pad_x = ((pad_x_log * sc).round() as i32).min((wa_w_px - w_px).max(0) / 2);
@@ -1119,10 +1293,36 @@ impl ThumbnailPopup {
             };
             let nx = cur_x.clamp(sb.left + pad_x, (sb.right - w_px - pad_x).max(sb.left + pad_x));
             let ny = cur_y.clamp(sb.top + pad_y, (sb.bottom - h_px - pad_y).max(sb.top + pad_y));
+            self.anim_x.snap(nx as f32);
+            self.anim_w.snap(w_px as f32);
+            self.last_anim_tick = None;
+            (self.cur_win_x, self.cur_win_y, self.cur_win_w, self.cur_win_h) = (nx, ny, w_px, h_px);
+            (self.target_win_x, self.target_win_y, self.target_win_w, self.target_win_h) = (nx, ny, w_px, h_px);
+            let _ = self.surface.resize(w_px, h_px);
+            self.hovered_idx = None;
+            self.hovered_close = None;
+            if !self.redraw_cards() && !self.visible {
+                self.hide();
+                return;
+            }
+            let _lock = enter_wndproc_lock(&THUMB_LOCK);
+            self.backdrop.sync_from_params(
+                self.hwnd,
+                self.last_dark,
+                self.last_material,
+                self.last_pal.glass_blur,
+                self.last_opacity,
+                self.last_pal.glass_highlight,
+                self.last_pal.liquid_specular,
+                self.scale,
+                w_px,
+                h_px,
+                true,
+            );
             unsafe {
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, nx, ny, w_px, h_px, SWP_NOACTIVATE);
                 if !self.list_mode {
-                    Self::update_all_dwm_thumbnails(&self.slots, self.scale);
+                    Self::update_all_dwm_thumbnails(&self.slots, self.scale, 1.0, w_px);
                 }
             }
         }
@@ -1137,26 +1337,38 @@ impl ThumbnailPopup {
         let Some((down_hwnd, down_close)) = self.pressed_target.take() else {
             return;
         };
+        let render_w_log = self.active_render_w_log();
+        let x_scale = self.active_x_scale();
+        let layout_x = x / x_scale;
         let cy = if self.list_mode { y + self.scroll_y } else { y };
-        if y < 0.0 || y > self.total_h_log {
+        if y < 0.0 || y > self.total_h_log
+            || (self.scrollbar_metrics().is_some() && x >= render_w_log - 14.0)
+        {
             return;
         }
-        let Some(i) = self.slots.iter().position(|s| s.card_rect.contains(x, cy)) else {
+        let Some(i) = self.slots.iter().position(|s| s.card_rect.contains(layout_x, cy)) else {
             return;
         };
         if self.slots[i].hwnd != down_hwnd {
             return;
         }
-        let rel_close = self.hovered_idx == Some(i) && self.slots[i].close_rect.contains(x, cy);
+        let rel_close = self.hovered_idx == Some(i)
+            && self.active_close_rect(&self.slots[i], render_w_log, x_scale).contains(x, cy);
         if down_close && rel_close {
             self.close_slot_and_notify(i);
             return;
         }
         if !down_close && !rel_close {
             let h = self.slots[i].hwnd;
-            self.end_peek_now();
-            force_activate_window(HWND(h as *mut _));
             self.hide();
+            if self.notify_hwnd.0.is_null()
+                || unsafe {
+                    PostMessageW(self.notify_hwnd, WM_APP_THUMB_ACTIVATE_WIN, WPARAM(0), LPARAM(h))
+                }
+                .is_err()
+            {
+                force_activate_window(HWND(h as *mut _));
+            }
         }
     }
 
@@ -1168,14 +1380,15 @@ impl ThumbnailPopup {
         if !self.middle_click_close {
             return;
         }
-        if self.scrollbar_metrics().is_some() && x >= self.total_w_log - 14.0 {
+        if self.scrollbar_metrics().is_some() && x >= self.active_render_w_log() - 14.0 {
             return;
         }
         let cy = if self.list_mode { y + self.scroll_y } else { y };
         if y < 0.0 || y > self.total_h_log {
             return;
         }
-        if let Some(i) = self.slots.iter().position(|s| s.card_rect.contains(x, cy)) {
+        let layout_x = x / self.active_x_scale();
+        if let Some(i) = self.slots.iter().position(|s| s.card_rect.contains(layout_x, cy)) {
             self.close_slot_and_notify(i);
         }
     }
@@ -1193,14 +1406,15 @@ impl ThumbnailPopup {
     }
 
     pub fn handle_rclick(&mut self, x: f32, y: f32) {
-        if self.scrollbar_metrics().is_some() && x >= self.total_w_log - 14.0 {
+        if self.scrollbar_metrics().is_some() && x >= self.active_render_w_log() - 14.0 {
             return;
         }
         let cy = if self.list_mode { y + self.scroll_y } else { y };
         if y < 0.0 || y > self.total_h_log {
             return;
         }
-        let Some(i) = self.slots.iter().position(|s| s.card_rect.contains(x, cy)) else {
+        let layout_x = x / self.active_x_scale();
+        let Some(i) = self.slots.iter().position(|s| s.card_rect.contains(layout_x, cy)) else {
             return;
         };
         let hwnd = self.slots[i].hwnd;
@@ -1239,6 +1453,9 @@ impl ThumbnailPopup {
     }
 
     pub fn hide(&mut self) {
+        self.anim_x.snap(self.target_win_x as f32);
+        self.anim_w.snap(self.target_win_w as f32);
+        self.last_anim_tick = None;
         self.end_peek_now();
         self.dragging_sb = false;
         self.pressed_target = None;
@@ -1396,6 +1613,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn thumbnail_springs_converge_without_overshooting() {
+        for (start, target) in [(240.0, 640.0), (640.0, 240.0), (-1200.0_f32, -800.0)] {
+            let mut spring = Spring::new(start, 0.12, 0.0);
+            spring.set_target(target);
+            for tick in 1..=12 {
+                spring.step(0.01);
+                assert!((start.min(target)..=start.max(target)).contains(&spring.value));
+                if tick == 12 {
+                    assert!((spring.value - target).abs() < 6.0);
+                }
+            }
+            for _ in 0..8 {
+                spring.step(0.01);
+                assert!((start.min(target)..=start.max(target)).contains(&spring.value));
+            }
+            assert!((spring.value - target).abs() < 0.45);
+            assert!(spring.velocity.abs() < 15.0);
+        }
+    }
+
+    #[test]
+    fn horizontal_morph_clamps_position_and_scales_hit_coordinates() {
+        let bounds = RECT { left: -600, top: 0, right: 0, bottom: 400 };
+        assert_eq!(clamp_thumb_x(-700, 240, bounds, 10), -590);
+        assert_eq!(clamp_thumb_x(-20, 240, bounds, 10), -250);
+        assert_eq!(clamp_thumb_x(-20, 600, bounds, 10), -600);
+        assert_eq!(thumb_x_scale(240.0, 480.0), 0.5);
+        assert_eq!(120.0 / thumb_x_scale(240.0, 480.0), 240.0);
+        assert_eq!(thumb_x_scale(1.0, 480.0), 0.15);
+        assert_eq!(thumb_x_scale(960.0, 240.0), 4.0);
+        assert_eq!(thumb_x_scale(240.0, 1.0), 1.0);
+    }
+
+    #[test]
     fn thumbnail_source_crop_strips_dwm_shadow_margins() {
         let win_rc = RECT {
             left: 100,
@@ -1480,6 +1731,20 @@ mod tests {
         assert!(!res1.list_mode);
         assert!(res1.total_h <= 40.01);
         assert_eq!(geoms1.len(), 1);
+    }
+}
+
+fn clamp_thumb_x(x: i32, width: i32, bounds: RECT, pad: i32) -> i32 {
+    let pad = pad.clamp(0, (bounds.right - bounds.left - width).max(0) / 2);
+    let left = bounds.left + pad;
+    x.clamp(left, (bounds.right - width - pad).max(left))
+}
+
+fn thumb_x_scale(render_w: f32, layout_w: f32) -> f32 {
+    if layout_w > 1.0 {
+        (render_w / layout_w).clamp(0.15, 4.0)
+    } else {
+        1.0
     }
 }
 

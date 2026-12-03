@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Device,
     ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1GradientStopCollection,
     ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
     D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES1,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES,
     D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_CAP_STYLE_ROUND,
@@ -23,8 +23,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_UNIT_MODE_DIPS,
+    D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_UNIT_MODE_DIPS,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -33,7 +33,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionDevice2, IDCompositionTarget,
+    IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
@@ -56,7 +57,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, GetDIBits,
     GetObjectW, ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAP,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, SRCCOPY,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -64,7 +65,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LR_DEFAULTCOLOR,
 };
 
-use crate::config::{BackdropMaterial, Config, GlassTintPreset, SolidColorPreset};
+use crate::config::{BackdropMaterial, BarEdge, Config, GlassTintPreset, SolidColorPreset};
 use crate::native::to_wide;
 
 #[derive(Clone, Copy, Debug)]
@@ -148,6 +149,59 @@ impl ThemePalette {
             cfg.glass_tint,
             cfg.dock_highlight_strength,
         )
+    }
+
+    /// Optical palette tailored for multi-line flyouts and popup cards.
+    /// When following the taskbar material, applies an automatic readability veil
+    /// so bright/high-contrast desktop text behind large glass panels stays muted.
+    pub fn for_flyout(cfg: &Config) -> Self {
+        let dark = cfg.is_dark();
+        let mat = cfg.effective_flyout_material();
+        let op = cfg.effective_flyout_glass_opacity().clamp(0.0, 1.0);
+        let blur = cfg.effective_flyout_glass_blur().clamp(0.0, 1.0);
+        let mut pal = Self::with_glass_options(
+            dark,
+            op,
+            mat,
+            cfg.mica_tint_strength,
+            cfg.solid_color_preset,
+            cfg.liquid_specular,
+            blur,
+            cfg.glass_refraction,
+            cfg.glass_tint,
+            cfg.dock_highlight_strength,
+        );
+        if matches!(mat, BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic)
+            && crate::native::is_dwm_composition_enabled()
+        {
+            let caps = crate::native::os_capabilities();
+            let base_alpha = if !cfg.flyout_material_independent {
+                match (mat, dark) {
+                    (BackdropMaterial::LiquidGlass, true) => (0.48 + op * 0.40).clamp(0.48, 0.88),
+                    (BackdropMaterial::LiquidGlass, false) => (0.56 + op * 0.34).clamp(0.56, 0.90),
+                    (BackdropMaterial::Acrylic, true) => (0.56 + op * 0.34).clamp(0.56, 0.90),
+                    (BackdropMaterial::Acrylic, false) => (0.64 + op * 0.28).clamp(0.64, 0.92),
+                    _ => pal.flyout_tint.a,
+                }
+            } else {
+                match mat {
+                    BackdropMaterial::LiquidGlass => (0.20 + op * 0.72).clamp(0.20, 0.92),
+                    BackdropMaterial::Acrylic => (0.28 + op * 0.66).clamp(0.28, 0.94),
+                    _ => pal.flyout_tint.a,
+                }
+            };
+            let min_floor = if !caps.supports_dwm_system_backdrop {
+                match mat {
+                    BackdropMaterial::LiquidGlass => 0.68,
+                    BackdropMaterial::Acrylic => 0.76,
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            };
+            pal.flyout_tint = pal.flyout_tint.with_alpha(base_alpha.max(min_floor));
+        }
+        pal
     }
 
     pub fn for_mode(dark: bool, glass_opacity: f32, material: BackdropMaterial) -> Self {
@@ -236,7 +290,12 @@ impl ThemePalette {
             };
             raw_flyout_alpha.max(floor)
         } else {
-            raw_flyout_alpha
+            let mica = mica_tint_strength.clamp(0.05, 0.85);
+            match material {
+                BackdropMaterial::Mica => (0.04 + mica * 0.14).clamp(0.04, 0.16),
+                BackdropMaterial::MicaAlt => (0.08 + mica * 0.16).clamp(0.08, 0.22),
+                _ => raw_flyout_alpha,
+            }
         };
 
         let (solid_dark, solid_light) = match solid_preset {
@@ -379,6 +438,7 @@ pub struct FontBank {
     pub title_xl: IDWriteTextFormat,
     pub title_lg: IDWriteTextFormat,
     pub title_md: IDWriteTextFormat,
+    pub title_md_center: IDWriteTextFormat,
     pub body: IDWriteTextFormat,
     pub body_bold: IDWriteTextFormat,
     pub body_left: IDWriteTextFormat,
@@ -391,6 +451,7 @@ pub struct FontBank {
     pub caption_center: IDWriteTextFormat,
     pub caption_wrap: IDWriteTextFormat,
     pub caption_center_wrap: IDWriteTextFormat,
+    pub start_pinned_label: IDWriteTextFormat,
     pub caption_bold_wrap: IDWriteTextFormat,
     pub caption_bold: IDWriteTextFormat,
     pub caption_bold_left: IDWriteTextFormat,
@@ -445,10 +506,23 @@ fn pick_icon_font_family(dw: &IDWriteFactory) -> &'static str {
 impl FontBank {
     fn new(dw: &IDWriteFactory) -> windows::core::Result<Self> {
         let icon_family = pick_icon_font_family(dw);
+        let start_pinned_label = make_fmt(dw, "Microsoft YaHei UI", 11.0, false, true, false, true)?;
+        unsafe {
+            start_pinned_label.SetWordWrapping(
+                windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+            )?;
+            let ellipsis = dw.CreateEllipsisTrimmingSign(&start_pinned_label)?;
+            start_pinned_label.SetTrimming(&DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            }, &ellipsis)?;
+        }
         Ok(Self {
             title_xl: make_fmt(dw, "Microsoft YaHei UI", 26.0, true, false, true, false)?,
             title_lg: make_fmt(dw, "Microsoft YaHei UI", 22.0, true, false, true, false)?,
             title_md: make_fmt(dw, "Microsoft YaHei UI", 15.0, true, false, true, false)?,
+            title_md_center: make_fmt(dw, "Microsoft YaHei UI", 15.0, true, true, true, false)?,
             body: make_fmt(dw, "Microsoft YaHei UI", 13.0, false, false, true, false)?,
             body_bold: make_fmt(dw, "Microsoft YaHei UI", 13.0, true, false, true, false)?,
             body_left: make_fmt(dw, "Microsoft YaHei UI", 13.5, false, false, true, false)?,
@@ -461,6 +535,7 @@ impl FontBank {
             caption_center: make_fmt(dw, "Microsoft YaHei UI", 12.5, false, true, true, false)?,
             caption_wrap: make_fmt(dw, "Microsoft YaHei UI", 11.5, false, false, false, true)?,
             caption_center_wrap: make_fmt(dw, "Microsoft YaHei UI", 11.5, false, true, false, true)?,
+            start_pinned_label,
             caption_bold_wrap: make_fmt(dw, "Microsoft YaHei UI", 12.0, true, false, false, true)?,
             caption_bold: make_fmt(dw, "Microsoft YaHei UI", 11.5, true, true, true, false)?,
             caption_bold_left: make_fmt(dw, "Microsoft YaHei UI", 12.0, true, false, true, false)?,
@@ -524,7 +599,15 @@ fn make_fmt(
             delimiter: 0,
             delimiterCount: 0,
         };
-        let _ = fmt.SetTrimming(&trimming, None);
+        if !wrap {
+            if let Ok(ellipsis) = dw.CreateEllipsisTrimmingSign(&fmt) {
+                let _ = fmt.SetTrimming(&trimming, &ellipsis);
+            } else {
+                let _ = fmt.SetTrimming(&trimming, None);
+            }
+        } else {
+            let _ = fmt.SetTrimming(&trimming, None);
+        }
         Ok(fmt)
     }
 }
@@ -563,7 +646,11 @@ fn make_fmt_weight(
             delimiter: 0,
             delimiterCount: 0,
         };
-        let _ = fmt.SetTrimming(&trimming, None);
+        if let Ok(ellipsis) = dw.CreateEllipsisTrimmingSign(&fmt) {
+            let _ = fmt.SetTrimming(&trimming, &ellipsis);
+        } else {
+            let _ = fmt.SetTrimming(&trimming, None);
+        }
         Ok(fmt)
     }
 }
@@ -800,7 +887,7 @@ pub struct DCompSurface {
 
 impl DCompSurface {
     pub fn new(engine: &RenderEngine, hwnd: HWND, width: i32, height: i32) -> windows::core::Result<Self> {
-        Self::new_with_opts(engine, hwnd, width, height, true, 3)
+        Self::new_with_opts(engine, hwnd, width, height, true, 2)
     }
 
     pub fn new_popup(engine: &RenderEngine, hwnd: HWND, width: i32, height: i32) -> windows::core::Result<Self> {
@@ -814,7 +901,7 @@ impl DCompSurface {
         height: i32,
         topmost_over_children: bool,
     ) -> windows::core::Result<Self> {
-        Self::new_with_opts(engine, hwnd, width, height, topmost_over_children, 3)
+        Self::new_with_opts(engine, hwnd, width, height, topmost_over_children, 2)
     }
 
     fn new_with_opts(
@@ -1084,7 +1171,25 @@ impl DCompSurface {
         mica_wp: Option<&MicaWallpaperCache>,
         mica_crop_in_mon: Option<(D2D_RECT_F, f32, f32)>,
     ) {
-        draw_bar_material_surface(
+        self.draw_bar_material_ex(x, y, w, h, r, tint, pal, material, mica_wp, mica_crop_in_mon, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_bar_material_ex(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        tint: Rgba,
+        pal: &ThemePalette,
+        material: BackdropMaterial,
+        mica_wp: Option<&MicaWallpaperCache>,
+        mica_crop_in_mon: Option<(D2D_RECT_F, f32, f32)>,
+        docked_edge: Option<crate::config::BarEdge>,
+    ) {
+        draw_bar_material_surface_ex(
             &self.dc,
             x,
             y,
@@ -1097,6 +1202,7 @@ impl DCompSurface {
             mica_wp,
             mica_crop_in_mon,
             self.acrylic_noise_brush.as_ref(),
+            docked_edge,
         );
     }
 
@@ -1119,6 +1225,13 @@ impl DCompSurface {
         });
     }
 
+    pub fn fast_draw_chevron(&self, cx: f32, cy: f32, size: f32, stroke_w: f32, angle_deg: f32, color: Rgba) {
+        unsafe {
+            self.brush.SetColor(&color.to_d2d());
+            draw_chevron_with_brush(&self.dc, &self.brush, cx, cy, size, stroke_w, angle_deg);
+        }
+    }
+
     pub fn fast_draw_tooltip(
         &self,
         engine: &RenderEngine,
@@ -1129,37 +1242,8 @@ impl DCompSurface {
         min_x: f32,
         max_x: f32,
         pal: &ThemePalette,
-    ) {
-        let fmt = &engine.fonts.caption_bold;
-        let tw = (engine.measure_text_width(text, fmt, 240.0, 24.0) + 22.0).clamp(48.0, 220.0);
-        let th = 26.0;
-        let tx = (anchor_cx - tw * 0.5).clamp(min_x, (max_x - tw).max(min_x));
-        let ty = if point_down { anchor_y - th - 6.0 } else { anchor_y + 6.0 };
-
-        self.fast_fill_round_rect(tx, ty, tw, th, 8.0, pal.tooltip_bg);
-        self.fast_stroke_round_rect(tx + 0.5, ty + 0.5, tw - 1.0, th - 1.0, 8.0, 1.0, pal.border);
-        self.fast_draw_text(text, fmt, tx, ty, tw, th, pal.text_primary);
-
-        if let Ok(geo) = unsafe { engine.d2d_factory.CreatePathGeometry() } {
-            let px = anchor_cx.clamp(tx + 10.0, tx + tw - 10.0);
-            unsafe {
-                self.brush.SetColor(&pal.tooltip_bg.to_d2d());
-                if let Ok(sink) = geo.Open() {
-                    if point_down {
-                        sink.BeginFigure(D2D_POINT_2F { x: px - 5.0, y: ty + th - 0.5 }, D2D1_FIGURE_BEGIN_FILLED);
-                        sink.AddLine(D2D_POINT_2F { x: px + 5.0, y: ty + th - 0.5 });
-                        sink.AddLine(D2D_POINT_2F { x: px, y: ty + th + 4.5 });
-                    } else {
-                        sink.BeginFigure(D2D_POINT_2F { x: px - 5.0, y: ty + 0.5 }, D2D1_FIGURE_BEGIN_FILLED);
-                        sink.AddLine(D2D_POINT_2F { x: px + 5.0, y: ty + 0.5 });
-                        sink.AddLine(D2D_POINT_2F { x: px, y: ty - 4.5 });
-                    }
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                    let _ = sink.Close();
-                    self.dc.FillGeometry(&geo, &self.brush, None);
-                }
-            }
-        }
+    ) -> D2D_RECT_F {
+        draw_tooltip_bubble(engine, &self.dc, text, anchor_cx, anchor_y, point_down, min_x, max_x, pal)
     }
 
     fn bind_backbuffer(&mut self) -> windows::core::Result<()> {
@@ -1433,7 +1517,7 @@ impl<'a> DrawCtx<'a> {
         } else {
             pal.border
         };
-        self.stroke_round_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r, 1.0, rim);
+        self.stroke_round_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, (r - 0.5).max(0.0), 1.0, rim);
     }
 
     #[inline]
@@ -1446,6 +1530,19 @@ impl<'a> DrawCtx<'a> {
         material: BackdropMaterial,
     ) {
         draw_flyout_surface(self.dc, w, h, tint, pal, material);
+    }
+
+    #[inline]
+    pub fn draw_flyout_surface_with_noise(
+        &self,
+        w: f32,
+        h: f32,
+        tint: Rgba,
+        pal: &ThemePalette,
+        material: BackdropMaterial,
+        noise_brush: Option<&ID2D1BitmapBrush1>,
+    ) {
+        draw_flyout_surface_ex(self.dc, w, h, tint, pal, material, noise_brush);
     }
 
     #[inline]
@@ -1493,82 +1590,11 @@ impl<'a> DrawCtx<'a> {
         pal: &ThemePalette,
         state: ControlVisualState,
     ) {
-        let f = fraction.clamp(0.0, 1.0);
-        let cy = y + h * 0.5;
-        let track_h = 4.0f32;
-        let track_col = match state {
-            ControlVisualState::Hover
-            | ControlVisualState::Dragging
-            | ControlVisualState::Pressed => {
-                pal.switch_off.with_alpha((pal.switch_off.a * 1.45).min(0.45))
-            }
-            _ => pal.pill_bg,
-        };
-        self.fill_round_rect(x, cy - track_h * 0.5, w, track_h, 2.0, track_col);
-        let fill_w = (w * f).max(track_h);
-        let active_col = match state {
-            ControlVisualState::Hover => Rgba::lerp(pal.accent, Rgba::new(255, 255, 255, 1.0), 0.08),
-            ControlVisualState::Pressed | ControlVisualState::Dragging => {
-                Rgba::lerp(pal.accent, Rgba::new(0, 0, 0, 1.0), 0.08)
-            }
-            _ => pal.accent,
-        };
-        self.fill_round_rect(x, cy - track_h * 0.5, fill_w, track_h, 2.0, active_col);
+        draw_fluent_slider(self.dc, x, y, w, h, fraction, pal, state);
+    }
 
-        let outer_r = match state {
-            ControlVisualState::Pressed | ControlVisualState::Dragging => 10.5,
-            _ => 10.0,
-        };
-        let tx = (x + w * f).clamp(x + outer_r * 0.25, x + w - outer_r * 0.25);
-        let dark = pal.text_primary.r > 0.7;
-        let outer_fill = if dark {
-            Rgba::new(68, 68, 72, 1.0)
-        } else {
-            Rgba::new(255, 255, 255, 1.0)
-        };
-        let outer_stroke = match state {
-            ControlVisualState::Pressed | ControlVisualState::Dragging => {
-                pal.accent.with_alpha(0.85)
-            }
-            ControlVisualState::Hover => pal.border.with_alpha((pal.border.a * 1.5).min(0.45)),
-            _ => pal.border.with_alpha((pal.border.a * 1.1).min(0.32)),
-        };
-        let stroke_w =
-            if matches!(state, ControlVisualState::Pressed | ControlVisualState::Dragging) {
-                1.5
-            } else {
-                1.0
-            };
-        self.fill_round_rect(
-            tx - outer_r,
-            cy - outer_r,
-            outer_r * 2.0,
-            outer_r * 2.0,
-            outer_r,
-            outer_fill,
-        );
-        self.stroke_round_rect(
-            tx - outer_r + 0.5,
-            cy - outer_r + 0.5,
-            outer_r * 2.0 - 1.0,
-            outer_r * 2.0 - 1.0,
-            outer_r,
-            stroke_w,
-            outer_stroke,
-        );
-        let inner_r = match state {
-            ControlVisualState::Rest | ControlVisualState::Disabled => 5.0,
-            ControlVisualState::Hover => 6.6,
-            ControlVisualState::Pressed | ControlVisualState::Dragging => 4.2,
-        };
-        self.fill_round_rect(
-            tx - inner_r,
-            cy - inner_r,
-            inner_r * 2.0,
-            inner_r * 2.0,
-            inner_r,
-            active_col,
-        );
+    pub fn draw_fluent_focus_ring(&self, r: HitRect, outer_r: f32, pal: &ThemePalette) {
+        draw_fluent_focus_ring(self.dc, r, outer_r, pal);
     }
 
     pub fn draw_fluent_toggle(
@@ -1600,7 +1626,7 @@ impl<'a> DrawCtx<'a> {
             let bd = pal
                 .border
                 .with_alpha(((1.0 - p) * (pal.border.a * 2.6)).clamp(0.0, 0.55));
-            self.stroke_round_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, h * 0.5, 1.0, bd);
+            self.stroke_round_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, (h - 1.0) * 0.5, 1.0, bd);
         }
         let knob_h = match state {
             ControlVisualState::Hover => 14.0,
@@ -1772,13 +1798,26 @@ impl<'a> DrawCtx<'a> {
                 M12: rot.M11 * prev.M12 + rot.M12 * prev.M22,
                 M21: rot.M21 * prev.M11 + rot.M22 * prev.M21,
                 M22: rot.M21 * prev.M12 + rot.M22 * prev.M22,
-                M31: rot.M31 * prev.M11 + rot.M32 * prev.M21 + rot.M31,
-                M32: rot.M31 * prev.M12 + rot.M32 * prev.M22 + rot.M32,
+                M31: rot.M31 * prev.M11 + rot.M32 * prev.M21 + prev.M31,
+                M32: rot.M31 * prev.M12 + rot.M32 * prev.M22 + prev.M32,
             };
             self.dc.SetTransform(&combined);
             self.draw_text(text, fmt, x, y, w, h, color);
             self.dc.SetTransform(&prev);
         }
+    }
+
+    pub fn draw_animated_chevron(
+        &self,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        stroke_w: f32,
+        angle_deg: f32,
+        color: Rgba,
+    ) {
+        self.set_color(color);
+        draw_chevron_with_brush(self.dc, self.brush, cx, cy, size, stroke_w, angle_deg);
     }
 }
 
@@ -1896,17 +1935,44 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static START_EMBLEM_UNIT_GEO: std::cell::RefCell<Option<(usize, ID2D1PathGeometry)>> =
         const { std::cell::RefCell::new(None) };
+    static ROUND_CAP_STROKE_STYLE: std::cell::RefCell<Option<(usize, ID2D1StrokeStyle)>> =
+        const { std::cell::RefCell::new(None) };
+    static ROUND_JOIN_STROKE_STYLE: std::cell::RefCell<Option<(usize, ID2D1StrokeStyle)>> =
+        const { std::cell::RefCell::new(None) };
     static START_EMBLEM_GRAD_CACHE: std::cell::RefCell<Vec<((usize, [u32; 8]), ID2D1LinearGradientBrush)>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    static LINEAR_GRAD_CACHE: std::cell::RefCell<Vec<(LinearGradKey, ID2D1LinearGradientBrush)>> =
+    static LINEAR_GRAD_CACHE: std::cell::RefCell<[Option<(LinearGradKey, ID2D1LinearGradientBrush)>; 24]> =
+        const { std::cell::RefCell::new([const { None }; 24]) };
+    static MICA_BITMAP_BRUSH_CACHE: std::cell::RefCell<Vec<((usize, usize), ID2D1BitmapBrush1)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-#[derive(Clone, PartialEq, Eq)]
+const MAX_CACHED_GRAD_STOPS: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct LinearGradKey {
     dc_raw: usize,
     coords: [i32; 4],
-    stops: Vec<[u32; 5]>,
+    stop_count: u8,
+    stops: [[u32; 5]; MAX_CACHED_GRAD_STOPS],
+}
+
+impl LinearGradKey {
+    fn new(dc_raw: usize, p0: D2D_POINT_2F, p1: D2D_POINT_2F, stops: &[(f32, Rgba)]) -> Self {
+        debug_assert!(stops.len() <= MAX_CACHED_GRAD_STOPS);
+        let q = |v: f32| (v * 10.0).round() as i32;
+        let mut key = Self {
+            dc_raw,
+            coords: [q(p0.x), q(p0.y), q(p1.x), q(p1.y)],
+            stop_count: stops.len() as u8,
+            stops: [[0; 5]; MAX_CACHED_GRAD_STOPS],
+        };
+        for (encoded, &(pos, color)) in key.stops.iter_mut().zip(stops) {
+            let [r, g, b, a] = rgba_bits(color);
+            *encoded = [pos.to_bits(), r, g, b, a];
+        }
+        key
+    }
 }
 
 #[inline]
@@ -1929,7 +1995,16 @@ fn clear_dc_render_caches(dc: &ID2D1DeviceContext) {
     });
     LINEAR_GRAD_CACHE.with(|cell| {
         if let Ok(mut g) = cell.try_borrow_mut() {
-            g.retain(|(k, _)| k.dc_raw != raw);
+            for entry in g.iter_mut() {
+                if entry.as_ref().is_some_and(|(k, _)| k.dc_raw == raw) {
+                    *entry = None;
+                }
+            }
+        }
+    });
+    MICA_BITMAP_BRUSH_CACHE.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            g.retain(|((context, _), _)| *context != raw);
         }
     });
 }
@@ -2145,6 +2220,79 @@ pub fn sample_luma_strip_range(strip: &[f32], u0: f32, u1: f32) -> f32 {
     (sum / (c1 - c0 + 1) as f32).clamp(0.0, 1.0)
 }
 
+fn create_top_down_dib(mem_dc: HDC, w: i32, h: i32) -> Option<(HBITMAP, *mut u8)> {
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits_ptr = std::ptr::null_mut();
+    unsafe {
+        let hdib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0).ok()?;
+        if hdib.is_invalid() {
+            return None;
+        }
+        if bits_ptr.is_null() {
+            let _ = DeleteObject(hdib);
+            return None;
+        }
+        Some((hdib, bits_ptr.cast()))
+    }
+}
+
+struct LiveLumaScratch {
+    mem_dc: HDC,
+    hdib: HBITMAP,
+    old_bmp: HGDIOBJ,
+    bits_ptr: *mut u8,
+}
+
+impl LiveLumaScratch {
+    fn new() -> Option<Self> {
+        unsafe {
+            let mem_dc = CreateCompatibleDC(HDC::default());
+            if mem_dc.is_invalid() {
+                return None;
+            }
+            let Some((hdib, bits_ptr)) = create_top_down_dib(mem_dc, LIVE_BAR_LUMA_COLS as i32, 1) else {
+                let _ = DeleteDC(mem_dc);
+                return None;
+            };
+            let old_bmp = SelectObject(mem_dc, hdib);
+            if old_bmp.is_invalid() {
+                let _ = DeleteObject(hdib);
+                let _ = DeleteDC(mem_dc);
+                return None;
+            }
+            let _ = SetStretchBltMode(mem_dc, HALFTONE);
+            let _ = SetBrushOrgEx(mem_dc, 0, 0, None);
+            Some(Self { mem_dc, hdib, old_bmp, bits_ptr })
+        }
+    }
+}
+
+impl Drop for LiveLumaScratch {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.mem_dc, self.old_bmp);
+            let _ = DeleteObject(self.hdib);
+            let _ = DeleteDC(self.mem_dc);
+        }
+    }
+}
+
+thread_local! {
+    static LIVE_LUMA_SCRATCH: std::cell::RefCell<Option<LiveLumaScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Samples a thin live screen strip directly behind the translucent glass bar using `StretchBlt`
 /// into a 32x1 DIB, recovering per-column backdrop luminance with tint compensation.
 pub fn sample_live_bar_strip_luma(
@@ -2158,77 +2306,38 @@ pub fn sample_live_bar_strip_luma(
     if w_px < 16 || h_px < 1 {
         return None;
     }
-    unsafe {
-        let screen_dc = GetDC(HWND::default());
-        if screen_dc.is_invalid() {
-            return None;
+    LIVE_LUMA_SCRATCH.with(|cell| {
+        let mut cached = cell.try_borrow_mut().ok()?;
+        if cached.is_none() {
+            *cached = Some(LiveLumaScratch::new()?);
         }
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        if mem_dc.is_invalid() {
-            let _ = ReleaseDC(HWND::default(), screen_dc);
-            return None;
-        }
-        let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: LIVE_BAR_LUMA_COLS as i32,
-            biHeight: -1,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        };
-        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        let hdib = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
-            Ok(h) if !h.is_invalid() && !bits_ptr.is_null() => h,
-            _ => {
-                let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(HWND::default(), screen_dc);
+        let scratch = cached.as_ref()?;
+        unsafe {
+            let screen_dc = GetDC(HWND::default());
+            if screen_dc.is_invalid() {
                 return None;
             }
-        };
-        let old = SelectObject(mem_dc, hdib);
-        let _ = SetStretchBltMode(mem_dc, HALFTONE);
-        let _ = SetBrushOrgEx(mem_dc, 0, 0, None);
-        let copied = StretchBlt(
-            mem_dc,
-            0,
-            0,
-            LIVE_BAR_LUMA_COLS as i32,
-            1,
-            screen_dc,
-            x_px,
-            y_px,
-            w_px,
-            h_px,
-            SRCCOPY,
-        )
-        .as_bool();
-        let out = if copied {
+            let copied = StretchBlt(
+                scratch.mem_dc, 0, 0, LIVE_BAR_LUMA_COLS as i32, 1,
+                screen_dc, x_px, y_px, w_px, h_px, SRCCOPY,
+            ).as_bool();
+            let _ = ReleaseDC(HWND::default(), screen_dc);
             let _ = GdiFlush();
-            let px = std::slice::from_raw_parts(
-                bits_ptr as *const u8,
-                LIVE_BAR_LUMA_COLS * 4,
-            );
-            let mut raw = Vec::with_capacity(LIVE_BAR_LUMA_COLS);
-            for c in 0..LIVE_BAR_LUMA_COLS {
-                let i = c * 4;
-                let b = px[i] as f32 / 255.0;
-                let g = px[i + 1] as f32 / 255.0;
-                let r = px[i + 2] as f32 / 255.0;
+            if !copied {
+                return None;
+            }
+            let px = std::slice::from_raw_parts(scratch.bits_ptr, LIVE_BAR_LUMA_COLS * 4);
+            let mut raw = [0.0; LIVE_BAR_LUMA_COLS];
+            for (luma, bgra) in raw.iter_mut().zip(px.chunks_exact(4)) {
+                let b = bgra[0] as f32 / 255.0;
+                let g = bgra[1] as f32 / 255.0;
+                let r = bgra[2] as f32 / 255.0;
                 let measured = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
-                raw.push(invert_glass_strip_luma(measured, tint_luma, tint_a));
+                *luma = invert_glass_strip_luma(measured, tint_luma, tint_a);
             }
             Some(smooth_luma_strip_3tap(&raw))
-        } else {
-            None
-        };
-        SelectObject(mem_dc, old);
-        let _ = DeleteObject(hdib);
-        let _ = DeleteDC(mem_dc);
-        let _ = ReleaseDC(HWND::default(), screen_dc);
-        out
-    }
+        }
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -2534,14 +2643,28 @@ pub fn draw_win11_start_emblem(
     pressed: bool,
 ) {
     let sc = if pressed { 0.86 } else if hovered { 1.04 } else { 1.0 };
-    let total = size * sc;
+    let hover_t = if hovered && !pressed { 1.0 } else { 0.0 };
+    draw_win11_start_emblem_animated(dc, cx, cy, size, dark, sc, hover_t);
+}
+
+/// Smoothly interpolated Windows 11 Start emblem driven by continuous spring scale & hover factors.
+pub fn draw_win11_start_emblem_animated(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    dark: bool,
+    scale_mul: f32,
+    hover_t: f32,
+) {
+    let total = size * scale_mul.clamp(0.75, 1.35);
     let u = total / 11.5;
     let x0 = cx - total * 0.5;
     let y0 = cy - total * 0.5;
     let r = (0.5 * u).max(0.4);
-    let boost = if hovered { 0.06 } else { 0.0 };
+    let boost = 0.06 * hover_t.clamp(0.0, 1.0);
     let lerp_white = |c: Rgba, t: f32| -> Rgba {
-        if t <= 0.0 { c } else { Rgba::lerp(c, Rgba::new(255, 255, 255, 1.0), t) }
+        if t <= 0.001 { c } else { Rgba::lerp(c, Rgba::new(255, 255, 255, 1.0), t) }
     };
     let (c_start, c_end) = if dark {
         (
@@ -2595,48 +2718,199 @@ pub fn draw_win11_start_emblem(
 }
 
 /// Draws a crisp anti-aliased Windows 11 magnifying glass search icon centered at `(cx, cy)`.
-pub fn draw_win11_search_icon(dc: &ID2D1DeviceContext, cx: f32, cy: f32, size: f32, color: Rgba) {
-    let lens_d = size * 0.66;
-    let lens_r = lens_d * 0.5;
-    let lens_cx = cx - size * 0.12;
-    let lens_cy = cy - size * 0.12;
-    let stroke = (size * 0.11).clamp(1.3, 2.2);
+fn cached_round_cap_stroke_style(factory: &ID2D1Factory) -> Option<ID2D1StrokeStyle> {
+    let fraw = factory.as_raw() as usize;
+    if let Some(hit) = ROUND_CAP_STROKE_STYLE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|(f, _)| *f == fraw).map(|(_, s)| s.clone()))
+    }) {
+        return Some(hit);
+    }
+    let props = D2D1_STROKE_STYLE_PROPERTIES {
+        startCap: D2D1_CAP_STYLE_ROUND,
+        endCap: D2D1_CAP_STYLE_ROUND,
+        ..Default::default()
+    };
+    let style = unsafe { factory.CreateStrokeStyle(&props, None).ok()? };
+    ROUND_CAP_STROKE_STYLE.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = Some((fraw, style.clone()));
+        }
+    });
+    Some(style)
+}
 
-    stroke_round_rect(
-        dc,
-        lens_cx - lens_r,
-        lens_cy - lens_r,
-        lens_d,
-        lens_d,
-        lens_r,
-        stroke,
-        color,
-    );
+fn cached_round_join_stroke_style(factory: &ID2D1Factory) -> Option<ID2D1StrokeStyle> {
+    let fraw = factory.as_raw() as usize;
+    if let Some(hit) = ROUND_JOIN_STROKE_STYLE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|(f, _)| *f == fraw).map(|(_, s)| s.clone()))
+    }) {
+        return Some(hit);
+    }
+    let props = D2D1_STROKE_STYLE_PROPERTIES {
+        startCap: D2D1_CAP_STYLE_ROUND,
+        endCap: D2D1_CAP_STYLE_ROUND,
+        lineJoin: D2D1_LINE_JOIN_ROUND,
+        ..Default::default()
+    };
+    let style = unsafe { factory.CreateStrokeStyle(&props, None).ok()? };
+    ROUND_JOIN_STROKE_STYLE.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = Some((fraw, style.clone()));
+        }
+    });
+    Some(style)
+}
 
-    if let Some(b) = brush(dc, color) {
-        let diag = std::f32::consts::FRAC_1_SQRT_2;
-        let p0 = D2D_POINT_2F {
-            x: lens_cx + lens_r * diag + stroke * 0.18,
-            y: lens_cy + lens_r * diag + stroke * 0.18,
-        };
-        let p1 = D2D_POINT_2F {
-            x: cx + size * 0.42,
-            y: cy + size * 0.42,
-        };
-        unsafe {
-            let s_props = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                ..Default::default()
-            };
-            if let Ok(factory) = dc.GetFactory() {
-                if let Ok(style) = factory.CreateStrokeStyle(&s_props, None) {
-                    dc.DrawLine(p0, p1, &b, stroke, &style);
-                    return;
+/// Computes the 3 polyline vertices of a centroid-locked chevron at `(cx, cy)`.
+/// `0°` points down (`v`), `180°` points up (`^`), `-90°` points right (`>`), `+90°` points left (`<`).
+pub(crate) fn chevron_points(cx: f32, cy: f32, size: f32, angle_deg: f32) -> [(f32, f32); 3] {
+    let hw = size * 0.44;
+    let hh = size * 0.22;
+    let rad = angle_deg.to_radians();
+    let (sin, cos) = rad.sin_cos();
+    let rot = |lx: f32, ly: f32| -> (f32, f32) { (cx + lx * cos - ly * sin, cy + lx * sin + ly * cos) };
+    [rot(-hw, -hh), rot(0.0, hh), rot(hw, -hh)]
+}
+
+fn draw_chevron_with_brush(
+    dc: &ID2D1DeviceContext,
+    b: &ID2D1SolidColorBrush,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    stroke_w: f32,
+    angle_deg: f32,
+) {
+    let [p0, p1, p2] = chevron_points(cx, cy, size, angle_deg);
+    unsafe {
+        if let Ok(factory) = dc.GetFactory() {
+            if let Ok(geo) = factory.CreatePathGeometry() {
+                if let Ok(sink) = geo.Open() {
+                    sink.BeginFigure(D2D_POINT_2F { x: p0.0, y: p0.1 }, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(D2D_POINT_2F { x: p1.0, y: p1.1 });
+                    sink.AddLine(D2D_POINT_2F { x: p2.0, y: p2.1 });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    if sink.Close().is_ok() {
+                        let style = cached_round_join_stroke_style(&factory);
+                        dc.DrawGeometry(&geo, b, stroke_w, style.as_ref());
+                        return;
+                    }
                 }
             }
-            dc.DrawLine(p0, p1, &b, stroke, None);
+            let style = cached_round_cap_stroke_style(&factory);
+            let dp0 = D2D_POINT_2F { x: p0.0, y: p0.1 };
+            let dp1 = D2D_POINT_2F { x: p1.0, y: p1.1 };
+            let dp2 = D2D_POINT_2F { x: p2.0, y: p2.1 };
+            dc.DrawLine(dp0, dp1, b, stroke_w, style.as_ref());
+            dc.DrawLine(dp1, dp2, b, stroke_w, style.as_ref());
         }
+    }
+}
+
+/// Draws a crisp centroid-locked vector chevron rotated smoothly by `angle_deg` (`0°` = down, `180°` = up).
+pub fn draw_animated_chevron(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    stroke_w: f32,
+    angle_deg: f32,
+    color: Rgba,
+) {
+    if let Some(b) = brush(dc, color) {
+        draw_chevron_with_brush(dc, &b, cx, cy, size, stroke_w, angle_deg);
+    }
+}
+
+pub fn draw_win11_search_icon(dc: &ID2D1DeviceContext, cx: f32, cy: f32, size: f32, color: Rgba) {
+    draw_win11_search_icon_animated(dc, cx, cy, size, color, 0.0, 0.0);
+}
+
+pub fn draw_win11_search_icon_animated(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: Rgba,
+    hover_t: f32,
+    press_t: f32,
+) {
+    let ht = hover_t.clamp(0.0, 1.0);
+    let pt = press_t.clamp(0.0, 1.0);
+    let eff_size = size * (1.0 + 0.05 * ht - 0.12 * pt);
+    let angle_deg = -7.0 * ht;
+    let draw_inner = || {
+        let lens_d = eff_size * 0.66;
+        let lens_r = lens_d * 0.5;
+        let lens_cx = cx - eff_size * 0.12;
+        let lens_cy = cy - eff_size * 0.12;
+        let stroke = (eff_size * 0.11).clamp(1.3, 2.2);
+
+        stroke_round_rect(
+            dc,
+            lens_cx - lens_r,
+            lens_cy - lens_r,
+            lens_d,
+            lens_d,
+            lens_r,
+            stroke,
+            color,
+        );
+
+        if let Some(b) = brush(dc, color) {
+            let diag = std::f32::consts::FRAC_1_SQRT_2;
+            let p0 = D2D_POINT_2F {
+                x: lens_cx + lens_r * diag + stroke * 0.18,
+                y: lens_cy + lens_r * diag + stroke * 0.18,
+            };
+            let p1 = D2D_POINT_2F {
+                x: cx + eff_size * 0.42,
+                y: cy + eff_size * 0.42,
+            };
+            unsafe {
+                if let Ok(factory) = dc.GetFactory() {
+                    if let Some(style) = cached_round_cap_stroke_style(&factory) {
+                        dc.DrawLine(p0, p1, &b, stroke, &style);
+                        return;
+                    }
+                }
+                dc.DrawLine(p0, p1, &b, stroke, None);
+            }
+        }
+    };
+
+    if angle_deg.abs() < 0.05 {
+        draw_inner();
+        return;
+    }
+    let rad = angle_deg.to_radians();
+    let (sin, cos) = rad.sin_cos();
+    let rot = Matrix3x2 {
+        M11: cos,
+        M12: sin,
+        M21: -sin,
+        M22: cos,
+        M31: cx - cx * cos + cy * sin,
+        M32: cy - cx * sin - cy * cos,
+    };
+    unsafe {
+        let mut prev = Matrix3x2::default();
+        dc.GetTransform(&mut prev);
+        let combined = Matrix3x2 {
+            M11: rot.M11 * prev.M11 + rot.M12 * prev.M21,
+            M12: rot.M11 * prev.M12 + rot.M12 * prev.M22,
+            M21: rot.M21 * prev.M11 + rot.M22 * prev.M21,
+            M22: rot.M21 * prev.M12 + rot.M22 * prev.M22,
+            M31: rot.M31 * prev.M11 + rot.M32 * prev.M21 + prev.M31,
+            M32: rot.M31 * prev.M12 + rot.M32 * prev.M22 + prev.M32,
+        };
+        dc.SetTransform(&combined);
+        draw_inner();
+        dc.SetTransform(&prev);
     }
 }
 
@@ -2652,12 +2926,26 @@ pub fn draw_win11_task_view_icon(
     pressed: bool,
 ) {
     let sc = if pressed { 0.90 } else if hovered { 1.04 } else { 1.0 };
-    let s = size * sc;
+    let spread_t = if hovered && !pressed { 1.0 } else { 0.0 };
+    draw_win11_task_view_icon_animated(dc, cx, cy, size, dark, spread_t, sc);
+}
+
+pub fn draw_win11_task_view_icon_animated(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    dark: bool,
+    spread_t: f32,
+    scale_mul: f32,
+) {
+    let spread = spread_t.clamp(0.0, 1.0);
+    let s = size * scale_mul.clamp(0.75, 1.35);
     let card_w = s * 0.65;
     let card_h = s * 0.62;
     let r = (s * 0.11).clamp(1.6, 2.8);
-    let dx = s * 0.15;
-    let dy = s * 0.14;
+    let dx = s * (0.14 + 0.055 * spread);
+    let dy = s * (0.13 + 0.045 * spread);
 
     let bx = cx - card_w * 0.5 - dx;
     let by = cy - card_h * 0.5 + dy;
@@ -2685,7 +2973,7 @@ pub fn draw_win11_task_view_icon(
         Rgba::lerp(back_top, back_bot, 0.5),
         back_bot,
     );
-    stroke_round_rect(dc, bx + 0.5, by + 0.5, card_w - 1.0, card_h - 1.0, r, 0.7, back_rim);
+    stroke_round_rect(dc, bx + 0.5, by + 0.5, card_w - 1.0, card_h - 1.0, (r - 0.5).max(0.0), 0.7, back_rim);
 
     let fx = cx - card_w * 0.5 + dx;
     let fy = cy - card_h * 0.5 - dy;
@@ -2714,7 +3002,7 @@ pub fn draw_win11_task_view_icon(
         Rgba::lerp(front_top, front_bot, 0.5),
         front_bot,
     );
-    stroke_round_rect(dc, fx + 0.5, fy + 0.5, card_w - 1.0, card_h - 1.0, r, 0.8, front_rim);
+    stroke_round_rect(dc, fx + 0.5, fy + 0.5, card_w - 1.0, card_h - 1.0, (r - 0.5).max(0.0), 0.8, front_rim);
 }
 
 /// Draws a crisp anti-aliased polyline chart.
@@ -2805,40 +3093,49 @@ fn cached_linear_gradient_brush(
     if stops.is_empty() {
         return None;
     }
-    let q = |v: f32| (v * 10.0).round() as i32;
-    let key = LinearGradKey {
-        dc_raw: dc.as_raw() as usize,
-        coords: [q(p0.x), q(p0.y), q(p1.x), q(p1.y)],
-        stops: stops
-            .iter()
-            .map(|(pos, c)| {
-                let b = rgba_bits(*c);
-                [pos.to_bits(), b[0], b[1], b[2], b[3]]
-            })
-            .collect(),
+    let to_d2d_stop = |&(position, color): &(f32, Rgba)| D2D1_GRADIENT_STOP {
+        position,
+        color: color.to_d2d(),
     };
+    if stops.len() > MAX_CACHED_GRAD_STOPS {
+        let d2d_stops: Vec<_> = stops.iter().map(to_d2d_stop).collect();
+        return create_linear_gradient_brush(dc, p0, p1, &d2d_stops)?.cast().ok();
+    }
+    let key = LinearGradKey::new(dc.as_raw() as usize, p0, p1, stops);
     if let Some(hit) = LINEAR_GRAD_CACHE.with(|cell| {
-        cell.try_borrow_mut().ok().and_then(|mut g| {
-            let idx = g.iter().position(|(k, _)| *k == key)?;
-            let item = g.remove(idx);
-            let b = item.1.clone();
-            g.push(item);
-            b.cast::<windows::Win32::Graphics::Direct2D::ID2D1Brush>().ok()
-        })
+        let mut cache = cell.try_borrow_mut().ok()?;
+        let idx = cache.iter().position(|entry| entry.as_ref().is_some_and(|(k, _)| *k == key))?;
+        cache[..=idx].rotate_right(1);
+        cache[0].as_ref()?.1.cast().ok()
     }) {
         return Some(hit);
     }
-    let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
-        .iter()
-        .map(|(pos, col)| D2D1_GRADIENT_STOP {
-            position: *pos,
-            color: col.to_d2d(),
-        })
-        .collect();
+    let mut d2d_stops = [D2D1_GRADIENT_STOP::default(); MAX_CACHED_GRAD_STOPS];
+    for (slot, stop) in d2d_stops.iter_mut().zip(stops) {
+        *slot = to_d2d_stop(stop);
+    }
+    let lgb = create_linear_gradient_brush(dc, p0, p1, &d2d_stops[..stops.len()])?;
+    let result = lgb.cast().ok()?;
+    LINEAR_GRAD_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            let slot = cache.iter().position(Option::is_none).unwrap_or(cache.len() - 1);
+            cache[..=slot].rotate_right(1);
+            cache[0] = Some((key, lgb));
+        }
+    });
+    Some(result)
+}
+
+fn create_linear_gradient_brush(
+    dc: &ID2D1DeviceContext,
+    p0: D2D_POINT_2F,
+    p1: D2D_POINT_2F,
+    stops: &[D2D1_GRADIENT_STOP],
+) -> Option<ID2D1LinearGradientBrush> {
     unsafe {
         let col1 = dc
             .CreateGradientStopCollection(
-                &d2d_stops,
+                stops,
                 D2D1_COLOR_SPACE_SRGB,
                 D2D1_COLOR_SPACE_SRGB,
                 D2D1_BUFFER_PRECISION_8BPC_UNORM,
@@ -2851,17 +3148,7 @@ fn cached_linear_gradient_brush(
             startPoint: p0,
             endPoint: p1,
         };
-        let lgb = dc.CreateLinearGradientBrush(&props, None, &col).ok()?;
-        let b: windows::Win32::Graphics::Direct2D::ID2D1Brush = lgb.cast().ok()?;
-        LINEAR_GRAD_CACHE.with(|cell| {
-            if let Ok(mut g) = cell.try_borrow_mut() {
-                if g.len() >= 24 {
-                    g.remove(0);
-                }
-                g.push((key, lgb));
-            }
-        });
-        Some(b)
+        dc.CreateLinearGradientBrush(&props, None, &col).ok()
     }
 }
 
@@ -2882,8 +3169,8 @@ pub fn fill_vertical_gradient_round_rect(
     let stops = [(0.0f32, top_col), (0.45f32, mid_col), (1.0f32, bot_col)];
     if let Some(b) = cached_linear_gradient_brush(
         dc,
-        D2D_POINT_2F { x, y },
-        D2D_POINT_2F { x, y: y + h },
+        D2D_POINT_2F { x: 0.0, y },
+        D2D_POINT_2F { x: 0.0, y: y + h },
         &stops,
     ) {
         let rr = D2D1_ROUNDED_RECT {
@@ -2938,44 +3225,52 @@ fn draw_mica_wallpaper_crop(
         right: (rel_r * sw).max(rel_l * sw + 1.0),
         bottom: (rel_b * sh).max(rel_t * sh + 1.0),
     };
-    let bmp_opacity = 1.0;
-
-    let mut layer_pushed = false;
-    unsafe {
-        if r > 0.5 {
-            if let Ok(factory) = dc.GetFactory() {
-                if let Ok(geo) = factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
-                    rect: dst,
-                    radiusX: r,
-                    radiusY: r,
-                }) {
-                    let mut params = D2D1_LAYER_PARAMETERS1 {
-                        contentBounds: dst,
-                        geometricMask: std::mem::ManuallyDrop::new(Some(geo.into())),
-                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        maskTransform: Matrix3x2::identity(),
-                        opacity: 1.0,
-                        opacityBrush: std::mem::ManuallyDrop::new(None),
-                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                    };
-                    dc.PushLayer(&params, None);
-                    std::mem::ManuallyDrop::drop(&mut params.geometricMask);
-                    layer_pushed = true;
-                }
-            }
-        }
-        dc.DrawBitmap(
-            bmp,
-            Some(&dst),
-            bmp_opacity,
-            D2D1_INTERPOLATION_MODE_LINEAR,
-            Some(&src),
-            None,
-        );
-        if layer_pushed {
-            dc.PopLayer();
+    let sx = (dst.right - dst.left) / (src.right - src.left).max(1e-3);
+    let sy = (dst.bottom - dst.top) / (src.bottom - src.top).max(1e-3);
+    let transform = Matrix3x2 {
+        M11: sx,
+        M12: 0.0,
+        M21: 0.0,
+        M22: sy,
+        M31: dst.left - src.left * sx,
+        M32: dst.top - src.top * sy,
+    };
+    if let Some(b) = cached_mica_bitmap_brush(dc, bmp) {
+        let rr = D2D1_ROUNDED_RECT { rect: dst, radiusX: r.max(0.0), radiusY: r.max(0.0) };
+        unsafe {
+            b.SetTransform(&transform);
+            dc.FillRoundedRectangle(&rr, &b);
         }
     }
+}
+
+fn cached_mica_bitmap_brush(dc: &ID2D1DeviceContext, bmp: &ID2D1Bitmap) -> Option<ID2D1BitmapBrush1> {
+    let key = (dc.as_raw() as usize, bmp.as_raw() as usize);
+    if let Some(b) = MICA_BITMAP_BRUSH_CACHE.with(|cell| {
+        let mut cache = cell.try_borrow_mut().ok()?;
+        let index = cache.iter().position(|(k, _)| *k == key)?;
+        let entry = cache.remove(index);
+        let b = entry.1.clone();
+        cache.push(entry);
+        Some(b)
+    }) {
+        return Some(b);
+    }
+    let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+        extendModeX: D2D1_EXTEND_MODE_CLAMP,
+        extendModeY: D2D1_EXTEND_MODE_CLAMP,
+        interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+    };
+    let b = unsafe { dc.CreateBitmapBrush(bmp, Some(&props), None) }.ok()?;
+    MICA_BITMAP_BRUSH_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            if cache.len() >= 8 {
+                cache.remove(0);
+            }
+            cache.push((key, b.clone()));
+        }
+    });
+    Some(b)
 }
 
 pub fn stroke_linear_gradient_round_rect(
@@ -3011,6 +3306,34 @@ pub fn stroke_linear_gradient_round_rect(
     stroke_round_rect(dc, x, y, w, h, r, stroke_w, fallback_col);
 }
 
+fn push_rounded_rect_exclusion(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory,
+    bounds: D2D_RECT_F,
+    cutout: D2D1_ROUNDED_RECT,
+) -> windows::core::Result<()> {
+    unsafe {
+        let outer = factory.CreateRectangleGeometry(&bounds)?;
+        let inner = factory.CreateRoundedRectangleGeometry(&cutout)?;
+        let mask = factory.CreatePathGeometry()?;
+        let sink = mask.Open()?;
+        outer.CombineWithGeometry(&inner, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink)?;
+        sink.Close()?;
+        let mut params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: bounds,
+            geometricMask: std::mem::ManuallyDrop::new(Some(mask.into())),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        dc.PushLayer(&params, None);
+        std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+    }
+    Ok(())
+}
+
 fn fill_atrium_dock_shadow(
     dc: &ID2D1DeviceContext,
     x: f32,
@@ -3026,7 +3349,6 @@ fn fill_atrium_dock_shadow(
     }
     // Build an exterior-only mask (outer bounds minus the bar's rounded interior) so all 8
     // feathered shadow rings render strictly outside the Dock without muddying transparent glass.
-    let mut layer_pushed = false;
     let max_spread = 11.5f32;
     let outer_bounds = D2D_RECT_F {
         left: x - max_spread - 2.0,
@@ -3034,45 +3356,14 @@ fn fill_atrium_dock_shadow(
         right: x + w + max_spread + 2.0,
         bottom: y + h + max_spread + 8.0,
     };
-    unsafe {
-        if let Ok(factory) = dc.GetFactory() {
-            if let (Ok(outer_rect_geo), Ok(inner_rr_geo), Ok(mask_path)) = (
-                factory.CreateRectangleGeometry(&outer_bounds),
-                factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: x,
-                        top: y,
-                        right: x + w,
-                        bottom: y + h,
-                    },
-                    radiusX: r,
-                    radiusY: r,
-                }),
-                factory.CreatePathGeometry(),
-            ) {
-                if let Ok(sink) = mask_path.Open() {
-                    if outer_rect_geo
-                        .CombineWithGeometry(&inner_rr_geo, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink)
-                        .is_ok()
-                        && sink.Close().is_ok()
-                    {
-                        let mut params = D2D1_LAYER_PARAMETERS1 {
-                            contentBounds: outer_bounds,
-                            geometricMask: std::mem::ManuallyDrop::new(Some(mask_path.into())),
-                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                            maskTransform: Matrix3x2::identity(),
-                            opacity: 1.0,
-                            opacityBrush: std::mem::ManuallyDrop::new(None),
-                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                        };
-                        dc.PushLayer(&params, None);
-                        std::mem::ManuallyDrop::drop(&mut params.geometricMask);
-                        layer_pushed = true;
-                    }
-                }
-            }
-        }
-    }
+    let interior = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+        radiusX: r,
+        radiusY: r,
+    };
+    let layer_pushed = unsafe { dc.GetFactory() }
+        .and_then(|factory| push_rounded_rect_exclusion(dc, &factory, outer_bounds, interior))
+        .is_ok();
 
     let steps = 8usize;
     let min_spread = 1.0f32;
@@ -3132,13 +3423,59 @@ pub fn draw_bar_material_surface(
     mica_crop_in_mon: Option<(D2D_RECT_F, f32, f32)>,
     noise_brush: Option<&ID2D1BitmapBrush1>,
 ) {
+    draw_bar_material_surface_ex(
+        dc, x, y, w, h, r, tint, pal, material, mica_wp, mica_crop_in_mon, noise_brush, None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_bar_material_surface_ex(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    tint: Rgba,
+    pal: &ThemePalette,
+    material: BackdropMaterial,
+    mica_wp: Option<&MicaWallpaperCache>,
+    mica_crop_in_mon: Option<(D2D_RECT_F, f32, f32)>,
+    noise_brush: Option<&ID2D1BitmapBrush1>,
+    docked_edge: Option<crate::config::BarEdge>,
+) {
+    draw_bar_material_surface_inner(
+        dc, x, y, w, h, r, tint, pal, material, mica_wp, mica_crop_in_mon, noise_brush, docked_edge, 0.0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bar_material_surface_inner(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    tint: Rgba,
+    pal: &ThemePalette,
+    material: BackdropMaterial,
+    mica_wp: Option<&MicaWallpaperCache>,
+    mica_crop_in_mon: Option<(D2D_RECT_F, f32, f32)>,
+    noise_brush: Option<&ID2D1BitmapBrush1>,
+    docked_edge: Option<BarEdge>,
+    mica_hi_boost: f32,
+) {
     if w <= 0.5 || h <= 0.5 {
         return;
     }
     let dst = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
     let p_tl = D2D_POINT_2F { x, y };
     let p_br = D2D_POINT_2F { x: x + w, y: y + h };
-    match material {
+    let rim_radius = (r - 0.5).max(0.0);
+    let dark_tint = (tint.r + tint.g + tint.b) < 1.3;
+    let hi = if pal.liquid_specular { pal.glass_highlight.clamp(0.0, 1.0) } else { 0.15 };
+    let rim = match material {
         BackdropMaterial::Mica | BackdropMaterial::MicaAlt => {
             let alt = material == BackdropMaterial::MicaAlt;
             if let Some(wp) = mica_wp {
@@ -3157,17 +3494,19 @@ pub fn draw_bar_material_surface(
                 );
             }
             fill_round_rect(dc, x, y, w, h, r, tint);
-            let rim = if alt {
+            let base_rim = if alt {
                 pal.border.with_alpha((pal.border.a * 1.15).min(0.45))
             } else {
                 pal.border
             };
-            stroke_round_rect(dc, x + 0.5, y + 0.5, w - 1.0, h - 1.0, r, 1.0, rim);
+            if mica_hi_boost > 0.10 {
+                base_rim.with_alpha((base_rim.a + 0.16 * mica_hi_boost).min(0.65))
+            } else {
+                base_rim
+            }
         }
         BackdropMaterial::Acrylic => {
             // Frosted Glass (Atrium preset): frosted tint & grain proportional to opacity + clean single outer rim
-            let dark_tint = (tint.r + tint.g + tint.b) < 1.3;
-            let hi = if pal.liquid_specular { pal.glass_highlight.clamp(0.0, 1.0) } else { 0.15 };
             if tint.a > 0.002 {
                 fill_round_rect(dc, x, y, w, h, r, tint);
             }
@@ -3205,31 +3544,36 @@ pub fn draw_bar_material_surface(
                     }
                 }
             }
-            let rim_tl = (0.20 + 0.28 * hi).clamp(0.14, 0.56);
-            let rim_mid = (0.08 + 0.08 * hi).clamp(0.06, 0.20);
-            let rim_br = (0.12 + 0.16 * hi).clamp(0.08, 0.36);
-            stroke_linear_gradient_round_rect(
-                dc,
-                x + 0.5,
-                y + 0.5,
-                (w - 1.0).max(1.0),
-                (h - 1.0).max(1.0),
-                r,
-                1.0,
-                &[
-                    (0.0, Rgba::new(255, 255, 255, rim_tl)),
-                    (0.45, Rgba::new(255, 255, 255, rim_mid)),
-                    (1.0, Rgba::new(255, 255, 255, rim_br)),
-                ],
-                p_tl,
-                p_br,
-            );
+            if docked_edge.is_none() {
+                let rim_tl = (0.20 + 0.28 * hi).clamp(0.14, 0.56);
+                let rim_mid = (0.08 + 0.08 * hi).clamp(0.06, 0.20);
+                let rim_br = (0.12 + 0.16 * hi).clamp(0.08, 0.36);
+                stroke_linear_gradient_round_rect(
+                    dc,
+                    x + 0.5,
+                    y + 0.5,
+                    (w - 1.0).max(1.0),
+                    (h - 1.0).max(1.0),
+                    rim_radius,
+                    1.0,
+                    &[
+                        (0.0, Rgba::new(255, 255, 255, rim_tl)),
+                        (0.45, Rgba::new(255, 255, 255, rim_mid)),
+                        (1.0, Rgba::new(255, 255, 255, rim_br)),
+                    ],
+                    p_tl,
+                    p_br,
+                );
+                return;
+            }
+            if dark_tint {
+                Rgba::new(255, 255, 255, (0.14 + 0.16 * hi).clamp(0.10, 0.32))
+            } else {
+                pal.border
+            }
         }
         BackdropMaterial::LiquidGlass => {
             // Liquid Glass (Atrium glass.hlsl optical stack): clear core + flush top sheen + subtle bottom bevel + clean single outer rim
-            let dark_tint = (tint.r + tint.g + tint.b) < 1.3;
-            let hi = if pal.liquid_specular { pal.glass_highlight.clamp(0.0, 1.0) } else { 0.15 };
-
             if tint.a > 0.002 {
                 fill_round_rect(dc, x, y, w, h, r, tint);
             }
@@ -3266,8 +3610,7 @@ pub fn draw_bar_material_surface(
                 );
             }
 
-            // Single crisp diagonal specular outer rim (no double inset border)
-            if pal.liquid_specular {
+            if pal.liquid_specular && docked_edge.is_none() {
                 let rim_tl = (0.34 + 0.50 * hi).clamp(0.26, 0.90);
                 let rim_mid = (0.08 + 0.10 * hi).clamp(0.06, 0.22);
                 let rim_br = (0.16 + 0.22 * hi).clamp(0.12, 0.44);
@@ -3277,8 +3620,8 @@ pub fn draw_bar_material_surface(
                     y + 0.5,
                     (w - 1.0).max(1.0),
                     (h - 1.0).max(1.0),
-                    r,
-                    1.05,
+                    rim_radius,
+                    1.0,
                     &[
                         (0.0, Rgba::new(255, 255, 255, rim_tl)),
                         (0.42, Rgba::new(255, 255, 255, rim_mid)),
@@ -3287,13 +3630,26 @@ pub fn draw_bar_material_surface(
                     p_tl,
                     p_br,
                 );
+                return;
+            }
+            if !pal.liquid_specular {
+                pal.border
+            } else if dark_tint {
+                Rgba::new(255, 255, 255, (0.20 + 0.24 * hi).clamp(0.14, 0.48))
             } else {
-                stroke_round_rect(dc, x + 0.5, y + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0), r, 1.0, pal.border);
+                pal.border.with_alpha((pal.border.a + 0.08 * hi).min(0.28))
             }
         }
         BackdropMaterial::Solid => {
             fill_round_rect(dc, x, y, w, h, r, tint);
-            stroke_round_rect(dc, x + 0.5, y + 0.5, w - 1.0, h - 1.0, r, 1.0, pal.border);
+            pal.border
+        }
+    };
+    match docked_edge {
+        Some(BarEdge::Bottom) => fill_rect(dc, x, y, w, 1.0, rim),
+        Some(BarEdge::Top) => fill_rect(dc, x, y + h - 1.0, w, 1.0, rim),
+        None => {
+            stroke_round_rect(dc, x + 0.5, y + 0.5, w - 1.0, h - 1.0, rim_radius, 1.0, rim);
         }
     }
 }
@@ -3322,16 +3678,33 @@ pub fn draw_flyout_surface(
     pal: &ThemePalette,
     material: BackdropMaterial,
 ) {
+    draw_flyout_surface_ex(dc, w, h, tint, pal, material, None);
+}
+
+/// Renders a flyout/popup surface with Liquid Glass specular inner rim, bottom depth bevel,
+/// and Acrylic micro-grain noise overlay when available.
+pub fn draw_flyout_surface_ex(
+    dc: &ID2D1DeviceContext,
+    w: f32,
+    h: f32,
+    tint: Rgba,
+    pal: &ThemePalette,
+    material: BackdropMaterial,
+    noise_brush: Option<&ID2D1BitmapBrush1>,
+) {
     if w <= 0.5 || h <= 0.5 {
         return;
     }
-    fill_rect(dc, 0.0, 0.0, w, h, tint);
-    if matches!(material, BackdropMaterial::Acrylic | BackdropMaterial::LiquidGlass) {
-        let top_a = if material == BackdropMaterial::LiquidGlass && pal.liquid_specular {
-            0.08
-        } else {
-            0.035
-        };
+    let caps = crate::native::os_capabilities();
+    let r_card = if caps.supports_dwm_round_corners { 8.0 } else { 0.0 };
+    fill_round_rect(dc, 0.0, 0.0, w, h, r_card, tint);
+    let hi = if pal.liquid_specular { pal.glass_highlight.clamp(0.0, 1.0) } else { 0.0 };
+    let top_a = match material {
+        BackdropMaterial::LiquidGlass if pal.liquid_specular => (0.018 + 0.082 * hi).clamp(0.0, 0.10),
+        BackdropMaterial::Acrylic => (0.012 + 0.038 * hi).clamp(0.0, 0.055),
+        _ => 0.0,
+    };
+    if top_a > 0.002 {
         let sheen_h = (h * 0.28).clamp(16.0, 96.0);
         fill_vertical_gradient_round_rect(
             dc,
@@ -3339,13 +3712,73 @@ pub fn draw_flyout_surface(
             0.0,
             w,
             sheen_h,
-            0.0,
+            r_card,
             Rgba::new(255, 255, 255, top_a),
             Rgba::new(255, 255, 255, top_a * 0.25),
             Rgba::new(255, 255, 255, 0.0),
         );
     }
-    if !crate::native::os_capabilities().supports_dwm_round_corners {
+    if matches!(material, BackdropMaterial::Acrylic | BackdropMaterial::LiquidGlass) {
+        if let Some(nb) = noise_brush {
+            let noise_op = if material == BackdropMaterial::Acrylic {
+                (tint.a / 0.14).clamp(0.15, 0.85)
+            } else {
+                0.20
+            };
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: w,
+                    bottom: h,
+                },
+                radiusX: r_card,
+                radiusY: r_card,
+            };
+            unsafe {
+                if let Ok(b) = nb.cast::<windows::Win32::Graphics::Direct2D::ID2D1Brush>() {
+                    b.SetOpacity(noise_op);
+                    dc.FillRoundedRectangle(&rr, &b);
+                    b.SetOpacity(1.0);
+                }
+            }
+        }
+    }
+    if material == BackdropMaterial::LiquidGlass && pal.liquid_specular {
+        let bevel_a = (0.045 * (0.40 + 0.60 * hi)).clamp(0.016, 0.045);
+        if h >= 24.0 {
+            let bot_h = (h * 0.14).clamp(6.0, 16.0);
+            fill_vertical_gradient_round_rect(
+                dc,
+                0.0,
+                h - bot_h,
+                w,
+                bot_h,
+                r_card,
+                Rgba::new(0, 0, 0, 0.0),
+                Rgba::new(0, 0, 0, bevel_a * 0.35),
+                Rgba::new(0, 0, 0, bevel_a),
+            );
+        }
+        let r_rim = if caps.supports_dwm_round_corners { 7.5 } else { 0.0 };
+        let rim_tl = pal.specular.with_alpha((0.22 + 0.36 * hi).clamp(0.18, 0.58));
+        let rim_mid = pal.border.with_alpha((0.16 + 0.14 * hi).clamp(0.12, 0.34));
+        let rim_br = pal.specular.with_alpha((0.08 + 0.12 * hi).clamp(0.06, 0.22));
+        stroke_linear_gradient_round_rect(
+            dc,
+            0.5,
+            0.5,
+            (w - 1.0).max(1.0),
+            (h - 1.0).max(1.0),
+            r_rim,
+            1.0,
+            &[(0.0, rim_tl), (0.45, rim_mid), (1.0, rim_br)],
+            D2D_POINT_2F { x: 0.0, y: 0.0 },
+            D2D_POINT_2F { x: w, y: h },
+        );
+        return;
+    }
+    if !caps.supports_dwm_round_corners {
         stroke_round_rect(dc, 0.5, 0.5, w - 1.0, h - 1.0, 0.0, 1.0, pal.border);
     }
 }
@@ -3410,7 +3843,7 @@ pub fn draw_atrium_dock_glass_ex(
     let mut dock_pal = *pal;
     dock_pal.glass_highlight = hi;
 
-    draw_bar_material_surface(
+    draw_bar_material_surface_inner(
         dc,
         x,
         y,
@@ -3423,11 +3856,165 @@ pub fn draw_atrium_dock_glass_ex(
         mica_wp,
         mica_crop_in_mon,
         noise_brush,
+        None,
+        hi,
     );
+}
 
-    if hi > 0.10 && matches!(material, BackdropMaterial::Mica | BackdropMaterial::MicaAlt) {
-        let rim = dock_pal.border.with_alpha((dock_pal.border.a + 0.16 * hi).min(0.65));
-        stroke_round_rect(dc, x + 0.5, y + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0), r, 1.0, rim);
+#[derive(PartialEq, Eq)]
+struct DockSurfaceCacheKey {
+    bar_w_px: u32,
+    bar_h_px: u32,
+    scale_bits: u32,
+    r_bits: u32,
+    material: BackdropMaterial,
+    tint: [u32; 4],
+    border: [u32; 4],
+    liquid_specular: bool,
+    shadow_strength_bits: u32,
+    highlight_bits: u32,
+    dark: bool,
+    mica_key: Option<String>,
+    mica_crop_bits: Option<[u32; 6]>,
+    device_gen: u64,
+}
+
+/// Caches one floating dock's shadow and glass plate for its surface's device generation.
+#[derive(Default)]
+pub struct DockSurfaceCache {
+    key: Option<DockSurfaceCacheKey>,
+    bitmap: Option<ID2D1Bitmap1>,
+    pad_l_dip: f32,
+    pad_t_dip: f32,
+    tex_w_dip: f32,
+    tex_h_dip: f32,
+}
+
+impl DockSurfaceCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn invalidate(&mut self) {
+        self.key = None;
+        self.bitmap = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        dpi_scale: f32,
+        device_gen: u64,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        tint: Rgba,
+        pal: &ThemePalette,
+        material: BackdropMaterial,
+        shadow_strength: f32,
+        highlight_strength: f32,
+        mica_wp: Option<&MicaWallpaperCache>,
+        mica_crop_in_mon: Option<(D2D_RECT_F, f32, f32)>,
+        noise_brush: Option<&ID2D1BitmapBrush1>,
+    ) {
+        const PAD_L: f32 = 14.0;
+        const PAD_T: f32 = 14.0;
+        const PAD_R: f32 = 14.0;
+        const PAD_B: f32 = 20.0;
+
+        let scale = dpi_scale.max(1.0);
+        let bar_w_px = (w * scale).round().max(1.0) as u32;
+        let bar_h_px = (h * scale).round().max(1.0) as u32;
+        let (mica_key, mica_crop_bits) = if matches!(material, BackdropMaterial::Mica | BackdropMaterial::MicaAlt) {
+            let crop_bits = mica_crop_in_mon.map(|(rc, mw, mh)| {
+                [rc.left, rc.top, rc.right, rc.bottom, mw, mh].map(f32::to_bits)
+            });
+            (mica_wp.map(|wp| wp.key.clone()), crop_bits)
+        } else {
+            (None, None)
+        };
+        let key = DockSurfaceCacheKey {
+            bar_w_px,
+            bar_h_px,
+            scale_bits: scale.to_bits(),
+            r_bits: r.to_bits(),
+            material,
+            tint: rgba_bits(tint),
+            border: rgba_bits(pal.border),
+            liquid_specular: pal.liquid_specular,
+            shadow_strength_bits: shadow_strength.to_bits(),
+            highlight_bits: highlight_strength.to_bits(),
+            dark: pal.text_primary.r > 0.5,
+            mica_key,
+            mica_crop_bits,
+            device_gen,
+        };
+
+        if self.key.as_ref() != Some(&key) || self.bitmap.is_none() {
+            self.invalidate();
+            let pad_l_px = (PAD_L * scale).ceil() as u32;
+            let pad_t_px = (PAD_T * scale).ceil() as u32;
+            let pad_r_px = (PAD_R * scale).ceil() as u32;
+            let pad_b_px = (PAD_B * scale).ceil() as u32;
+            let tex_w = bar_w_px.saturating_add(pad_l_px).saturating_add(pad_r_px).max(1);
+            let tex_h = bar_h_px.saturating_add(pad_t_px).saturating_add(pad_b_px).max(1);
+            let pad_l_dip = pad_l_px as f32 / scale;
+            let pad_t_dip = pad_t_px as f32 / scale;
+            let dpi = 96.0 * scale;
+
+            let bitmap = (|| unsafe {
+                // The main context is already drawing. Use another context on the same device.
+                let d2d_dev = dc.GetDevice().ok()?;
+                let off_dc = d2d_dev.CreateDeviceContext(Default::default()).ok()?;
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: dpi,
+                    dpiY: dpi,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                    ..Default::default()
+                };
+                let bmp = off_dc.CreateBitmap(D2D_SIZE_U { width: tex_w, height: tex_h }, None, 0, &props).ok()?;
+                off_dc.SetTarget(&bmp);
+                off_dc.SetUnitMode(D2D1_UNIT_MODE_DIPS);
+                off_dc.SetDpi(dpi, dpi);
+                off_dc.BeginDraw();
+                off_dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                draw_atrium_dock_glass_ex(
+                    &off_dc, pad_l_dip, pad_t_dip, w, h, r, tint, pal, material,
+                    shadow_strength, highlight_strength, mica_wp, mica_crop_in_mon, noise_brush,
+                );
+                let end_ok = off_dc.EndDraw(None, None).is_ok();
+                off_dc.SetTarget(None);
+                clear_dc_render_caches(&off_dc);
+                end_ok.then_some(bmp)
+            })();
+            if let Some(bmp) = bitmap {
+                self.bitmap = Some(bmp);
+                self.key = Some(key);
+                self.pad_l_dip = pad_l_dip;
+                self.pad_t_dip = pad_t_dip;
+                self.tex_w_dip = tex_w as f32 / scale;
+                self.tex_h_dip = tex_h as f32 / scale;
+            }
+        }
+
+        if let Some(bmp) = self.bitmap.as_ref() {
+            let left = x - self.pad_l_dip;
+            let top = y - self.pad_t_dip;
+            let dst = D2D_RECT_F { left, top, right: left + self.tex_w_dip, bottom: top + self.tex_h_dip };
+            unsafe { dc.DrawBitmap(bmp, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None) };
+        } else {
+            draw_atrium_dock_glass_ex(
+                dc, x, y, w, h, r, tint, pal, material, shadow_strength, highlight_strength,
+                mica_wp, mica_crop_in_mon, noise_brush,
+            );
+        }
     }
 }
 
@@ -3892,6 +4479,53 @@ pub fn decode_wallpaper_scaled_bgra(
     }
 }
 
+/// Decodes a wallpaper once to produce a luminance grid and a blurred premultiplied BGRA buffer.
+pub fn decode_wallpaper_for_luma_and_mica(
+    path: &str,
+    mon_w: usize,
+    mon_h: usize,
+    fit: WallpaperFit,
+    fallback: Rgba,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(WallpaperLumaGrid, Vec<u8>, u32, u32)> {
+    let (mut pixels, tw, th) = decode_wallpaper_scaled_bgra(path, max_w.max(32), max_h.max(18))?;
+    let grid = WallpaperLumaGrid::from_bgra_with_fit(
+        &pixels, tw as usize, th as usize, mon_w, mon_h, fit, fallback,
+    );
+    blur_mica_bgra(&mut pixels, tw as usize, th as usize, 5, 3);
+    Some((grid, pixels, tw, th))
+}
+
+/// Queries a monitor's wallpaper once and prepares its luminance and Mica resources together.
+pub fn build_monitor_wallpaper_luma_and_mica(
+    dc: &ID2D1DeviceContext,
+    mon: &crate::native::MonitorDesc,
+    gen: u64,
+) -> (Option<WallpaperLumaGrid>, MicaWallpaperCache) {
+    let (source, fit, fallback) = query_monitor_wallpaper_info(mon);
+    let (key, grid, bmp) = match source {
+        WallpaperSource::Image(path) => {
+            let decoded = decode_wallpaper_for_luma_and_mica(
+                &path, mon.width_px().max(1) as usize, mon.height_px().max(1) as usize,
+                fit, fallback, 64, 36,
+            );
+            let (grid, bmp) = if let Some((grid, pixels, w, h)) = decoded {
+                (Some(grid), bgra_to_d2d_bitmap(dc, w, h, &pixels, None))
+            } else {
+                (None, None)
+            };
+            (format!("{gen}:{path}"), grid, bmp)
+        }
+        WallpaperSource::SolidColor => {
+            let grid = WallpaperLumaGrid::uniform(0.2126 * fallback.r + 0.7152 * fallback.g + 0.0722 * fallback.b);
+            (format!("{gen}:solid"), Some(grid), None)
+        }
+        WallpaperSource::Unavailable => (format!("{gen}:none"), None, None),
+    };
+    (grid, MicaWallpaperCache { key, bmp, fit, fallback })
+}
+
 pub fn sample_monitor_wallpaper_luma_grid(
     mon: &crate::native::MonitorDesc,
 ) -> Option<WallpaperLumaGrid> {
@@ -4204,47 +4838,77 @@ pub fn draw_fluent_slider(
     pal: &ThemePalette,
     state: ControlVisualState,
 ) {
+    let hover_t = if state == ControlVisualState::Hover { 1.0 } else { 0.0 };
+    let press_t = if matches!(state, ControlVisualState::Pressed | ControlVisualState::Dragging) {
+        1.0
+    } else {
+        0.0
+    };
+    draw_fluent_slider_animated(dc, x, y, w, h, fraction, pal, state, hover_t, press_t);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_fluent_slider_animated(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fraction: f32,
+    pal: &ThemePalette,
+    state: ControlVisualState,
+    hover_t: f32,
+    press_t: f32,
+) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
     let f = fraction.clamp(0.0, 1.0);
+    let ht = if state == ControlVisualState::Disabled { 0.0 } else { hover_t.clamp(0.0, 1.0) };
+    let pt = if state == ControlVisualState::Disabled { 0.0 } else { press_t.clamp(0.0, 1.0) };
+    let interact_t = ht.max(pt);
     let cy = y + h * 0.5;
     let track_h = 4.0f32;
-    let track_col = match state {
-        ControlVisualState::Hover | ControlVisualState::Dragging | ControlVisualState::Pressed => {
-            pal.switch_off.with_alpha((pal.switch_off.a * 1.45).min(0.45))
-        }
-        _ => pal.pill_bg,
+    let track_rest = pal.pill_bg;
+    let track_active_bg = pal.switch_off.with_alpha((pal.switch_off.a * 1.45).min(0.45));
+    let track_col = if state == ControlVisualState::Disabled {
+        pal.text_secondary.with_alpha(0.16)
+    } else {
+        Rgba::lerp(track_rest, track_active_bg, interact_t)
     };
     fill_round_rect(dc, x, cy - track_h * 0.5, w, track_h, 2.0, track_col);
-    let fill_w = (w * f).max(track_h);
-    let active_col = match state {
-        ControlVisualState::Hover => Rgba::lerp(pal.accent, Rgba::new(255, 255, 255, 1.0), 0.08),
-        ControlVisualState::Pressed | ControlVisualState::Dragging => {
-            Rgba::lerp(pal.accent, Rgba::new(0, 0, 0, 1.0), 0.08)
-        }
-        _ => pal.accent,
-    };
-    fill_round_rect(dc, x, cy - track_h * 0.5, fill_w, track_h, 2.0, active_col);
 
-    let outer_r = match state {
-        ControlVisualState::Pressed | ControlVisualState::Dragging => 10.5,
-        _ => 10.0,
+    let accent_hover = Rgba::lerp(pal.accent, Rgba::new(255, 255, 255, 1.0), 0.08);
+    let accent_press = Rgba::lerp(pal.accent, Rgba::new(0, 0, 0, 1.0), 0.08);
+    let active_col = if state == ControlVisualState::Disabled {
+        pal.text_secondary.with_alpha(0.30)
+    } else {
+        Rgba::lerp(Rgba::lerp(pal.accent, accent_hover, ht), accent_press, pt)
     };
-    let tx = (x + w * f).clamp(x + outer_r * 0.25, x + w - outer_r * 0.25);
+    if state != ControlVisualState::Disabled || f > 0.001 {
+        let fill_w = (w * f).max(track_h).min(w);
+        fill_round_rect(dc, x, cy - track_h * 0.5, fill_w, track_h, 2.0, active_col);
+    }
+
+    let outer_r: f32 = 10.0 + 0.5 * pt;
+    let thumb_pad = (outer_r * 0.25).min(w * 0.5);
+    let tx = x + (w * f).clamp(thumb_pad, w - thumb_pad);
     let dark = pal.text_primary.r > 0.7;
-    let outer_fill = if dark {
-        Rgba::new(68, 68, 72, 1.0)
+    let outer_fill = match (state, dark) {
+        (ControlVisualState::Disabled, true) => Rgba::new(68, 68, 72, 0.78),
+        (ControlVisualState::Disabled, false) => Rgba::new(244, 245, 248, 0.88),
+        (_, true) => Rgba::new(68, 68, 72, 1.0),
+        (_, false) => Rgba::new(255, 255, 255, 1.0),
+    };
+    let rest_stroke = pal.border.with_alpha((pal.border.a * 1.1).min(0.32));
+    let hover_stroke = pal.border.with_alpha((pal.border.a * 1.5).min(0.45));
+    let press_stroke = pal.accent.with_alpha(0.85);
+    let outer_stroke = if state == ControlVisualState::Disabled {
+        pal.border.with_alpha((pal.border.a * 0.7).min(0.20))
     } else {
-        Rgba::new(255, 255, 255, 1.0)
+        Rgba::lerp(Rgba::lerp(rest_stroke, hover_stroke, ht), press_stroke, pt)
     };
-    let outer_stroke = match state {
-        ControlVisualState::Pressed | ControlVisualState::Dragging => pal.accent.with_alpha(0.85),
-        ControlVisualState::Hover => pal.border.with_alpha((pal.border.a * 1.5).min(0.45)),
-        _ => pal.border.with_alpha((pal.border.a * 1.1).min(0.32)),
-    };
-    let stroke_w = if matches!(state, ControlVisualState::Pressed | ControlVisualState::Dragging) {
-        1.5
-    } else {
-        1.0
-    };
+    let stroke_w = 1.0 + 0.5 * pt;
     fill_round_rect(
         dc,
         tx - outer_r,
@@ -4260,15 +4924,15 @@ pub fn draw_fluent_slider(
         cy - outer_r + 0.5,
         outer_r * 2.0 - 1.0,
         outer_r * 2.0 - 1.0,
-        outer_r,
+        (outer_r - 0.5).max(0.0),
         stroke_w,
         outer_stroke,
     );
 
-    let inner_r = match state {
-        ControlVisualState::Rest | ControlVisualState::Disabled => 5.0,
-        ControlVisualState::Hover => 6.6,
-        ControlVisualState::Pressed | ControlVisualState::Dragging => 4.2,
+    let inner_r = if state == ControlVisualState::Disabled {
+        5.0
+    } else {
+        (5.0 + 1.6 * ht) * (1.0 - pt) + 4.2 * pt
     };
     fill_round_rect(
         dc,
@@ -4279,6 +4943,25 @@ pub fn draw_fluent_slider(
         inner_r,
         active_col,
     );
+}
+
+pub fn draw_fluent_focus_ring(dc: &ID2D1DeviceContext, r: HitRect, outer_r: f32, pal: &ThemePalette) {
+    if r.w <= 2.0 || r.h <= 2.0 {
+        return;
+    }
+    let dark = pal.text_primary.r > 0.5;
+    let rad = (outer_r - 1.5).max(3.0);
+    let ow = (r.w - 2.5).max(1.0);
+    let oh = (r.h - 2.5).max(1.0);
+    let outer_color = if dark { Rgba::new(12, 14, 18, 0.88) } else { Rgba::new(18, 20, 26, 0.92) };
+    stroke_round_rect(
+        dc, r.x + 1.25, r.y + 1.25, ow, oh, rad.min(ow * 0.5).min(oh * 0.5), 1.5, outer_color,
+    );
+
+    let iw = (r.w - 5.0).max(1.0);
+    let ih = (r.h - 5.0).max(1.0);
+    let inner_rad = (rad - 1.25).max(2.0).min(iw * 0.5).min(ih * 0.5);
+    stroke_round_rect(dc, r.x + 2.5, r.y + 2.5, iw, ih, inner_rad, 1.5, Rgba::new(255, 255, 255, 0.96));
 }
 
 pub fn draw_slider(
@@ -4335,7 +5018,7 @@ pub fn draw_fluent_toggle(
     fill_round_rect(dc, x, y, w, h, h * 0.5, track_col);
     if p < 0.85 {
         let bd = pal.border.with_alpha(((1.0 - p) * (pal.border.a * 2.6)).clamp(0.0, 0.55));
-        stroke_round_rect(dc, x + 0.5, y + 0.5, w - 1.0, h - 1.0, h * 0.5, 1.0, bd);
+        stroke_round_rect(dc, x + 0.5, y + 0.5, w - 1.0, h - 1.0, (h - 1.0) * 0.5, 1.0, bd);
     }
 
     let knob_h = match state {
@@ -4343,18 +5026,16 @@ pub fn draw_fluent_toggle(
         ControlVisualState::Pressed => 13.0,
         _ => 12.0,
     };
-    let knob_w = match state {
+    let base_knob_w = match state {
         ControlVisualState::Pressed => 16.0,
         _ => knob_h,
     };
+    let travel_stretch = 4.0 * p * (1.0 - p);
+    let knob_w = base_knob_w + travel_stretch * 3.0;
     let pad = (h - knob_h) * 0.5;
     let kx = x + pad + (w - pad * 2.0 - knob_w) * p;
     let ky = y + pad;
-    let knob_col = if p > 0.5 {
-        pal.accent_text
-    } else {
-        pal.text_secondary
-    };
+    let knob_col = Rgba::lerp(pal.text_secondary, pal.accent_text, p);
     fill_round_rect(dc, kx, ky, knob_w, knob_h, knob_h * 0.5, knob_col);
 }
 
@@ -4371,7 +5052,7 @@ pub fn draw_toggle_switch(
     let track_col = Rgba::lerp(pal.switch_off, pal.accent, p);
     fill_round_rect(dc, x, y, w, h, 11.0, track_col);
     if p < 0.5 {
-        stroke_round_rect(dc, x + 0.5, y + 0.5, w - 1.0, h - 1.0, 11.0, 1.0, pal.border);
+        stroke_round_rect(dc, x + 0.5, y + 0.5, w - 1.0, h - 1.0, 10.5, 1.0, pal.border);
     }
     let knob_d = 16.0;
     let kx = x + 3.0 + (w - 6.0 - knob_d) * p;
@@ -4390,43 +5071,107 @@ pub fn draw_tooltip_bubble(
     min_x: f32,
     max_x: f32,
     pal: &ThemePalette,
-) {
+) -> D2D_RECT_F {
     let fmt = &engine.fonts.caption_bold;
-    let tw = (engine.measure_text_width(text, fmt, 240.0, 24.0) + 22.0).clamp(48.0, 220.0);
+    let max_w = (max_x - min_x).max(24.0).min(320.0);
+    let min_w = 48.0f32.min(max_w);
+    let measured = engine.measure_text_width(text, fmt, (max_w - 20.0).max(8.0), 24.0);
+    let tw = (measured + 22.0).clamp(min_w, max_w);
     let th = 26.0;
     let tx = (anchor_cx - tw * 0.5).clamp(min_x, (max_x - tw).max(min_x));
     let ty = if point_down { anchor_y - th - 6.0 } else { anchor_y + 6.0 };
-
-    fill_round_rect(dc, tx, ty, tw, th, 8.0, pal.tooltip_bg);
-    stroke_round_rect(dc, tx + 0.5, ty + 0.5, tw - 1.0, th - 1.0, 8.0, 1.0, pal.border);
-    draw_text(dc, text, fmt, tx, ty, tw, th, pal.text_primary);
-
-    // Small pointer triangle
-    if let (Ok(geo), Some(b)) = (
-        unsafe { engine.d2d_factory.CreatePathGeometry() },
-        brush(dc, pal.tooltip_bg),
+    let rad = 8.0f32.min(tw * 0.5).min(th * 0.5);
+    let (hw, ph) = (5.0f32, 5.0f32);
+    let margin = rad + hw + 1.0;
+    let (px, hw) = if tw >= 2.0 * margin {
+        (anchor_cx.clamp(tx + margin, (tx + tw - margin).max(tx + margin)), hw)
+    } else {
+        (tx + tw * 0.5, (tw * 0.5 - rad - 1.0).max(0.0))
+    };
+    let rect = D2D_RECT_F { left: tx, top: ty, right: tx + tw, bottom: ty + th };
+    let inset = D2D_RECT_F {
+        left: rect.left + 0.5,
+        top: rect.top + 0.5,
+        right: rect.right - 0.5,
+        bottom: rect.bottom - 0.5,
+    };
+    let inner_rad = (rad - 0.5).max(0.0);
+    if let (Ok(fill), Ok(outline)) = (
+        tooltip_path(&engine.d2d_factory, rect, rad, px, hw, ph, point_down),
+        tooltip_path(&engine.d2d_factory, inset, inner_rad, px, hw - 0.25, ph - 0.25, point_down),
     ) {
-        let px = anchor_cx.clamp(tx + 10.0, tx + tw - 10.0);
-        unsafe {
-            if let Ok(sink) = geo.Open() {
-                if point_down {
-                    sink.BeginFigure(D2D_POINT_2F { x: px - 5.0, y: ty + th - 0.5 }, D2D1_FIGURE_BEGIN_FILLED);
-                    sink.AddLine(D2D_POINT_2F { x: px + 5.0, y: ty + th - 0.5 });
-                    sink.AddLine(D2D_POINT_2F { x: px, y: ty + th + 4.5 });
-                } else {
-                    sink.BeginFigure(D2D_POINT_2F { x: px - 5.0, y: ty + 0.5 }, D2D1_FIGURE_BEGIN_FILLED);
-                    sink.AddLine(D2D_POINT_2F { x: px + 5.0, y: ty + 0.5 });
-                    sink.AddLine(D2D_POINT_2F { x: px, y: ty - 4.5 });
-                }
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                let _ = sink.Close();
-                dc.FillGeometry(&geo, &b, None);
-            }
+        if let Some(b) = brush(dc, pal.tooltip_bg) {
+            unsafe { dc.FillGeometry(&fill, &b, None) };
         }
+        if let Some(b) = brush(dc, pal.border) {
+            unsafe { dc.DrawGeometry(&outline, &b, 1.0, None) };
+        }
+    } else {
+        fill_round_rect(dc, tx, ty, tw, th, rad, pal.tooltip_bg);
+        stroke_round_rect(dc, inset.left, inset.top, tw - 1.0, th - 1.0, inner_rad, 1.0, pal.border);
+    }
+    draw_text_clipped(dc, text, fmt, tx + 10.0, ty, (tw - 20.0).max(1.0), th, pal.text_primary);
+    if point_down {
+        D2D_RECT_F { left: tx, top: ty, right: tx + tw, bottom: ty + th + ph }
+    } else {
+        D2D_RECT_F { left: tx, top: ty - ph, right: tx + tw, bottom: ty + th }
+    }
+}
+
+fn tooltip_path(
+    factory: &ID2D1Factory,
+    bounds: D2D_RECT_F,
+    radius: f32,
+    px: f32,
+    hw: f32,
+    ph: f32,
+    point_down: bool,
+) -> windows::core::Result<ID2D1PathGeometry> {
+    let D2D_RECT_F { left, top, right, bottom } = bounds;
+    unsafe {
+        let path = factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        let line_to = |x, y| sink.AddLine(D2D_POINT_2F { x, y });
+        let arc_to = |x, y| {
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F { x, y },
+                size: D2D_SIZE_F { width: radius, height: radius },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+        };
+        sink.BeginFigure(D2D_POINT_2F { x: left + radius, y: top }, D2D1_FIGURE_BEGIN_FILLED);
+        if !point_down {
+            line_to(px - hw, top);
+            line_to(px, top - ph);
+            line_to(px + hw, top);
+        }
+        line_to(right - radius, top);
+        arc_to(right, top + radius);
+        line_to(right, bottom - radius);
+        arc_to(right - radius, bottom);
+        if point_down {
+            line_to(px + hw, bottom);
+            line_to(px, bottom + ph);
+            line_to(px - hw, bottom);
+        }
+        line_to(left + radius, bottom);
+        arc_to(left, bottom - radius);
+        line_to(left, top + radius);
+        arc_to(left + radius, top);
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(path)
     }
 }
 
 pub fn hbitmap_to_d2d_bitmap(dc: &ID2D1DeviceContext, hbmp: HBITMAP) -> Option<ID2D1Bitmap> {
+    let (width, height, pixels) = hbitmap_to_premul_bgra(hbmp)?;
+    bgra_to_d2d_bitmap(dc, width, height, &pixels, None)
+}
+
+pub(crate) fn hbitmap_to_premul_bgra(hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     if hbmp.0.is_null() {
         return None;
     }
@@ -4480,25 +5225,7 @@ pub fn hbitmap_to_d2d_bitmap(dc: &ID2D1DeviceContext, hbmp: HBITMAP) -> Option<I
                 px[2] = ((px[2] as u16 * a) / 255) as u8;
             }
         }
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        ID2D1RenderTarget::CreateBitmap(
-            dc,
-            D2D_SIZE_U {
-                width: w as u32,
-                height: h as u32,
-            },
-            Some(pixels.as_ptr() as *const _),
-            (w * 4) as u32,
-            &props,
-        )
-        .ok()
+        Some((w as u32, h as u32, pixels))
     }
 }
 
@@ -4602,6 +5329,92 @@ pub fn extract_hicon_premul_bgra(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     extract_hicon_premul_bgra_with_limit(hicon, 64)
 }
 
+struct HiconExtractScratch {
+    mem_dc: HDC,
+    hdib: HBITMAP,
+    old_bmp: HGDIOBJ,
+    bits_ptr: *mut u8,
+    dim: i32,
+    black_buf: Vec<u8>,
+}
+
+impl HiconExtractScratch {
+    fn new() -> Option<Self> {
+        let mem_dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        if mem_dc.is_invalid() {
+            return None;
+        }
+        Some(Self {
+            mem_dc,
+            hdib: HBITMAP::default(),
+            old_bmp: HGDIOBJ::default(),
+            bits_ptr: std::ptr::null_mut(),
+            dim: 0,
+            black_buf: Vec::new(),
+        })
+    }
+
+    fn extract(&mut self, hicon: HICON, dim: i32) -> Option<(u32, u32, Vec<u8>)> {
+        if self.dim != dim {
+            let (hdib, bits_ptr) = create_top_down_dib(self.mem_dc, dim, dim)?;
+            unsafe {
+                let previous = SelectObject(self.mem_dc, hdib);
+                if previous.is_invalid() {
+                    let _ = DeleteObject(hdib);
+                    return None;
+                }
+                if self.hdib.is_invalid() {
+                    self.old_bmp = previous;
+                } else {
+                    let _ = DeleteObject(self.hdib);
+                }
+            }
+            self.hdib = hdib;
+            self.bits_ptr = bits_ptr;
+            self.dim = dim;
+        }
+
+        unsafe {
+            let len = (dim * dim * 4) as usize;
+            std::slice::from_raw_parts_mut(self.bits_ptr, len).fill(0x00);
+            let black = DrawIconEx(self.mem_dc, 0, 0, hicon, dim, dim, 0, None, DI_NORMAL);
+            let _ = GdiFlush();
+            black.ok()?;
+            self.black_buf.clear();
+            self.black_buf.extend_from_slice(std::slice::from_raw_parts(self.bits_ptr, len));
+
+            std::slice::from_raw_parts_mut(self.bits_ptr, len).fill(0xFF);
+            let white = DrawIconEx(self.mem_dc, 0, 0, hicon, dim, dim, 0, None, DI_NORMAL);
+            let _ = GdiFlush();
+            white.ok()?;
+
+            let slice = std::slice::from_raw_parts(self.bits_ptr, len);
+            let premul = recover_premul_bgra_from_dual_matte(&self.black_buf, slice);
+            if !premul.chunks_exact(4).any(|p| p[3] >= 12) {
+                return None;
+            }
+            Some((dim as u32, dim as u32, premul))
+        }
+    }
+}
+
+impl Drop for HiconExtractScratch {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hdib.is_invalid() {
+                let _ = SelectObject(self.mem_dc, self.old_bmp);
+                let _ = DeleteObject(self.hdib);
+            }
+            let _ = DeleteDC(self.mem_dc);
+        }
+    }
+}
+
+thread_local! {
+    static HICON_EXTRACT_SCRATCH: std::cell::RefCell<Option<HiconExtractScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn extract_hicon_premul_bgra_with_limit(
     hicon: HICON,
     limit: i32,
@@ -4609,8 +5422,8 @@ fn extract_hicon_premul_bgra_with_limit(
     if hicon.0.is_null() {
         return None;
     }
+    let mut dim = 32i32;
     unsafe {
-        let mut dim = 32i32;
         let mut ii = ICONINFO::default();
         if GetIconInfo(hicon, &mut ii).is_ok() {
             if !ii.hbmColor.0.is_null() {
@@ -4632,52 +5445,16 @@ fn extract_hicon_premul_bgra_with_limit(
                 let _ = DeleteObject(ii.hbmMask);
             }
         }
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: dim,
-                biHeight: -dim,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-        let Ok(hdib) = CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
-            return None;
-        };
-        if hdib.0.is_null() || bits_ptr.is_null() {
-            return None;
-        }
-
-        let byte_len = (dim * dim * 4) as usize;
-        let mem_dc = CreateCompatibleDC(HDC::default());
-        let old_bmp = SelectObject(mem_dc, hdib);
-        let slice = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, byte_len);
-
-        // Pass 1: Black matte
-        slice.fill(0x00);
-        let _ = DrawIconEx(mem_dc, 0, 0, hicon, dim, dim, 0, None, DI_NORMAL);
-        let black_px = slice.to_vec();
-
-        // Pass 2: White matte
-        slice.fill(0xFF);
-        let _ = DrawIconEx(mem_dc, 0, 0, hicon, dim, dim, 0, None, DI_NORMAL);
-        let white_px = slice.to_vec();
-
-        let _ = SelectObject(mem_dc, old_bmp);
-        let _ = DeleteObject(hdib);
-        let _ = DeleteDC(mem_dc);
-
-        let premul = recover_premul_bgra_from_dual_matte(&black_px, &white_px);
-        if !premul.chunks_exact(4).any(|p| p[3] >= 12) {
-            return None;
-        }
-        Some((dim as u32, dim as u32, premul))
     }
+    HICON_EXTRACT_SCRATCH.with(|cell| {
+        let Ok(mut cached) = cell.try_borrow_mut() else {
+            return HiconExtractScratch::new()?.extract(hicon, dim);
+        };
+        if cached.is_none() {
+            *cached = Some(HiconExtractScratch::new()?);
+        }
+        cached.as_mut()?.extract(hicon, dim)
+    })
 }
 
 pub fn bgra_to_d2d_bitmap(
@@ -4811,6 +5588,20 @@ pub fn draw_win11_wifi_icon(
     color: Rgba,
     cutout_bg: Rgba,
 ) {
+    let show_lock = secured && enabled;
+    let badge_x = x + w - 12.5;
+    let badge_y = y + h - 13.5;
+    let clip_pushed = show_lock && push_rounded_rect_exclusion(
+        dc,
+        &engine.d2d_factory,
+        D2D_RECT_F { left: x - 4.0, top: y - 4.0, right: x + w + 4.0, bottom: y + h + 4.0 },
+        D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F { left: badge_x, top: badge_y, right: badge_x + 11.5, bottom: badge_y + 11.5 },
+            radiusX: 3.0,
+            radiusY: 3.0,
+        },
+    ).is_ok();
+
     if enabled {
         // Full 4-arc hollow silhouette underneath active signal bars for instant Win11 clarity.
         draw_text(
@@ -4826,8 +5617,13 @@ pub fn draw_win11_wifi_icon(
     }
     let g = wifi_signal_glyph(signal_pct, enabled);
     draw_text(dc, g, &engine.fonts.icon_md, x, y, w, h, color);
-    if secured && enabled {
-        fill_round_rect(dc, x + w - 12.5, y + h - 13.5, 11.5, 11.5, 3.0, cutout_bg);
+    if clip_pushed {
+        unsafe { dc.PopLayer() };
+    }
+    if show_lock {
+        if !clip_pushed {
+            fill_round_rect(dc, badge_x, badge_y, 11.5, 11.5, 3.0, cutout_bg.with_alpha(1.0));
+        }
         draw_text(dc, "\u{E72E}", &engine.fonts.icon_xs, x + w - 13.0, y + h - 14.0, 12.5, 12.5, color);
     }
 }
@@ -5094,6 +5890,25 @@ pub fn compute_glass_blur_sigma(material: BackdropMaterial, glass_blur: f32) -> 
     }
 }
 
+/// Computes DPI-aware blur radius (in physical pixels) for multi-line flyouts and popups.
+/// Stronger baseline diffusion prevents background text from bleeding through large surfaces.
+pub fn compute_popup_glass_blur_sigma(
+    material: BackdropMaterial,
+    glass_blur: f32,
+    dpi_scale: f32,
+) -> f32 {
+    let b = glass_blur.clamp(0.0, 1.0);
+    if b <= 0.01 {
+        return 0.0;
+    }
+    let sc = dpi_scale.clamp(1.0, 2.5);
+    match material {
+        BackdropMaterial::LiquidGlass => ((6.0 + b.powf(1.05) * 18.0) * sc).clamp(0.0, 48.0),
+        BackdropMaterial::Acrylic => ((10.0 + b * 20.0) * sc).clamp(0.0, 56.0),
+        BackdropMaterial::Mica | BackdropMaterial::MicaAlt | BackdropMaterial::Solid => 0.0,
+    }
+}
+
 /// Maps `(material, glass_blur)` to the WinRT `HostBackdropBrush` visual opacity (`0.0..=1.0`).
 /// Because Windows 11 `HostBackdropBrush` carries a built-in DWM baseline blur, blending the
 /// backdrop visual opacity smoothly from `0.0` (razor-sharp desktop pixels) to `1.0` (full blur)
@@ -5106,6 +5921,25 @@ pub fn compute_glass_backdrop_opacity(material: BackdropMaterial, glass_blur: f3
     match material {
         BackdropMaterial::LiquidGlass => b.powf(0.85).clamp(0.0, 1.0),
         BackdropMaterial::Acrylic => (b * 1.55).clamp(0.0, 1.0),
+        BackdropMaterial::Mica | BackdropMaterial::MicaAlt | BackdropMaterial::Solid => 0.0,
+    }
+}
+
+/// Popup backdrop visual opacity (`0.0..=1.0`): locks to `1.0` once blur >= 8% so unblurred
+/// sharp background strokes never bleed directly behind foreground popup text.
+pub fn compute_popup_glass_backdrop_opacity(material: BackdropMaterial, glass_blur: f32) -> f32 {
+    let b = glass_blur.clamp(0.0, 1.0);
+    if b <= 0.01 {
+        return 0.0;
+    }
+    match material {
+        BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic => {
+            if b >= 0.08 {
+                1.0
+            } else {
+                (b / 0.08).clamp(0.0, 1.0)
+            }
+        }
         BackdropMaterial::Mica | BackdropMaterial::MicaAlt | BackdropMaterial::Solid => 0.0,
     }
 }
@@ -5138,14 +5972,16 @@ pub fn compute_glass_vibrancy_saturation(
     }
 }
 
-/// Exact-radius WinRT Composition host backdrop blur for FloatingDock HWNDs (eliminates 8px DWM corners).
+/// Exact-radius WinRT Composition host backdrop blur for FloatingDock HWNDs and popups.
 pub struct RoundedBackdropHost {
     hwnd: HWND,
     compositor: windows::UI::Composition::Compositor,
     _target: windows::UI::Composition::Desktop::DesktopWindowTarget,
     visual: windows::UI::Composition::SpriteVisual,
-    round_geom: windows::UI::Composition::CompositionRoundedRectangleGeometry,
+    round_geom: Option<windows::UI::Composition::CompositionRoundedRectangleGeometry>,
     host_brush: windows::UI::Composition::CompositionBrush,
+    w_px: f32,
+    h_px: f32,
     sigma: f32,
     saturation: f32,
     opacity: f32,
@@ -5554,6 +6390,13 @@ impl RoundedBackdropHost {
                 &host_bd as *const _ as *const _,
                 std::mem::size_of_val(&host_bd) as u32,
             );
+            let no_trans = BOOL::from(true);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED,
+                &no_trans as *const _ as *const _,
+                std::mem::size_of_val(&no_trans) as u32,
+            );
             let _ = SetWindowRgn(hwnd, None, true);
         }
 
@@ -5619,25 +6462,235 @@ impl RoundedBackdropHost {
             compositor,
             _target: target,
             visual,
-            round_geom,
+            round_geom: Some(round_geom),
             host_brush,
+            w_px: sz.X,
+            h_px: sz.Y,
             sigma,
             saturation: active_sat,
             opacity: eff_op,
         })
     }
 
-    pub fn update(&self, w_px: f32, h_px: f32, radius_px: f32) -> windows::core::Result<()> {
+    /// Creates a WinRT `HostBackdropBrush` host on a DWM-rounded popup HWND (`DWMWCP_ROUND` + `DWMSBT_NONE`),
+    /// sharing the same non-topmost target layer while `DCompSurface::new_popup` owns the topmost UI layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_popup(
+        hwnd: HWND,
+        dark: bool,
+        w_px: f32,
+        h_px: f32,
+        radius_px: f32,
+        sigma: f32,
+        saturation: f32,
+        opacity: f32,
+    ) -> Result<Self, String> {
+        use windows::Foundation::Numerics::Vector2;
+        use windows::UI::Composition::{CompositionBrush, CompositionClip, Compositor};
+        use windows::Win32::Foundation::BOOL;
+        use windows::Win32::Graphics::Dwm::{
+            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE,
+            DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_HOSTBACKDROPBRUSH, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        };
+        use windows::Win32::Graphics::Gdi::SetWindowRgn;
+        use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+        use windows::Win32::UI::Controls::MARGINS;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        };
+
+        let caps = crate::native::os_capabilities();
+        if !caps.supports_winrt_host_backdrop || !crate::native::is_dwm_composition_enabled() {
+            return Err("HostBackdropBrush unsupported or DWM composition disabled".into());
+        }
+        ensure_thread_dispatcher_queue();
+        unsafe {
+            let margins = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            let dark_val = BOOL::from(dark);
+            if caps.supports_immersive_dark_v20 {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    &dark_val as *const _ as *const _,
+                    std::mem::size_of::<BOOL>() as u32,
+                );
+            } else if caps.supports_immersive_dark_v19 {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(19),
+                    &dark_val as *const _ as *const _,
+                    std::mem::size_of::<BOOL>() as u32,
+                );
+            }
+            if caps.supports_dwm_system_backdrop {
+                let none_sb = DWMSBT_NONE;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &none_sb as *const _ as *const _,
+                    std::mem::size_of_val(&none_sb) as u32,
+                );
+            }
+            if caps.supports_dwm_round_corners {
+                let corner = DWMWCP_ROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &corner as *const _ as *const _,
+                    std::mem::size_of_val(&corner) as u32,
+                );
+            }
+            let host_bd = BOOL::from(true);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                &host_bd as *const _ as *const _,
+                std::mem::size_of_val(&host_bd) as u32,
+            );
+            let no_trans = BOOL::from(true);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED,
+                &no_trans as *const _ as *const _,
+                std::mem::size_of_val(&no_trans) as u32,
+            );
+            let _ = SetWindowRgn(hwnd, None, true);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+
+        let compositor = Compositor::new().map_err(|e| format!("Compositor::new: {e}"))?;
+        let interop: ICompositorDesktopInterop = compositor
+            .cast()
+            .map_err(|e| format!("cast ICompositorDesktopInterop: {e}"))?;
+        let target = unsafe {
+            interop
+                .CreateDesktopWindowTarget(hwnd, false)
+                .map_err(|e| format!("CreateDesktopWindowTarget: {e}"))?
+        };
+        let host_brush: CompositionBrush = compositor
+            .CreateHostBackdropBrush()
+            .map_err(|e| format!("CreateHostBackdropBrush: {e}"))?
+            .cast()
+            .map_err(|e| format!("cast HostBackdropBrush: {e}"))?;
+        let (comp_brush, active_sat) = build_backdrop_brush(&compositor, &host_brush, sigma, saturation)?;
+
+        let visual = compositor
+            .CreateSpriteVisual()
+            .map_err(|e| format!("CreateSpriteVisual: {e}"))?;
+        let sz = Vector2 {
+            X: w_px.max(1.0),
+            Y: h_px.max(1.0),
+        };
+        let eff_op = opacity.clamp(0.0, 1.0);
+        visual
+            .SetBrush(&comp_brush)
+            .map_err(|e| format!("SetBrush: {e}"))?;
+        visual
+            .SetOpacity(eff_op)
+            .map_err(|e| format!("SetOpacity: {e}"))?;
+        visual.SetSize(sz).map_err(|e| format!("SetSize: {e}"))?;
+
+        let round_geom = if caps.supports_dwm_round_corners && radius_px > 0.5 {
+            let geom = compositor
+                .CreateRoundedRectangleGeometry()
+                .map_err(|e| format!("CreateRoundedRectangleGeometry: {e}"))?;
+            geom.SetSize(sz)
+                .map_err(|e| format!("round_geom SetSize: {e}"))?;
+            let rr = radius_px.max(0.0).min(sz.X * 0.5).min(sz.Y * 0.5);
+            geom.SetCornerRadius(Vector2 { X: rr, Y: rr })
+                .map_err(|e| format!("SetCornerRadius: {e}"))?;
+            let clip_obj = compositor
+                .CreateGeometricClipWithGeometry(&geom)
+                .map_err(|e| format!("CreateGeometricClipWithGeometry: {e}"))?;
+            let clip_iface: CompositionClip = clip_obj
+                .cast()
+                .map_err(|e| format!("cast CompositionClip: {e}"))?;
+            visual.SetClip(&clip_iface).map_err(|e| format!("SetClip: {e}"))?;
+            Some(geom)
+        } else {
+            None
+        };
+
+        let root_visual: windows::UI::Composition::Visual = visual
+            .cast()
+            .map_err(|e| format!("cast Visual: {e}"))?;
+        target
+            .SetRoot(&root_visual)
+            .map_err(|e| format!("target.SetRoot: {e}"))?;
+
+        let host = Self {
+            hwnd,
+            compositor,
+            _target: target,
+            visual,
+            round_geom,
+            host_brush,
+            w_px: sz.X,
+            h_px: sz.Y,
+            sigma,
+            saturation: active_sat,
+            opacity: eff_op,
+        };
+        host.commit_sync();
+        Ok(host)
+    }
+
+    pub fn update(&mut self, w_px: f32, h_px: f32, radius_px: f32) -> windows::core::Result<()> {
         use windows::Foundation::Numerics::Vector2;
         let sz = Vector2 {
             X: w_px.max(1.0),
             Y: h_px.max(1.0),
         };
-        let rr = radius_px.max(0.0).min(sz.X * 0.5).min(sz.Y * 0.5);
+        self.w_px = sz.X;
+        self.h_px = sz.Y;
         self.visual.SetSize(sz)?;
-        self.round_geom.SetSize(sz)?;
-        self.round_geom.SetCornerRadius(Vector2 { X: rr, Y: rr })?;
+        if let Some(ref round_geom) = self.round_geom {
+            let rr = radius_px.max(0.0).min(sz.X * 0.5).min(sz.Y * 0.5);
+            round_geom.SetSize(sz)?;
+            round_geom.SetCornerRadius(Vector2 { X: rr, Y: rr })?;
+        }
+        self.commit_sync();
         Ok(())
+    }
+
+    pub fn set_visual_transform_anchored(
+        &self,
+        scale: f32,
+        pivot_x_frac: f32,
+        pivot_y_frac: f32,
+        dx_px: f32,
+        dy_px: f32,
+    ) {
+        use windows::Foundation::Numerics::Vector3;
+        let px = self.w_px * pivot_x_frac.clamp(0.0, 1.0);
+        let py = self.h_px * pivot_y_frac.clamp(0.0, 1.0);
+        let tx = px * (1.0 - scale) + dx_px;
+        let ty = py * (1.0 - scale) + dy_px;
+        let _ = self.visual.SetScale(Vector3 {
+            X: scale,
+            Y: scale,
+            Z: 1.0,
+        });
+        let _ = self.visual.SetOffset(Vector3 {
+            X: tx,
+            Y: ty,
+            Z: 0.0,
+        });
     }
 
     pub fn update_effect(
@@ -5671,7 +6724,22 @@ impl RoundedBackdropHost {
             self.sigma = sigma;
             self.saturation = active_sat;
         }
+        self.commit_sync();
         Ok(())
+    }
+
+    pub fn commit_sync(&self) {
+        if let Ok(dev2) = self.compositor.cast::<IDCompositionDevice2>() {
+            unsafe {
+                let _ = dev2.Commit();
+            }
+        } else if let Ok(dev) = self.compositor.cast::<IDCompositionDevice>() {
+            unsafe {
+                let _ = dev.Commit();
+            }
+        } else {
+            let _ = self.compositor.RequestCommitAsync();
+        }
     }
 
     pub fn sigma(&self) -> f32 {
@@ -5701,9 +6769,256 @@ impl Drop for RoundedBackdropHost {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PopupMaterialSig {
+    dark: bool,
+    material: BackdropMaterial,
+    round: bool,
+    blur_q: u16,
+    opacity_q: u16,
+    highlight_q: u16,
+    liquid_specular: bool,
+    w_px: i32,
+    h_px: i32,
+    scale_q: i32,
+}
+
+/// Manages WinRT HostBackdropBrush material synchronization for rounded flyouts and popups,
+/// falling back cleanly to `apply_window_material` for Mica/MicaAlt/Solid or unsupported OS builds.
+#[derive(Default)]
+pub struct PopupBackdrop {
+    host: Option<RoundedBackdropHost>,
+    last_sig: Option<PopupMaterialSig>,
+    needs_sync_flush: bool,
+}
+
+impl PopupBackdrop {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn sync(
+        &mut self,
+        hwnd: HWND,
+        cfg: &Config,
+        w_px: i32,
+        h_px: i32,
+        dpi_scale: f32,
+        round: bool,
+    ) {
+        self.sync_from_params(
+            hwnd,
+            cfg.is_dark(),
+            cfg.effective_flyout_material(),
+            cfg.effective_flyout_glass_blur(),
+            cfg.effective_flyout_glass_opacity(),
+            cfg.dock_highlight_strength,
+            cfg.liquid_specular,
+            dpi_scale,
+            w_px,
+            h_px,
+            round,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_from_params(
+        &mut self,
+        hwnd: HWND,
+        dark: bool,
+        material: BackdropMaterial,
+        glass_blur: f32,
+        glass_opacity: f32,
+        highlight_strength: f32,
+        liquid_specular: bool,
+        dpi_scale: f32,
+        w_px: i32,
+        h_px: i32,
+        round: bool,
+    ) {
+        let w_clamped = w_px.max(1);
+        let h_clamped = h_px.max(1);
+        let sig = PopupMaterialSig {
+            dark,
+            material,
+            round,
+            blur_q: (glass_blur.clamp(0.0, 1.0) * 1000.0).round() as u16,
+            opacity_q: (glass_opacity.clamp(0.0, 1.0) * 1000.0).round() as u16,
+            highlight_q: (highlight_strength.clamp(0.0, 1.0) * 1000.0).round() as u16,
+            liquid_specular,
+            w_px: w_clamped,
+            h_px: h_clamped,
+            scale_q: (dpi_scale.max(0.5) * 100.0).round() as i32,
+        };
+        if self.last_sig == Some(sig) {
+            return;
+        }
+        let prev_dark = self.last_sig.map(|s| s.dark);
+        let prev_fallback_sig = self.last_sig.map(|s| (s.dark, s.material, s.round));
+
+        let caps = crate::native::os_capabilities();
+        let want_winrt = matches!(material, BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic)
+            && round
+            && caps.supports_winrt_host_backdrop
+            && crate::native::is_dwm_composition_enabled();
+
+        if want_winrt {
+            let sigma = compute_popup_glass_blur_sigma(material, glass_blur, dpi_scale);
+            let sat = compute_glass_vibrancy_saturation(material, highlight_strength, liquid_specular);
+            let op = compute_popup_glass_backdrop_opacity(material, glass_blur);
+            let radius_px = if round { 8.0 * dpi_scale.max(1.0) } else { 0.0 };
+
+            let mut winrt_ok = false;
+            if let Some(ref mut h) = self.host {
+                if prev_dark != Some(dark) {
+                    apply_popup_immersive_dark_mode(hwnd, dark, caps);
+                }
+                if h.update_effect(w_clamped as f32, h_clamped as f32, radius_px, sigma, sat, op)
+                    .is_ok()
+                {
+                    winrt_ok = true;
+                    self.needs_sync_flush = true;
+                } else {
+                    self.host = None;
+                }
+            }
+            if !winrt_ok {
+                match RoundedBackdropHost::new_for_popup(
+                    hwnd,
+                    dark,
+                    w_clamped as f32,
+                    h_clamped as f32,
+                    radius_px,
+                    sigma,
+                    sat,
+                    op,
+                ) {
+                    Ok(h) => {
+                        self.host = Some(h);
+                        winrt_ok = true;
+                        self.needs_sync_flush = true;
+                    }
+                    Err(_) => {
+                        self.host = None;
+                    }
+                }
+            }
+            if !winrt_ok {
+                crate::native::apply_window_material(hwnd, dark, material, round);
+            }
+        } else {
+            let was_winrt = self.host.take().is_some();
+            if was_winrt || prev_fallback_sig != Some((dark, material, round)) {
+                crate::native::apply_window_material(hwnd, dark, material, round);
+            }
+        }
+
+        self.last_sig = Some(sig);
+    }
+
+    pub fn set_visual_transform_anchored(
+        &self,
+        scale: f32,
+        pivot_x_frac: f32,
+        pivot_y_frac: f32,
+        dx_px: f32,
+        dy_px: f32,
+    ) {
+        if let Some(ref h) = self.host {
+            h.set_visual_transform_anchored(scale, pivot_x_frac, pivot_y_frac, dx_px, dy_px);
+        }
+    }
+
+    pub fn is_winrt_active(&self) -> bool {
+        self.host.is_some()
+    }
+
+    pub fn commit_sync(&self) {
+        if let Some(ref h) = self.host {
+            h.commit_sync();
+        }
+    }
+
+    pub fn take_needs_sync_flush(&mut self) -> bool {
+        std::mem::take(&mut self.needs_sync_flush)
+    }
+}
+
+fn apply_popup_immersive_dark_mode(
+    hwnd: HWND,
+    dark: bool,
+    caps: &crate::native::compat::OsCapabilities,
+) {
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    let dark_val = BOOL::from(dark);
+    unsafe {
+        if caps.supports_immersive_dark_v20 {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_val as *const _ as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            );
+        } else if caps.supports_immersive_dark_v19 {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(19),
+                &dark_val as *const _ as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linear_gradient_key_encodes_stops_and_count() {
+        let start = D2D_POINT_2F { x: 2.0, y: 4.0 };
+        let end = D2D_POINT_2F { x: 10.0, y: 20.0 };
+        let red = Rgba::new(255, 0, 0, 0.5);
+        let transparent = (0.0, Rgba::new(0, 0, 0, 0.0));
+        let key = LinearGradKey::new(1, start, end, &[(0.25, red)]);
+        assert_eq!(key.coords, [20, 40, 100, 200]);
+        assert_eq!(key.stop_count, 1);
+        assert_eq!(key.stops[0], [0.25f32.to_bits(), 1.0f32.to_bits(), 0, 0, 0.5f32.to_bits()]);
+        assert_eq!(key.stops[1..], [[0; 5]; MAX_CACHED_GRAD_STOPS - 1]);
+        assert!(key == LinearGradKey::new(1, start, end, &[(0.25, red)]));
+        assert!(key != LinearGradKey::new(2, start, end, &[(0.25, red)]));
+        assert!(key != LinearGradKey::new(1, start, end, &[(0.25, red.with_alpha(0.25))]));
+        assert!(key != LinearGradKey::new(1, start, end, &[(0.25, red), transparent]));
+    }
+
+    #[test]
+    fn mica_flyout_tint_matches_backdrop_support() {
+        let tint = 0.35;
+        let caps = crate::native::os_capabilities();
+        let dwm_on = crate::native::is_dwm_composition_enabled();
+        for (material, native_alpha, fallback_floor) in [
+            (BackdropMaterial::Mica, 0.04 + tint * 0.14, 0.84),
+            (BackdropMaterial::MicaAlt, 0.08 + tint * 0.16, 0.88),
+        ] {
+            let pal = ThemePalette::with_options(true, 0.0, material, tint, SolidColorPreset::Slate, true);
+            if !dwm_on {
+                assert!(pal.flyout_tint.a >= 0.96);
+            } else if caps.supports_dwm_system_backdrop {
+                assert!((pal.flyout_tint.a - native_alpha).abs() < 1e-6);
+            } else {
+                assert!(pal.flyout_tint.a >= fallback_floor);
+            }
+        }
+    }
+
+    #[test]
+    fn dock_surface_cache_defaults_to_empty() {
+        let cache = DockSurfaceCache::default();
+        assert!(cache.key.is_none());
+        assert!(cache.bitmap.is_none());
+        assert_eq!((cache.pad_l_dip, cache.pad_t_dip, cache.tex_w_dip, cache.tex_h_dip), (0.0, 0.0, 0.0, 0.0));
+    }
 
     #[test]
     fn executable_icon_can_be_loaded_at_tray_and_window_sizes() {
@@ -5984,5 +7299,226 @@ mod tests {
         let right = sample_luma_strip_range(&smoothed, 0.65, 0.95);
         assert!(left < 0.10, "expected dark left strip, got {left}");
         assert!(right > 0.88, "expected light right strip, got {right}");
+    }
+
+    #[test]
+    fn popup_backdrop_coexists_with_dcomp_surface_and_dwm_thumbnail() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Graphics::Dwm::{DwmRegisterThumbnail, DwmUnregisterThumbnail};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetShellWindow, RegisterClassW,
+            WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        let engine = RenderEngine::new().expect("RenderEngine");
+        let cls = to_wide("BattenTestPopupBackdrop");
+        let hinst = unsafe { GetModuleHandleW(PCWSTR::null()).unwrap_or_default() };
+        unsafe extern "system" fn test_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: windows::Win32::Foundation::WPARAM,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(test_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&wc);
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                240,
+                160,
+                None,
+                None,
+                hinst,
+                None,
+            )
+        }
+        .expect("CreateWindowExW");
+        struct DestroyGuard(HWND);
+        impl Drop for DestroyGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        let _guard = DestroyGuard(hwnd);
+
+        let mut surface = DCompSurface::new_popup(&engine, hwnd, 240, 160).expect("DCompSurface::new_popup");
+        let mut cfg = Config::default();
+        cfg.material = BackdropMaterial::LiquidGlass;
+        cfg.glass_blur = 0.70;
+        cfg.glass_opacity = 0.44;
+        cfg.dock_highlight_strength = 0.80;
+        cfg.liquid_specular = true;
+
+        let mut backdrop = PopupBackdrop::new();
+        backdrop.sync(hwnd, &cfg, 240, 160, 2.0, true);
+        backdrop.commit_sync();
+        if crate::native::os_capabilities().supports_winrt_host_backdrop
+            && crate::native::is_dwm_composition_enabled()
+        {
+            assert!(
+                backdrop.is_winrt_active(),
+                "PopupBackdrop should attach WinRT HostBackdropBrush alongside DCompSurface"
+            );
+        }
+
+        let pal = ThemePalette::from_config(&cfg);
+        surface.begin_draw(2.0);
+        draw_flyout_surface_ex(
+            &surface.dc,
+            120.0,
+            80.0,
+            pal.flyout_tint,
+            &pal,
+            cfg.material,
+            surface.acrylic_noise_brush.as_ref(),
+        );
+        surface.end_and_present().expect("LiquidGlass present");
+        backdrop.set_visual_transform_anchored(0.98, 0.5, 1.0, 0.0, 4.0);
+        backdrop.set_visual_transform_anchored(1.0, 0.5, 0.5, 0.0, 0.0);
+
+        let shell = unsafe { GetShellWindow() };
+        if !shell.0.is_null() {
+            if let Ok(th) = unsafe { DwmRegisterThumbnail(hwnd, shell) } {
+                let _ = unsafe { DwmUnregisterThumbnail(th) };
+            }
+        }
+
+        cfg.material = BackdropMaterial::Mica;
+        backdrop.sync(hwnd, &cfg, 240, 160, 2.0, true);
+        assert!(!backdrop.is_winrt_active());
+
+        cfg.material = BackdropMaterial::Acrylic;
+        backdrop.sync(hwnd, &cfg, 280, 180, 2.0, true);
+        if crate::native::os_capabilities().supports_winrt_host_backdrop
+            && crate::native::is_dwm_composition_enabled()
+        {
+            assert!(backdrop.is_winrt_active());
+        }
+        let pal_ac = ThemePalette::from_config(&cfg);
+        surface.resize(280, 180).expect("resize");
+        surface.begin_draw(2.0);
+        draw_flyout_surface_ex(
+            &surface.dc,
+            140.0,
+            90.0,
+            pal_ac.flyout_tint,
+            &pal_ac,
+            cfg.material,
+            surface.acrylic_noise_brush.as_ref(),
+        );
+        surface.end_and_present().expect("Acrylic present");
+    }
+
+    #[test]
+    fn popup_glass_optics_prevent_sharp_bleed_and_scale_blur_with_dpi() {
+        let op_zero = compute_popup_glass_backdrop_opacity(BackdropMaterial::LiquidGlass, 0.0);
+        let op_active = compute_popup_glass_backdrop_opacity(BackdropMaterial::LiquidGlass, 0.6934);
+        assert!(op_zero < 0.01);
+        assert!(
+            (op_active - 1.0).abs() < 1e-4,
+            "popup blur >= 8% must lock backdrop opacity to 1.0, got {op_active}"
+        );
+
+        let sigma_1x = compute_popup_glass_blur_sigma(BackdropMaterial::LiquidGlass, 0.6934, 1.0);
+        let sigma_2x = compute_popup_glass_blur_sigma(BackdropMaterial::LiquidGlass, 0.6934, 2.0);
+        assert!(sigma_2x > sigma_1x * 1.5, "sigma_1x={sigma_1x}, sigma_2x={sigma_2x}");
+        assert!(
+            compute_popup_glass_blur_sigma(BackdropMaterial::Mica, 0.6934, 2.0) == 0.0
+        );
+    }
+
+    #[test]
+    fn flyout_palette_adds_readability_veil_in_follow_mode_and_honors_independent_override() {
+        let mut cfg = Config {
+            material: BackdropMaterial::LiquidGlass,
+            glass_opacity: 0.4368,
+            glass_blur: 0.6934,
+            flyout_material_independent: false,
+            ..Config::default()
+        };
+
+        let bar_pal = ThemePalette::from_config(&cfg);
+        let follow_pal = ThemePalette::for_flyout(&cfg);
+        assert!(
+            follow_pal.flyout_tint.a > bar_pal.flyout_tint.a,
+            "follow mode should strengthen flyout veil: bar={}, follow={}",
+            bar_pal.flyout_tint.a,
+            follow_pal.flyout_tint.a
+        );
+
+        cfg.flyout_material_independent = true;
+        cfg.flyout_material = BackdropMaterial::Acrylic;
+        cfg.flyout_glass_opacity = 0.85;
+        let custom_pal = ThemePalette::for_flyout(&cfg);
+        assert!(
+            custom_pal.flyout_tint.a > follow_pal.flyout_tint.a,
+            "independent flyout opacity 0.85 ({}) should exceed follow ({})",
+            custom_pal.flyout_tint.a,
+            follow_pal.flyout_tint.a
+        );
+    }
+
+    #[test]
+    fn animated_chevron_preserves_symmetry_and_centroid_across_orientations() {
+        let (cx, cy, size) = (50.0, 24.0, 10.0);
+        // 0° points down: top-left, bottom-center, top-right
+        let down = chevron_points(cx, cy, size, 0.0);
+        assert!((down[0].1 - down[2].1).abs() < 1e-5);
+        assert!(down[1].1 > down[0].1);
+        assert!((down[1].0 - cx).abs() < 1e-5);
+
+        // 180° points up: bottom-left, top-center, bottom-right
+        let up = chevron_points(cx, cy, size, 180.0);
+        assert!((up[0].1 - up[2].1).abs() < 1e-5);
+        assert!(up[1].1 < up[0].1);
+        assert!((up[1].0 - cx).abs() < 1e-5);
+
+        // -90° points right: tip on the right
+        let right = chevron_points(cx, cy, size, -90.0);
+        assert!((right[0].0 - right[2].0).abs() < 1e-5);
+        assert!(right[1].0 > right[0].0);
+        assert!((right[1].1 - cy).abs() < 1e-5);
+
+        // +90° points left: tip on the left
+        let left = chevron_points(cx, cy, size, 90.0);
+        assert!((left[0].0 - left[2].0).abs() < 1e-5);
+        assert!(left[1].0 < left[0].0);
+        assert!((left[1].1 - cy).abs() < 1e-5);
+
+        // Orthogonal orientations (0°, 180°, ±90°) keep bounding-box center locked to (cx, cy),
+        // while arbitrary angles preserve arm lengths, apex angle, and radial distances from (cx, cy).
+        for deg in [0.0f32, 90.0, 180.0, -90.0] {
+            let pts = chevron_points(cx, cy, size, deg);
+            let min_x = pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+            let max_x = pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+            let min_y = pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+            let max_y = pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+            assert!((((min_x + max_x) * 0.5) - cx).abs() < 1e-4, "deg={deg}");
+            assert!((((min_y + max_y) * 0.5) - cy).abs() < 1e-4, "deg={deg}");
+        }
+        for deg in [0.0f32, 37.5, 90.0, 135.0, 180.0, -45.0, -90.0] {
+            let [p0, p1, p2] = chevron_points(cx, cy, size, deg);
+            let d = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+            assert!((d(p0, p1) - d(p2, p1)).abs() < 1e-4, "arm symmetry deg={deg}");
+            assert!((d(p0, (cx, cy)) - d(p2, (cx, cy))).abs() < 1e-4, "pivot radius deg={deg}");
+            assert!((d(p1, (cx, cy)) - size * 0.22).abs() < 1e-4, "apex radius deg={deg}");
+        }
     }
 }

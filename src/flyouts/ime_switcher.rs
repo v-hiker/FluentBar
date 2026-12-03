@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
@@ -8,8 +10,8 @@ use crate::i18n::Lang;
 use crate::native::MonitorDesc;
 use crate::render::motion::Spring;
 use crate::render::{
-    draw_bitmap, draw_flyout_surface, draw_text, fill_rect, fill_round_rect, stroke_round_rect,
-    HitRect, RenderEngine, ThemePalette,
+    draw_bitmap, draw_text, fill_rect, fill_round_rect, stroke_round_rect, HitRect, RenderEngine,
+    ThemePalette,
 };
 use crate::taskbar::ime::{
     enumerate_all_installed_ime_profiles_ordered, enumerate_enabled_ime_profiles_ordered,
@@ -34,6 +36,7 @@ pub struct ImeSwitcherFlyout {
     selected_idx: usize,
     hovered_idx: Option<usize>,
     sel_spring: Spring,
+    last_sel_tick: Instant,
     ime_icons: ImeIconCache,
     row_rects: Vec<HitRect>,
     scroll_y: f32,
@@ -57,6 +60,7 @@ impl ImeSwitcherFlyout {
             selected_idx: 0,
             hovered_idx: None,
             sel_spring,
+            last_sel_tick: Instant::now(),
             ime_icons: ImeIconCache::new(),
             row_rects: Vec::new(),
             scroll_y: 0.0,
@@ -99,6 +103,44 @@ impl ImeSwitcherFlyout {
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
     }
 
+    fn sel_spring_active(&self) -> bool {
+        (self.sel_spring.value - self.sel_spring.target).abs() > 0.0
+            || self.sel_spring.velocity.abs() > 0.0
+    }
+
+    fn step_sel_spring(&mut self) -> (bool, bool) {
+        let was_active = self.sel_spring_active();
+        let now = Instant::now();
+        let dt = (now - self.last_sel_tick).as_secs_f32().clamp(0.001, 0.033);
+        self.last_sel_tick = now;
+        let moving = if was_active {
+            self.sel_spring.step(dt)
+        } else {
+            false
+        };
+        (was_active, moving)
+    }
+
+    #[allow(dead_code, reason = "entry point for the application VSync driver")]
+    pub fn is_animating(&self) -> bool {
+        self.host.is_animating() || (self.host.visible && self.sel_spring_active())
+    }
+
+    #[allow(dead_code, reason = "entry point for the application VSync driver")]
+    pub fn tick_vsync(&mut self, engine: &RenderEngine, cfg: &Config) -> bool {
+        if !self.host.visible {
+            return false;
+        }
+        self.host.cancel_anim_timer();
+        let host_moving = self.host.tick_vsync();
+        let (sel_was_active, sel_moving) = self.step_sel_spring();
+        if sel_moving || sel_was_active {
+            self.render(engine, cfg);
+            let _ = self.host.surface.end_and_present();
+        }
+        host_moving || sel_moving
+    }
+
     pub fn open_or_step(
         &mut self,
         engine: &RenderEngine,
@@ -127,6 +169,7 @@ impl ImeSwitcherFlyout {
             self.scroll_y = 0.0;
             self.sel_spring.snap(active_idx as f32);
             self.sel_spring.set_target(self.selected_idx as f32);
+            self.last_sel_tick = Instant::now();
 
             let (w_log, h_log) = Self::compute_dims(self.profiles.len(), mon);
             let anchor = Self::anchor_for_monitor(cfg, mon);
@@ -139,21 +182,22 @@ impl ImeSwitcherFlyout {
                     self.host.schedule_recover_retry();
                 }
             }
-            if (self.sel_spring.value - self.sel_spring.target).abs() > 0.001 {
-                self.host.ensure_anim_timer();
-            }
         } else {
             self.selected_idx =
                 step_ime_switcher_index(self.selected_idx, self.profiles.len(), backward);
             self.sel_spring.set_target(self.selected_idx as f32);
+            self.last_sel_tick = Instant::now();
             self.render(engine, cfg);
             let _ = self.host.try_present_and_show(false, false);
+        }
+        if !self.host.is_vsync_driven() && self.sel_spring_active() {
             self.host.ensure_anim_timer();
         }
     }
 
     pub fn commit_and_hide(&mut self) -> Option<ImeProfileInfo> {
         crate::native::clear_win_space_session();
+        self.sel_spring.snap(self.selected_idx as f32);
         if !self.host.visible {
             return None;
         }
@@ -165,6 +209,7 @@ impl ImeSwitcherFlyout {
     pub fn cancel_and_hide(&mut self) {
         crate::native::clear_win_space_session();
         self.hovered_idx = None;
+        self.sel_spring.snap(self.selected_idx as f32);
         self.host.hide();
     }
 
@@ -215,12 +260,11 @@ impl ImeSwitcherFlyout {
             }
             PopupEvent::AnimTick => {
                 let host_moving = self.host.tick_anim();
-                let dt = 1.0 / (self.host.refresh_hz.max(30) as f32);
-                let sel_moving = self.sel_spring.step(dt);
-                if sel_moving && !host_moving {
+                let (sel_was_active, sel_moving) = self.step_sel_spring();
+                if sel_moving && !host_moving && !self.host.is_vsync_driven() {
                     self.host.ensure_anim_timer();
                 }
-                if self.host.visible {
+                if self.host.visible && (sel_moving || sel_was_active) {
                     self.render(engine, cfg);
                     let _ = self.host.surface.end_and_present();
                 }
@@ -235,6 +279,8 @@ impl ImeSwitcherFlyout {
             | PopupEvent::RightUp(_, _)
             | PopupEvent::Char(_)
             | PopupEvent::KeyDown(_)
+            | PopupEvent::SearchChanged(_)
+            | PopupEvent::SearchActivated
             | PopupEvent::CaretTick
             | PopupEvent::RefreshTick => {}
         }
@@ -278,7 +324,7 @@ impl ImeSwitcherFlyout {
         }
         let wf = (self.host.width as f32 / self.host.scale.max(1.0)).max(200.0);
         let hf = (self.host.height as f32 / self.host.scale.max(1.0)).max(120.0);
-        let pal = ThemePalette::from_config(cfg);
+        let pal = ThemePalette::for_flyout(cfg);
         let lang = Lang::resolve(cfg.language);
         let zh_ui = lang == Lang::ZhCn;
 
@@ -290,8 +336,14 @@ impl ImeSwitcherFlyout {
         self.ensure_selected_visible(list_h);
 
         self.host.begin_draw();
+        self.host.draw_surface(
+            wf,
+            hf,
+            pal.flyout_tint,
+            &pal,
+            cfg.effective_flyout_material(),
+        );
         let dc = &self.host.surface.dc;
-        draw_flyout_surface(dc, wf, hf, pal.flyout_tint, &pal, cfg.material);
 
         // Header
         draw_text(

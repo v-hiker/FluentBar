@@ -24,6 +24,18 @@ pub(super) enum Target {
     App(usize),
 }
 
+pub(super) fn app_slot_fallback_contains(
+    x: f32,
+    y: f32,
+    slot_rect: HitRect,
+    bar_top: f32,
+    bar_height: f32,
+) -> bool {
+    let min_y = slot_rect.y.min(bar_top) - 4.;
+    let max_y = (slot_rect.y + slot_rect.h).max(bar_top + bar_height) + 4.;
+    x >= slot_rect.x - 6. && x <= slot_rect.x + slot_rect.w + 6. && y >= min_y && y <= max_y
+}
+
 impl BarViewState {
     pub(super) fn control_rect(&self, kind: BarControlKind) -> HitRect {
         use BarControlKind::*;
@@ -88,12 +100,15 @@ impl BarViewState {
         y: f32,
         pressed_tray: Option<&str>,
         pressed_app: Option<usize>,
+        promoted: &[TrayIconEntry],
     ) -> Option<Target> {
         if let Some(kind) = self.control_at(x, y) {
             return Some(Target::Control(kind));
         }
         if let Some(i) =
-            pressed_tray.and_then(|id| self.tray_rects.iter().position(|(_, e)| e.key == id))
+            pressed_tray.and_then(|id| self.tray_rects.iter().position(|(_, ti)| {
+                promoted.get(*ti).is_some_and(|entry| entry.key == id)
+            }))
         {
             return Some(Target::Control(BarControlKind::TrayItem(i)));
         }
@@ -105,13 +120,12 @@ impl BarViewState {
                 let (_, r) = self.app_slots().nth(i)?;
                 let top = (self.bar_y - self.ov_y) as f32 / self.scale.max(1.);
                 let height = self.bar_h as f32 / self.scale.max(1.);
-                (x >= r.x - 6. && x <= r.x + r.w + 6. && y >= top - 4. && y <= top + height + 4.)
-                    .then_some(i)
+                app_slot_fallback_contains(x, y, r, top, height).then_some(i)
             })?;
         Some(Target::App(slot))
     }
 
-    fn resolve_target(&self, key: &str) -> Option<(Target, HitRect)> {
+    fn resolve_target(&self, key: &str, promoted: &[TrayIconEntry]) -> Option<(Target, HitRect)> {
         let (target, rect) = if let Some(id) = key.strip_prefix("app:") {
             let (index, (_, r)) = self
                 .app_slots()
@@ -123,7 +137,7 @@ impl BarViewState {
                 .tray_rects
                 .iter()
                 .enumerate()
-                .find(|(_, (_, e))| e.key == id)?;
+                .find(|(_, (_, ti))| promoted.get(*ti).is_some_and(|entry| entry.key == id))?;
             (Target::Control(BarControlKind::TrayItem(index)), *r)
         } else {
             let kind = FIXED.iter().find(|(_, id)| *id == key)?.0;
@@ -132,32 +146,25 @@ impl BarViewState {
         (rect.w > 0. && rect.h > 0.).then_some((target, rect))
     }
 
-    pub(super) fn draw_keyboard_focus(&self) {
-        let Some((_, r)) =
-            accessibility::focused_key(self.overlay_hwnd).and_then(|key| self.resolve_target(&key))
+    pub(super) fn draw_keyboard_focus(
+        &self,
+        ctrl_y: f32,
+        ctrl_h: f32,
+        ctrl_r: f32,
+        pal: &ThemePalette,
+        promoted: &[TrayIconEntry],
+    ) {
+        let Some((_, r)) = accessibility::focused_key(self.overlay_hwnd)
+            .and_then(|key| self.resolve_target(&key, promoted))
         else {
             return;
         };
-        if r.w <= 4. || r.h <= 4. {
-            return;
-        }
-        for (stroke, color) in [
-            (3., Rgba::new(0, 0, 0, 1.)),
-            (1.5, Rgba::new(255, 255, 255, 1.)),
-        ] {
-            self.surface.fast_stroke_round_rect(
-                r.x + 2.,
-                r.y + 2.,
-                r.w - 4.,
-                r.h - 4.,
-                4.,
-                stroke,
-                color,
-            );
-        }
+        let r = HitRect::new(r.x, ctrl_y, r.w, ctrl_h);
+        let outer_r = ctrl_r.min(r.w * 0.5).min(r.h * 0.5);
+        crate::render::draw_fluent_focus_ring(&self.surface.dc, r, outer_r, pal);
     }
 
-    pub(super) fn publish_controls(&self, lang: Lang, ime: &ImeStatus, sys: &SystemState) {
+    pub(super) fn publish_controls(&self, lang: Lang, ime: &ImeStatus, sys: &SystemState, promoted: &[TrayIconEntry]) {
         fn geometry(h: &mut DefaultHasher, r: HitRect) {
             [r.x, r.y, r.w, r.h].map(f32::to_bits).hash(h);
         }
@@ -181,7 +188,8 @@ impl BarViewState {
             (&e.key, &e.label, e.windows.len(), e.any_active).hash(&mut hash);
             geometry(&mut hash, r);
         }
-        for (r, e) in &self.tray_rects {
+        for (r, ti) in &self.tray_rects {
+            let Some(e) = promoted.get(*ti) else { continue };
             (&e.key, &e.tooltip, &e.exe_name).hash(&mut hash);
             geometry(&mut hash, *r);
         }
@@ -268,7 +276,8 @@ impl BarViewState {
                 r,
             );
         }
-        for (r, e) in &self.tray_rects {
+        for (r, ti) in &self.tray_rects {
+            let Some(e) = promoted.get(*ti) else { continue };
             let name = if e.tooltip.is_empty() {
                 &e.exe_name
             } else {
@@ -296,6 +305,7 @@ impl BarViewState {
 
 impl TaskbarManager {
     pub fn focus_keyboard_on_monitor(&mut self, mon: &MonitorDesc, reverse: bool) {
+        let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         let Some(idx) = self
             .bars
             .iter()
@@ -348,7 +358,7 @@ impl TaskbarManager {
             }
         } else if let Some(req) = accessibility::take_request(hwnd, w, l) {
             let bar = &self.bars[idx];
-            let (target, _) = bar.resolve_target(&req.key)?;
+            let (target, _) = bar.resolve_target(&req.key, &self.tray_promoted)?;
             match req.action {
                 Action::Focus => {
                     self.activate_bar_overlay(hwnd);

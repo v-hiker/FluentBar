@@ -124,3 +124,18 @@ fn hidden_taskbar_keyboard_and_msaa_activate_batten_start() {
     }
     result.unwrap();
 }
+
+#[test]
+fn pointer_target_accepts_release_on_magnified_upper_icon_half() {
+    let bottom_slot = HitRect::new(124.0, 9.0, 72.0, 95.0);
+    // Magnified upper half extends well above the resting bar top (64.0)
+    assert!(app_slot_fallback_contains(126.0, 12.0, bottom_slot, 64.0, 48.0));
+    // Slightly above the magnified top edge (within 4 DIP slack)
+    assert!(app_slot_fallback_contains(160.0, 6.0, bottom_slot, 64.0, 48.0));
+    assert!(!app_slot_fallback_contains(160.0, 2.0, bottom_slot, 64.0, 48.0));
+
+    // Top-edge bar magnified lower half extends below resting bottom
+    let top_slot = HitRect::new(124.0, 0.0, 72.0, 95.0);
+    assert!(app_slot_fallback_contains(160.0, 90.0, top_slot, 0.0, 48.0));
+    assert!(!app_slot_fallback_contains(210.0, 24.0, top_slot, 0.0, 48.0));
+}

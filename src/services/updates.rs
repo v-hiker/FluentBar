@@ -200,20 +200,20 @@ pub fn current_version_changelog(lang: Lang) -> (&'static str, &'static [&'stati
         (
             concat!("Batten v", env!("CARGO_PKG_VERSION"), " · 稳定版"),
             &[
-                "• 布局预设和第三方组件在设置窗口内打开，沿用当前主题与显示缩放。",
-                "• 可以直接创建或导入第一个预设，在页内确认覆盖或删除。",
-                "• 组件页逐项显示所在屏幕和挂载状态，检测不到组件时给出操作提示。",
-                "• 点击页首的上级页面名称或按 Esc 可返回原设置页。",
+                "• 任务栏、通知中心、快捷设置、任务视图与设置窗口的展开收起及原生控件升级为平滑物理弹簧动画。",
+                "• 开始菜单新增原生中文输入法搜索框、Windows 原生固定项同步、字母索引轨道与异步图标缓存，并修复首次打开闪烁。",
+                "• 新增弹窗独立材质与模糊配置、首次启动同步原生任务栏偏好、任务栏/托盘提醒动效及可配置的通知历史条数上限。",
+                "• 优化窗口最小化/还原过渡、异步跳转列表加载、系统托盘接管重试、TSF 输入法右键菜单及 Wi-Fi/蓝牙状态同步。",
             ],
         )
     } else {
         (
             concat!("Batten v", env!("CARGO_PKG_VERSION"), " · Stable"),
             &[
-                "• Open layout presets and third-party components inside Settings with the current theme and display scale.",
-                "• Create or import a first preset and confirm overwrites and deletions on the same page.",
-                "• See each component’s display and hosting status, with guidance when the list is empty.",
-                "• Select the parent page at the top or press Escape to go back.",
+                "• Upgraded expand/collapse and native controls across the Taskbar, Notification Center, Quick Settings, Task View, and Settings with smooth spring animations.",
+                "• Enhanced Start Menu with an IME-ready native search box, Windows native pin sync, letter jump rail, async icon caching, and flicker-free opening.",
+                "• Added independent flyout backdrop material settings, first-run native taskbar preference sync, taskbar/tray attention effects, and configurable notification history limits.",
+                "• Improved window minimize/restore transitions, async Jump List loading, tray icon harvesting, TSF IME context menus, and Wi-Fi/Bluetooth service reliability.",
             ],
         )
     }
@@ -237,7 +237,11 @@ pub fn third_party_notices_text(lang: Lang) -> &'static str {
          3. toml (0.8)\n\
             TOML configuration parser and serializer for Rust\n\
             License: MIT OR Apache-2.0\n\
-            https://github.com/toml-rs/toml"
+            https://github.com/toml-rs/toml\n\n\
+         4. serde_json (1.x)\n\
+            JSON serialization / deserialization for Rust\n\
+            License: MIT OR Apache-2.0\n\
+            https://github.com/serde-rs/serde-json"
     } else {
         "Batten Third-Party Open Source Notices (direct Cargo.toml dependencies):\n\n\
          1. windows / windows-core (0.58)\n\
@@ -251,7 +255,11 @@ pub fn third_party_notices_text(lang: Lang) -> &'static str {
          3. toml (0.8)\n\
             TOML configuration parser and serializer for Rust\n\
             License: MIT OR Apache-2.0\n\
-            https://github.com/toml-rs/toml"
+            https://github.com/toml-rs/toml\n\n\
+         4. serde_json (1.x)\n\
+            JSON serialization / deserialization for Rust\n\
+            License: MIT OR Apache-2.0\n\
+            https://github.com/serde-rs/serde-json"
     }
 }
 

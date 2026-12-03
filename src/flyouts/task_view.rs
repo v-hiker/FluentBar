@@ -34,6 +34,7 @@ use crate::native::{
     is_window_on_current_virtual_desktop, move_window_to_virtual_desktop, query_virtual_desktops,
     switch_virtual_desktop_steps, to_wide, try_enter_wndproc_lock, MonitorDesc, VirtualDesktopInfo,
 };
+use crate::render::motion::Spring;
 use crate::render::{
     draw_bitmap, draw_soft_shadow, draw_text, draw_text_clipped, fill_round_rect,
     stroke_round_rect, DCompSurface, HitRect, RenderEngine, Rgba, ThemePalette,
@@ -44,6 +45,7 @@ pub const WM_APP_TASK_VIEW_SYNC: u32 = WM_APP + 31;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TV_REFRESH_TIMER: usize = 7301;
 const TV_NEW_DESKTOP_MOVE_TIMER: usize = 7302;
+const TV_ANIM_TIMER: usize = 7303;
 const TV_CLASS_NAME: &str = "BattenTaskView";
 
 #[derive(Clone)]
@@ -231,12 +233,21 @@ impl TaskViewPane {
     }
 
     fn sync_thumbnails(&self, visible: bool) {
+        self.sync_thumbnails_transformed(visible, 1.0, 0.0);
+    }
+
+    fn sync_thumbnails_transformed(&self, visible: bool, scale: f32, dy_px: f32) {
         if !visible {
             return;
         }
         let sc = self.scale.max(1.0);
         let top_limit_px = (40.0 * sc).round() as i32;
         let bot_limit_px = ((self.h_log - 142.0) * sc).round() as i32;
+        let transformed = (scale - 1.0).abs() > 1e-4 || dy_px.abs() > 0.25;
+        let tx = self.surface.width as f32 * 0.5 * (1.0 - scale);
+        let ty = self.surface.height as f32 * 0.5 * (1.0 - scale) + dy_px;
+        let map_x = |x: i32| (x as f32 * scale + tx).round() as i32;
+        let map_y = |y: i32| (y as f32 * scale + ty).round() as i32;
         for c in &self.cards {
             if c.thumb_handle == 0 {
                 continue;
@@ -260,7 +271,7 @@ impl TaskViewPane {
                 continue;
             }
 
-            let fit_rc = match unsafe { DwmQueryThumbnailSourceSize(c.thumb_handle) } {
+            let mut fit_rc = match unsafe { DwmQueryThumbnailSourceSize(c.thumb_handle) } {
                 Ok(src_sz) if src_sz.cx > 0 && src_sz.cy > 0 => {
                     let src_sz: SIZE = src_sz;
                     let sx = dst_w as f32 / src_sz.cx as f32;
@@ -272,18 +283,29 @@ impl TaskViewPane {
                     let oy = dst_y + (dst_h - fh) / 2;
                     RECT {
                         left: ox,
-                        top: oy.max(top_limit_px),
+                        top: oy,
                         right: ox + fw,
-                        bottom: (oy + fh).min(bot_limit_px),
+                        bottom: oy + fh,
                     }
                 }
                 _ => RECT {
                     left: dst_x,
-                    top: dst_y.max(top_limit_px),
+                    top: dst_y,
                     right: dst_x + dst_w,
-                    bottom: (dst_y + dst_h).min(bot_limit_px),
+                    bottom: dst_y + dst_h,
                 },
             };
+            if transformed {
+                fit_rc = RECT {
+                    left: map_x(fit_rc.left),
+                    top: map_y(fit_rc.top).max(map_y(top_limit_px)),
+                    right: map_x(fit_rc.right),
+                    bottom: map_y(fit_rc.bottom).min(map_y(bot_limit_px)),
+                };
+            } else {
+                fit_rc.top = fit_rc.top.max(top_limit_px);
+                fit_rc.bottom = fit_rc.bottom.min(bot_limit_px);
+            }
 
             if fit_rc.bottom <= fit_rc.top + 8 {
                 unsafe {
@@ -495,6 +517,9 @@ pub struct TaskViewFlyout {
     pub visible: bool,
     pub last_deactivated_at: Option<Instant>,
     panes: Vec<TaskViewPane>,
+    entry_spring: Spring,
+    last_entry_tick: Instant,
+    vsync_driven: bool,
     last_cfg: Config,
     last_mat_sig: Option<(bool, BackdropMaterial)>,
     drag_source: Option<(usize, usize)>,
@@ -515,6 +540,9 @@ impl TaskViewFlyout {
             visible: false,
             last_deactivated_at: None,
             panes: Vec::new(),
+            entry_spring: Spring::new(1.0, 0.22, 0.0),
+            last_entry_tick: Instant::now(),
+            vsync_driven: false,
             last_cfg: Config::default(),
             last_mat_sig: None,
             drag_source: None,
@@ -634,6 +662,14 @@ impl TaskViewFlyout {
         self.last_mat_sig = Some(mat_sig);
 
         self.rebuild_snapshot(cfg);
+        if cfg.animations_enabled {
+            self.entry_spring.snap(0.97);
+            self.entry_spring.set_target(1.0);
+            self.last_entry_tick = Instant::now();
+        } else {
+            self.entry_spring.snap(1.0);
+        }
+        self.apply_entry_transforms(false);
         self.render_all(cfg);
 
         let active_pane_idx = self
@@ -665,13 +701,21 @@ impl TaskViewFlyout {
         }
 
         self.visible = true;
-        for pane in &self.panes {
-            pane.sync_thumbnails(true);
+        self.sync_all_thumbnails();
+        if self.is_animating() && !self.vsync_driven {
+            if let Some(pane) = self.panes.first() {
+                let interval = crate::native::frame_interval_ms(pane.mon.refresh_hz);
+                unsafe {
+                    let _ = SetTimer(pane.hwnd, TV_ANIM_TIMER, interval, None);
+                }
+            }
         }
         self.notify_parent_sync();
     }
 
     pub fn hide(&mut self) {
+        self.cancel_entry_timer();
+        self.entry_spring.snap(1.0);
         self.drag_source = None;
         self.drag_active = false;
         self.drag_drop_target = None;
@@ -700,10 +744,97 @@ impl TaskViewFlyout {
             drop(_lock);
             self.notify_parent_sync();
         }
+        self.apply_entry_transforms(true);
         for pane in &mut self.panes {
             pane.wallpaper_bmp = None;
             pane.icons.clear();
             pane.surface.shrink_for_hide();
+        }
+    }
+
+    #[allow(dead_code, reason = "entry point for the application VSync driver")]
+    pub fn set_vsync_driven(&mut self, enabled: bool) {
+        self.vsync_driven = enabled;
+        if enabled {
+            self.cancel_entry_timer();
+        }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.visible && self.entry_spring_active()
+    }
+
+    #[allow(dead_code, reason = "entry point for the application VSync driver")]
+    pub fn tick_vsync(&mut self) -> bool {
+        if !self.visible {
+            return false;
+        }
+        self.cancel_entry_timer();
+        if !self.entry_spring_active() {
+            return false;
+        }
+        self.step_entry_anim()
+    }
+
+    fn cancel_entry_timer(&self) {
+        for pane in &self.panes {
+            unsafe {
+                let _ = KillTimer(pane.hwnd, TV_ANIM_TIMER);
+            }
+        }
+    }
+
+    fn entry_spring_active(&self) -> bool {
+        (self.entry_spring.value - self.entry_spring.target).abs() > 0.0
+            || self.entry_spring.velocity.abs() > 0.0
+    }
+
+    fn entry_transform_params(&self, pane_scale: f32) -> (f32, f32) {
+        if self.entry_spring_active() {
+            entry_transform_for_value(self.entry_spring.value, pane_scale)
+        } else {
+            (1.0, 0.0)
+        }
+    }
+
+    fn apply_entry_transforms(&self, commit: bool) {
+        let active = self.entry_spring_active();
+        for pane in &self.panes {
+            if active {
+                let (scale, dy_px) = self.entry_transform_params(pane.scale);
+                pane.surface.set_visual_transform_anchored(scale, 0.5, 0.5, 0.0, dy_px);
+            } else {
+                pane.surface.set_visual_transform(1.0, 0.0, 0.0, 1.0);
+            }
+            if commit {
+                let _ = pane.surface.commit_transform();
+            }
+        }
+    }
+
+    fn step_entry_anim(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = (now - self.last_entry_tick).as_secs_f32().clamp(0.001, 0.033);
+        self.last_entry_tick = now;
+        let moving = self.entry_spring.step(dt);
+        self.apply_entry_transforms(true);
+        self.sync_all_thumbnails();
+        moving
+    }
+
+    fn sync_all_thumbnails(&self) {
+        for pi in 0..self.panes.len() {
+            self.sync_pane_thumbnails(pi);
+        }
+    }
+
+    fn sync_pane_thumbnails(&self, pi: usize) {
+        let pane = &self.panes[pi];
+        let (scale, dy_px) = self.entry_transform_params(pane.scale);
+        if scale == 1.0 && dy_px == 0.0 {
+            pane.sync_thumbnails(self.visible);
+        } else {
+            pane.sync_thumbnails_transformed(self.visible, scale, dy_px);
         }
     }
 
@@ -1195,7 +1326,7 @@ impl TaskViewFlyout {
         if let Some(pane) = self.panes.get_mut(pi) {
             let _ = pane.surface.end_and_present();
             if sync_thumbs {
-                pane.sync_thumbnails(true);
+                self.sync_pane_thumbnails(pi);
             }
         }
     }
@@ -1207,9 +1338,7 @@ impl TaskViewFlyout {
         let cfg = self.last_cfg.clone();
         self.render_all(&cfg);
         if sync_thumbs {
-            for pane in &self.panes {
-                pane.sync_thumbnails(true);
-            }
+            self.sync_all_thumbnails();
         }
     }
 
@@ -1477,6 +1606,12 @@ impl TaskViewFlyout {
     }
 }
 
+fn entry_transform_for_value(value: f32, pane_scale: f32) -> (f32, f32) {
+    let scale = value.clamp(0.97, 1.0);
+    let progress = ((1.0 - scale) / 0.03).clamp(0.0, 1.0);
+    (scale, progress * 10.0 * pane_scale)
+}
+
 impl Drop for TaskViewFlyout {
     fn drop(&mut self) {
         for pane in &mut self.panes {
@@ -1592,7 +1727,12 @@ unsafe extern "system" fn task_view_wndproc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TV_REFRESH_TIMER {
+            if wparam.0 == TV_ANIM_TIMER {
+                let moving = tv.is_animating() && !tv.vsync_driven && tv.step_entry_anim();
+                if !moving {
+                    let _ = KillTimer(hwnd, TV_ANIM_TIMER);
+                }
+            } else if wparam.0 == TV_REFRESH_TIMER {
                 let _ = KillTimer(hwnd, TV_REFRESH_TIMER);
                 if tv.visible {
                     let cfg = tv.last_cfg.clone();
@@ -1657,6 +1797,29 @@ unsafe extern "system" fn task_view_wndproc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_spring_eases_upward_and_settles_at_identity() {
+        let mut spring = Spring::new(1.0, 0.22, 0.0);
+        spring.snap(0.97);
+        spring.set_target(1.0);
+        let (mut scale, mut dy_px) = entry_transform_for_value(spring.value, 1.0);
+        assert_eq!(scale, 0.97);
+        assert!((dy_px - 10.0).abs() < 1e-4);
+
+        for _ in 0..60 {
+            let moving = spring.step(0.016);
+            let (next_scale, next_dy_px) = entry_transform_for_value(spring.value, 1.0);
+            assert!((scale..=1.0).contains(&spring.value));
+            assert!((0.0..=dy_px).contains(&next_dy_px));
+            (scale, dy_px) = (next_scale, next_dy_px);
+            if !moving {
+                break;
+            }
+        }
+        assert_eq!(spring.velocity, 0.0);
+        assert_eq!((scale, dy_px), (1.0, 0.0));
+    }
 
     fn dummy_mon(handle: isize, is_primary: bool, left: i32) -> MonitorDesc {
         MonitorDesc {

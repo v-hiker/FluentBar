@@ -111,7 +111,7 @@ try {
     if ($item.Length -lt 262144) {
         throw "Built installer is unexpectedly small ($($item.Length) bytes): $stagedOut"
     }
-    [IO.File]::Move($stagedOut, $resolvedOut, $true)
+    Move-Item -LiteralPath $stagedOut -Destination $resolvedOut -Force
 } finally {
     if (Test-Path -LiteralPath $stagedOut) { Remove-Item -LiteralPath $stagedOut -Force }
 }

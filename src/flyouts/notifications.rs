@@ -1,9 +1,15 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE};
-use windows::Win32::Graphics::DirectWrite::{IDWriteFactory, IDWriteTextFormat, DWRITE_TEXT_METRICS};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap, ID2D1DeviceContext, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteFactory, IDWriteTextFormat, DWRITE_LINE_METRICS, DWRITE_TEXT_METRICS,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
@@ -14,10 +20,12 @@ use crate::flyouts::context_menu::{
 use crate::flyouts::{PopupCursor, PopupEvent, PopupHost};
 use crate::i18n::{strings, Lang};
 use crate::native::{copy_text_to_clipboard, shell_open, MonitorDesc};
+use crate::render::motion::Spring;
 use crate::render::{
-    draw_bitmap, draw_bitmap_rounded, draw_dnd_bell_zz, draw_flyout_surface, draw_text,
-    draw_text_clipped, draw_tooltip_bubble, draw_win11_search_icon, fill_round_rect,
-    load_wallpaper_d2d_bitmap, stroke_round_rect, HitRect, RenderEngine, Rgba, ThemePalette,
+    draw_animated_chevron, draw_bitmap, draw_bitmap_rounded, draw_dnd_bell_zz, draw_text,
+    draw_text_clipped, draw_text_layout, draw_tooltip_bubble, draw_win11_search_icon,
+    fill_round_rect, load_wallpaper_d2d_bitmap, stroke_round_rect, HitRect, RenderEngine, Rgba,
+    ThemePalette,
 };
 use crate::services::indexer::IndexStore;
 use crate::services::notifications::{
@@ -64,9 +72,13 @@ pub struct NotificationFlyout {
     pub host: PopupHost,
     icons: IconCache,
     notif_images: HashMap<String, Option<(ID2D1Bitmap, f32, f32)>>,
+    body_height_cache: HashMap<(u64, u32), f32>,
     surface_gen: u64,
     expanded_apps: HashSet<String>,
     collapsed_apps: HashSet<String>,
+    group_expand_springs: HashMap<String, Spring>,
+    tab_indicator_spring: Spring,
+    last_anim_tick: Instant,
     tab: NotifTab,
     search_query: String,
     search_focused: bool,
@@ -93,9 +105,13 @@ impl NotificationFlyout {
             host,
             icons: IconCache::new(),
             notif_images: HashMap::new(),
+            body_height_cache: HashMap::new(),
             surface_gen: 0,
             expanded_apps: HashSet::new(),
             collapsed_apps: HashSet::new(),
+            group_expand_springs: HashMap::new(),
+            tab_indicator_spring: Spring::new(0.0, 0.20, 0.04),
+            last_anim_tick: Instant::now(),
             tab: NotifTab::Unread,
             search_query: String::new(),
             search_focused: false,
@@ -114,6 +130,72 @@ impl NotificationFlyout {
             last_anchor: POINT { x: 0, y: 0 },
             last_mon: None,
         })
+    }
+
+    pub fn has_internal_anim(&self) -> bool {
+        if !self.host.visible {
+            return false;
+        }
+        let unsettled = |sp: &Spring| (sp.value - sp.target).abs() >= 0.002 || sp.velocity.abs() >= 0.01;
+        unsettled(&self.tab_indicator_spring) || self.group_expand_springs.values().any(unsettled)
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.host.is_animating() || self.has_internal_anim()
+    }
+
+    pub fn tick_vsync(&mut self) -> bool {
+        self.host.tick_vsync()
+    }
+
+    pub fn tick_vsync_with(
+        &mut self,
+        engine: &RenderEngine,
+        cfg: &Config,
+        sys: &SystemState,
+        index: &IndexStore,
+    ) -> bool {
+        let _ = self.host.tick_vsync();
+        self.step_internal_anim(engine, cfg, sys, index);
+        self.is_animating()
+    }
+
+    fn step_internal_anim(
+        &mut self,
+        engine: &RenderEngine,
+        cfg: &Config,
+        sys: &SystemState,
+        index: &IndexStore,
+    ) -> bool {
+        let now = Instant::now();
+        let dt = (now - self.last_anim_tick).as_secs_f32().clamp(0.002, 0.033);
+        self.last_anim_tick = now;
+        let mut moving = false;
+        if !cfg.animations_enabled {
+            let tab_t = if self.tab == NotifTab::History { 1.0 } else { 0.0 };
+            if (self.tab_indicator_spring.value - tab_t).abs() >= 0.002 {
+                self.tab_indicator_spring.snap(tab_t);
+                moving = true;
+            }
+            for sp in self.group_expand_springs.values_mut() {
+                if (sp.value - sp.target).abs() >= 0.002 || sp.velocity.abs() >= 0.01 {
+                    let t = sp.target;
+                    sp.snap(t);
+                    moving = true;
+                }
+            }
+        } else {
+            let was_moving = self.has_internal_anim();
+            moving |= self.tab_indicator_spring.step(dt);
+            for sp in self.group_expand_springs.values_mut() {
+                moving |= sp.step(dt);
+            }
+            moving |= was_moving;
+        }
+        if moving && self.host.visible {
+            self.redraw_if_visible(engine, cfg, sys, index);
+        }
+        moving
     }
 
     pub fn prune_images_on_hide(&mut self) {
@@ -135,6 +217,9 @@ impl NotificationFlyout {
         self.last_anchor = anchor;
         self.last_mon = Some(mon.clone());
         self.tab = NotifTab::Unread;
+        self.tab_indicator_spring.snap(0.0);
+        self.group_expand_springs.clear();
+        self.last_anim_tick = Instant::now();
         self.search_query.clear();
         self.search_focused = false;
         self.search_hovered = false;
@@ -246,7 +331,7 @@ impl NotificationFlyout {
             (w, desired_h)
         };
 
-        let pal = ThemePalette::from_config(cfg);
+        let pal = ThemePalette::for_flyout(cfg);
         let dark = cfg.is_dark();
         let lang = Lang::resolve(cfg.language);
         let s = strings(lang);
@@ -259,14 +344,21 @@ impl NotificationFlyout {
             self.surface_gen = self.host.surface.device_generation;
             self.icons.clear();
             self.notif_images.clear();
+            self.body_height_cache.clear();
         }
         self.host.begin_draw();
-        let dc = &self.host.surface.dc;
-        let notif_images_cache = &mut self.notif_images;
         let wf = w as f32;
         let hf = h as f32;
-
-        draw_flyout_surface(dc, wf, hf, pal.flyout_tint, &pal, cfg.material);
+        self.host.draw_surface(
+            wf,
+            hf,
+            pal.flyout_tint,
+            &pal,
+            cfg.effective_flyout_material(),
+        );
+        let dc = &self.host.surface.dc;
+        let notif_images_cache = &mut self.notif_images;
+        let body_height_cache = &mut self.body_height_cache;
 
         // Row 1: Title + Top-right Pills (y=12..42)
         draw_text(dc, s.notifications_title, &engine.fonts.title_md, 18.0, 12.0, 140.0, 28.0, pal.text_primary);
@@ -353,19 +445,37 @@ impl NotificationFlyout {
         let r_tab_u = HitRect::new(tab_outer.x + 2.0, tab_outer.y + 2.0, half_w, 24.0);
         let r_tab_h = HitRect::new(r_tab_u.x + half_w + 2.0, tab_outer.y + 2.0, half_w, 24.0);
 
+        let tab_target = if self.tab == NotifTab::History { 1.0 } else { 0.0 };
+        if cfg.animations_enabled {
+            self.tab_indicator_spring.set_target(tab_target);
+        } else {
+            self.tab_indicator_spring.snap(tab_target);
+        }
+        let tab_t = self.tab_indicator_spring.value.clamp(0.0, 1.0);
+        let pill_x = r_tab_u.x + (r_tab_h.x - r_tab_u.x) * tab_t;
+
+        for (i, (rt, _, _)) in [
+            (r_tab_u, NotifTab::Unread, ()),
+            (r_tab_h, NotifTab::History, ()),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let hov = self.hovered == Some(self.hits.len() + i);
+            let active = (i == 0 && self.tab == NotifTab::Unread) || (i == 1 && self.tab == NotifTab::History);
+            if !active && hov {
+                fill_round_rect(dc, rt.x, rt.y, rt.w, rt.h, 5.0, pal.card_hover);
+            }
+        }
+        fill_round_rect(dc, pill_x, r_tab_u.y, half_w, r_tab_u.h, 5.0, pal.card_active);
+        stroke_round_rect(dc, pill_x + 0.5, r_tab_u.y + 0.5, half_w - 1.0, r_tab_u.h - 1.0, 5.0, 1.0, pal.border);
+        fill_round_rect(dc, pill_x + 14.0, r_tab_u.y + r_tab_u.h - 2.0, (half_w - 28.0).max(16.0), 2.0, 1.0, pal.accent);
+
         for (rt, tab_kind, lbl) in [
             (r_tab_u, NotifTab::Unread, format!("{} ({})", s.notif_tab_unread, sys.notifications.len())),
             (r_tab_h, NotifTab::History, format!("{} ({})", s.notif_tab_history, sys.notification_history.len())),
         ] {
             let active = self.tab == tab_kind;
-            let hov = self.hovered == Some(self.hits.len());
-            if active {
-                fill_round_rect(dc, rt.x, rt.y, rt.w, rt.h, 5.0, pal.card_active);
-                stroke_round_rect(dc, rt.x + 0.5, rt.y + 0.5, rt.w - 1.0, rt.h - 1.0, 5.0, 1.0, pal.border);
-                fill_round_rect(dc, rt.x + 14.0, rt.y + rt.h - 2.0, (rt.w - 28.0).max(16.0), 2.0, 1.0, pal.accent);
-            } else if hov {
-                fill_round_rect(dc, rt.x, rt.y, rt.w, rt.h, 5.0, pal.card_hover);
-            }
             draw_text(
                 dc,
                 &lbl,
@@ -415,7 +525,7 @@ impl NotificationFlyout {
                 pal.text_secondary,
             );
             if self.search_focused && self.caret_on {
-                fill_round_rect(dc, q_x, sr.y + 7.0, 1.5, sr.h - 14.0, 0.75, pal.accent);
+                fill_round_rect(dc, q_x, sr.y + 7.0, 2.2, sr.h - 14.0, 1.1, pal.accent);
             }
         } else {
             draw_text_clipped(
@@ -432,7 +542,7 @@ impl NotificationFlyout {
                 let qw = engine
                     .measure_text_width(&self.search_query, &engine.fonts.caption, q_max_w, sr.h)
                     .clamp(0.0, q_max_w);
-                fill_round_rect(dc, q_x + qw + 1.0, sr.y + 7.0, 1.5, sr.h - 14.0, 0.75, pal.accent);
+                fill_round_rect(dc, q_x + qw + 1.0, sr.y + 7.0, 2.2, sr.h - 14.0, 1.1, pal.accent);
             }
         }
         self.hits.push((sr, NotifHitAct::SearchBox));
@@ -512,7 +622,10 @@ impl NotificationFlyout {
             if let Some(hit) = cache.get(&key) {
                 return hit.clone();
             }
-            if cache.len() >= 64 {
+            if cache.values().filter(|v| v.is_some()).count() >= 64 {
+                cache.retain(|_, v| v.is_none());
+            }
+            if cache.len() >= 2048 {
                 cache.clear();
             }
             let loaded = load_wallpaper_d2d_bitmap(dc, path, max_w, max_h).map(|bmp| {
@@ -522,8 +635,8 @@ impl NotificationFlyout {
             cache.insert(key, loaded.clone());
             loaded
         };
-        let measure_card = |cache: &mut HashMap<String, Option<(ID2D1Bitmap, f32, f32)>>,
-                            item: &NotificationItem|
+        let mut measure_card = |cache: &mut HashMap<String, Option<(ID2D1Bitmap, f32, f32)>>,
+                                item: &NotificationItem|
          -> CardMetrics {
             let hero = if cfg.notif_show_images {
                 get_notif_img(cache, &item.hero_image, 720, 360).map(|(bmp, bw, bh)| {
@@ -550,9 +663,27 @@ impl NotificationFlyout {
             let has_title = !item.title.is_empty();
             let has_body = !item.body.is_empty();
             let body_h = if has_body {
-                measure_wrapped_height(&engine.dwrite_factory, &item.body, &engine.fonts.body_wrap, text_w, 80.0)
+                let mut hasher = DefaultHasher::new();
+                item.body.hash(&mut hasher);
+                let cache_key = (hasher.finish(), text_w.round() as u32);
+                if let Some(&cached_h) = body_height_cache.get(&cache_key) {
+                    cached_h
+                } else {
+                    let measured = measure_wrapped_height(
+                        &engine.dwrite_factory,
+                        &item.body,
+                        &engine.fonts.body_wrap,
+                        text_w,
+                        80.0,
+                    )
                     .ceil()
-                    .clamp(18.0, 58.0)
+                    .clamp(18.0, 58.0);
+                    if body_height_cache.len() >= 4096 {
+                        body_height_cache.clear();
+                    }
+                    body_height_cache.insert(cache_key, measured);
+                    measured
+                }
             } else {
                 0.0
             };
@@ -613,11 +744,30 @@ impl NotificationFlyout {
                 card.x + 12.0
             };
             if cm.has_title {
-                draw_text(dc, &item.title, &engine.fonts.body_bold, text_x, cur_cy, cm.text_w, 20.0, title_col);
+                draw_text_clipped(
+                    dc,
+                    &item.title,
+                    &engine.fonts.body_bold,
+                    text_x,
+                    cur_cy,
+                    cm.text_w,
+                    20.0,
+                    title_col,
+                );
                 cur_cy += 22.0;
             }
             if cm.has_body {
-                draw_text(dc, &item.body, &engine.fonts.body_wrap, text_x, cur_cy + 2.0, cm.text_w, cm.body_h + 2.0, pal.text_secondary);
+                draw_wrapped_text_clipped_ellipsis(
+                    dc,
+                    &engine.dwrite_factory,
+                    &item.body,
+                    &engine.fonts.body_wrap,
+                    text_x,
+                    cur_cy + 2.0,
+                    cm.text_w,
+                    cm.body_h,
+                    pal.text_secondary,
+                );
                 cur_cy += 4.0 + cm.body_h;
             }
             if cm.logo.is_some() {
@@ -804,37 +954,64 @@ impl NotificationFlyout {
                 app_id: String,
                 list: Vec<&'a NotificationItem>,
                 expanded: bool,
-                cards: Vec<CardMetrics>,
+                expand_p: f32,
+                first_card: CardMetrics,
+                extra_cards: Vec<CardMetrics>,
+                revealed_h: f32,
             }
             let force_expand = !self.search_query.trim().is_empty();
+            let mut active_app_ids: HashSet<String> = HashSet::with_capacity(group_order.len());
             let mut layouts: Vec<GroupLayout<'_>> = Vec::with_capacity(group_order.len());
             let mut total_h = 0.0f32;
             for app_id in group_order {
                 let Some(list) = groups.remove(&app_id) else {
                     continue;
                 };
+                if list.is_empty() {
+                    continue;
+                }
+                active_app_ids.insert(app_id.clone());
                 let expanded = force_expand
                     || if cfg.notif_expand_groups_default {
                         !self.collapsed_apps.contains(&app_id)
                     } else {
                         self.expanded_apps.contains(&app_id)
                     };
-                let show_count = visible_group_card_count(list.len(), expanded);
-                let mut cards = Vec::with_capacity(show_count);
-                total_h += 30.0;
-                for item in list.iter().take(show_count) {
-                    let cm = measure_card(notif_images_cache, item);
-                    total_h += cm.card_h + 6.0;
-                    cards.push(cm);
+                let expand_target = if expanded { 1.0 } else { 0.0 };
+                let sp = self
+                    .group_expand_springs
+                    .entry(app_id.clone())
+                    .or_insert_with(|| Spring::new(expand_target, 0.24, 0.04));
+                if !cfg.animations_enabled || force_expand {
+                    sp.snap(expand_target);
+                } else {
+                    sp.set_target(expand_target);
                 }
-                total_h += 6.0;
+                let expand_p = sp.value.clamp(0.0, 1.0);
+                let first_card = measure_card(notif_images_cache, list[0]);
+                let mut extra_cards = Vec::new();
+                let mut extra_total_h = 0.0f32;
+                if list.len() > 1 && (expand_p > 0.004 || expanded) {
+                    extra_cards.reserve(list.len() - 1);
+                    for item in list.iter().skip(1) {
+                        let cm = measure_card(notif_images_cache, item);
+                        extra_total_h += cm.card_h + 6.0;
+                        extra_cards.push(cm);
+                    }
+                }
+                let revealed_h = extra_total_h * expand_p;
+                total_h += 30.0 + first_card.card_h + 6.0 + revealed_h + 6.0;
                 layouts.push(GroupLayout {
                     app_id,
                     list,
                     expanded,
-                    cards,
+                    expand_p,
+                    first_card,
+                    extra_cards,
+                    revealed_h,
                 });
             }
+            self.group_expand_springs.retain(|k, _| active_app_ids.contains(k));
 
             self.content_h = total_h.max(0.0);
             let max_s = (self.content_h - self.last_view_h).max(0.0);
@@ -911,14 +1088,13 @@ impl NotificationFlyout {
                             pal.border,
                         );
                         draw_text(dc, &cnt_lbl, &engine.fonts.caption_bold, pill_x + 5.0, pill_y, cnt_w + 4.0, pill_h, pal.text_primary);
-                        draw_text(
+                        draw_animated_chevron(
                             dc,
-                            if grp.expanded { "\u{E70E}" } else { "\u{E70D}" },
-                            &engine.fonts.icon_sm,
-                            pill_x + pill_w - 19.0,
-                            pill_y,
-                            16.0,
-                            pill_h,
+                            pill_x + pill_w - 11.0,
+                            pill_y + pill_h * 0.5,
+                            8.5,
+                            1.3,
+                            180.0 * grp.expand_p,
                             if hov_hdr { pal.text_primary } else { pal.text_secondary },
                         );
                         (pill_x - 42.0 - 6.0).max(40.0)
@@ -960,25 +1136,71 @@ impl NotificationFlyout {
                 }
                 y += 30.0;
 
-                for (item, cm) in grp.list.iter().zip(grp.cards.iter()) {
-                    let card = HitRect::new(card_x, y, card_w, cm.card_h);
-                    if card.y + card.h >= body_top && card.y <= clip_bottom {
-                        let hov_card = self.hovered_card == Some(item.id);
-                        fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, if hov_card { pal.card_hover } else { pal.card_bg });
-                        stroke_round_rect(dc, card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 8.0, 1.0, pal.border);
-                        if let Some(rcard) = clip_hit_y(card) {
-                            self.card_rects.push((rcard, (*item).clone(), false));
-                        }
-
-                        let time_lbl = format_filetime_label(item.arrival_time, lang);
-                        let time_w = engine.measure_text_width(&time_lbl, &engine.fonts.caption, 140.0, 18.0).clamp(24.0, 140.0);
-                        draw_text(dc, &time_lbl, &engine.fonts.caption, card.x + 12.0, card.y + 8.0, time_w + 4.0, 18.0, pal.text_secondary);
-
-                        draw_card_actions(&mut self.hits, &mut hover_tooltip, item, card, false, hov_card);
-
-                        draw_card_body(item, cm, card, pal.text_primary);
+                // First (always-visible) notification card in the group
+                let first_card_rect = HitRect::new(card_x, y, card_w, grp.first_card.card_h);
+                if first_card_rect.y + first_card_rect.h >= body_top && first_card_rect.y <= clip_bottom {
+                    let hov_card = self.hovered_card == Some(first.id);
+                    fill_round_rect(dc, first_card_rect.x, first_card_rect.y, first_card_rect.w, first_card_rect.h, 8.0, if hov_card { pal.card_hover } else { pal.card_bg });
+                    stroke_round_rect(dc, first_card_rect.x + 0.5, first_card_rect.y + 0.5, first_card_rect.w - 1.0, first_card_rect.h - 1.0, 8.0, 1.0, pal.border);
+                    if let Some(rcard) = clip_hit_y(first_card_rect) {
+                        self.card_rects.push((rcard, first.clone(), false));
                     }
-                    y += cm.card_h + 6.0;
+                    let time_lbl = format_filetime_label(first.arrival_time, lang);
+                    let time_w = engine.measure_text_width(&time_lbl, &engine.fonts.caption, 140.0, 18.0).clamp(24.0, 140.0);
+                    draw_text(dc, &time_lbl, &engine.fonts.caption, first_card_rect.x + 12.0, first_card_rect.y + 8.0, time_w + 4.0, 18.0, pal.text_secondary);
+                    draw_card_actions(&mut self.hits, &mut hover_tooltip, first, first_card_rect, false, hov_card);
+                    draw_card_body(first, &grp.first_card, first_card_rect, pal.text_primary);
+                }
+                y += grp.first_card.card_h + 6.0;
+
+                // Animated reveal for extra cards inside the group
+                if grp.revealed_h > 0.5 && !grp.extra_cards.is_empty() {
+                    let extra_start_y = y;
+                    let extra_clip_top = extra_start_y.max(body_top);
+                    let extra_clip_bot = (extra_start_y + grp.revealed_h).min(clip_bottom);
+                    if extra_clip_bot > extra_clip_top {
+                        unsafe {
+                            dc.PushAxisAlignedClip(
+                                &D2D_RECT_F {
+                                    left: 10.0,
+                                    top: extra_clip_top,
+                                    right: wf - 10.0,
+                                    bottom: extra_clip_bot,
+                                },
+                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            );
+                        }
+                        let slide_dy = -(1.0 - grp.expand_p) * 8.0;
+                        let mut ey = extra_start_y + slide_dy;
+                        for (item, cm) in grp.list.iter().skip(1).zip(grp.extra_cards.iter()) {
+                            let card = HitRect::new(card_x, ey, card_w, cm.card_h);
+                            if card.y + card.h >= extra_clip_top && card.y <= extra_clip_bot {
+                                let hov_card = self.hovered_card == Some(item.id);
+                                fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, if hov_card { pal.card_hover } else { pal.card_bg });
+                                stroke_round_rect(dc, card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 8.0, 1.0, pal.border);
+                                if grp.expanded && grp.expand_p > 0.5 {
+                                    if let Some(rcard) = clip_hit_y(HitRect::new(
+                                        card.x,
+                                        card.y.max(extra_clip_top),
+                                        card.w,
+                                        (card.y + card.h).min(extra_clip_bot) - card.y.max(extra_clip_top),
+                                    )) {
+                                        self.card_rects.push((rcard, (*item).clone(), false));
+                                    }
+                                    draw_card_actions(&mut self.hits, &mut hover_tooltip, item, card, false, hov_card);
+                                }
+                                let time_lbl = format_filetime_label(item.arrival_time, lang);
+                                let time_w = engine.measure_text_width(&time_lbl, &engine.fonts.caption, 140.0, 18.0).clamp(24.0, 140.0);
+                                draw_text(dc, &time_lbl, &engine.fonts.caption, card.x + 12.0, card.y + 8.0, time_w + 4.0, 18.0, pal.text_secondary);
+                                draw_card_body(item, cm, card, pal.text_primary);
+                            }
+                            ey += cm.card_h + 6.0;
+                        }
+                        unsafe {
+                            dc.PopAxisAlignedClip();
+                        }
+                    }
+                    y += grp.revealed_h;
                 }
                 y += 6.0;
             }
@@ -1216,6 +1438,9 @@ impl NotificationFlyout {
         match ev {
             PopupEvent::AnimTick => {
                 let _ = self.host.tick_anim();
+                if !self.host.is_vsync_driven() && self.step_internal_anim(engine, cfg, sys, index) {
+                    self.host.ensure_anim_timer();
+                }
             }
             PopupEvent::CaretTick => {
                 if self.search_focused && self.host.visible {
@@ -1328,7 +1553,17 @@ impl NotificationFlyout {
                                 self.scroll_y = 0.0;
                                 self.hovered = None;
                                 self.hovered_card = None;
+                                let target = if t == NotifTab::History { 1.0 } else { 0.0 };
+                                if cfg.animations_enabled {
+                                    self.tab_indicator_spring.set_target(target);
+                                } else {
+                                    self.tab_indicator_spring.snap(target);
+                                }
+                                self.last_anim_tick = Instant::now();
                                 self.redraw_if_visible(engine, cfg, sys, index);
+                                if self.has_internal_anim() && !self.host.is_vsync_driven() {
+                                    self.host.ensure_anim_timer();
+                                }
                             }
                         }
                         NotifHitAct::Dnd => return NotifAction::ToggleDnd,
@@ -1381,14 +1616,34 @@ impl NotificationFlyout {
                             self.redraw_if_visible(engine, cfg, &fresh, index);
                         }
                         NotifHitAct::ToggleExpand(app_id) => {
-                            if cfg.notif_expand_groups_default {
+                            let next_expanded = if cfg.notif_expand_groups_default {
                                 if !self.collapsed_apps.remove(&app_id) {
-                                    self.collapsed_apps.insert(app_id);
+                                    self.collapsed_apps.insert(app_id.clone());
+                                    false
+                                } else {
+                                    true
                                 }
                             } else if !self.expanded_apps.remove(&app_id) {
-                                self.expanded_apps.insert(app_id);
+                                self.expanded_apps.insert(app_id.clone());
+                                true
+                            } else {
+                                false
+                            };
+                            let target = if next_expanded { 1.0 } else { 0.0 };
+                            let sp = self
+                                .group_expand_springs
+                                .entry(app_id)
+                                .or_insert_with(|| Spring::new(if next_expanded { 0.0 } else { 1.0 }, 0.24, 0.04));
+                            if cfg.animations_enabled {
+                                sp.set_target(target);
+                            } else {
+                                sp.snap(target);
                             }
+                            self.last_anim_tick = Instant::now();
                             self.redraw_if_visible(engine, cfg, sys, index);
+                            if self.has_internal_anim() && !self.host.is_vsync_driven() {
+                                self.host.ensure_anim_timer();
+                            }
                         }
                         NotifHitAct::AppMenu(app_id, app_name) => {
                             return NotifAction::ShowContextMenu(Self::build_app_menu_req(cfg, app_id, app_name));
@@ -1425,6 +1680,7 @@ impl NotificationFlyout {
     }
 }
 
+#[cfg(test)]
 fn visible_group_card_count(total: usize, expanded: bool) -> usize {
     if total == 0 {
         0
@@ -1433,6 +1689,95 @@ fn visible_group_card_count(total: usize, expanded: bool) -> usize {
     } else {
         1
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_wrapped_text_clipped_ellipsis(
+    dc: &ID2D1DeviceContext,
+    dw: &IDWriteFactory,
+    text: &str,
+    fmt: &IDWriteTextFormat,
+    x: f32,
+    y: f32,
+    w: f32,
+    max_h: f32,
+    color: Rgba,
+) {
+    if text.is_empty() || w <= 0.5 || max_h <= 0.5 {
+        return;
+    }
+
+    let draw_clipped = || draw_text_clipped(dc, text, fmt, x, y, w, max_h, color);
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let Ok(layout) = (unsafe { dw.CreateTextLayout(&wide, fmt, w, max_h) }) else {
+        return draw_clipped();
+    };
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+        return draw_clipped();
+    }
+    if metrics.height <= max_h + 0.5 {
+        unsafe {
+            dc.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + max_h,
+                },
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+        draw_text_layout(dc, &layout, x, y, color);
+        unsafe { dc.PopAxisAlignedClip() };
+        return;
+    }
+
+    let mut line_count = 0;
+    // The size query reports the required count even when the buffer is too small.
+    let _ = unsafe { layout.GetLineMetrics(None, &mut line_count) };
+    if line_count == 0 {
+        return draw_clipped();
+    }
+    let mut lines = vec![DWRITE_LINE_METRICS::default(); line_count as usize];
+    if unsafe { layout.GetLineMetrics(Some(&mut lines), &mut line_count) }.is_err()
+        || line_count == 0
+    {
+        return draw_clipped();
+    }
+
+    let mut used_h = 0.0;
+    let mut utf16_end = 0;
+    let mut last_line_start = 0;
+    for (idx, line) in lines.into_iter().take(line_count as usize).enumerate() {
+        if idx > 0 && used_h + line.height > max_h + 0.5 {
+            break;
+        }
+        used_h += line.height;
+        last_line_start = utf16_end;
+        utf16_end += line.length as usize;
+    }
+
+    let visible_h = used_h.min(max_h);
+    let mut trimmed = String::from_utf16_lossy(&wide[..utf16_end.min(wide.len())]);
+    let mut candidate = String::new();
+    for attempt in 0..=24 {
+        trimmed.truncate(trimmed.trim_end().len());
+        candidate.clear();
+        candidate.push_str(&trimmed);
+        candidate.push('\u{2026}');
+        if measure_wrapped_height(dw, &candidate, fmt, w, max_h * 2.0) <= visible_h + 0.5 {
+            break;
+        }
+        if attempt == 24 {
+            // Reserve the last line for the ellipsis if trimming cannot make room.
+            let prefix = String::from_utf16_lossy(&wide[..last_line_start.min(wide.len())]);
+            candidate = format!("{}\u{2026}", prefix.trim_end());
+            break;
+        }
+        let _ = trimmed.pop();
+    }
+    draw_text_clipped(dc, &candidate, fmt, x, y, w, visible_h, color);
 }
 
 fn measure_wrapped_height(
@@ -1488,5 +1833,28 @@ mod tests {
         assert_eq!(visible_group_card_count(5, false), 1);
         assert_eq!(visible_group_card_count(5, true), 5);
         assert_eq!(visible_group_card_count(12, true), 12);
+    }
+
+    #[test]
+    fn group_expand_spring_animates_smoothly_and_snaps_when_reduced_motion() {
+        use super::Spring;
+
+        let mut sp = Spring::new(0.0, 0.24, 0.04);
+        sp.set_target(1.0);
+        assert!(sp.step(0.016));
+        assert!(sp.value > 0.0 && sp.value < 1.0);
+        let extra_total_h = 180.0f32;
+        let mid_revealed = extra_total_h * sp.value.clamp(0.0, 1.0);
+        assert!(mid_revealed > 0.0 && mid_revealed < extra_total_h);
+
+        for _ in 0..120 {
+            sp.step(0.016);
+        }
+        assert!((sp.value - 1.0).abs() < 0.002);
+
+        // Reduced motion snaps immediately without intermediate frames
+        sp.snap(0.0);
+        assert_eq!(sp.value, 0.0);
+        assert_eq!(sp.velocity, 0.0);
     }
 }

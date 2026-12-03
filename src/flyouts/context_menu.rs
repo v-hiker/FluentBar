@@ -56,10 +56,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 use crate::config::Config;
 use crate::flyouts::{PopupCursor, PopupEvent, PopupHost};
-use crate::native::{apply_window_material, MonitorDesc};
+use crate::native::MonitorDesc;
 use crate::render::{
-    draw_bitmap, draw_flyout_surface, draw_text, draw_text_layout, fill_rect, fill_round_rect,
-    stroke_round_rect, FontBank, HitRect, RenderEngine, Rgba, ThemePalette,
+    draw_bitmap, draw_text, draw_text_layout, fill_rect, fill_round_rect, stroke_round_rect,
+    FontBank, HitRect, RenderEngine, Rgba, ThemePalette,
 };
 use crate::settings_ui::SettingsTab;
 use crate::taskbar::{IconCache, TaskbarEntry};
@@ -114,6 +114,7 @@ pub enum ContextMenuAction {
     ToggleBarStyle,
     SetMonitorLayout(crate::config::SysMonitorLayout),
     RestartApp,
+    RescanTrayIcons,
     RestoreNativeAndExit,
     ToggleDnd,
     ToggleImeZhEn,
@@ -165,6 +166,25 @@ pub enum ContextMenuAction {
     WindowMinimize(isize),
     WindowMaximizeOrRestore(isize),
     UninstallApp(crate::services::uninstall::AppUninstallTarget),
+}
+
+impl ContextMenuAction {
+    pub(crate) fn grants_external_foreground(&self) -> bool {
+        matches!(
+            self,
+            Self::LaunchApp(_)
+                | Self::LaunchJumpListItem(_)
+                | Self::OpenUri(_)
+                | Self::OpenCmd(_)
+                | Self::OpenSystemTool(_)
+                | Self::StartLaunch(_)
+                | Self::StartRevealFolder(_)
+                | Self::OpenAppNotifSettings(_, _)
+                | Self::NotifOpenUrl(_)
+                | Self::RunAsAdmin(_)
+                | Self::ShowProperties(_)
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -416,6 +436,16 @@ impl ModernContextMenu {
         self.host.visible || self.sub_host.visible
     }
 
+    pub fn is_animating(&self) -> bool {
+        self.host.is_animating() || self.sub_host.is_animating()
+    }
+
+    pub fn tick_vsync(&mut self) -> bool {
+        let main_anim = self.host.tick_vsync();
+        let sub_anim = self.sub_host.tick_vsync();
+        main_anim || sub_anim
+    }
+
     pub fn owns_hwnd(&self, hwnd: HWND) -> bool {
         self.host.hwnd == hwnd || self.sub_host.hwnd == hwnd
     }
@@ -447,6 +477,7 @@ impl ModernContextMenu {
         cfg: &Config,
         req: ContextMenuRequest,
         mon: &MonitorDesc,
+        animate_open: bool,
     ) {
         self.close_submenu();
         self.host.begin_show_round();
@@ -458,9 +489,9 @@ impl ModernContextMenu {
         self.scroll_y = 0.0;
         self.last_mon = Some(mon.clone());
         self.render(engine, cfg, mon);
-        if !self.host.try_present_and_show(true, cfg.animations_enabled) {
+        if !self.host.try_present_and_show(true, animate_open) {
             self.render(engine, cfg, mon);
-            if !self.host.try_present_and_show(true, cfg.animations_enabled) {
+            if !self.host.try_present_and_show(true, animate_open) {
                 self.host.schedule_recover_retry();
             }
         }
@@ -499,11 +530,11 @@ impl ModernContextMenu {
         if !self.host.visible {
             return;
         }
-        apply_window_material(self.host.hwnd, cfg.is_dark(), cfg.material, true);
+        self.host.sync_material(cfg);
         self.redraw(engine, cfg);
         self.present_after_redraw(engine, cfg);
         if self.sub_host.visible {
-            apply_window_material(self.sub_host.hwnd, cfg.is_dark(), cfg.material, true);
+            self.sub_host.sync_material(cfg);
             self.redraw_submenu(engine, cfg);
             self.present_submenu_after_redraw(engine, cfg);
         }
@@ -724,7 +755,7 @@ impl ModernContextMenu {
     ) {
         let wf = viewport_w as f32;
         let hf = viewport_h as f32;
-        let pal = ThemePalette::from_config(cfg);
+        let pal = ThemePalette::for_flyout(cfg);
         let dark = cfg.is_dark();
 
         let clip_top = 4.0f32;
@@ -739,9 +770,8 @@ impl ModernContextMenu {
             icons.clear();
         }
         host.begin_draw();
+        host.draw_surface(wf, hf, pal.flyout_tint, &pal, cfg.effective_flyout_material());
         let dc = &host.surface.dc;
-
-        draw_flyout_surface(dc, wf, hf, pal.flyout_tint, &pal, cfg.material);
 
         unsafe {
             dc.PushAxisAlignedClip(
@@ -785,8 +815,8 @@ impl ModernContextMenu {
                         let sw_h = 18.0f32;
                         let sw_x = r.x + r.w - sw_w - MENU_SWITCH_INSET;
                         let sw_y = r.y + (r.h - sw_h) * 0.5;
-                        let sw_hot = active_hit.is_some_and(|h| hits.get(h).is_some_and(|(_, i, t)| *i == idx && *t));
-                        let row_hot = active_hit.is_some_and(|h| h == row_hit_idx);
+                        let sw_hot = active_hit == Some(row_hit_idx + 1);
+                        let row_hot = active_hit == Some(row_hit_idx);
                         if *checked {
                             let (bg, border) =
                                 checked_row_colors(pal.accent, dark, false, row_hot || sw_hot);
@@ -1593,6 +1623,13 @@ impl ModernContextMenu {
                 ContextMenuSideEffect::Execute(act)
             }
             Some(act) => {
+                if act.grants_external_foreground() {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                            windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                        );
+                    }
+                }
                 self.close_menu();
                 ContextMenuSideEffect::Execute(act)
             }
@@ -1660,6 +1697,13 @@ impl ModernContextMenu {
             }
             Some(act @ ContextMenuAction::ToggleImeProfile { .. }) => ContextMenuSideEffect::Execute(act),
             Some(act) => {
+                if act.grants_external_foreground() {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                            windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                        );
+                    }
+                }
                 self.close_menu();
                 ContextMenuSideEffect::Execute(act)
             }
@@ -2186,5 +2230,33 @@ mod tests {
         let _ = menu.handle_event(PopupEvent::RefreshTick, &engine, &cfg);
         assert!(menu.sub_items.is_empty());
         assert_eq!(menu.hovered, Some(1));
+    }
+
+    #[test]
+    fn grants_external_foreground_matches_launch_actions_only() {
+        let jl = ContextMenuAction::LaunchJumpListItem(crate::taskbar::jumplist::JumpListLaunch {
+            program: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+            args: "--incognito".into(),
+            working_dir: String::new(),
+            target: String::new(),
+            is_folder: false,
+            aumid: None,
+        });
+        assert!(jl.grants_external_foreground());
+        let entry = TaskbarEntry {
+            key: "chrome.exe".into(),
+            label: "Google Chrome".into(),
+            pinned: None,
+            windows: Vec::new(),
+            icon_source: String::new(),
+            icon_hwnd: 0,
+            any_active: false,
+            any_flashing: false,
+        };
+        assert!(ContextMenuAction::LaunchApp(entry).grants_external_foreground());
+        assert!(ContextMenuAction::StartLaunch(PathBuf::from(r"C:\app.lnk")).grants_external_foreground());
+        assert!(!ContextMenuAction::ToggleDnd.grants_external_foreground());
+        assert!(!ContextMenuAction::OpenFluentSettings(SettingsTab::Material).grants_external_foreground());
+        assert!(!ContextMenuAction::CloseAppWindows(vec![123]).grants_external_foreground());
     }
 }

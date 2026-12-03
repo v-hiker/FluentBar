@@ -9,6 +9,9 @@ mod keyboard;
 use crate::accessibility::Role;
 mod components;
 
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::os::windows::io::AsRawHandle;
 use std::sync::{Arc, Mutex};
@@ -52,9 +55,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{
     BackdropMaterial, BarEdge, BarStyle, CalendarMonthMode, CalendarPanelLayout, ComponentScope,
     Config, DockAnimPreset, GlassTintPreset, HotkeyBinding, HotkeyConfig, IconAlign, LanguagePref,
-    MiddleClickAction, MultiMonitorMode, NotifBadgeStyle, QuickTileKind, SolidColorPreset,
-    StartMenuLayout, SysMonitorLayout, SysMonitorMetric, TaskbarOverflowMode, ThemeMode,
-    TrayOverflowLayout, UpdateChannel, UpdateRoute, WindowAnimStyle, WindowScope,
+    MiddleClickAction, MultiMonitorMode, NotifBadgeStyle, NotificationIconEffect, QuickTileKind,
+    SolidColorPreset, StartMenuLayout, SysMonitorLayout, SysMonitorMetric, TaskbarOverflowMode,
+    ThemeMode, TrayNotificationEffect, TrayOverflowLayout, UpdateChannel, UpdateRoute,
+    WindowAnimStyle, WindowScope,
 };
 use crate::flyouts::calendar::draw_analog_clock;
 use crate::i18n::{strings, Lang, Strings};
@@ -83,13 +87,13 @@ use crate::taskbar::ime::{
 use crate::taskbar::plugins::TaskbarDrawingStatus;
 use crate::render::motion::{sample_spring_curve, Spring};
 use crate::render::{
-    create_batten_app_hicon, draw_bitmap, draw_dnd_bell_zz, draw_drag_grip,
-    draw_fluent_nav_indicator, draw_fluent_slider, draw_fluent_toggle, draw_glass_surface,
-    draw_polyline, draw_soft_shadow, draw_text, draw_wallpaper_cover,
-    draw_wallpaper_crop_rounded, draw_win11_search_icon, draw_win11_start_emblem, fill_circle,
-    fill_rect, fill_round_rect, load_wallpaper_d2d_bitmap, load_wallpaper_preview_triple,
-    query_monitor_wallpaper_info, stroke_circle, stroke_round_rect, ControlVisualState,
-    DCompSurface, HitRect, RenderEngine, Rgba, ThemePalette, WallpaperSnapshot, WallpaperSource,
+    create_batten_app_hicon, draw_animated_chevron, draw_bitmap, draw_dnd_bell_zz, draw_drag_grip,
+    draw_fluent_nav_indicator, draw_fluent_slider_animated, draw_fluent_toggle, draw_glass_surface,
+    draw_polyline, draw_soft_shadow, draw_text, draw_wallpaper_cover, draw_wallpaper_crop_rounded,
+    draw_win11_search_icon, draw_win11_start_emblem, fill_circle, fill_rect, fill_round_rect,
+    load_wallpaper_d2d_bitmap, load_wallpaper_preview_triple, query_monitor_wallpaper_info,
+    stroke_circle, stroke_round_rect, ControlVisualState, DCompSurface, HitRect, RenderEngine,
+    Rgba, ThemePalette, WallpaperSnapshot, WallpaperSource,
 };
 use crate::taskbar::monitor::{
     compute_monitor_width, draw_monitor_strip_fitted, metric_chip_label, metric_live_short,
@@ -118,6 +122,48 @@ const INSPECTOR_W: f32 = 352.0;
 
 thread_local! {
     static RENDER_LANGUAGE: std::cell::Cell<Lang> = const { std::cell::Cell::new(Lang::ZhCn) };
+    static ACTIVE_UI_ANIM: std::cell::RefCell<Option<(UiAnimState, bool)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(in crate::settings_ui) fn with_ui_anim<R>(
+    fallback: R,
+    f: impl FnOnce(&mut UiAnimState, bool) -> R,
+) -> R {
+    ACTIVE_UI_ANIM.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some((ref mut anim, enabled)) = *guard {
+                return f(anim, enabled);
+            }
+        }
+        fallback
+    })
+}
+
+struct UiAnimGuard<'a>(&'a mut UiAnimState);
+
+impl<'a> UiAnimGuard<'a> {
+    fn enter(state: &'a mut UiAnimState, animations_enabled: bool) -> Self {
+        let taken = std::mem::take(state);
+        ACTIVE_UI_ANIM.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                *guard = Some((taken, animations_enabled));
+            }
+        });
+        Self(state)
+    }
+}
+
+impl Drop for UiAnimGuard<'_> {
+    fn drop(&mut self) {
+        ACTIVE_UI_ANIM.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some((taken, _)) = guard.take() {
+                    *self.0 = taken;
+                }
+            }
+        });
+    }
 }
 
 const WM_CHAR_MSG: u32 = 0x0102;
@@ -151,13 +197,16 @@ pub enum SettingsTab {
     About,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ComboId {
     Language,
     Material,
     DockPreset,
     WinAnim,
+    NotificationIconEffect,
+    TrayNotificationEffect,
     MiddleClickAction,
+    FlyoutMaterial,
     ClockTimeFmt,
     ClockDateFmt,
     CalendarWeekStart,
@@ -168,6 +217,7 @@ enum ComboId {
     UpdateChannel,
     UpdateRoute,
     UpdateProxy,
+    NotifHistoryLimit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +298,16 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         scroll_bottom: false,
     },
     SettingsSearchEntry {
+        tab: SettingsTab::Material,
+        icon: "\u{E790}",
+        title_zh: "浮层面板独立材质设置",
+        title_en: "Independent Flyout Material",
+        desc_zh: "默认跟随任务栏并增强可读性；开启后可单独调节开始菜单与托盘弹窗材质、透明度及模糊",
+        desc_en: "Follows taskbar by default with optical legibility veil; enable to override Start & flyout backdrop",
+        keywords: "flyout start menu tray popup backdrop material opacity blur 浮层 弹窗 开始菜单 托盘 独立 透字",
+        scroll_bottom: true,
+    },
+    SettingsSearchEntry {
         tab: SettingsTab::Shape,
         icon: "\u{E8A1}",
         title_zh: "任务栏形态（Win11 全宽 / 悬浮 Dock）",
@@ -282,9 +342,9 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         icon: "\u{E945}",
         title_zh: "悬停波浪放大与弹簧动效",
         title_en: "Dock Magnification & Spring Motion",
-        desc_zh: "开启 Dock 鱼眼放大、弹簧响应速度、回弹幅度与悬停弹跳",
-        desc_en: "Dock magnification, spring response, bounce and hover jump",
-        keywords: "zoom magnification spring wave bounce preset 放大 弹簧 波浪 弹跳",
+        desc_zh: "开启主屏与副屏 Dock 鱼眼放大、弹簧响应速度、回弹幅度与悬停弹跳",
+        desc_en: "Primary/secondary Dock magnification, spring response, bounce and hover jump",
+        keywords: "zoom magnification spring wave bounce preset secondary 放大 副屏 弹簧 波浪 弹跳",
         scroll_bottom: false,
     },
     SettingsSearchEntry {
@@ -295,6 +355,16 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         desc_zh: "选择系统原生、macOS 神奇 / 缩放 / 吸入效果或极速无动画",
         desc_en: "Pick Native, MacGenie, MacScale, MacSuck or Instant",
         keywords: "genie suck scale window anim minimize 动画 神奇 缩放 吸入 最小化",
+        scroll_bottom: true,
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Taskbar,
+        icon: "\u{E945}",
+        title_zh: "任务栏与托盘消息提醒",
+        title_en: "Taskbar & Tray Message Alerts",
+        desc_zh: "分别设置任务栏应用底色高亮/跳动与托盘图标原生闪烁",
+        desc_en: "Configure taskbar app highlight/bounce and tray native blink separately",
+        keywords: "notification attention tray highlight blink bounce 消息 提醒 托盘 底色 高亮 闪烁 跳动",
         scroll_bottom: true,
     },
     SettingsSearchEntry {
@@ -380,11 +450,11 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Notifications,
         icon: "\u{EA8F}",
-        title_zh: "勿扰模式、通知角标样式、面板宽度与分组",
-        title_en: "Do Not Disturb, Notification Badge, Width & Grouping",
-        desc_zh: "配置任务栏通知角标样式、面板宽度、按应用聚合与预览图片开关",
-        desc_en: "Configure taskbar badge style, panel width, app grouping and card images",
-        keywords: "notification dnd badge dot width group image 通知 勿扰 角标 圆点 宽度 分组 聚合 图片",
+        title_zh: "勿扰模式、通知角标样式、分组与历史保留上限",
+        title_en: "Do Not Disturb, Notification Badge, Grouping & History Limit",
+        desc_zh: "配置任务栏通知角标样式、面板宽度、按应用聚合、预览图片及历史通知保留条数",
+        desc_en: "Configure badge style, panel width, grouping, card images, and history retention limit",
+        keywords: "notification dnd badge dot width group image history limit retention 通知 勿扰 角标 圆点 宽度 分组 聚合 图片 历史 保留 上限 条数",
         scroll_bottom: false,
     },
     SettingsSearchEntry {
@@ -513,6 +583,240 @@ struct OpenComboMenu {
     options: Vec<ComboOption>,
 }
 
+pub(in crate::settings_ui) struct UiAnimState {
+    nav_width: Spring,
+    nav_width_inited: bool,
+    nav_indicator_y: Spring,
+    nav_indicator_h: Spring,
+    nav_indicator_inited: bool,
+    last_nav_scroll_y: f32,
+    combo_chevrons: HashMap<ComboId, Spring>,
+    combo_popup_open: Spring,
+    closing_combo: Option<OpenComboMenu>,
+    toggles: HashMap<u64, Spring>,
+    seg_pills: HashMap<u64, (Spring, Spring)>,
+    slider_hover: HashMap<u64, Spring>,
+    slider_press: HashMap<u64, Spring>,
+}
+
+impl Default for UiAnimState {
+    fn default() -> Self {
+        Self {
+            nav_width: Spring::new(0.0, 0.22, 0.03),
+            nav_width_inited: false,
+            nav_indicator_y: Spring::new(0.0, 0.20, 0.06),
+            nav_indicator_h: Spring::new(16.0, 0.20, 0.06),
+            nav_indicator_inited: false,
+            last_nav_scroll_y: 0.0,
+            combo_chevrons: HashMap::new(),
+            combo_popup_open: Spring::new(0.0, 0.19, 0.04),
+            closing_combo: None,
+            toggles: HashMap::new(),
+            seg_pills: HashMap::new(),
+            slider_hover: HashMap::new(),
+            slider_press: HashMap::new(),
+        }
+    }
+}
+
+impl UiAnimState {
+    pub(in crate::settings_ui) fn hash_key<T: Hash>(value: &T) -> u64 {
+        let mut h = DefaultHasher::new();
+        value.hash(&mut h);
+        h.finish()
+    }
+
+    pub(in crate::settings_ui) fn toggle_progress(&mut self, key: u64, on: bool, animate: bool) -> f32 {
+        let target = if on { 1.0 } else { 0.0 };
+        let sp = self
+            .toggles
+            .entry(key)
+            .or_insert_with(|| Spring::new(target, 0.20, 0.06));
+        if animate {
+            sp.set_target(target);
+        } else {
+            sp.snap(target);
+        }
+        sp.value.clamp(0.0, 1.0)
+    }
+
+    fn combo_open_progress(&mut self, id: ComboId, is_open: bool, animate: bool) -> f32 {
+        let target = if is_open { 1.0 } else { 0.0 };
+        let sp = self
+            .combo_chevrons
+            .entry(id)
+            .or_insert_with(|| Spring::new(target, 0.20, 0.06));
+        if animate {
+            sp.set_target(target);
+        } else {
+            sp.snap(target);
+        }
+        sp.value.clamp(0.0, 1.0)
+    }
+
+    fn slider_visual_weights(
+        &mut self,
+        key: u64,
+        state: ControlVisualState,
+        animate: bool,
+    ) -> (f32, f32) {
+        let h_target = if state == ControlVisualState::Hover { 1.0 } else { 0.0 };
+        let p_target = if matches!(state, ControlVisualState::Pressed | ControlVisualState::Dragging) {
+            1.0
+        } else {
+            0.0
+        };
+        let h_sp = self
+            .slider_hover
+            .entry(key)
+            .or_insert_with(|| Spring::new(h_target, 0.14, 0.0));
+        let p_sp = self
+            .slider_press
+            .entry(key)
+            .or_insert_with(|| Spring::new(p_target, 0.14, 0.0));
+        if animate {
+            h_sp.set_target(h_target);
+            p_sp.set_target(p_target);
+        } else {
+            h_sp.snap(h_target);
+            p_sp.snap(p_target);
+        }
+        (h_sp.value.clamp(0.0, 1.0), p_sp.value.clamp(0.0, 1.0))
+    }
+
+    fn seg_pill_bounds(
+        &mut self,
+        key: u64,
+        target_rel_x: f32,
+        target_w: f32,
+        animate: bool,
+    ) -> (f32, f32) {
+        let (x_sp, w_sp) = self
+            .seg_pills
+            .entry(key)
+            .or_insert_with(|| (Spring::new(target_rel_x, 0.20, 0.05), Spring::new(target_w, 0.20, 0.05)));
+        if !animate {
+            x_sp.snap(target_rel_x);
+            w_sp.snap(target_w);
+        } else {
+            x_sp.set_target(target_rel_x);
+            w_sp.set_target(target_w);
+        }
+        (x_sp.value, w_sp.value.max(4.0))
+    }
+
+    fn step(&mut self, dt: f32, animate: bool) -> bool {
+        if !animate {
+            let mut snapped = false;
+            let mut snap_sp = |sp: &mut Spring, px: bool| {
+                let eps = if px { 0.25 } else { 0.002 };
+                let veps = if px { 0.5 } else { 0.01 };
+                if (sp.value - sp.target).abs() >= eps || sp.velocity.abs() >= veps {
+                    let t = sp.target;
+                    sp.snap(t);
+                    snapped = true;
+                }
+            };
+            snap_sp(&mut self.nav_width, true);
+            snap_sp(&mut self.nav_indicator_y, true);
+            snap_sp(&mut self.nav_indicator_h, true);
+            snap_sp(&mut self.combo_popup_open, false);
+            for sp in self.combo_chevrons.values_mut() {
+                snap_sp(sp, false);
+            }
+            for sp in self.toggles.values_mut() {
+                snap_sp(sp, false);
+            }
+            for (x_sp, w_sp) in self.seg_pills.values_mut() {
+                snap_sp(x_sp, true);
+                snap_sp(w_sp, true);
+            }
+            for sp in self.slider_hover.values_mut() {
+                snap_sp(sp, false);
+            }
+            for sp in self.slider_press.values_mut() {
+                snap_sp(sp, false);
+            }
+            if self.closing_combo.take().is_some() {
+                self.combo_popup_open.snap(0.0);
+                snapped = true;
+            }
+            return snapped;
+        }
+
+        let mut moving = false;
+        let step_px = |sp: &mut Spring| -> bool {
+            let m = sp.step(dt);
+            if (sp.value - sp.target).abs() < 0.25 && sp.velocity.abs() < 0.5 {
+                let t = sp.target;
+                sp.snap(t);
+                false
+            } else {
+                m
+            }
+        };
+        if self.nav_width_inited {
+            moving |= step_px(&mut self.nav_width);
+        }
+        if self.nav_indicator_inited {
+            moving |= step_px(&mut self.nav_indicator_y);
+            moving |= step_px(&mut self.nav_indicator_h);
+        }
+        moving |= self.combo_popup_open.step(dt);
+        if self.closing_combo.is_some()
+            && self.combo_popup_open.target <= 0.01
+            && self.combo_popup_open.value <= 0.01
+        {
+            self.closing_combo = None;
+            self.combo_popup_open.snap(0.0);
+        }
+        for sp in self.combo_chevrons.values_mut() {
+            moving |= sp.step(dt);
+        }
+        for sp in self.toggles.values_mut() {
+            moving |= sp.step(dt);
+        }
+        for (x_sp, w_sp) in self.seg_pills.values_mut() {
+            moving |= step_px(x_sp);
+            moving |= step_px(w_sp);
+        }
+        for sp in self.slider_hover.values_mut() {
+            moving |= sp.step(dt);
+        }
+        for sp in self.slider_press.values_mut() {
+            moving |= sp.step(dt);
+        }
+        moving
+    }
+
+    fn is_animating(&self) -> bool {
+        let unit = |sp: &Spring| (sp.value - sp.target).abs() >= 0.002 || sp.velocity.abs() >= 0.01;
+        let px = |sp: &Spring| (sp.value - sp.target).abs() >= 0.25 || sp.velocity.abs() >= 0.5;
+        (self.nav_width_inited && px(&self.nav_width))
+            || (self.nav_indicator_inited && (px(&self.nav_indicator_y) || px(&self.nav_indicator_h)))
+            || unit(&self.combo_popup_open)
+            || self.combo_chevrons.values().any(unit)
+            || self.toggles.values().any(unit)
+            || self.seg_pills.values().any(|(x, w)| px(x) || px(w))
+            || self.slider_hover.values().any(unit)
+            || self.slider_press.values().any(unit)
+    }
+
+    fn clear_page_controls(&mut self) {
+        self.combo_chevrons.clear();
+        self.toggles.clear();
+        self.seg_pills.clear();
+        self.slider_hover.clear();
+        self.slider_press.clear();
+        self.cancel_closing_combo();
+    }
+
+    fn cancel_closing_combo(&mut self) {
+        self.closing_combo = None;
+        self.combo_popup_open.snap(0.0);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecordTarget {
     Launcher,
@@ -559,6 +863,10 @@ enum SettingAct {
     ToggleLiquidSpecular,
     Opacity,
     GlassBlur,
+    ToggleFlyoutMaterialIndependent,
+    FlyoutMaterial(BackdropMaterial),
+    FlyoutOpacity,
+    FlyoutGlassBlur,
     MicaTint,
     DockShadow,
     DockHighlight,
@@ -572,6 +880,7 @@ enum SettingAct {
     DockMargin,
     DockPadding,
     ToggleZoom,
+    ToggleZoomSecondary,
     DockPreset(DockAnimPreset),
     ZoomScale,
     ZoomRadius,
@@ -581,6 +890,8 @@ enum SettingAct {
     HoverBounceDelay,
     HoverBounceHeight,
     WinAnim(WindowAnimStyle),
+    NotificationIconEffect(NotificationIconEffect),
+    TrayNotificationEffect(TrayNotificationEffect),
     ToggleAnimations,
     ToggleBounce,
     ToggleThumbs,
@@ -617,6 +928,7 @@ enum SettingAct {
     ToggleNotifGroupByApp,
     ToggleNotifExpandGroupsDefault,
     ToggleNotifShowImages,
+    NotifHistoryLimit(usize),
     ToggleClockShowDate,
     ToggleClockSingleLine,
     CalendarPanelLayoutMode(CalendarPanelLayout),
@@ -691,6 +1003,8 @@ enum SettingAct {
     ResetPage(SettingsTab),
     ResetOpacity,
     ResetGlassBlur,
+    ResetFlyoutOpacity,
+    ResetFlyoutGlassBlur,
     ResetMicaTint,
     ResetDockShadow,
     ResetDockHighlight,
@@ -1093,7 +1407,7 @@ pub struct SettingsWindow {
     open_combo_popup_rect: Option<HitRect>,
     open_combo_trigger_rect: Option<HitRect>,
     popup_hit_start: Option<usize>,
-    live_sys: SystemState,
+    live_sys: Arc<SystemState>,
     navigation_layout: NavigationLayout,
     navigation_resize: Option<NavigationResize>,
     nav_divider_hovered: bool,
@@ -1120,6 +1434,7 @@ pub struct SettingsWindow {
     ime_feedback: Option<(String, bool)>,
     reorder_drag: Option<ReorderDragState>,
     reorder_list_meta: Option<ReorderListMeta>,
+    ui_anim: UiAnimState,
 }
 
 impl SettingsWindow {
@@ -1272,7 +1587,7 @@ impl SettingsWindow {
                 open_combo_popup_rect: None,
                 open_combo_trigger_rect: None,
                 popup_hit_start: None,
-                live_sys: SystemState::default(),
+                live_sys: Arc::new(SystemState::default()),
                 navigation_layout: NavigationLayout::default(),
                 navigation_resize: None,
                 nav_divider_hovered: false,
@@ -1297,6 +1612,7 @@ impl SettingsWindow {
                 ime_feedback: None,
                 reorder_drag: None,
                 reorder_list_meta: None,
+                ui_anim: UiAnimState::default(),
             })
         }
     }
@@ -1352,8 +1668,8 @@ impl SettingsWindow {
         changed
     }
 
-    pub fn set_live_system_state(&mut self, sys: SystemState) {
-        self.live_sys = sys;
+    pub fn set_live_system_state(&mut self, sys: impl Into<Arc<SystemState>>) {
+        self.live_sys = sys.into();
     }
 
     pub fn sync_external_saved(&mut self, saved: &Config) {
@@ -1368,8 +1684,7 @@ impl SettingsWindow {
             base.taskbar_order = saved.taskbar_order.clone();
             base.app_order_moves = saved.app_order_moves.clone();
             base.start_all_apps_grid = saved.start_all_apps_grid;
-            base.start_pinned_items = saved.start_pinned_items.clone();
-            base.start_pinned_customized = saved.start_pinned_customized;
+            base.sync_start_pins_from(saved);
             base.quick_tiles = saved.quick_tiles.clone();
             base.bar_style = saved.bar_style;
             base.show_sys_monitor = saved.show_sys_monitor;
@@ -1869,6 +2184,7 @@ impl SettingsWindow {
             self.pending_scroll_bottom = false;
             self.preview_cursor_x = None;
             self.preview_hover_slot = None;
+            self.ui_anim.clear_page_controls();
             self.stop_anim_timer();
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_WALLPAPER_RETRY);
@@ -1918,6 +2234,9 @@ impl SettingsWindow {
         let ok = res.is_ok() && !self.surface.needs_recover_redraw;
         if self.surface.needs_recover_redraw {
             self.surface.needs_recover_redraw = false;
+        }
+        if cfg.animations_enabled && self.ui_anim.is_animating() {
+            self.ensure_anim_timer();
         }
         ok
     }
@@ -2527,8 +2846,19 @@ impl SettingsWindow {
         );
         let insp_w = Self::compute_inspector_w(wf, has_preview);
         let wide_split = insp_w > 0.0;
-        let nav_w = self.navigation_layout.width(wf, insp_w);
+        let target_nav_w = self.navigation_layout.width(wf, insp_w);
+        if !self.ui_anim.nav_width_inited
+            || self.navigation_resize.is_some()
+            || !cfg.animations_enabled
+        {
+            self.ui_anim.nav_width.snap(target_nav_w);
+            self.ui_anim.nav_width_inited = true;
+        } else {
+            self.ui_anim.nav_width.set_target(target_nav_w);
+        }
+        let nav_w = self.ui_anim.nav_width.value;
         let compact_nav = nav_w < 100.0;
+        let nav_label_alpha = ((nav_w - NAV_COLLAPSED_W - 24.0) / 76.0).clamp(0.0, 1.0);
         let center_x = nav_w;
         let center_w = (wf - nav_w - insp_w).max(120.0);
         let insp_x = wf - insp_w;
@@ -2561,7 +2891,7 @@ impl SettingsWindow {
         let running_exes = self.running_exes.clone();
         let taskbar_drawings = self.taskbar_drawings.clone();
         let open_combo = self.open_combo;
-        let live_sys = self.live_sys.clone();
+        let live_sys = Arc::clone(&self.live_sys);
         let mut pending_combo: Option<OpenComboMenu> = None;
         let reorder_drag = self.reorder_drag;
         self.reorder_list_meta = None;
@@ -3067,6 +3397,7 @@ impl SettingsWindow {
         }
 
         let mut ny = nav_list_top + 4.0 - self.nav_scroll_y;
+        let mut active_nav_rect: Option<HitRect> = None;
         for (idx, (tb, icon, label, sub)) in nav_items.into_iter().enumerate() {
             if idx == 3 || idx == 10 || idx == 14 {
                 let pad_d = if compact_nav { 8.0 } else { 14.0 };
@@ -3075,16 +3406,18 @@ impl SettingsWindow {
             }
             if !compact_nav {
                 if let Some(hdr) = nav_section_hdr(idx) {
-                    draw_text(
-                        dc,
-                        hdr,
-                        &engine.fonts.caption_bold_left,
-                        18.0,
-                        ny + 2.0,
-                        (nav_w - 28.0).max(20.0),
-                        18.0,
-                        fc.ink_secondary.with_alpha(0.75),
-                    );
+                    if nav_label_alpha > 0.01 {
+                        draw_text(
+                            dc,
+                            hdr,
+                            &engine.fonts.caption_bold_left,
+                            18.0,
+                            ny + 2.0,
+                            (nav_w - 28.0).max(20.0),
+                            18.0,
+                            fc.ink_secondary.with_alpha(0.75 * nav_label_alpha),
+                        );
+                    }
                     ny += 22.0;
                 }
             }
@@ -3106,7 +3439,7 @@ impl SettingsWindow {
                     fc.nav_selected
                 };
                 fill_round_rect(dc, r.x, r.y, r.w, r.h, 4.0, bg);
-                draw_fluent_nav_indicator(dc, r.x + 2.0, r.y, r.h, fc.accent);
+                active_nav_rect = Some(r);
             } else if st_nav == ControlVisualState::Hover {
                 fill_round_rect(dc, r.x, r.y, r.w, r.h, 4.0, fc.nav_hover);
             } else if st_nav == ControlVisualState::Pressed {
@@ -3122,23 +3455,25 @@ impl SettingsWindow {
                 }
             } else {
                 let ix = if sub { r.x + 18.0 } else { r.x + 12.0 };
-                let fg_lb = fc.ink_primary;
+                let fg_lb = fc.ink_primary.with_alpha(fc.ink_primary.a * nav_label_alpha);
                 draw_text(dc, icon, &engine.fonts.icon_sm, ix, r.y, 18.0, r.h, fg_ic);
-                draw_text(
-                    dc,
-                    label,
-                    if active {
-                        &engine.fonts.body_bold_left
-                    } else {
-                        &engine.fonts.body_left
-                    },
-                    ix + 24.0,
-                    r.y,
-                    (r.w - (ix - r.x) - if show_upd_dot { 40.0 } else { 28.0 }).max(12.0),
-                    r.h,
-                    fg_lb,
-                );
-                if show_upd_dot {
+                if nav_label_alpha > 0.01 {
+                    draw_text(
+                        dc,
+                        label,
+                        if active {
+                            &engine.fonts.body_bold_left
+                        } else {
+                            &engine.fonts.body_left
+                        },
+                        ix + 24.0,
+                        r.y,
+                        (r.w - (ix - r.x) - if show_upd_dot { 40.0 } else { 28.0 }).max(12.0),
+                        r.h,
+                        fg_lb,
+                    );
+                }
+                if show_upd_dot && nav_label_alpha > 0.25 {
                     fill_round_rect(
                         dc,
                         r.x + r.w - 14.0,
@@ -3146,7 +3481,7 @@ impl SettingsWindow {
                         6.0,
                         6.0,
                         3.0,
-                        Rgba::new(34, 197, 94, 1.0),
+                        Rgba::new(34, 197, 94, nav_label_alpha),
                     );
                 }
             }
@@ -3161,6 +3496,28 @@ impl SettingsWindow {
                 });
             }
             ny += h_item + 3.0;
+        }
+        let nav_scroll_dy = self.nav_scroll_y - self.ui_anim.last_nav_scroll_y;
+        self.ui_anim.last_nav_scroll_y = self.nav_scroll_y;
+        if nav_scroll_dy.abs() > 0.01 && self.ui_anim.nav_indicator_inited {
+            self.ui_anim.nav_indicator_y.value -= nav_scroll_dy;
+            self.ui_anim.nav_indicator_y.target -= nav_scroll_dy;
+        }
+        if let Some(ar) = active_nav_rect {
+            let base_ih = 16.0f32.min((ar.h - 8.0).max(10.0));
+            let target_cy = ar.y + ar.h * 0.5;
+            if !self.ui_anim.nav_indicator_inited || !cfg.animations_enabled {
+                self.ui_anim.nav_indicator_y.snap(target_cy);
+                self.ui_anim.nav_indicator_h.snap(base_ih);
+                self.ui_anim.nav_indicator_inited = true;
+            } else {
+                self.ui_anim.nav_indicator_y.set_target(target_cy);
+                self.ui_anim.nav_indicator_h.set_target(base_ih);
+            }
+            let stretch = (self.ui_anim.nav_indicator_y.velocity.abs() * 0.012).min(14.0);
+            let ih = (self.ui_anim.nav_indicator_h.value + stretch).max(8.0);
+            let iy = self.ui_anim.nav_indicator_y.value - ih * 0.5;
+            fill_round_rect(dc, ar.x + 2.0, iy, 3.0, ih, 1.5, fc.accent);
         }
         unsafe {
             dc.PopAxisAlignedClip();
@@ -3287,6 +3644,7 @@ impl SettingsWindow {
         let (stage_x, stage_w) = Self::compute_stage_geom(center_x, center_w, has_preview);
         let c_clip = (c_clip_top, c_clip_bottom);
         let center_hits_start = self.hits.len();
+        let ui_anim_guard = UiAnimGuard::enter(&mut self.ui_anim, cfg.animations_enabled);
         if self.manager_page.is_some() {
             let parent = Self::tab_display_name(tab, s);
             Self::draw_manager_back(&mut self.hits, c_clip, engine, dc, &fc, lang, parent,
@@ -3797,57 +4155,110 @@ impl SettingsWindow {
             }
         }
 
+        drop(ui_anim_guard);
+
         // 7. WinUI 3 ComboBox Floating Dropdown Overlay (drawn topmost, above scroll clips & dividers)
         self.open_combo_popup_rect = None;
         self.open_combo_trigger_rect = None;
         self.popup_hit_start = None;
-        if let Some(menu) = pending_combo {
+        let combo_draw = if let Some(menu) = pending_combo {
+            self.ui_anim.closing_combo = Some(menu.clone());
+            if cfg.animations_enabled {
+                self.ui_anim.combo_popup_open.set_target(1.0);
+            } else {
+                self.ui_anim.combo_popup_open.snap(1.0);
+            }
+            Some((menu, true))
+        } else if let Some(menu) = self.ui_anim.closing_combo.clone() {
+            if !cfg.animations_enabled {
+                self.ui_anim.cancel_closing_combo();
+                None
+            } else {
+                self.ui_anim.combo_popup_open.set_target(0.0);
+                if self.ui_anim.combo_popup_open.value > 0.01 {
+                    Some((menu, false))
+                } else {
+                    self.ui_anim.closing_combo = None;
+                    self.ui_anim.combo_popup_open.snap(0.0);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some((menu, interactive)) = combo_draw {
             let pop_r = Self::compute_dropdown_popup_rect(menu.trigger_rect, menu.options.len(), wf, hf);
-            self.open_combo_popup_rect = Some(pop_r);
-            self.open_combo_trigger_rect = Some(menu.trigger_rect);
-            self.popup_hit_start = Some(self.hits.len());
+            let p = self.ui_anim.combo_popup_open.value.clamp(0.0, 1.0);
+            let opens_down = pop_r.y >= menu.trigger_rect.y;
+            let vis_h = (pop_r.h * p).max(2.0);
+            let vis_y = if opens_down { pop_r.y } else { pop_r.y + pop_r.h - vis_h };
+            let slide_dy = if opens_down { -(1.0 - p) * 8.0 } else { (1.0 - p) * 8.0 };
+            let alpha_mul = p.sqrt();
+            if interactive {
+                self.open_combo_popup_rect = Some(pop_r);
+                self.open_combo_trigger_rect = Some(menu.trigger_rect);
+                self.popup_hit_start = Some(self.hits.len());
+            }
 
             draw_soft_shadow(
                 dc,
                 pop_r.x,
-                pop_r.y + 2.0,
+                vis_y + 2.0,
                 pop_r.w,
-                pop_r.h,
+                vis_h,
                 8.0,
-                if fc.dark { 0.85 } else { 0.45 },
+                (if fc.dark { 0.85 } else { 0.45 }) * p,
             );
             let menu_bg = if fc.dark {
-                Rgba::new(38, 40, 47, 1.0)
+                Rgba::new(38, 40, 47, alpha_mul)
             } else {
-                Rgba::new(255, 255, 255, 1.0)
+                Rgba::new(255, 255, 255, alpha_mul)
             };
-            fill_round_rect(dc, pop_r.x, pop_r.y, pop_r.w, pop_r.h, 8.0, menu_bg);
+            fill_round_rect(dc, pop_r.x, vis_y, pop_r.w, vis_h, 8.0, menu_bg);
             stroke_round_rect(
                 dc,
                 pop_r.x + 0.5,
-                pop_r.y + 0.5,
+                vis_y + 0.5,
                 pop_r.w - 1.0,
-                pop_r.h - 1.0,
+                (vis_h - 1.0).max(1.0),
                 8.0,
                 1.0,
-                fc.ctrl_border,
+                fc.ctrl_border.with_alpha(fc.ctrl_border.a * alpha_mul),
             );
 
+            unsafe {
+                dc.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: pop_r.x,
+                        top: vis_y,
+                        right: pop_r.x + pop_r.w,
+                        bottom: vis_y + vis_h,
+                    },
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+            }
             let row_h = ((pop_r.h - 8.0) / menu.options.len().max(1) as f32).min(32.0);
-            let mut ry = pop_r.y + 4.0;
+            let mut ry = pop_r.y + 4.0 + slide_dy;
             for opt in menu.options {
                 let row_r = HitRect::new(pop_r.x + 4.0, ry, pop_r.w - 8.0, row_h);
-                let st = Self::item_state(self.hits.len(), hovered, pressed, false);
+                let st = if interactive {
+                    Self::item_state(self.hits.len(), hovered, pressed, false)
+                } else {
+                    ControlVisualState::Rest
+                };
                 if st == ControlVisualState::Hover {
-                    fill_round_rect(dc, row_r.x, row_r.y, row_r.w, row_r.h, 4.0, fc.nav_hover);
+                    fill_round_rect(dc, row_r.x, row_r.y, row_r.w, row_r.h, 4.0, fc.nav_hover.with_alpha(fc.nav_hover.a * alpha_mul));
                 } else if st == ControlVisualState::Pressed {
-                    fill_round_rect(dc, row_r.x, row_r.y, row_r.w, row_r.h, 4.0, fc.ctrl_pressed);
+                    fill_round_rect(dc, row_r.x, row_r.y, row_r.w, row_r.h, 4.0, fc.ctrl_pressed.with_alpha(fc.ctrl_pressed.a * alpha_mul));
                 } else if opt.selected {
-                    fill_round_rect(dc, row_r.x, row_r.y, row_r.w, row_r.h, 4.0, fc.card_active);
+                    fill_round_rect(dc, row_r.x, row_r.y, row_r.w, row_r.h, 4.0, fc.card_active.with_alpha(fc.card_active.a * alpha_mul));
                 }
                 if opt.selected {
-                    draw_fluent_nav_indicator(dc, row_r.x + 2.0, row_r.y, row_r.h, fc.accent);
+                    let ih = 16.0f32.min((row_r.h - 8.0).max(10.0));
+                    let iy = row_r.y + (row_r.h - ih) * 0.5;
+                    fill_round_rect(dc, row_r.x + 2.0, iy, 3.0, ih, 1.5, fc.accent.with_alpha(fc.accent.a * alpha_mul));
                 }
+                let text_col = if opt.selected { fc.accent } else { fc.ink_primary };
                 draw_text(
                     dc,
                     &opt.label,
@@ -3860,15 +4271,20 @@ impl SettingsWindow {
                     row_r.y,
                     row_r.w - 20.0,
                     row_r.h,
-                    if opt.selected { fc.accent } else { fc.ink_primary },
+                    text_col.with_alpha(text_col.a * alpha_mul),
                 );
-                self.hits.push(HitItem {
-                    semantics: Some((opt.label, Role::Toggle(opt.selected))),
-                    rect: row_r,
-                    act: opt.act,
-                    is_slider: false,
-                });
+                if interactive {
+                    self.hits.push(HitItem {
+                        semantics: Some((opt.label, Role::Toggle(opt.selected))),
+                        rect: HitRect::new(pop_r.x + 4.0, pop_r.y + 4.0 + (ry - (pop_r.y + 4.0 + slide_dy)), pop_r.w - 8.0, row_h),
+                        act: opt.act,
+                        is_slider: false,
+                    });
+                }
                 ry += row_h;
+            }
+            unsafe {
+                dc.PopAxisAlignedClip();
             }
         }
 
@@ -4780,6 +5196,118 @@ impl SettingsWindow {
                         SettingAct::ResetDockShadow,
                     );
                 }
+
+                Self::draw_insp_label(engine, dc, fc, x, y, w, s.grp_flyout_backdrop);
+                Self::draw_insp_toggle(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    pal,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    s.sec_flyout_material_independent,
+                    cfg.flyout_material_independent,
+                    SettingAct::ToggleFlyoutMaterialIndependent,
+                );
+                if cfg.flyout_material_independent {
+                    Self::draw_insp_combo(
+                        hits,
+                        clip,
+                        engine,
+                        dc,
+                        fc,
+                        hovered,
+                        pressed,
+                        open_combo,
+                        pending_combo,
+                        x,
+                        y,
+                        w,
+                        s.sec_flyout_material,
+                        ComboId::FlyoutMaterial,
+                        &[
+                            (
+                                s.mat_liquid,
+                                cfg.flyout_material == BackdropMaterial::LiquidGlass,
+                                SettingAct::FlyoutMaterial(BackdropMaterial::LiquidGlass),
+                            ),
+                            (
+                                s.mat_acrylic,
+                                cfg.flyout_material == BackdropMaterial::Acrylic,
+                                SettingAct::FlyoutMaterial(BackdropMaterial::Acrylic),
+                            ),
+                            (
+                                "Mica",
+                                cfg.flyout_material == BackdropMaterial::Mica,
+                                SettingAct::FlyoutMaterial(BackdropMaterial::Mica),
+                            ),
+                            (
+                                "Mica Alt",
+                                cfg.flyout_material == BackdropMaterial::MicaAlt,
+                                SettingAct::FlyoutMaterial(BackdropMaterial::MicaAlt),
+                            ),
+                            (
+                                s.mat_solid,
+                                cfg.flyout_material == BackdropMaterial::Solid,
+                                SettingAct::FlyoutMaterial(BackdropMaterial::Solid),
+                            ),
+                        ],
+                    );
+                    if matches!(
+                        cfg.flyout_material,
+                        BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic
+                    ) {
+                        let mut fly_ref = def_cfg.clone();
+                        fly_ref.apply_flyout_material_preset(cfg.flyout_material);
+                        let fly_transp = (1.0 - cfg.flyout_glass_opacity).clamp(0.0, 1.0);
+                        Self::draw_insp_slider(
+                            hits,
+                            clip,
+                            engine,
+                            dc,
+                            pal,
+                            fc,
+                            hovered,
+                            pressed,
+                            dragging_slider,
+                            x,
+                            y,
+                            w,
+                            s.sec_flyout_opacity,
+                            &format!("{}%", (fly_transp * 100.0).round() as i32),
+                            fly_transp,
+                            (cfg.flyout_glass_opacity - fly_ref.flyout_glass_opacity).abs()
+                                > 0.015,
+                            SettingAct::FlyoutOpacity,
+                            SettingAct::ResetFlyoutOpacity,
+                        );
+                        Self::draw_insp_slider(
+                            hits,
+                            clip,
+                            engine,
+                            dc,
+                            pal,
+                            fc,
+                            hovered,
+                            pressed,
+                            dragging_slider,
+                            x,
+                            y,
+                            w,
+                            s.sec_flyout_blur,
+                            &format!("{}%", (cfg.flyout_glass_blur * 100.0).round() as i32),
+                            cfg.flyout_glass_blur.clamp(0.0, 1.0),
+                            (cfg.flyout_glass_blur - fly_ref.flyout_glass_blur).abs() > 0.015,
+                            SettingAct::FlyoutGlassBlur,
+                            SettingAct::ResetFlyoutGlassBlur,
+                        );
+                    }
+                }
             }
 
             SettingsTab::Shape => {
@@ -5005,6 +5533,22 @@ impl SettingsWindow {
                     SettingAct::ToggleZoom,
                 );
                 if cfg.magnification_enabled {
+                    Self::draw_insp_toggle(
+                        hits,
+                        clip,
+                        engine,
+                        dc,
+                        pal,
+                        fc,
+                        hovered,
+                        pressed,
+                        x,
+                        y,
+                        w,
+                        s.sec_zoom_secondary,
+                        cfg.secondary_magnification_enabled,
+                        SettingAct::ToggleZoomSecondary,
+                    );
                     Self::draw_insp_combo(
                         hits,
                         clip,
@@ -5254,6 +5798,53 @@ impl SettingsWindow {
                     cfg.launch_bounce,
                     SettingAct::ToggleBounce,
                 );
+                Self::draw_insp_combo(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    fc,
+                    hovered,
+                    pressed,
+                    open_combo,
+                    pending_combo,
+                    x,
+                    y,
+                    w,
+                    s.sec_notification_icon_effect,
+                    ComboId::NotificationIconEffect,
+                    &[
+                        (s.notification_icon_flash, NotificationIconEffect::Flash),
+                        (s.notification_icon_bounce, NotificationIconEffect::Bounce),
+                        (s.notification_icon_off, NotificationIconEffect::Off),
+                    ].map(|(label, effect)| {
+                        (label, cfg.notification_icon_effect == effect, SettingAct::NotificationIconEffect(effect))
+                    }),
+                );
+                Self::draw_insp_combo(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    fc,
+                    hovered,
+                    pressed,
+                    open_combo,
+                    pending_combo,
+                    x,
+                    y,
+                    w,
+                    s.sec_tray_notification_effect,
+                    ComboId::TrayNotificationEffect,
+                    &[
+                        (s.tray_notification_native, TrayNotificationEffect::NativeBlink),
+                        (s.tray_notification_bounce, TrayNotificationEffect::Bounce),
+                        (s.tray_notification_flash, TrayNotificationEffect::Flash),
+                        (s.tray_notification_off, TrayNotificationEffect::Off),
+                    ].map(|(label, effect)| {
+                        (label, cfg.tray_notification_effect == effect, SettingAct::TrayNotificationEffect(effect))
+                    }),
+                );
             }
             _ => {}
         }
@@ -5373,6 +5964,8 @@ impl SettingsWindow {
                         ("4", cfg.start_pinned_cols == 4, SettingAct::StartCols(4)),
                         ("5", cfg.start_pinned_cols == 5, SettingAct::StartCols(5)),
                         ("6", cfg.start_pinned_cols == 6, SettingAct::StartCols(6)),
+                        ("7", cfg.start_pinned_cols == 7, SettingAct::StartCols(7)),
+                        ("8", cfg.start_pinned_cols == 8, SettingAct::StartCols(8)),
                     ],
                 );
                 Self::draw_card_seg(
@@ -6144,11 +6737,14 @@ impl SettingsWindow {
                     } else {
                         Self::item_state(hits.len(), hovered, pressed, false)
                     };
+                    let tile_prog = with_ui_anim(if on { 1.0 } else { 0.0 }, |anim, en| {
+                        anim.toggle_progress(UiAnimState::hash_key(&("tile_tog", format!("{tk:?}"))), on, en)
+                    });
                     draw_fluent_toggle(
                         dc,
                         tog_x,
                         act_y + 4.0,
-                        if on { 1.0 } else { 0.0 },
+                        tile_prog,
                         pal,
                         st_t,
                     );
@@ -7712,11 +8308,18 @@ impl SettingsWindow {
                         } else {
                             Self::item_state(hits.len(), hovered, pressed, false)
                         };
+                        let ime_prog = with_ui_anim(if prof.enabled { 1.0 } else { 0.0 }, |anim, en| {
+                            anim.toggle_progress(
+                                UiAnimState::hash_key(&("ime_tog", &prof.description, prof.lang_id, prof.hkl, idx)),
+                                prof.enabled,
+                                en,
+                            )
+                        });
                         draw_fluent_toggle(
                             dc,
                             tog_x,
                             act_y + 4.0,
-                            if prof.enabled { 1.0 } else { 0.0 },
+                            ime_prog,
                             pal,
                             st_t,
                         );
@@ -8171,6 +8774,74 @@ impl SettingsWindow {
                     },
                     cfg.notif_show_images,
                     SettingAct::ToggleNotifShowImages,
+                );
+
+                *y += 6.0;
+                draw_text(
+                    dc,
+                    s.grp_notif_history,
+                    &engine.fonts.body_bold_left,
+                    x,
+                    *y + 2.0,
+                    w,
+                    22.0,
+                    fc.ink_primary,
+                );
+                *y += 28.0;
+                let hist_custom_label = match cfg.notif_history_limit {
+                    0 | 100 | 300 | 500 | 1000 | 2000 | 5000 => None,
+                    n => Some(if lang == Lang::ZhCn {
+                        format!("{n} 条（自定义）")
+                    } else {
+                        format!("{n} items (Custom)")
+                    }),
+                };
+                let mut hist_opts: Vec<(&str, bool, SettingAct)> = if lang == Lang::ZhCn {
+                    vec![
+                        ("100 条", cfg.notif_history_limit == 100, SettingAct::NotifHistoryLimit(100)),
+                        ("300 条（默认）", cfg.notif_history_limit == 300, SettingAct::NotifHistoryLimit(300)),
+                        ("500 条", cfg.notif_history_limit == 500, SettingAct::NotifHistoryLimit(500)),
+                        ("1000 条", cfg.notif_history_limit == 1000, SettingAct::NotifHistoryLimit(1000)),
+                        ("2000 条", cfg.notif_history_limit == 2000, SettingAct::NotifHistoryLimit(2000)),
+                        ("5000 条", cfg.notif_history_limit == 5000, SettingAct::NotifHistoryLimit(5000)),
+                        (s.notif_history_unlimited, cfg.notif_history_limit == 0, SettingAct::NotifHistoryLimit(0)),
+                    ]
+                } else {
+                    vec![
+                        ("100 items", cfg.notif_history_limit == 100, SettingAct::NotifHistoryLimit(100)),
+                        ("300 items (Default)", cfg.notif_history_limit == 300, SettingAct::NotifHistoryLimit(300)),
+                        ("500 items", cfg.notif_history_limit == 500, SettingAct::NotifHistoryLimit(500)),
+                        ("1000 items", cfg.notif_history_limit == 1000, SettingAct::NotifHistoryLimit(1000)),
+                        ("2000 items", cfg.notif_history_limit == 2000, SettingAct::NotifHistoryLimit(2000)),
+                        ("5000 items", cfg.notif_history_limit == 5000, SettingAct::NotifHistoryLimit(5000)),
+                        (s.notif_history_unlimited, cfg.notif_history_limit == 0, SettingAct::NotifHistoryLimit(0)),
+                    ]
+                };
+                if let Some(ref custom_lbl) = hist_custom_label {
+                    hist_opts.push((
+                        custom_lbl.as_str(),
+                        true,
+                        SettingAct::NotifHistoryLimit(cfg.notif_history_limit),
+                    ));
+                }
+                Self::draw_card_combo_desc(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    fc,
+                    hovered,
+                    pressed,
+                    open_combo,
+                    pending_combo,
+                    x,
+                    y,
+                    w,
+                    "\u{E81C}",
+                    s.sec_notif_history_limit,
+                    s.desc_notif_history_limit,
+                    ComboId::NotifHistoryLimit,
+                    &hist_opts,
                 );
             }
 
@@ -9019,6 +9690,31 @@ impl SettingsWindow {
                         ),
                     ],
                 );
+                if cfg.magnification_enabled {
+                    let zoom_sec_desc = if lang == Lang::ZhCn {
+                        "关闭后副屏任务栏不放大图标，仅保留悬停选中底板"
+                    } else {
+                        "When off, secondary displays skip hover zoom and show selection plates only"
+                    };
+                    Self::draw_card_toggle(
+                        hits,
+                        clip,
+                        engine,
+                        dc,
+                        pal,
+                        fc,
+                        hovered,
+                        pressed,
+                        x,
+                        y,
+                        w,
+                        "\u{E945}",
+                        s.sec_zoom_secondary,
+                        zoom_sec_desc,
+                        cfg.secondary_magnification_enabled,
+                        SettingAct::ToggleZoomSecondary,
+                    );
+                }
 
                 // Per-Component Scope Matrix Card
                 let scopes: [(&str, ComponentScope, fn(ComponentScope) -> SettingAct); 9] = [
@@ -9356,11 +10052,14 @@ impl SettingsWindow {
                             fc.ink_secondary,
                         );
                     }
+                    let feat_prog = with_ui_anim(if feat.repl_on { 1.0 } else { 0.0 }, |anim, en| {
+                        anim.toggle_progress(UiAnimState::hash_key(&("hk_feat", feat.title)), feat.repl_on, en)
+                    });
                     draw_fluent_toggle(
                         dc,
                         x + w - 56.0,
                         *y + (top_h - 20.0) * 0.5,
-                        if feat.repl_on { 1.0 } else { 0.0 },
+                        feat_prog,
                         pal,
                         st_head,
                     );
@@ -9541,11 +10240,14 @@ impl SettingsWindow {
                             fc.ink_secondary,
                         );
                     }
+                    let qs_prog = with_ui_anim(if qs_on { 1.0 } else { 0.0 }, |anim, en| {
+                        anim.toggle_progress(UiAnimState::hash_key(&("hk_wina", "qs")), qs_on, en)
+                    });
                     draw_fluent_toggle(
                         dc,
                         x + w - 56.0,
                         *y + (top_h - 20.0) * 0.5,
-                        if qs_on { 1.0 } else { 0.0 },
+                        qs_prog,
                         pal,
                         st_head,
                     );
@@ -11702,28 +12404,62 @@ impl SettingsWindow {
         let by = y + pad;
         let bh = h - pad * 2.0;
         let mut bx = x + pad;
+        let mut active_bounds: Option<(f32, f32)> = None;
+        {
+            let mut scan_x = pad;
+            for (i, &(_, active, _)) in opts.iter().enumerate() {
+                let bw = widths[i];
+                if active {
+                    active_bounds = Some((scan_x, bw));
+                    break;
+                }
+                scan_x += bw + gap;
+            }
+        }
+        let pill_rect = active_bounds.map(|(target_rel_x, target_w)| {
+            let mut h = DefaultHasher::new();
+            opts.len().hash(&mut h);
+            for &(txt, _, _) in opts {
+                txt.hash(&mut h);
+            }
+            let key = h.finish();
+            let (rel_x, pw) = with_ui_anim((target_rel_x, target_w), |anim, en| {
+                anim.seg_pill_bounds(key, target_rel_x, target_w, en)
+            });
+            HitRect::new(x + rel_x, by, pw, bh)
+        });
+        for (i, (_, active, _)) in opts.iter().enumerate() {
+            let bw = widths[i];
+            let r = HitRect::new(bx, by, bw, bh);
+            bx += bw + gap;
+            let st = Self::item_state(hits.len() + i, hovered, pressed, false);
+            if !*active {
+                if st == ControlVisualState::Hover {
+                    fill_round_rect(dc, r.x, r.y, r.w, r.h, 4.0, fc.nav_hover);
+                } else if st == ControlVisualState::Pressed {
+                    fill_round_rect(dc, r.x, r.y, r.w, r.h, 4.0, fc.ctrl_pressed);
+                }
+            }
+        }
+        if let Some(pr) = pill_rect {
+            fill_round_rect(dc, pr.x, pr.y, pr.w, pr.h, 4.0, fc.card_active);
+            stroke_round_rect(
+                dc,
+                pr.x + 0.5,
+                pr.y + 0.5,
+                (pr.w - 1.0).max(1.0),
+                (pr.h - 1.0).max(1.0),
+                4.0,
+                1.0,
+                fc.accent.with_alpha(0.65),
+            );
+        }
+        bx = x + pad;
         for (i, (txt, active, act)) in opts.iter().enumerate() {
             let bw = widths[i];
             let r = HitRect::new(bx, by, bw, bh);
             bx += bw + gap;
             let st = Self::item_state(hits.len(), hovered, pressed, false);
-            if *active {
-                fill_round_rect(dc, r.x, r.y, r.w, r.h, 4.0, fc.card_active);
-                stroke_round_rect(
-                    dc,
-                    r.x + 0.5,
-                    r.y + 0.5,
-                    r.w - 1.0,
-                    r.h - 1.0,
-                    4.0,
-                    1.0,
-                    fc.accent.with_alpha(0.65),
-                );
-            } else if st == ControlVisualState::Hover {
-                fill_round_rect(dc, r.x, r.y, r.w, r.h, 4.0, fc.nav_hover);
-            } else if st == ControlVisualState::Pressed {
-                fill_round_rect(dc, r.x, r.y, r.w, r.h, 4.0, fc.ctrl_pressed);
-            }
             let fg = if *active {
                 fc.accent
             } else if st != ControlVisualState::Rest {
@@ -11802,14 +12538,16 @@ impl SettingsWindow {
             r.h,
             fc.ink_primary,
         );
-        draw_text(
+        let open_p = with_ui_anim(if is_open { 1.0 } else { 0.0 }, |anim, en| {
+            anim.combo_open_progress(id, is_open, en)
+        });
+        draw_animated_chevron(
             dc,
-            if is_open { "\u{E70E}" } else { "\u{E70D}" },
-            &engine.fonts.icon_xs,
-            r.x + r.w - 26.0,
-            r.y,
-            18.0,
-            r.h,
+            r.x + r.w - 17.0,
+            r.y + r.h * 0.5,
+            8.5,
+            1.25,
+            180.0 * open_p,
             fc.ink_secondary,
         );
         Self::push_named_hit(hits, clip, r, SettingAct::ToggleCombo(id), &format!("{label} · {cur_lbl}"), Role::Button);
@@ -11920,14 +12658,16 @@ impl SettingsWindow {
             r.h,
             fc.ink_primary,
         );
-        draw_text(
+        let open_p = with_ui_anim(if is_open { 1.0 } else { 0.0 }, |anim, en| {
+            anim.combo_open_progress(id, is_open, en)
+        });
+        draw_animated_chevron(
             dc,
-            if is_open { "\u{E70E}" } else { "\u{E70D}" },
-            &engine.fonts.icon_xs,
-            r.x + r.w - 26.0,
-            r.y,
-            18.0,
-            r.h,
+            r.x + r.w - 17.0,
+            r.y + r.h * 0.5,
+            8.5,
+            1.25,
+            180.0 * open_p,
             fc.ink_secondary,
         );
         Self::push_named_hit(hits, clip, r, SettingAct::ToggleCombo(id), &format!("{title} · {cur_lbl}"), Role::Button);
@@ -12081,14 +12821,16 @@ impl SettingsWindow {
             r.h,
             fc.ink_primary,
         );
-        draw_text(
+        let open_p = with_ui_anim(if is_open { 1.0 } else { 0.0 }, |anim, en| {
+            anim.combo_open_progress(id, is_open, en)
+        });
+        draw_animated_chevron(
             dc,
-            if is_open { "\u{E70E}" } else { "\u{E70D}" },
-            &engine.fonts.icon_xs,
-            r.x + r.w - 26.0,
-            r.y,
-            18.0,
-            r.h,
+            r.x + r.w - 17.0,
+            r.y + r.h * 0.5,
+            8.5,
+            1.25,
+            180.0 * open_p,
             fc.ink_secondary,
         );
         Self::push_named_hit(hits, clip, r, SettingAct::ToggleCombo(id), &format!("{title} · {cur_lbl}"), Role::Button);
@@ -12497,7 +13239,10 @@ impl SettingsWindow {
             h,
             fc.ink_primary,
         );
-        draw_fluent_toggle(dc, x + w - 40.0, *y + 9.0, if on { 1.0 } else { 0.0 }, pal, st);
+        let prog = with_ui_anim(if on { 1.0 } else { 0.0 }, |anim, en| {
+            anim.toggle_progress(UiAnimState::hash_key(&("insp_tog", label)), on, en)
+        });
+        draw_fluent_toggle(dc, x + w - 40.0, *y + 9.0, prog, pal, st);
         fill_rect(dc, x, *y + h - 0.5, w, 1.0, fc.divider);
         Self::push_named_hit(hits, clip, r, act, label, Role::Toggle(on));
         *y += h + 2.0;
@@ -12572,7 +13317,16 @@ impl SettingsWindow {
             fc.accent,
         );
         let sl = HitRect::new(x, *y + 20.0, w, 24.0);
-        draw_fluent_slider(dc, sl.x, sl.y, sl.w, sl.h, frac, pal, st_sl);
+        let fallback_h = if st_sl == ControlVisualState::Hover { 1.0 } else { 0.0 };
+        let fallback_p = if matches!(st_sl, ControlVisualState::Pressed | ControlVisualState::Dragging) {
+            1.0
+        } else {
+            0.0
+        };
+        let (hover_t, press_t) = with_ui_anim((fallback_h, fallback_p), |anim, en| {
+            anim.slider_visual_weights(UiAnimState::hash_key(&("slider", label)), st_sl, en)
+        });
+        draw_fluent_slider_animated(dc, sl.x, sl.y, sl.w, sl.h, frac, pal, st_sl, hover_t, press_t);
         let role = Self::slider_role(&act, frac);
         Self::push_named_hit(hits, clip, sl, act, label, role);
         *y += 50.0;
@@ -12691,7 +13445,10 @@ impl SettingsWindow {
                 fc.ink_secondary,
             );
         }
-        draw_fluent_toggle(dc, x + w - 56.0, *y + (h - 20.0) * 0.5, if on { 1.0 } else { 0.0 }, pal, st);
+        let prog = with_ui_anim(if on { 1.0 } else { 0.0 }, |anim, en| {
+            anim.toggle_progress(UiAnimState::hash_key(&("card_tog", title)), on, en)
+        });
+        draw_fluent_toggle(dc, x + w - 56.0, *y + (h - 20.0) * 0.5, prog, pal, st);
         Self::push_named_hit(hits, clip, r, act, title, Role::Toggle(on));
         *y += h + 8.0;
     }
@@ -13178,11 +13935,14 @@ impl SettingsWindow {
                 fc.ink_secondary,
             );
         }
+        let hk_prog = with_ui_anim(if on { 1.0 } else { 0.0 }, |anim, en| {
+            anim.toggle_progress(UiAnimState::hash_key(&("hk_tog", title)), on, en)
+        });
         draw_fluent_toggle(
             dc,
             x + w - 56.0,
             *y + (h - 20.0) * 0.5,
-            if on { 1.0 } else { 0.0 },
+            hk_prog,
             pal,
             st,
         );
@@ -13295,6 +14055,10 @@ impl SettingsWindow {
                     || cfg.material != def.material
                     || (cfg.glass_opacity - def.glass_opacity).abs() > 0.01
                     || (cfg.glass_blur - def.glass_blur).abs() > 0.01
+                    || cfg.flyout_material_independent != def.flyout_material_independent
+                    || cfg.flyout_material != def.flyout_material
+                    || (cfg.flyout_glass_opacity - def.flyout_glass_opacity).abs() > 0.01
+                    || (cfg.flyout_glass_blur - def.flyout_glass_blur).abs() > 0.01
                     || (cfg.glass_refraction - def.glass_refraction).abs() > 0.01
                     || cfg.glass_tint != def.glass_tint
                     || cfg.liquid_specular != def.liquid_specular
@@ -13317,6 +14081,7 @@ impl SettingsWindow {
             }
             SettingsTab::Taskbar => {
                 cfg.magnification_enabled != def.magnification_enabled
+                    || cfg.secondary_magnification_enabled != def.secondary_magnification_enabled
                     || cfg.dock_anim_preset != def.dock_anim_preset
                     || (cfg.max_zoom_scale - def.max_zoom_scale).abs() > 0.01
                     || (cfg.zoom_radius - def.zoom_radius).abs() > 0.5
@@ -13328,6 +14093,8 @@ impl SettingsWindow {
                     || cfg.window_anim_style != def.window_anim_style
                     || cfg.animations_enabled != def.animations_enabled
                     || cfg.launch_bounce != def.launch_bounce
+                    || cfg.notification_icon_effect != def.notification_icon_effect
+                    || cfg.tray_notification_effect != def.tray_notification_effect
             }
             SettingsTab::Interaction => {
                 cfg.show_thumbnails != def.show_thumbnails
@@ -13392,6 +14159,7 @@ impl SettingsWindow {
                     || cfg.notif_group_by_app != def.notif_group_by_app
                     || cfg.notif_expand_groups_default != def.notif_expand_groups_default
                     || cfg.notif_show_images != def.notif_show_images
+                    || cfg.notif_history_limit != def.notif_history_limit
             }
             SettingsTab::Monitor => {
                 cfg.show_sys_monitor != def.show_sys_monitor
@@ -13418,6 +14186,7 @@ impl SettingsWindow {
             }
             SettingsTab::MultiMonitor => {
                 cfg.multi_monitor_mode != def.multi_monitor_mode
+                    || cfg.secondary_magnification_enabled != def.secondary_magnification_enabled
                     || cfg.window_scope != def.window_scope
                     || cfg.overflow_mode != def.overflow_mode
                     || cfg.tray_scope != def.tray_scope
@@ -13613,6 +14382,7 @@ impl SettingsWindow {
             }
             SettingsEv::Resized(w_px, h_px, is_zoomed) => {
                 self.cancel_navigation_resize();
+                self.ui_anim.cancel_closing_combo();
                 let sc = self.scale.max(1.0);
                 self.w_px = w_px.max(1);
                 self.h_px = h_px.max(1);
@@ -13871,6 +14641,10 @@ impl SettingsWindow {
                     }
                 }
 
+                if self.ui_anim.step(dt, cfg.animations_enabled) {
+                    moving = true;
+                }
+
                 if !moving {
                     self.stop_anim_timer();
                 }
@@ -14075,6 +14849,7 @@ impl SettingsWindow {
                     return SettingsSideEffect::None;
                 }
                 self.open_combo = None;
+                self.ui_anim.cancel_closing_combo();
                 self.last_cursor = (wx, wy);
                 let step = if delta > 0 { -46.0 } else { 46.0 };
                 if self.info_modal.is_some() {
@@ -14587,6 +15362,7 @@ impl SettingsWindow {
                             self.leave_manager();
                             self.tab = tb;
                             self.open_combo = None;
+                            self.ui_anim.clear_page_controls();
                             self.info_modal = None;
                             self.reorder_drag = None;
                             self.modal_scroll_y = 0.0;
@@ -14616,6 +15392,9 @@ impl SettingsWindow {
                             } else {
                                 Some(id)
                             };
+                            if cfg.animations_enabled {
+                                self.ensure_anim_timer();
+                            }
                             self.render_and_present(engine, cfg);
                             return SettingsSideEffect::None;
                         }
@@ -14673,6 +15452,14 @@ impl SettingsWindow {
                                 cfg.apply_material_preset(m);
                             }
                         }
+                        SettingAct::ToggleFlyoutMaterialIndependent => {
+                            cfg.flyout_material_independent = !cfg.flyout_material_independent;
+                        }
+                        SettingAct::FlyoutMaterial(m) => {
+                            if cfg.flyout_material != m {
+                                cfg.apply_flyout_material_preset(m);
+                            }
+                        }
                         SettingAct::GlassTint(gt) => cfg.glass_tint = gt,
                         SettingAct::SolidPreset(sp) => cfg.solid_color_preset = sp,
                         SettingAct::ToggleLiquidSpecular => {
@@ -14683,6 +15470,9 @@ impl SettingsWindow {
                         }
                         SettingAct::ToggleZoom => {
                             cfg.magnification_enabled = !cfg.magnification_enabled
+                        }
+                        SettingAct::ToggleZoomSecondary => {
+                            cfg.secondary_magnification_enabled = !cfg.secondary_magnification_enabled
                         }
                         SettingAct::DockPreset(p) => {
                             cfg.dock_anim_preset = p;
@@ -14700,6 +15490,8 @@ impl SettingsWindow {
                             cfg.animations_enabled = !cfg.animations_enabled
                         }
                         SettingAct::ToggleBounce => cfg.launch_bounce = !cfg.launch_bounce,
+                        SettingAct::NotificationIconEffect(effect) => cfg.notification_icon_effect = effect,
+                        SettingAct::TrayNotificationEffect(effect) => cfg.tray_notification_effect = effect,
                         SettingAct::ToggleThumbs => cfg.show_thumbnails = !cfg.show_thumbnails,
                         SettingAct::ToggleAeroPeek => cfg.aero_peek_enabled = !cfg.aero_peek_enabled,
                         SettingAct::MiddleClickApp(act) => cfg.taskbar_middle_click = act,
@@ -14769,6 +15561,16 @@ impl SettingsWindow {
                         }
                         SettingAct::ToggleNotifShowImages => {
                             cfg.notif_show_images = !cfg.notif_show_images
+                        }
+                        SettingAct::NotifHistoryLimit(n) => {
+                            cfg.notif_history_limit = if n == 0 {
+                                0
+                            } else {
+                                n.clamp(
+                                    crate::config::MIN_NOTIF_HISTORY_LIMIT,
+                                    crate::config::MAX_NOTIF_HISTORY_LIMIT,
+                                )
+                            };
                         }
                         SettingAct::ToggleClockShowDate => {
                             cfg.clock_show_date = !cfg.clock_show_date
@@ -15038,7 +15840,7 @@ impl SettingsWindow {
                             cfg.custom_search = true;
                             cfg.custom_task_view = true;
                         }
-                        SettingAct::ClearAllHotkeys => cfg.hotkeys = HotkeyConfig::default(),
+                        SettingAct::ClearAllHotkeys => cfg.hotkeys = HotkeyConfig::disabled(),
                         SettingAct::ResetPage(target_tab) => {
                             self.reorder_drag = None;
                             let d = Config::default_for_current_system();
@@ -15048,6 +15850,10 @@ impl SettingsWindow {
                                     cfg.material = d.material;
                                     cfg.glass_opacity = d.glass_opacity;
                                     cfg.glass_blur = d.glass_blur;
+                                    cfg.flyout_material_independent = d.flyout_material_independent;
+                                    cfg.flyout_material = d.flyout_material;
+                                    cfg.flyout_glass_opacity = d.flyout_glass_opacity;
+                                    cfg.flyout_glass_blur = d.flyout_glass_blur;
                                     cfg.glass_refraction = d.glass_refraction;
                                     cfg.glass_tint = d.glass_tint;
                                     cfg.liquid_specular = d.liquid_specular;
@@ -15071,6 +15877,7 @@ impl SettingsWindow {
                                 }
                                 SettingsTab::Taskbar => {
                                     cfg.magnification_enabled = d.magnification_enabled;
+                                    cfg.secondary_magnification_enabled = d.secondary_magnification_enabled;
                                     cfg.dock_anim_preset = d.dock_anim_preset;
                                     cfg.max_zoom_scale = d.max_zoom_scale;
                                     cfg.zoom_radius = d.zoom_radius;
@@ -15082,6 +15889,8 @@ impl SettingsWindow {
                                     cfg.window_anim_style = d.window_anim_style;
                                     cfg.animations_enabled = d.animations_enabled;
                                     cfg.launch_bounce = d.launch_bounce;
+                                    cfg.notification_icon_effect = d.notification_icon_effect;
+                                    cfg.tray_notification_effect = d.tray_notification_effect;
                                 }
                                 SettingsTab::Interaction => {
                                     cfg.show_thumbnails = d.show_thumbnails;
@@ -15147,6 +15956,7 @@ impl SettingsWindow {
                                     cfg.notif_group_by_app = d.notif_group_by_app;
                                     cfg.notif_expand_groups_default = d.notif_expand_groups_default;
                                     cfg.notif_show_images = d.notif_show_images;
+                                    cfg.notif_history_limit = d.notif_history_limit;
                                 }
                                 SettingsTab::Monitor => {
                                     cfg.show_sys_monitor = d.show_sys_monitor;
@@ -15176,6 +15986,7 @@ impl SettingsWindow {
                                 }
                                 SettingsTab::MultiMonitor => {
                                     cfg.multi_monitor_mode = d.multi_monitor_mode;
+                                    cfg.secondary_magnification_enabled = d.secondary_magnification_enabled;
                                     cfg.window_scope = d.window_scope;
                                     cfg.overflow_mode = d.overflow_mode;
                                     cfg.tray_scope = d.tray_scope;
@@ -15220,6 +16031,16 @@ impl SettingsWindow {
                             let mut p = Config::default_for_current_system();
                             p.apply_material_preset(cfg.material);
                             cfg.glass_blur = p.glass_blur;
+                        }
+                        SettingAct::ResetFlyoutOpacity => {
+                            let mut p = Config::default_for_current_system();
+                            p.apply_flyout_material_preset(cfg.flyout_material);
+                            cfg.flyout_glass_opacity = p.flyout_glass_opacity;
+                        }
+                        SettingAct::ResetFlyoutGlassBlur => {
+                            let mut p = Config::default_for_current_system();
+                            p.apply_flyout_material_preset(cfg.flyout_material);
+                            cfg.flyout_glass_blur = p.flyout_glass_blur;
                         }
                         SettingAct::ResetMicaTint => {
                             cfg.mica_tint_strength = Config::default_for_current_system().mica_tint_strength
@@ -15311,6 +16132,9 @@ impl SettingsWindow {
                         SettingAct::ToggleNavCollapse => {
                             self.navigation_layout.collapsed = !self.navigation_layout.collapsed;
                             self.nav_divider_hovered = false;
+                            if cfg.animations_enabled {
+                                self.ensure_anim_timer();
+                            }
                             if self.visible {
                                 self.render_and_present(engine, cfg);
                             }
@@ -15486,6 +16310,8 @@ impl SettingsWindow {
                         }
                         SettingAct::Opacity
                         | SettingAct::GlassBlur
+                        | SettingAct::FlyoutOpacity
+                        | SettingAct::FlyoutGlassBlur
                         | SettingAct::MicaTint
                         | SettingAct::DockShadow
                         | SettingAct::DockHighlight
@@ -15531,6 +16357,14 @@ impl SettingsWindow {
                 cfg.glass_blur = frac.clamp(0.0, 1.0);
                 self.active_dim_hint = Some(s.sec_glass_blur);
                 self.detail_zoom = Some(DetailZoomKind::SurfaceClarity);
+            }
+            SettingAct::FlyoutOpacity => {
+                cfg.flyout_glass_opacity = (1.0 - frac.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                self.active_dim_hint = Some(s.sec_flyout_opacity);
+            }
+            SettingAct::FlyoutGlassBlur => {
+                cfg.flyout_glass_blur = frac.clamp(0.0, 1.0);
+                self.active_dim_hint = Some(s.sec_flyout_blur);
             }
             SettingAct::MicaTint => {
                 cfg.mica_tint_strength = 0.05 + frac * (0.85 - 0.05);
@@ -16908,5 +17742,94 @@ mod tests {
         assert_eq!(SettingsWindow::reorder_visual_slot(0, 3, 1), 0);
         assert_eq!(SettingsWindow::reorder_visual_slot(1, 3, 1), 2);
         assert_eq!(SettingsWindow::reorder_visual_slot(2, 3, 1), 3);
+    }
+
+    #[test]
+    fn flyout_independent_material_search_and_modified_tracking_work() {
+        let zh = SettingsWindow::search_settings_entries("浮层", Lang::ZhCn);
+        assert!(
+            zh.iter().any(|&i| SETTINGS_SEARCH_INDEX[i].tab == SettingsTab::Material
+                && SETTINGS_SEARCH_INDEX[i].title_zh.contains("浮层")),
+            "search index should expose independent flyout material in Material tab"
+        );
+
+        let def = Config::default();
+        let mut modified = def.clone();
+        assert!(!SettingsWindow::is_tab_modified(SettingsTab::Material, &modified, &def));
+        modified.flyout_material_independent = true;
+        assert!(SettingsWindow::is_tab_modified(SettingsTab::Material, &modified, &def));
+
+        let mut task_mod = def.clone();
+        assert!(!SettingsWindow::is_tab_modified(SettingsTab::Taskbar, &task_mod, &def));
+        task_mod.tray_notification_effect = TrayNotificationEffect::Bounce;
+        assert!(SettingsWindow::is_tab_modified(SettingsTab::Taskbar, &task_mod, &def));
+
+        let mut sec_zoom_mod = def.clone();
+        assert!(!SettingsWindow::is_tab_modified(SettingsTab::MultiMonitor, &sec_zoom_mod, &def));
+        sec_zoom_mod.secondary_magnification_enabled = false;
+        assert!(SettingsWindow::is_tab_modified(SettingsTab::Taskbar, &sec_zoom_mod, &def));
+        assert!(SettingsWindow::is_tab_modified(SettingsTab::MultiMonitor, &sec_zoom_mod, &def));
+    }
+
+    #[test]
+    fn ui_anim_state_settles_first_paint_and_transitions_controls() {
+        let mut anim = UiAnimState::default();
+        let tog_key = UiAnimState::hash_key(&("card_tog", "demo"));
+
+        // First sight settles immediately without spurious animation
+        assert_eq!(anim.toggle_progress(tog_key, false, true), 0.0);
+        assert_eq!(anim.combo_open_progress(ComboId::Material, false, true), 0.0);
+        assert!(!anim.is_animating());
+
+        // Flipping state targets smoothly interpolates when animations enabled
+        let p0 = anim.toggle_progress(tog_key, true, true);
+        let c0 = anim.combo_open_progress(ComboId::Material, true, true);
+        assert!((p0 - 0.0).abs() < 1e-5);
+        assert!((c0 - 0.0).abs() < 1e-5);
+        assert!(anim.is_animating());
+
+        assert!(anim.step(0.016, true));
+        let p1 = anim.toggle_progress(tog_key, true, true);
+        let c1 = anim.combo_open_progress(ComboId::Material, true, true);
+        assert!(p1 > 0.0 && p1 < 1.0);
+        assert!(c1 > 0.0 && c1 < 1.0);
+
+        for _ in 0..120 {
+            anim.step(0.016, true);
+        }
+        assert!((anim.toggle_progress(tog_key, true, true) - 1.0).abs() < 0.002);
+        assert!((anim.combo_open_progress(ComboId::Material, true, true) - 1.0).abs() < 0.002);
+
+        // Closing combo clears closing_combo after fade/collapse settles
+        anim.closing_combo = Some(OpenComboMenu {
+            id: ComboId::Material,
+            trigger_rect: HitRect::new(10.0, 10.0, 120.0, 32.0),
+            options: Vec::new(),
+        });
+        anim.combo_popup_open.snap(1.0);
+        anim.combo_popup_open.set_target(0.0);
+        for _ in 0..120 {
+            anim.step(0.016, true);
+        }
+        assert!(anim.closing_combo.is_none());
+
+        // Nav width & indicator transitions
+        anim.nav_width.snap(NAV_W);
+        anim.nav_width_inited = true;
+        anim.nav_width.set_target(NAV_COLLAPSED_W);
+        anim.nav_indicator_y.snap(120.0);
+        anim.nav_indicator_h.snap(16.0);
+        anim.nav_indicator_inited = true;
+        anim.nav_indicator_y.set_target(240.0);
+        assert!(anim.is_animating());
+        assert!(anim.step(0.016, true));
+        assert!(anim.nav_width.value < NAV_W && anim.nav_width.value > NAV_COLLAPSED_W);
+        assert!(anim.nav_indicator_y.value > 120.0 && anim.nav_indicator_y.value < 240.0);
+
+        // Reduced motion snaps immediately and leaves nothing animating after sync
+        assert_eq!(anim.toggle_progress(tog_key, false, false), 0.0);
+        let _ = anim.step(0.016, false);
+        assert!(!anim.is_animating());
+        assert!(!anim.step(0.016, false));
     }
 }

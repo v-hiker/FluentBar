@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -51,30 +52,55 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED,
     WM_CONTEXTMENU, WM_COPYDATA, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
+    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
-use crate::config::{BackdropMaterial, BarEdge, Config, TrayOverflowLayout};
+use crate::config::{BackdropMaterial, BarEdge, Config, TrayNotificationEffect, TrayOverflowLayout};
+use super::attention::{AttentionFrame, AttentionPulses};
 use crate::i18n::{strings, Lang};
 use crate::native::{
-    apply_window_material, enter_wndproc_lock, find_lowest_protected_topmost_above,
+    enter_wndproc_lock, find_lowest_protected_topmost_above,
     find_lowest_protected_topmost_above_except, monitor_bounds_for_rect, os_capabilities, to_wide,
     try_enter_wndproc_lock, MonitorDesc, WM_APP_TRAY_UPDATED,
 };
 use crate::render::motion::Spring;
 use crate::render::{
-    bgra_to_d2d_bitmap, draw_bitmap_alpha, draw_flyout_surface, draw_soft_shadow, draw_text,
-    draw_text_layout, extract_hicon_premul_bgra, fill_round_rect, stroke_round_rect, DCompSurface,
-    HitRect, RenderEngine, Rgba, ThemePalette,
+    bgra_to_d2d_bitmap, draw_bitmap_alpha, draw_flyout_surface_ex, draw_soft_shadow, draw_text,
+    draw_text_layout, extract_hicon_premul_bgra, fill_round_rect,
+    fill_vertical_gradient_round_rect, stroke_linear_gradient_round_rect, stroke_round_rect,
+    DCompSurface, HitRect, PopupBackdrop, RenderEngine, Rgba, ThemePalette,
 };
 use crate::taskbar::extract_d2d_icon;
 use crate::taskbar::plugins::attached_drawings;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_APP_OVERFLOW_ACTION: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 21;
+
+pub(super) struct HwndGuard(Option<HWND>);
+
+impl HwndGuard {
+    pub(super) fn new(hwnd: HWND) -> Self {
+        Self(Some(hwnd))
+    }
+
+    pub(super) fn disarm(mut self) -> HWND {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl Drop for HwndGuard {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.0.take().filter(|hwnd| !hwnd.0.is_null()) {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+}
 
 const NIM_ADD: u32 = 0x0000_0000;
 const NIM_MODIFY: u32 = 0x0000_0001;
@@ -85,6 +111,7 @@ const NIF_MESSAGE: u32 = 0x0000_0001;
 const NIF_ICON: u32 = 0x0000_0002;
 const NIF_TIP: u32 = 0x0000_0004;
 const NIF_STATE: u32 = 0x0000_0008;
+const NIF_INFO: u32 = 0x0000_0010;
 const NIF_GUID: u32 = 0x0000_0020;
 const NIF_SHOWTIP: u32 = 0x0000_0080;
 const NIS_HIDDEN: u32 = 0x0000_0001;
@@ -217,6 +244,161 @@ pub struct TrayIconEntry {
     pub hidden: bool,
     pub version: u32,
     pub show_standard_tip: bool,
+    pub(crate) attention: TrayAttention,
+}
+
+impl TrayIconEntry {
+    /// Compares the displayed artwork and the metadata used by tray layout and hit targets.
+    pub fn visual_eq(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.stable_id == other.stable_id
+            && self.owner_hwnd == other.owner_hwnd
+            && self.owner_pid == other.owner_pid
+            && self.u_id == other.u_id
+            && self.callback_msg == other.callback_msg
+            && self.tooltip == other.tooltip
+            && self.exe_name == other.exe_name
+            && self.exe_path == other.exe_path
+            && self.guid_str == other.guid_str
+            && self.hidden == other.hidden
+            && self.version == other.version
+            && self.show_standard_tip == other.show_standard_tip
+            && self.attention.native_blank == other.attention.native_blank
+            && (self.attention.native_blank
+                || match (&self.attention.steady_art, &other.attention.steady_art) {
+                    (Some(left), Some(right)) => left.revision == right.revision,
+                    (None, None) => {
+                        self.icon_rev == other.icon_rev
+                            && self.icon_pixels == other.icon_pixels
+                            && (self.icon_pixels.is_some() || self.hicon == other.hicon)
+                    }
+                    _ => false,
+                })
+    }
+
+    fn show_native_blank(&mut self) {
+        self.attention.native_blank = true;
+        self.attention.raw_hicon = 0;
+        self.hicon = 0;
+        self.hicon_owner = None;
+        self.icon_pixels = None;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrayVisual {
+    Blank,
+    Pixels(u64),
+}
+
+const TRAY_BLINK_GAP: Duration = Duration::from_millis(3500);
+
+#[derive(Clone, PartialEq, Eq)]
+struct TrayArtwork {
+    revision: u64,
+    hicon: isize,
+    _hicon_owner: Option<Arc<OwnedHicon>>,
+    pixels: Option<(u32, u32, Arc<Vec<u8>>)>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct TrayAttention {
+    pub started: Option<Instant>,
+    pub active_blink: bool,
+    pub blank_blink: bool,
+    pub balloon_at: Option<Instant>,
+    last_balloon_hash: Option<u64>,
+    visual: Option<TrayVisual>,
+    previous_visual: Option<TrayVisual>,
+    changed_at: Option<Instant>,
+    alternating_changes: u8,
+    blank_transitions: u8,
+    last_blink_at: Option<Instant>,
+    steady_art: Option<TrayArtwork>,
+    // A native blank frame keeps the tray slot but bypasses fallback artwork.
+    native_blank: bool,
+    raw_hicon: u32,
+}
+
+impl TrayAttention {
+    fn observe(
+        &mut self,
+        next: Option<TrayVisual>,
+        balloon_hash: Option<u64>,
+        modified: bool,
+        now: Instant,
+    ) -> bool {
+        if let Some(hash) = balloon_hash {
+            let fresh_balloon = self.last_balloon_hash != Some(hash)
+                || self
+                    .balloon_at
+                    .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(60));
+            if fresh_balloon {
+                self.started = Some(now);
+                self.balloon_at = Some(now);
+                self.last_balloon_hash = Some(hash);
+            }
+        }
+        let Some(next) = next.filter(|&visual| self.visual != Some(visual)) else {
+            return false;
+        };
+        // Legacy messengers blink by alternating blank frames or rapid (<700ms) two-frame swaps.
+        // Slow numeric/telemetry updates (>=700ms) and stray blank resets are ignored.
+        let within_alt_gap = self
+            .changed_at
+            .is_some_and(|at| now.duration_since(at) < Duration::from_millis(700));
+        let within_blank_gap = self
+            .changed_at
+            .is_some_and(|at| now.duration_since(at) < Duration::from_millis(1200));
+        let involves_blank = next == TrayVisual::Blank || self.visual == Some(TrayVisual::Blank);
+        if involves_blank && modified && self.visual.is_some() {
+            self.blank_transitions = if within_blank_gap {
+                self.blank_transitions.saturating_add(1)
+            } else {
+                1
+            };
+        } else if !involves_blank {
+            self.blank_transitions = 0;
+        }
+        let alternates = self.previous_visual == Some(next) && within_alt_gap;
+        self.alternating_changes = if alternates {
+            self.alternating_changes.saturating_add(1)
+        } else {
+            0
+        };
+        let repeated_blink = self.alternating_changes >= 4;
+        let repeated_blank_blink = self.blank_transitions >= 2;
+        let was_active_blink = self.active_blink;
+        if modified && self.visual.is_some() && (repeated_blank_blink || repeated_blink) {
+            self.active_blink = true;
+            if repeated_blank_blink {
+                self.blank_blink = true;
+            }
+            if !was_active_blink
+                || self.started.is_none()
+                || self.last_blink_at.is_none_or(|at| now.duration_since(at) >= TRAY_BLINK_GAP)
+            {
+                self.started = Some(now);
+            }
+            self.last_blink_at = Some(now);
+        }
+        let alternating_art = modified
+            && repeated_blink
+            && next != TrayVisual::Blank
+            && self.visual.is_some_and(|visual| visual != TrayVisual::Blank);
+        if !alternating_art && next != TrayVisual::Blank {
+            self.steady_art = None;
+        }
+        self.previous_visual = self.visual.replace(next);
+        self.changed_at = Some(now);
+        alternating_art && self.steady_art.is_none()
+    }
+}
+
+#[derive(Default)]
+struct TrayAttentionUpdate {
+    visual: Option<TrayVisual>,
+    balloon_hash: Option<u64>,
 }
 
 #[inline]
@@ -226,10 +408,17 @@ pub fn should_show_standard_tooltip(entry: &TrayIconEntry) -> bool {
 
 #[derive(Clone)]
 pub enum OverflowAction {
-    Promote(String),
     RequestPinMenu {
         id: String,
         anchor: POINT,
+    },
+    OpenIconMenu {
+        entry: TrayIconEntry,
+        point: POINT,
+    },
+    IconClicked {
+        key: String,
+        owner_pid: u32,
     },
     PromoteAt {
         id: String,
@@ -1257,6 +1446,7 @@ pub(crate) fn combine_tray_overflow(
     combined
 }
 
+#[cfg(test)]
 pub fn partition_tray_icons(
     all: &[TrayIconEntry],
     native_promoted: &NativePromotedMatch,
@@ -1328,13 +1518,15 @@ pub(crate) fn tray_click_messages(msg: u32, version: u32) -> Vec<u32> {
             }
             seq
         }
+        WM_MBUTTONUP => vec![WM_MBUTTONDOWN, WM_MBUTTONUP],
+        WM_MBUTTONDBLCLK => vec![WM_MBUTTONDBLCLK, WM_MBUTTONUP],
         WM_RBUTTONUP => vec![WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU],
         other => vec![other],
     }
 }
 
-pub(crate) fn should_set_foreground_tray_owner(msg: u32, owner_visible: bool) -> bool {
-    msg == WM_RBUTTONUP && !owner_visible
+pub(crate) fn tray_click_allows_dblclk_escalation(msg: u32) -> bool {
+    msg == WM_LBUTTONUP
 }
 
 pub fn forward_tray_mouse(entry: &TrayIconEntry, msg: u32, screen_pt: POINT) {
@@ -1354,19 +1546,28 @@ fn forward_tray_mouse_inner(
     if !unsafe { IsWindow(target).as_bool() } {
         return;
     }
-    if record_layer && matches!(msg, WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP) {
+    if record_layer
+        && matches!(
+            msg,
+            WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_MBUTTONUP | WM_MBUTTONDBLCLK
+        )
+    {
         begin_tray_click_layer(entry, screen_pt, msg);
     }
     unsafe {
-        if matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_LBUTTONDBLCLK) {
+        if matches!(
+            msg,
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_LBUTTONDBLCLK | WM_MBUTTONUP | WM_MBUTTONDBLCLK
+        ) {
             let mut owner_pid = 0u32;
             GetWindowThreadProcessId(target, Some(&mut owner_pid));
             if owner_pid != 0 {
                 let _ = AllowSetForegroundWindow(owner_pid);
             }
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
-            if should_set_foreground_tray_owner(msg, IsWindowVisible(target).as_bool()) {
-                let _ = SetForegroundWindow(target);
+            // The tray callback may be a hidden message window. Its application can
+            // activate the actual context menu after opening it.
+            if msg != WM_RBUTTONUP {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
             }
         }
         let (wp, lp_base) = if entry.version >= 4 {
@@ -1493,13 +1694,143 @@ pub struct TrayProxy {
     pub native_promoted: NativePromotedMatch,
     pub native_registry: NativeTrayRegistryState,
     pub placement: Arc<Mutex<TrayPlacementState>>,
-    notify_target: isize,
+    replace_native_blink: Arc<AtomicBool>,
     startup_broadcast_done: Arc<AtomicBool>,
     initial_harvest_until: Arc<Mutex<Option<Instant>>>,
     harvest_retries: Arc<AtomicU32>,
     last_harvest_at: Arc<Mutex<Option<Instant>>>,
     plugin_clip: RefCell<Option<Vec<RECT>>>,
     registry_watch: Option<TrayRegistryWatch>,
+}
+
+const MAX_HARVEST_RETRIES: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HarvestRetryDecision {
+    FinishComplete,
+    DeferBackoff,
+    ConsumeBackoff,
+    ProceedBroadcast,
+}
+
+pub(crate) fn harvest_retry_delay_secs(retries: u32) -> Option<u64> {
+    match retries {
+        0 => Some(4),
+        1 => Some(5),
+        2 => Some(6),
+        _ => None,
+    }
+}
+
+pub(crate) fn decide_harvest_retry_action(
+    has_captured: bool,
+    missing_is_empty: bool,
+    screenshot_blocking: bool,
+    has_priority: bool,
+) -> HarvestRetryDecision {
+    if has_captured && missing_is_empty {
+        HarvestRetryDecision::FinishComplete
+    } else if screenshot_blocking {
+        HarvestRetryDecision::DeferBackoff
+    } else if !has_priority {
+        HarvestRetryDecision::ConsumeBackoff
+    } else {
+        HarvestRetryDecision::ProceedBroadcast
+    }
+}
+
+pub(crate) fn apply_harvest_retry_decision(
+    harvest_retries: &AtomicU32,
+    last_harvest_at: &Mutex<Option<Instant>>,
+    decision: HarvestRetryDecision,
+    now: Instant,
+) -> bool {
+    match decision {
+        HarvestRetryDecision::FinishComplete => {
+            harvest_retries.store(MAX_HARVEST_RETRIES, Ordering::SeqCst);
+            false
+        }
+        HarvestRetryDecision::DeferBackoff => {
+            if let Ok(mut g) = last_harvest_at.lock() {
+                *g = Some(now);
+            }
+            false
+        }
+        HarvestRetryDecision::ConsumeBackoff => {
+            let _ = harvest_retries.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                (v < MAX_HARVEST_RETRIES).then_some(v + 1)
+            });
+            if let Ok(mut g) = last_harvest_at.lock() {
+                *g = Some(now);
+            }
+            false
+        }
+        HarvestRetryDecision::ProceedBroadcast => harvest_retries
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                (v < MAX_HARVEST_RETRIES).then_some(v + 1)
+            })
+            .is_ok(),
+    }
+}
+
+pub(crate) fn compute_missing_harvest_exes(
+    native_reg: &NativeTrayRegistryState,
+    native_promoted: &NativePromotedMatch,
+    running_exes: &HashSet<String>,
+    captured_exes: &HashSet<String>,
+    self_exe: &str,
+) -> HashSet<String> {
+    let mut missing = HashSet::new();
+    let is_running = |exe: &str| running_exes.is_empty() || running_exes.contains(exe);
+
+    for exe in &native_promoted.exes {
+        if !exe.is_empty() && exe != self_exe && is_running(exe) {
+            missing.insert(exe.clone());
+        }
+    }
+    if is_running("nvdisplay.container.exe") {
+        missing.insert("nvdisplay.container.exe".to_string());
+    }
+    missing.insert("explorer.exe".to_string());
+
+    if !running_exes.is_empty() {
+        for rec in &native_reg.records {
+            let exe = rec.exe_name_lower.as_str();
+            if exe.is_empty() || exe == self_exe {
+                continue;
+            }
+            if is_hidden_win11_shell_tray_guid(
+                rec.guid_norm.as_deref().unwrap_or(""),
+                &rec.exe_path_lower,
+                "",
+            ) {
+                continue;
+            }
+            if running_exes.contains(exe) {
+                missing.insert(exe.to_string());
+            }
+        }
+    }
+
+    for cap in captured_exes {
+        missing.remove(cap.as_str());
+    }
+    missing.remove(self_exe);
+    missing
+}
+
+unsafe fn deliver_taskbar_created(hwnd: HWND, tc_msg: u32) -> (bool, bool) {
+    if SendNotifyMessageW(hwnd, tc_msg, WPARAM(0), LPARAM(0)).is_ok() {
+        return (true, false);
+    }
+    let first_err = windows::Win32::Foundation::GetLastError();
+    if PostMessageW(hwnd, tc_msg, WPARAM(0), LPARAM(0)).is_ok() {
+        return (true, false);
+    }
+    let second_err = windows::Win32::Foundation::GetLastError();
+    let denied = first_err == windows::Win32::Foundation::ERROR_ACCESS_DENIED
+        || second_err == windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+    (false, denied)
 }
 
 fn broadcast_taskbar_created_windows(
@@ -1548,7 +1879,7 @@ fn broadcast_taskbar_created_windows(
                     return BOOL(1);
                 }
             }
-            if SendNotifyMessageW(hwnd, ctx.tc_msg, WPARAM(0), LPARAM(0)).is_ok() {
+            if deliver_taskbar_created(hwnd, ctx.tc_msg).0 {
                 ctx.sent_any = true;
             }
             BOOL(1)
@@ -1593,6 +1924,7 @@ impl TrayProxy {
         let registry_watch = TrayRegistryWatch::new();
         let native_registry = load_native_tray_registry_state();
         let native_promoted = native_registry.to_promoted_match();
+        let replace_native_blink = Arc::new(AtomicBool::new(false));
         let startup_broadcast_done = Arc::new(AtomicBool::new(false));
         let initial_harvest_until = Arc::new(Mutex::new(None));
         let harvest_retries = Arc::new(AtomicU32::new(0));
@@ -1601,6 +1933,7 @@ impl TrayProxy {
             icons: Arc::clone(&icons),
             placement: Arc::clone(&placement),
             notify_target: notify_target.0 as isize,
+            replace_native_blink: Arc::clone(&replace_native_blink),
             initial_harvest_until: Arc::clone(&initial_harvest_until),
         });
         let init_w = (init_rect.right - init_rect.left).max(320);
@@ -1620,7 +1953,10 @@ impl TrayProxy {
             // Older restore helpers distinguish the proxy from Explorer using this title.
             let title = to_wide("FluentBarTrayProxy");
             // Keep Windows redirection enabled so layered plugin children can draw on this host.
-            let hwnd = CreateWindowExW(
+            let state_ptr = Box::into_raw(state);
+            let adopted = std::cell::Cell::new(false);
+            let create_params = ProxyCreateParams { state: state_ptr, adopted: &adopted };
+            let hwnd_res = CreateWindowExW(
                 WS_EX_TOOLWINDOW
                     | WS_EX_TOPMOST
                     | WS_EX_NOACTIVATE,
@@ -1634,9 +1970,12 @@ impl TrayProxy {
                 None,
                 None,
                 hinst,
-                Some(Box::into_raw(state) as *const _),
-            )
-            .ok()?;
+                Some(&create_params as *const ProxyCreateParams<'_> as *const _),
+            );
+            if !adopted.get() {
+                drop(Box::from_raw(state_ptr));
+            }
+            let hwnd = hwnd_res.ok()?;
             let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
             let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
             let excl_peek: BOOL = BOOL::from(true);
@@ -1837,7 +2176,7 @@ impl TrayProxy {
                 native_promoted,
                 native_registry,
                 placement,
-                notify_target: notify_target.0 as isize,
+                replace_native_blink,
                 startup_broadcast_done,
                 initial_harvest_until,
                 harvest_retries,
@@ -1914,6 +2253,88 @@ impl TrayProxy {
         self.icons.lock().map(|g| g.len()).unwrap_or(0)
     }
 
+    pub fn has_icon_for_pid(&self, pid: u32) -> bool {
+        pid != 0
+            && self
+                .icons
+                .lock()
+                .is_ok_and(|g| g.iter().any(|e| e.owner_pid == pid && !e.hidden))
+    }
+
+    fn demote_hidden_explorer_tray(&self, max_wait_ms: u64) -> bool {
+        if self.is_findwindow_winner() {
+            return true;
+        }
+        let Some(exp) = crate::native::find_explorer_shell_tray() else {
+            return self.is_findwindow_winner();
+        };
+        if exp == self.hwnd || exp.0.is_null() {
+            return self.is_findwindow_winner();
+        }
+        unsafe {
+            if IsWindowVisible(exp).as_bool() {
+                return self.is_findwindow_winner();
+            }
+            let _ = SetWindowPos(
+                exp,
+                self.hwnd,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOACTIVATE
+                    | SWP_NOOWNERZORDER
+                    | SWP_ASYNCWINDOWPOS,
+            );
+        }
+        let wait_until_winner = |limit_ms: u64| -> bool {
+            if self.is_findwindow_winner() {
+                return true;
+            }
+            if limit_ms == 0 {
+                return false;
+            }
+            let deadline = Instant::now() + Duration::from_millis(limit_ms);
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+                if self.is_findwindow_winner() {
+                    return true;
+                }
+            }
+            self.is_findwindow_winner()
+        };
+        if wait_until_winner(max_wait_ms) {
+            return true;
+        }
+        unsafe {
+            if !IsWindowVisible(exp).as_bool() {
+                let _ = SetWindowPos(
+                    exp,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOACTIVATE
+                        | SWP_NOOWNERZORDER
+                        | SWP_ASYNCWINDOWPOS,
+                );
+            }
+        }
+        wait_until_winner(max_wait_ms)
+    }
+
+    pub fn ensure_findwindow_over_hidden_explorer(&self) -> bool {
+        if self.is_findwindow_winner() {
+            return true;
+        }
+        self.demote_hidden_explorer_tray(0)
+    }
+
     pub fn ensure_findwindow_topmost(&self) -> bool {
         if crate::native::is_screenshot_overlay_active() {
             return self.is_findwindow_winner();
@@ -1938,38 +2359,7 @@ impl TrayProxy {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                 );
                 if !self.is_findwindow_winner() {
-                    if let Some(exp) = crate::native::find_explorer_shell_tray() {
-                        if exp != self.hwnd && !exp.0.is_null() {
-                            let _ = SetWindowPos(
-                                exp,
-                                self.hwnd,
-                                0,
-                                0,
-                                0,
-                                0,
-                                SWP_NOMOVE
-                                    | SWP_NOSIZE
-                                    | SWP_NOACTIVATE
-                                    | SWP_NOOWNERZORDER
-                                    | SWP_ASYNCWINDOWPOS,
-                            );
-                            if !self.is_findwindow_winner() {
-                                let _ = SetWindowPos(
-                                    exp,
-                                    HWND_BOTTOM,
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    SWP_NOMOVE
-                                        | SWP_NOSIZE
-                                        | SWP_NOACTIVATE
-                                        | SWP_NOOWNERZORDER
-                                        | SWP_ASYNCWINDOWPOS,
-                                );
-                            }
-                        }
-                    }
+                    return self.demote_hidden_explorer_tray(35);
                 }
             }
         }
@@ -2043,10 +2433,28 @@ impl TrayProxy {
         (sent, None)
     }
 
+    fn all_captured_exes(&self) -> HashSet<String> {
+        let Ok(g) = self.icons.lock() else {
+            return HashSet::new();
+        };
+        g.iter()
+            .filter(|e| {
+                !e.exe_name.is_empty()
+                    && (e.owner_hwnd == 0
+                        || unsafe {
+                            IsWindow(HWND(e.owner_hwnd as *mut _)).as_bool()
+                        })
+            })
+            .map(|e| e.exe_name.clone())
+            .collect()
+    }
+
     pub fn retry_missing_promoted_icons(&self) -> bool {
-        if !self.startup_broadcast_done.load(Ordering::SeqCst)
-            || self.harvest_retries.load(Ordering::SeqCst) >= 2
-        {
+        let retries = self.harvest_retries.load(Ordering::SeqCst);
+        let Some(delay_secs) = harvest_retry_delay_secs(retries) else {
+            return false;
+        };
+        if !self.startup_broadcast_done.load(Ordering::SeqCst) {
             return false;
         }
         let elapsed_ok = self
@@ -2054,40 +2462,83 @@ impl TrayProxy {
             .lock()
             .ok()
             .and_then(|g| *g)
-            .is_some_and(|t| t.elapsed() >= Duration::from_secs(4));
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(delay_secs));
         if !elapsed_ok {
             return false;
         }
         let exp_pid = crate::native::explorer_shell_pid();
-        if exp_pid == 0 || crate::native::find_native_taskbars().iter().any(|&bar| unsafe { IsWindowVisible(bar).as_bool() }) {
+        if exp_pid == 0
+            || crate::native::find_native_taskbars()
+                .iter()
+                .any(|&bar| unsafe { IsWindowVisible(bar).as_bool() })
+        {
             return false;
         }
-        let captured = self.snapshot();
-        let mut missing_exes: HashSet<&str> = self.native_promoted.exes.iter().map(String::as_str).collect();
-        missing_exes.insert("nvdisplay.container.exe");
-        missing_exes.insert("explorer.exe");
-        for icon in &captured {
-            missing_exes.remove(icon.exe_name.as_str());
-        }
-        if (!captured.is_empty() && missing_exes.is_empty()) || !self.ensure_findwindow_topmost() {
+        if crate::native::is_screenshot_overlay_active() && !self.is_findwindow_winner() {
+            let _ = apply_harvest_retry_decision(
+                &self.harvest_retries,
+                &self.last_harvest_at,
+                HarvestRetryDecision::DeferBackoff,
+                Instant::now(),
+            );
             return false;
         }
-        let prev = self
-            .harvest_retries
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                if v < 2 {
-                    Some(v + 1)
-                } else {
-                    None
-                }
-            });
-        if prev.is_err() {
+        let captured_exes = self.all_captured_exes();
+        let fresh_reg = load_native_tray_registry_state();
+        let running_exes = crate::native::list_all_running_process_exes();
+        let missing = compute_missing_harvest_exes(
+            &fresh_reg,
+            &self.native_promoted,
+            &running_exes,
+            &captured_exes,
+            "batten.exe",
+        );
+        let has_captured = !captured_exes.is_empty();
+        let has_priority = if has_captured && missing.is_empty() {
+            true
+        } else {
+            self.ensure_findwindow_topmost()
+        };
+        let decision = decide_harvest_retry_action(
+            has_captured,
+            missing.is_empty(),
+            false,
+            has_priority,
+        );
+        if !apply_harvest_retry_decision(
+            &self.harvest_retries,
+            &self.last_harvest_at,
+            decision,
+            Instant::now(),
+        ) {
             return false;
         }
-        self.send_taskbar_created_harvest(exp_pid, (!captured.is_empty()).then_some(&missing_exes), false)
+        let missing_refs: HashSet<&str> = missing.iter().map(String::as_str).collect();
+        self.send_taskbar_created_harvest(
+            exp_pid,
+            has_captured.then_some(&missing_refs),
+            false,
+        )
     }
 
-    /// Sends `TaskbarCreated` to top-level windows owned by the selected processes.
+    pub fn rescan_tray_icons(&self) -> bool {
+        let exp_pid = crate::native::explorer_shell_pid();
+        if exp_pid == 0
+            || crate::native::find_native_taskbars()
+                .iter()
+                .any(|&bar| unsafe { IsWindowVisible(bar).as_bool() })
+        {
+            return false;
+        }
+        if !self.ensure_findwindow_topmost() {
+            return false;
+        }
+        self.harvest_retries.store(0, Ordering::SeqCst);
+        self.startup_broadcast_done.store(true, Ordering::SeqCst);
+        self.send_taskbar_created_harvest(exp_pid, None, true)
+    }
+
+    /// Sends `TaskbarCreated` to top-level and message-only windows owned by the selected processes.
     pub fn notify_pids_taskbar_created(pids: &[u32]) -> (usize, usize) {
         if pids.is_empty() {
             return (0, 0);
@@ -2109,11 +2560,10 @@ impl TrayProxy {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
                 if ctx.pids.contains(&pid) {
-                    if SendNotifyMessageW(hwnd, ctx.tc_msg, WPARAM(0), LPARAM(0)).is_ok() {
+                    let (ok, denied) = deliver_taskbar_created(hwnd, ctx.tc_msg);
+                    if ok {
                         ctx.sent += 1;
-                    } else if windows::Win32::Foundation::GetLastError()
-                        == windows::Win32::Foundation::ERROR_ACCESS_DENIED
-                    {
+                    } else if denied {
                         ctx.denied += 1;
                     }
                 }
@@ -2125,7 +2575,19 @@ impl TrayProxy {
                 sent: 0,
                 denied: 0,
             };
-            let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx<'_> as isize));
+            let ctx_raw = LPARAM(&mut ctx as *mut Ctx<'_> as isize);
+            let _ = EnumWindows(Some(cb), ctx_raw);
+            {
+                use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, HWND_MESSAGE};
+                let mut hwnd = HWND::default();
+                while let Ok(next) = FindWindowExW(HWND_MESSAGE, hwnd, PCWSTR::null(), PCWSTR::null()) {
+                    if next.0.is_null() {
+                        break;
+                    }
+                    hwnd = next;
+                    let _ = cb(hwnd, ctx_raw);
+                }
+            }
             (ctx.sent, ctx.denied)
         }
     }
@@ -2244,6 +2706,23 @@ impl TrayProxy {
         self.refresh_native_registry();
     }
 
+    pub fn set_replace_native_blink(&self, enabled: bool) {
+        if self.replace_native_blink.load(Ordering::Relaxed) == enabled {
+            return;
+        }
+        let Ok(mut icons) = self.icons.lock() else {
+            return;
+        };
+        if self.replace_native_blink.swap(enabled, Ordering::Relaxed) && !enabled {
+            for icon in icons.iter_mut() {
+                icon.attention.steady_art = None;
+                if icon.attention.visual == Some(TrayVisual::Blank) {
+                    icon.show_native_blank();
+                }
+            }
+        }
+    }
+
     pub fn snapshot(&self) -> Vec<TrayIconEntry> {
         let Ok(mut g) = self.icons.lock() else {
             return Vec::new();
@@ -2254,11 +2733,20 @@ impl TrayProxy {
                 && !is_hidden_win11_shell_tray_guid(&e.guid_str, &e.exe_path, &e.tooltip)
         });
         dedup_same_pid_twins(&mut g);
+        for icon in g.iter_mut() {
+            if icon.attention.last_blink_at.is_some_and(|at| at.elapsed() >= TRAY_BLINK_GAP) {
+                icon.attention.steady_art = None;
+                icon.attention.active_blink = false;
+                icon.attention.blank_blink = false;
+                icon.attention.blank_transitions = 0;
+            }
+        }
         g.iter()
             .filter(|i| {
                 !i.hidden
                     && !is_hidden_win11_shell_tray_guid(&i.guid_str, &i.exe_path, &i.tooltip)
-                    && (i.icon_pixels.is_some()
+                    && (i.attention.native_blank
+                        || i.icon_pixels.is_some()
                         || i.hicon != 0
                         || (i.callback_msg != 0 && !i.tooltip.is_empty()))
             })
@@ -2293,10 +2781,41 @@ impl TrayProxy {
     }
 
     pub fn update_icon_rect(&self, entry: &TrayIconEntry, rect: RECT) {
+        self.update_entry_rects_batch([(entry, rect)]);
+    }
+
+    fn upsert_icon_rect_in_place(map: &mut HashMap<String, RECT>, key: &str, rect: RECT) {
+        if key.is_empty() {
+            return;
+        }
+        if let Some(slot) = map.get_mut(key) {
+            if *slot != rect {
+                *slot = rect;
+            }
+        } else {
+            map.insert(key.to_owned(), rect);
+        }
+    }
+
+    pub fn update_icon_rects_batch(&self, rects: &[(&str, RECT)]) {
+        if rects.is_empty() {
+            return;
+        }
         if let Ok(mut p) = self.placement.lock() {
-            p.icon_rects.insert(entry.key.clone(), rect);
-            if !entry.guid_str.is_empty() {
-                p.icon_rects.insert(entry.guid_str.clone(), rect);
+            for &(key, rect) in rects {
+                Self::upsert_icon_rect_in_place(&mut p.icon_rects, key, rect);
+            }
+        }
+    }
+
+    pub fn update_entry_rects_batch<'a, I>(&self, entries: I)
+    where
+        I: IntoIterator<Item = (&'a TrayIconEntry, RECT)>,
+    {
+        if let Ok(mut p) = self.placement.lock() {
+            for (entry, rect) in entries {
+                Self::upsert_icon_rect_in_place(&mut p.icon_rects, &entry.key, rect);
+                Self::upsert_icon_rect_in_place(&mut p.icon_rects, &entry.guid_str, rect);
             }
         }
     }
@@ -2349,7 +2868,13 @@ struct ProxyState {
     icons: Arc<Mutex<Vec<TrayIconEntry>>>,
     placement: Arc<Mutex<TrayPlacementState>>,
     notify_target: isize,
+    replace_native_blink: Arc<AtomicBool>,
     initial_harvest_until: Arc<Mutex<Option<Instant>>>,
+}
+
+struct ProxyCreateParams<'a> {
+    state: *mut ProxyState,
+    adopted: &'a std::cell::Cell<bool>,
 }
 
 fn resolve_shlwapi_shared_fns() -> Option<(
@@ -2403,9 +2928,16 @@ unsafe extern "system" fn proxy_wndproc(
         return LRESULT(1);
     }
     if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
+        let res = DefWindowProcW(hwnd, msg, wparam, lparam);
+        if res.0 != 0 {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            if !cs.lpCreateParams.is_null() {
+                let params = &*(cs.lpCreateParams as *const ProxyCreateParams<'_>);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, params.state as isize);
+                params.adopted.set(true);
+            }
+        }
+        return res;
     }
 
     let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
@@ -2498,7 +3030,7 @@ unsafe extern "system" fn proxy_wndproc(
             }
         } else if cds.dwData == 1 && cds.cbData as usize >= std::mem::size_of::<ShellTrayDataHeader>() {
             let hdr = &*(cds.lpData as *const ShellTrayDataHeader);
-            let handled_ok = handle_notify_icon(&st.icons, hdr);
+            let handled_ok = handle_notify_icon(&st.icons, hdr, &st.replace_native_blink);
             if st.notify_target != 0 {
                 let _ = PostMessageW(
                     HWND(st.notify_target as *mut _),
@@ -2529,6 +3061,25 @@ unsafe extern "system" fn proxy_wndproc(
                             if harvest_done { 150 } else { 60 },
                             Some(&mut res),
                         );
+                        let cls = to_wide("Shell_TrayWnd");
+                        if !IsWindowVisible(exp).as_bool()
+                            && FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null())
+                                .is_ok_and(|first| first != hwnd)
+                        {
+                            let _ = SetWindowPos(
+                                exp,
+                                hwnd,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE
+                                    | SWP_NOSIZE
+                                    | SWP_NOACTIVATE
+                                    | SWP_NOOWNERZORDER
+                                    | SWP_ASYNCWINDOWPOS,
+                            );
+                        }
                     }
                 }
             }
@@ -2584,9 +3135,16 @@ pub(crate) struct NotifyIconWireInput {
     pub tip: String,
     pub hidden_update: Option<bool>,
     pub u_timeout_or_version: u32,
+    pub raw_hicon: u32,
     pub copied_icon: isize,
     pub copied_owner: Option<Arc<OwnedHicon>>,
     pub extracted_pixels: Option<(u32, u32, Arc<Vec<u8>>)>,
+    attention: TrayAttentionUpdate,
+}
+
+fn matches_notify_icon(entry: &TrayIconEntry, raw_guid: &str, owner: isize, uid: u32) -> bool {
+    (!raw_guid.is_empty() && entry.guid_str == raw_guid)
+        || (owner != 0 && entry.owner_hwnd == owner && entry.u_id == uid)
 }
 
 fn tooltips_compatible_for_uid_dedup(
@@ -2654,6 +3212,7 @@ pub(crate) fn dedup_same_pid_twins(list: &mut Vec<TrayIconEntry>) {
             if is_dup {
                 let dropped = list.remove(j);
                 let kept = &mut list[i];
+                let dropped_raw_hicon = dropped.attention.raw_hicon;
                 let take_dropped_identity = (dropped.callback_msg != 0 && kept.callback_msg == 0)
                     || (dropped.callback_msg != 0
                         && kept.callback_msg != 0
@@ -2665,12 +3224,21 @@ pub(crate) fn dedup_same_pid_twins(list: &mut Vec<TrayIconEntry>) {
                     kept.callback_msg = dropped.callback_msg;
                     kept.version = dropped.version;
                     kept.show_standard_tip = dropped.show_standard_tip;
+                    let started = kept.attention.started.max(dropped.attention.started);
+                    kept.attention = dropped.attention;
+                    kept.attention.started = started;
+                    if kept.icon_pixels.is_some() && kept.icon_pixels != dropped.icon_pixels {
+                        kept.attention.raw_hicon = 0;
+                    }
+                } else {
+                    kept.attention.started = kept.attention.started.max(dropped.attention.started);
                 }
                 if kept.tooltip.is_empty() && !dropped.tooltip.is_empty() {
                     kept.tooltip = dropped.tooltip;
                 }
                 if kept.icon_pixels.is_none() && dropped.icon_pixels.is_some() {
                     kept.icon_pixels = dropped.icon_pixels;
+                    kept.attention.raw_hicon = dropped_raw_hicon;
                     kept.icon_rev = kept.icon_rev.wrapping_add(1).max(1);
                 }
                 if kept.hicon == 0 && dropped.hicon != 0 {
@@ -2694,18 +3262,15 @@ pub(crate) fn dedup_same_pid_twins(list: &mut Vec<TrayIconEntry>) {
 pub(crate) fn apply_notify_icon_state_transition(
     list: &mut Vec<TrayIconEntry>,
     input: NotifyIconWireInput,
+    replace_native_blink: bool,
     resolve_exe: impl Fn(isize) -> (String, String),
 ) -> bool {
     let owner = input.owner_hwnd;
     let uid = input.u_id;
     let explicit_guid = (input.u_flags & NIF_GUID) != 0 && !input.raw_guid.is_empty();
-    let key = format!("{owner}:{uid}");
 
     let find_pos = |list: &[TrayIconEntry]| -> Option<usize> {
-        list.iter().position(|e| {
-            (!input.raw_guid.is_empty() && e.guid_str == input.raw_guid)
-                || (owner != 0 && e.key == key)
-        })
+        list.iter().position(|e| matches_notify_icon(e, &input.raw_guid, owner, uid))
     };
 
     match input.dw_message {
@@ -2766,20 +3331,38 @@ pub(crate) fn apply_notify_icon_state_transition(
                 };
 
                 let entry = &mut list[pos];
-                let old_key = entry.key.clone();
+                if entry.attention.observe(
+                    input.attention.visual,
+                    input.attention.balloon_hash,
+                    input.dw_message == NIM_MODIFY,
+                    Instant::now(),
+                ) && replace_native_blink
+                {
+                    entry.attention.steady_art = Some(TrayArtwork {
+                        revision: entry.icon_rev,
+                        hicon: entry.hicon,
+                        _hicon_owner: entry.hicon_owner.clone(),
+                        pixels: entry.icon_pixels.clone(),
+                    });
+                }
+                if !replace_native_blink {
+                    entry.attention.steady_art = None;
+                }
                 if input.owner_pid != 0 {
                     entry.owner_pid = input.owner_pid;
                 }
-                if owner != 0 && allow_owner_switch && (entry.owner_hwnd != owner || entry.u_id != uid) {
+                let stable_id_was_key = entry.stable_id == entry.key;
+                if owner_or_uid_changed {
                     entry.owner_hwnd = owner;
                     entry.u_id = uid;
-                    entry.key = key.clone();
+                    entry.attention.raw_hicon = 0;
+                    entry.key = format!("{owner}:{uid}");
                 }
                 if explicit_guid || (entry.guid_str.is_empty() && !input.raw_guid.is_empty()) {
-                    entry.guid_str = input.raw_guid.clone();
-                    if entry.stable_id.is_empty() || entry.stable_id == old_key {
+                    if entry.stable_id.is_empty() || stable_id_was_key {
                         entry.stable_id = input.raw_guid.clone();
                     }
+                    entry.guid_str = input.raw_guid;
                 }
                 if ((input.u_flags & NIF_MESSAGE) != 0 && input.u_callback_message != 0)
                     || (entry.callback_msg == 0 && input.u_callback_message != 0)
@@ -2799,22 +3382,32 @@ pub(crate) fn apply_notify_icon_state_transition(
                     if !ep.is_empty() && (owner_or_uid_changed || entry.exe_path.is_empty()) {
                         entry.exe_path = ep;
                     }
-                    if entry.guid_str.is_empty() && !entry.exe_name.is_empty() && entry.stable_id == old_key {
+                    if entry.guid_str.is_empty() && !entry.exe_name.is_empty() && stable_id_was_key {
                         entry.stable_id = format!("{}:{uid}", entry.exe_name);
                     }
                 }
-                if let Some(new_owner) = input.copied_owner {
-                    entry.hicon = new_owner.0;
-                    entry.hicon_owner = Some(new_owner);
-                }
-                if input.extracted_pixels.is_some() {
+                if input.attention.visual == Some(TrayVisual::Blank) {
+                    entry.attention.raw_hicon = 0;
+                    if !replace_native_blink {
+                        entry.show_native_blank();
+                    }
+                } else if input.extracted_pixels.is_some() || input.copied_icon != 0 {
+                    entry.attention.native_blank = false;
+                    entry.attention.raw_hicon = input.raw_hicon;
+                    if let Some(new_owner) = input.copied_owner {
+                        entry.hicon = new_owner.0;
+                        entry.hicon_owner = Some(new_owner);
+                    }
+                    if input.extracted_pixels.is_none() || entry.icon_pixels != input.extracted_pixels {
+                        entry.icon_rev = entry.icon_rev.wrapping_add(1).max(1);
+                    }
                     entry.icon_pixels = input.extracted_pixels;
-                    entry.icon_rev = entry.icon_rev.wrapping_add(1).max(1);
-                } else if input.copied_icon != 0 {
-                    entry.icon_rev = entry.icon_rev.wrapping_add(1).max(1);
                 }
                 if let Some(h) = input.hidden_update {
                     entry.hidden = h;
+                    if h && input.u_flags & NIF_ICON != 0 && input.raw_hicon != entry.attention.raw_hicon {
+                        entry.attention.raw_hicon = 0;
+                    }
                 }
                 let changed = if input.dw_message == NIM_ADD {
                     true
@@ -2842,6 +3435,7 @@ pub(crate) fn apply_notify_icon_state_transition(
                     || !input.tip.is_empty()
                     || input.u_callback_message != 0
                 {
+                    let key = format!("{owner}:{uid}");
                     let guid_str = if explicit_guid {
                         input.raw_guid
                     } else {
@@ -2854,6 +3448,16 @@ pub(crate) fn apply_notify_icon_state_transition(
                     } else {
                         key.clone()
                     };
+                    let mut attention = TrayAttention::default();
+                    attention.observe(
+                        input.attention.visual,
+                        input.attention.balloon_hash,
+                        false,
+                        Instant::now(),
+                    );
+                    let blank_icon = input.attention.visual == Some(TrayVisual::Blank);
+                    attention.native_blank = blank_icon && !replace_native_blink;
+                    attention.raw_hicon = if blank_icon { 0 } else { input.raw_hicon };
                     list.push(TrayIconEntry {
                         key,
                         stable_id,
@@ -2865,9 +3469,9 @@ pub(crate) fn apply_notify_icon_state_transition(
                         } else {
                             0
                         },
-                        hicon: input.copied_icon,
-                        hicon_owner: input.copied_owner,
-                        icon_pixels: input.extracted_pixels,
+                        hicon: if blank_icon { 0 } else { input.copied_icon },
+                        hicon_owner: input.copied_owner.filter(|_| !blank_icon),
+                        icon_pixels: input.extracted_pixels.filter(|_| !blank_icon),
                         icon_rev: 1,
                         tooltip: input.tip,
                         exe_name,
@@ -2876,6 +3480,7 @@ pub(crate) fn apply_notify_icon_state_transition(
                         hidden: input.hidden_update.unwrap_or(false),
                         version: 0,
                         show_standard_tip: (input.u_flags & NIF_SHOWTIP) != 0,
+                        attention,
                     });
                     dedup_same_pid_twins(list);
                 }
@@ -2889,6 +3494,7 @@ pub(crate) fn apply_notify_icon_state_transition(
 unsafe fn handle_notify_icon(
     icons: &Arc<Mutex<Vec<TrayIconEntry>>>,
     hdr: &ShellTrayDataHeader,
+    replace_native_blink: &AtomicBool,
 ) -> bool {
     let nid = &hdr.nid;
     let owner = nid.hwnd as i32 as isize;
@@ -2898,15 +3504,31 @@ unsafe fn handle_notify_icon(
     }
     let uid = nid.u_id;
     let raw_guid = format_guid_bytes(&nid.guid_item);
+    let modifies_icon = hdr.dw_message == NIM_MODIFY;
 
-    let (tip, hidden_update, copied_owner, copied_icon, extracted_pixels) =
+    let (tip, hidden_update, copied_owner, copied_icon, extracted_pixels, attention) =
         if matches!(hdr.dw_message, NIM_ADD | NIM_MODIFY) {
-            let tip_len = nid.sz_tip.iter().position(|&c| c == 0).unwrap_or(nid.sz_tip.len());
-            let tip = String::from_utf16_lossy(&nid.sz_tip[..tip_len]);
             let hidden_update =
                 parse_notify_icon_hidden(nid.u_flags, nid.dw_state, nid.dw_state_mask);
+            let has_icon = nid.u_flags & NIF_ICON != 0;
+            let hiding = modifies_icon && hidden_update == Some(true);
+            let existing_matched = if modifies_icon {
+                let Ok(list) = icons.lock() else {
+                    return false;
+                };
+                list.iter().any(|e| matches_notify_icon(e, &raw_guid, owner, uid))
+            } else {
+                false
+            };
+            let tip = if nid.u_flags & NIF_TIP != 0 || !existing_matched {
+                let tip_len = nid.sz_tip.iter().position(|&c| c == 0).unwrap_or(nid.sz_tip.len());
+                String::from_utf16_lossy(&nid.sz_tip[..tip_len])
+            } else {
+                String::new()
+            };
+            let extract = has_icon && nid.h_icon != 0 && !hiding;
             let raw_icon_h = HICON(nid.h_icon as i32 as isize as *mut _);
-            let copied_owner = if (nid.u_flags & NIF_ICON) != 0 && nid.h_icon != 0 {
+            let copied_owner = if extract {
                 windows::Win32::UI::WindowsAndMessaging::CopyIcon(raw_icon_h)
                     .ok()
                     .filter(|h| !h.0.is_null())
@@ -2915,7 +3537,7 @@ unsafe fn handle_notify_icon(
                 None
             };
             let copied_icon = copied_owner.as_ref().map(|o| o.0).unwrap_or(0);
-            let extracted_pixels = if (nid.u_flags & NIF_ICON) != 0 && nid.h_icon != 0 {
+            let extracted_pixels = if extract {
                 let try_h = if copied_icon != 0 {
                     HICON(copied_icon as *mut _)
                 } else {
@@ -2933,11 +3555,43 @@ unsafe fn handle_notify_icon(
             } else {
                 None
             };
-            (tip, hidden_update, copied_owner, copied_icon, extracted_pixels)
+            let visual = if !has_icon || hiding {
+                None
+            } else if nid.h_icon == 0 {
+                Some(TrayVisual::Blank)
+            } else {
+                extracted_pixels.as_ref().map(|pixels| {
+                    if pixels.2.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+                        TrayVisual::Blank
+                    } else {
+                        let mut hash = DefaultHasher::new();
+                        pixels.hash(&mut hash);
+                        TrayVisual::Pixels(hash.finish())
+                    }
+                })
+            };
+            let balloon_hash = if nid.u_flags & NIF_INFO != 0 && nid.sz_info[0] != 0 {
+                let info_len = nid.sz_info.iter().position(|&c| c == 0).unwrap_or(nid.sz_info.len());
+                let title_len = nid
+                    .sz_info_title
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(nid.sz_info_title.len());
+                let mut hasher = DefaultHasher::new();
+                nid.sz_info_title[..title_len].hash(&mut hasher);
+                nid.sz_info[..info_len].hash(&mut hasher);
+                Some(hasher.finish())
+            } else {
+                None
+            };
+            let attention = TrayAttentionUpdate {
+                visual,
+                balloon_hash,
+            };
+            (tip, hidden_update, copied_owner, copied_icon, extracted_pixels, attention)
         } else {
-            (String::new(), None, None, 0, None)
+            (String::new(), None, None, 0, None, TrayAttentionUpdate::default())
         };
-
     let Ok(mut list) = icons.lock() else {
         return false;
     };
@@ -2954,10 +3608,13 @@ unsafe fn handle_notify_icon(
             tip,
             hidden_update,
             u_timeout_or_version: nid.u_timeout_or_version,
+            raw_hicon: nid.h_icon,
             copied_icon,
             copied_owner,
             extracted_pixels,
+            attention,
         },
+        replace_native_blink.load(Ordering::Relaxed),
         resolve_exe_info_for_hwnd,
     )
 }
@@ -3126,31 +3783,62 @@ pub(crate) fn compute_tray_overflow_grid(
     (w_log, h_log, cols, vis_rows)
 }
 
+thread_local! {
+    static TRAY_BITMAP_KEY_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn with_tray_bitmap_key<T>(key: &str, dark: bool, use_key: impl FnOnce(&(String, bool)) -> T) -> T {
+    TRAY_BITMAP_KEY_SCRATCH.with(|cell| {
+        let Ok(mut scratch) = cell.try_borrow_mut() else {
+            return use_key(&(key.to_owned(), dark));
+        };
+        scratch.clear();
+        scratch.push_str(key);
+        let probe = (std::mem::take(&mut *scratch), dark);
+        let result = use_key(&probe);
+        *scratch = probe.0;
+        result
+    })
+}
+
 pub fn resolve_tray_bitmap_cached(
     dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
     cache: &mut HashMap<(String, bool), (u64, Option<ID2D1Bitmap>)>,
     ic: &TrayIconEntry,
     dark: bool,
 ) -> Option<ID2D1Bitmap> {
-    let key = (ic.key.clone(), dark);
-    if let Some((rev, hit)) = cache.get(&key) {
-        if *rev == ic.icon_rev {
-            return hit.clone();
-        }
+    if ic.attention.native_blank {
+        return None;
+    }
+    let (revision, hicon, pixels) = ic.attention.steady_art.as_ref().map_or(
+        (ic.icon_rev, ic.hicon, &ic.icon_pixels),
+        |art| (art.revision, art.hicon, &art.pixels),
+    );
+    let cached = with_tray_bitmap_key(&ic.key, dark, |probe| {
+        cache.get(probe).filter(|(rev, _)| *rev == revision).map(|(_, hit)| hit.clone())
+    });
+    if let Some(hit) = cached {
+        return hit;
     }
     let mut bmp = None;
-    if let Some((w, h, ref px)) = ic.icon_pixels {
-        bmp = bgra_to_d2d_bitmap(dc, w, h, px, Some(dark));
+    if let Some((w, h, px)) = pixels {
+        bmp = bgra_to_d2d_bitmap(dc, *w, *h, px, Some(dark));
     }
-    if bmp.is_none() && ic.hicon != 0 {
-        if let Some((w, h, px)) = extract_hicon_premul_bgra(HICON(ic.hicon as *mut _)) {
+    if bmp.is_none() && hicon != 0 {
+        if let Some((w, h, px)) = extract_hicon_premul_bgra(HICON(hicon as *mut _)) {
             bmp = bgra_to_d2d_bitmap(dc, w, h, &px, Some(dark));
         }
     }
     if bmp.is_none() && (!ic.exe_path.is_empty() || ic.owner_hwnd != 0) {
         bmp = extract_d2d_icon(dc, &ic.exe_path, ic.owner_hwnd);
     }
-    cache.insert(key, (ic.icon_rev, bmp.clone()));
+    with_tray_bitmap_key(&ic.key, dark, |probe| {
+        if let Some(slot) = cache.get_mut(probe) {
+            *slot = (revision, bmp.clone());
+        } else {
+            cache.insert((ic.key.clone(), dark), (revision, bmp.clone()));
+        }
+    });
     bmp
 }
 
@@ -3176,6 +3864,9 @@ pub fn draw_tray_icon_or_fallback_alpha(
     dst: D2D_RECT_F,
     opacity: f32,
 ) {
+    if ic.attention.native_blank {
+        return;
+    }
     let op = opacity.clamp(0.0, 1.0);
     if let Some(bmp) = resolve_tray_bitmap_cached(dc, cache, ic, dark) {
         draw_bitmap_alpha(dc, &bmp, dst, op);
@@ -3241,7 +3932,9 @@ pub struct TrayOverflowPopup {
     pub owner_bar_idx: Option<usize>,
     pub escape_focus_hwnd: HWND,
     pub last_deactivated_at: Option<Instant>,
-    last_mat_sig: Option<(bool, BackdropMaterial)>,
+    backdrop: PopupBackdrop,
+    last_w_px: i32,
+    last_h_px: i32,
     hit_items: Vec<(HitRect, TrayIconEntry)>,
     icon_bitmaps: HashMap<(String, bool), (u64, Option<ID2D1Bitmap>)>,
     hovered: Option<usize>,
@@ -3260,6 +3953,7 @@ pub struct TrayOverflowPopup {
     last_frame: Instant,
     anim_timer_running: bool,
     menu_guard_until: Option<Instant>,
+    attached_context_menu: Option<HWND>,
     menu_owner_pid: u32,
     menu_owner_tid: u32,
     menu_owner_hwnd: isize,
@@ -3274,8 +3968,14 @@ pub struct TrayOverflowPopup {
     show_focus_reclaims: u8,
     outside_prev_btn_down: bool,
     last_click: Option<(String, Instant)>,
+    last_mclick: Option<(String, Instant)>,
+    suppress_mbutton_up_until: Option<Instant>,
     scroll_row: usize,
     last_icons: Vec<TrayIconEntry>,
+    attention_pulses: AttentionPulses,
+    attention_effect: TrayNotificationEffect,
+    attention_animations_enabled: bool,
+    attention_animating: bool,
     last_anchor_x: i32,
     last_anchor_y: i32,
     last_mon: Option<MonitorDesc>,
@@ -3285,6 +3985,9 @@ pub struct TrayOverflowPopup {
     dark: bool,
     opacity: f32,
     material: BackdropMaterial,
+    glass_blur: f32,
+    liquid_specular: bool,
+    glass_highlight: f32,
     lang: Lang,
     pal: ThemePalette,
     inner_gap: f32,
@@ -3298,6 +4001,7 @@ static OVERFLOW_ACTIVE_PTR: std::sync::atomic::AtomicIsize = std::sync::atomic::
 
 impl TrayOverflowPopup {
     pub fn new(engine: Arc<RenderEngine>, notify_hwnd: HWND) -> Option<Self> {
+        let _guard = enter_wndproc_lock(&OVERFLOW_LOCK);
         unsafe {
             let cls = to_wide("BattenTrayOverflow");
             let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
@@ -3326,11 +4030,18 @@ impl TrayOverflowPopup {
                 None,
             )
             .ok()?;
+            let hwnd_guard = HwndGuard::new(hwnd);
+            let no_trans = BOOL::from(true);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED,
+                &no_trans as *const _ as *const _,
+                std::mem::size_of_val(&no_trans) as u32,
+            );
             let surface = DCompSurface::new_popup(&engine, hwnd, 1, 1).ok()?;
-            apply_window_material(hwnd, true, BackdropMaterial::Mica, true);
             let _ = ShowWindow(hwnd, SW_HIDE);
             Some(Self {
-                hwnd,
+                hwnd: hwnd_guard.disarm(),
                 engine,
                 surface,
                 surface_gen: 0,
@@ -3339,7 +4050,9 @@ impl TrayOverflowPopup {
                 owner_bar_idx: None,
                 escape_focus_hwnd: HWND::default(),
                 last_deactivated_at: None,
-                last_mat_sig: None,
+                backdrop: PopupBackdrop::new(),
+                last_w_px: 220,
+                last_h_px: 72,
                 hit_items: Vec::new(),
                 icon_bitmaps: HashMap::new(),
                 hovered: None,
@@ -3352,12 +4065,13 @@ impl TrayOverflowPopup {
                 drag_outside: false,
                 incoming_drag: false,
                 drag_lift: Spring::new(0.0, 0.14, 0.12),
-                pop_spring: Spring::pop(1.0),
+                pop_spring: Spring::new(1.0, 0.19, 0.0),
                 offset_x: Vec::new(),
                 offset_y: Vec::new(),
                 last_frame: Instant::now(),
                 anim_timer_running: false,
                 menu_guard_until: None,
+                attached_context_menu: None,
                 menu_owner_pid: 0,
                 menu_owner_tid: 0,
                 menu_owner_hwnd: 0,
@@ -3372,8 +4086,14 @@ impl TrayOverflowPopup {
                 show_focus_reclaims: 0,
                 outside_prev_btn_down: false,
                 last_click: None,
+                last_mclick: None,
+                suppress_mbutton_up_until: None,
                 scroll_row: 0,
                 last_icons: Vec::new(),
+                attention_pulses: AttentionPulses::default(),
+                attention_effect: TrayNotificationEffect::NativeBlink,
+                attention_animations_enabled: true,
+                attention_animating: false,
                 last_anchor_x: 0,
                 last_anchor_y: 0,
                 last_mon: None,
@@ -3383,6 +4103,9 @@ impl TrayOverflowPopup {
                 dark: true,
                 opacity: 0.78,
                 material: BackdropMaterial::Mica,
+                glass_blur: 0.65,
+                liquid_specular: true,
+                glass_highlight: 0.80,
                 lang: Lang::ZhCn,
                 pal: ThemePalette::for_mode(true, 0.78, BackdropMaterial::Mica),
                 inner_gap: 6.0,
@@ -3413,14 +4136,26 @@ impl TrayOverflowPopup {
     }
 
     fn apply_pop_transform(&self) {
-        let s = self.pop_spring.value.clamp(0.88, 1.03);
-        let prog = ((1.0 - s) / 0.07).clamp(0.0, 1.0);
+        if (self.pop_spring.value - 1.0).abs() <= 1e-4 && self.pop_spring.velocity.abs() <= 1e-4 {
+            self.surface.set_visual_transform(1.0, 0.0, 0.0, 1.0);
+            self.backdrop
+                .set_visual_transform_anchored(1.0, 0.5, 0.5, 0.0, 0.0);
+            return;
+        }
+        let s = self.pop_spring.value.clamp(0.97, 1.0);
+        let prog = ((1.0 - s) / 0.03).clamp(0.0, 1.0);
         let dir = match self.edge {
             BarEdge::Top => -1.0,
             BarEdge::Bottom => 1.0,
         };
-        let dy = prog * 12.0 * self.scale * dir;
+        let py = match self.edge {
+            BarEdge::Top => 0.0,
+            BarEdge::Bottom => 1.0,
+        };
+        let dy = prog * 5.0 * self.scale * dir;
         self.surface.set_visual_transform(s, 0.0, dy, 1.0);
+        self.backdrop
+            .set_visual_transform_anchored(s, 0.5, py, 0.0, dy);
     }
 
     fn sync_springs(&mut self) {
@@ -3437,7 +4172,9 @@ impl TrayOverflowPopup {
 
     fn ensure_anim_timer(&mut self) {
         if !self.anim_timer_running {
-            self.last_frame = Instant::now();
+            if self.last_frame.elapsed() > Duration::from_millis(50) {
+                self.last_frame = Instant::now();
+            }
             let hz = self.last_mon.as_ref().map(|m| m.refresh_hz).unwrap_or(60);
             let interval = crate::native::frame_interval_ms(hz);
             unsafe {
@@ -3456,18 +4193,167 @@ impl TrayOverflowPopup {
         }
     }
 
+    fn spring_is_active(sp: &Spring) -> bool {
+        (sp.value - sp.target).abs() > 0.0 || sp.velocity.abs() > 0.0
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.visible
+            && (self.drag_active
+                || Self::spring_is_active(&self.pop_spring)
+                || Self::spring_is_active(&self.drag_lift)
+                || self.offset_x.iter().any(Self::spring_is_active)
+                || self.offset_y.iter().any(Self::spring_is_active))
+    }
+
+    pub fn tick_vsync(&mut self) -> bool {
+        self.stop_anim_timer();
+        if !self.is_animating() {
+            return false;
+        }
+        self.step_animation();
+        self.is_animating()
+    }
+
+    fn step_animation(&mut self) -> bool {
+        let mut grid_moving = false;
+        if self.drag_active && !self.incoming_drag && !crate::native::is_primary_mouse_button_down() {
+            let drag_id = self.drag_id.take();
+            let drag_key = self.drag_key.take();
+            let was_outside = self.drag_outside;
+            self.drag_active = false;
+            self.drag_outside = false;
+            self.drag_lift.set_target(0.0);
+            unsafe {
+                if GetCapture() == self.hwnd {
+                    let _guard = enter_wndproc_lock(&OVERFLOW_LOCK);
+                    let _ = ReleaseCapture();
+                }
+            }
+            self.emit_action(OverflowAction::DragPromoteCancel);
+            self.emit_action(OverflowAction::DragOutsideState(false));
+            if was_outside {
+                if let (Some(id), Some(key)) = (drag_id, drag_key) {
+                    let mut cursor = POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut cursor);
+                    }
+                    self.emit_action(OverflowAction::PromoteAt {
+                        id,
+                        key,
+                        screen_x: cursor.x,
+                        screen_y: cursor.y,
+                        source_bar_idx: self.owner_bar_idx,
+                    });
+                }
+                self.hide();
+                return false;
+            }
+            grid_moving = true;
+        }
+
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.033);
+        self.last_frame = now;
+        let mut moving = self.drag_lift.step(dt);
+        let pop_was_active = Self::spring_is_active(&self.pop_spring);
+        let pop_moving = self.pop_spring.step(dt);
+        if pop_moving || pop_was_active {
+            if !pop_moving {
+                self.pop_spring.snap(self.pop_spring.target);
+            }
+            self.apply_pop_transform();
+            moving |= pop_moving;
+        }
+
+        for sp in self.offset_x.iter_mut().chain(&mut self.offset_y) {
+            let was_active = Self::spring_is_active(sp);
+            sp.set_target(0.0);
+            sp.step(dt);
+            if sp.value.abs() < 0.05 && sp.velocity.abs() < 0.2 {
+                sp.snap(0.0);
+            }
+            let active = Self::spring_is_active(sp);
+            grid_moving |= active || was_active;
+            moving |= active;
+        }
+        if self.visible {
+            if grid_moving || self.drag_active {
+                self.redraw(false);
+            } else if pop_moving || pop_was_active {
+                let _ = self.surface.commit_transform();
+            }
+        }
+        if !moving && !self.drag_active {
+            self.stop_anim_timer();
+        }
+        moving || self.drag_active
+    }
+
     fn clear_menu_guard(&mut self) {
         self.menu_guard_until = None;
+        self.attached_context_menu = None;
         self.menu_owner_pid = 0;
         self.menu_owner_tid = 0;
         self.menu_owner_hwnd = 0;
         self.menu_pre_existing_popups.clear();
+        self.menu_anchor_rc = RECT::default();
         self.menu_seen_popup = false;
         self.menu_repositioned = false;
         self.menu_absent_ticks = 0;
         self.menu_started_at = None;
         unsafe {
             let _ = KillTimer(self.hwnd, OVERFLOW_MENU_TIMER);
+        }
+    }
+
+    pub(crate) fn attach_context_menu(&mut self, menu: HWND, anchor: POINT) -> bool {
+        if !self.visible
+            || self.menu_guard_until.is_none()
+            || self.menu_owner_pid != std::process::id()
+        {
+            return false;
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut rect).is_err() } {
+            return false;
+        }
+        if !unsafe { PtInRect(&rect, anchor).as_bool() } {
+            return false;
+        }
+        self.attached_context_menu = Some(menu);
+        self.menu_seen_popup = true;
+        true
+    }
+
+    pub(crate) fn owns_context_menu(&self, menu: HWND) -> bool {
+        self.attached_context_menu == Some(menu)
+    }
+
+    pub fn finish_context_menu(&mut self, menu_hwnd: HWND, return_focus: bool) {
+        if !self.owns_context_menu(menu_hwnd) {
+            return;
+        }
+        self.clear_menu_guard();
+        if !self.visible {
+            return;
+        }
+        if return_focus {
+            let _guard = enter_wndproc_lock(&OVERFLOW_LOCK);
+            unsafe {
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+        } else {
+            let mut cursor = POINT::default();
+            let mut rect = RECT::default();
+            let cursor_outside = unsafe {
+                GetCursorPos(&mut cursor).is_ok()
+                    && GetWindowRect(self.hwnd, &mut rect).is_ok()
+                    && !PtInRect(&rect, cursor).as_bool()
+            };
+            if cursor_outside {
+                self.hide();
+            }
         }
     }
 
@@ -3515,17 +4401,34 @@ impl TrayOverflowPopup {
             || self.scrollable != cfg.tray_overflow_scrollable
             || (self.inner_gap - cfg.tray_inner_gap.clamp(0.0, 24.0)).abs() > 0.1;
         self.dark = cfg.is_dark();
-        self.opacity = cfg.glass_opacity;
-        self.material = cfg.material;
+        self.opacity = cfg.effective_flyout_glass_opacity();
+        self.material = cfg.effective_flyout_material();
+        self.glass_blur = cfg.effective_flyout_glass_blur();
+        self.liquid_specular = cfg.liquid_specular;
+        self.glass_highlight = cfg.dock_highlight_strength;
         self.lang = Lang::resolve(cfg.language);
-        self.pal = ThemePalette::from_config(cfg);
+        self.pal = ThemePalette::for_flyout(cfg);
         self.inner_gap = cfg.tray_inner_gap.clamp(0.0, 24.0);
         self.layout_mode = cfg.tray_overflow_layout;
         self.fixed_count = cfg.tray_overflow_fixed_count.clamp(2, 10);
         self.scrollable = cfg.tray_overflow_scrollable;
         if self.visible {
-            apply_window_material(self.hwnd, self.dark, self.material, true);
-            self.last_mat_sig = Some((self.dark, self.material));
+            {
+                let _guard = enter_wndproc_lock(&OVERFLOW_LOCK);
+                self.backdrop.sync_from_params(
+                    self.hwnd,
+                    self.dark,
+                    self.material,
+                    self.glass_blur,
+                    self.opacity,
+                    self.glass_highlight,
+                    self.liquid_specular,
+                    self.scale,
+                    self.last_w_px,
+                    self.last_h_px,
+                    true,
+                );
+            }
             self.redraw(layout_changed);
         }
     }
@@ -3560,14 +4463,7 @@ impl TrayOverflowPopup {
     fn hit_screen_rect(&self, x_log: f32, y_log: f32) -> Option<(TrayIconEntry, RECT)> {
         let (r, ic) = self.hit_items.iter().find(|(r, _)| r.contains(x_log, y_log))?;
         let rc = self.screen_rect_for_hit(*r);
-        if let Some(store) = &self.placement_store {
-            if let Ok(mut p) = store.lock() {
-                p.icon_rects.insert(ic.key.clone(), rc);
-                if !ic.guid_str.is_empty() {
-                    p.icon_rects.insert(ic.guid_str.clone(), rc);
-                }
-            }
-        }
+        self.record_icon_placement(ic, rc);
         Some((ic.clone(), rc))
     }
 
@@ -3577,6 +4473,19 @@ impl TrayOverflowPopup {
         all_live_keys: &HashSet<&str>,
         inner_gap: f32,
     ) {
+        let inner_gap = inner_gap.clamp(0.0, 24.0);
+        let gap_changed = self.inner_gap != inner_gap;
+        if self.visible
+            && !self.drag_active
+            && self.drag_key.is_none()
+            && !gap_changed
+            && self.last_icons.len() == icons.len()
+            && self.last_icons.iter().zip(icons).all(|(old, new)| old.visual_eq(new))
+        {
+            return;
+        }
+        let prev_len = self.last_icons.len();
+        let was_drag_active = self.drag_active;
         if self.drag_active {
             if let Some(dk) = self.drag_key.clone() {
                 let incoming_map: HashMap<&str, &TrayIconEntry> =
@@ -3622,7 +4531,8 @@ impl TrayOverflowPopup {
                 self.drag_lift.snap(0.0);
                 self.drag_lift.set_target(0.0);
                 unsafe {
-                    if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.hwnd {
+                    if GetCapture() == self.hwnd {
+                        let _guard = enter_wndproc_lock(&OVERFLOW_LOCK);
                         let _ = ReleaseCapture();
                     }
                 }
@@ -3632,11 +4542,9 @@ impl TrayOverflowPopup {
         }
         if self.visible && !self.drag_active {
             let previous_hover = self.hovered_icon_key().map(str::to_owned);
-            let prev_len = self.hit_items.len();
-            let gap_changed = (self.inner_gap - inner_gap).abs() > 0.1;
-            self.inner_gap = inner_gap.clamp(0.0, 24.0);
+            self.inner_gap = inner_gap;
             self.sync_springs();
-            self.redraw_positioned(gap_changed || prev_len != self.last_icons.len(), false);
+            self.redraw_positioned(was_drag_active || gap_changed || prev_len != self.last_icons.len(), false);
             let current_hover = self.hovered_icon_key();
             if current_hover != previous_hover.as_deref() {
                 if current_hover.is_none() {
@@ -3666,10 +4574,13 @@ impl TrayOverflowPopup {
         self.scale = mon.scale();
         self.edge = cfg.bar_edge;
         self.dark = cfg.is_dark();
-        self.opacity = cfg.glass_opacity;
-        self.material = cfg.material;
+        self.opacity = cfg.effective_flyout_glass_opacity();
+        self.material = cfg.effective_flyout_material();
+        self.glass_blur = cfg.effective_flyout_glass_blur();
+        self.liquid_specular = cfg.liquid_specular;
+        self.glass_highlight = cfg.dock_highlight_strength;
         self.lang = Lang::resolve(cfg.language);
-        self.pal = ThemePalette::from_config(cfg);
+        self.pal = ThemePalette::for_flyout(cfg);
         self.inner_gap = cfg.tray_inner_gap.clamp(0.0, 24.0);
         self.layout_mode = cfg.tray_overflow_layout;
         self.fixed_count = cfg.tray_overflow_fixed_count.clamp(2, 10);
@@ -3687,13 +4598,15 @@ impl TrayOverflowPopup {
         self.shown_at = None;
         self.show_focus_reclaims = 0;
         self.last_click = None;
+        self.last_mclick = None;
+        self.suppress_mbutton_up_until = None;
         unsafe {
             let _ = KillTimer(self.hwnd, OVERFLOW_CLICK_CLOSE_TIMER);
             let _ = KillTimer(self.hwnd, OVERFLOW_RECLAIM_FOCUS_TIMER);
             let _ = KillTimer(self.hwnd, OVERFLOW_OUTSIDE_CLICK_TIMER);
         }
         self.drag_lift.snap(0.0);
-        self.pop_spring.snap(if cfg.animations_enabled { 0.93 } else { 1.0 });
+        self.pop_spring.snap(if cfg.animations_enabled { 0.97 } else { 1.0 });
         self.pop_spring.set_target(1.0);
         self.offset_x.clear();
         self.offset_y.clear();
@@ -3710,6 +4623,9 @@ impl TrayOverflowPopup {
             let _ = SetTimer(self.hwnd, OVERFLOW_OUTSIDE_CLICK_TIMER, 30, None);
         }
         if cfg.animations_enabled {
+            self.last_frame = Instant::now()
+                .checked_sub(Duration::from_millis(4))
+                .unwrap_or_else(Instant::now);
             self.ensure_anim_timer();
         }
         self.emit_action(OverflowAction::VisibilityChanged);
@@ -3742,10 +4658,13 @@ impl TrayOverflowPopup {
         self.scale = mon.scale();
         self.edge = cfg.bar_edge;
         self.dark = cfg.is_dark();
-        self.opacity = cfg.glass_opacity;
-        self.material = cfg.material;
+        self.opacity = cfg.effective_flyout_glass_opacity();
+        self.material = cfg.effective_flyout_material();
+        self.glass_blur = cfg.effective_flyout_glass_blur();
+        self.liquid_specular = cfg.liquid_specular;
+        self.glass_highlight = cfg.dock_highlight_strength;
         self.lang = Lang::resolve(cfg.language);
-        self.pal = ThemePalette::from_config(cfg);
+        self.pal = ThemePalette::for_flyout(cfg);
         self.inner_gap = cfg.tray_inner_gap.clamp(0.0, 24.0);
         self.layout_mode = cfg.tray_overflow_layout;
         self.fixed_count = cfg.tray_overflow_fixed_count.clamp(2, 10);
@@ -3919,13 +4838,56 @@ impl TrayOverflowPopup {
         }
         self.ensure_anim_timer();
         self.redraw(false);
-        crate::native::force_activate_window(self.hwnd);
+        {
+            let _guard = enter_wndproc_lock(&OVERFLOW_LOCK);
+            crate::native::force_activate_window(self.hwnd);
+        }
         Some(
             self.last_icons
                 .iter()
                 .map(|i| (i.key.clone(), i.stable_id.clone()))
                 .collect(),
         )
+    }
+
+    pub(super) fn tick_attention(
+        &mut self,
+        pulses: &AttentionPulses,
+        effect: TrayNotificationEffect,
+        animations_enabled: bool,
+    ) -> bool {
+        let was_animating = self.attention_animating;
+        let needs_reset = !self.attention_pulses.is_empty();
+        if !self.visible {
+            self.attention_pulses.clear();
+            self.attention_animating = false;
+            return false;
+        }
+        if !needs_reset && pulses.is_empty() {
+            self.attention_animating = false;
+            return false;
+        }
+        self.attention_effect = effect;
+        self.attention_animations_enabled = animations_enabled;
+        self.attention_pulses = pulses.for_keys(self.last_icons.iter().map(|icon| icon.key.as_str()));
+        let active = !matches!(effect, TrayNotificationEffect::NativeBlink | TrayNotificationEffect::Off)
+            && !self.attention_pulses.is_empty();
+        let now = Instant::now();
+        let wave_active = active
+            && self.last_icons.iter().any(|icon| {
+                self.attention_pulses
+                    .is_animating_for_tray(&icon.key, effect, animations_enabled, now)
+            });
+        let vsync_needed = active
+            && self.last_icons.iter().any(|icon| {
+                self.attention_pulses
+                    .needs_vsync_for_tray(&icon.key, effect, animations_enabled, now)
+            });
+        self.attention_animating = wave_active;
+        if wave_active || was_animating || (needs_reset && !active) {
+            let _ = self.redraw_positioned(false, false);
+        }
+        vsync_needed
     }
 
     fn redraw(&mut self, reposition: bool) {
@@ -3937,6 +4899,7 @@ impl TrayOverflowPopup {
     }
 
     fn redraw_positioned_inner(&mut self, reposition: bool, activate: bool, allow_recover_retry: bool) -> bool {
+        let now = Instant::now();
         self.sync_springs();
         let (w_log, h_log, cols, vis_rows) = self.grid_dims();
         let total_rows = ((self.last_icons.len() + cols - 1) / cols).max(1);
@@ -3946,6 +4909,8 @@ impl TrayOverflowPopup {
         let sc = self.scale;
         let w_px = (w_log as f32 * sc).round() as i32;
         let h_px = (h_log as f32 * sc).round() as i32;
+        self.last_w_px = w_px;
+        self.last_h_px = h_px;
 
         let _ = self.surface.resize(w_px, h_px);
         if self.surface.device_generation != self.surface_gen {
@@ -3960,7 +4925,15 @@ impl TrayOverflowPopup {
 
         self.surface.begin_draw(sc);
         let dc = &self.surface.dc;
-        draw_flyout_surface(dc, w_log as f32, h_log as f32, pal.flyout_tint, &pal, self.material);
+        draw_flyout_surface_ex(
+            dc,
+            w_log as f32,
+            h_log as f32,
+            pal.flyout_tint,
+            &pal,
+            self.material,
+            self.surface.acrylic_noise_brush.as_ref(),
+        );
 
         let cw = self.cell_w();
         let ch = self.cell_h();
@@ -4059,13 +5032,40 @@ impl TrayOverflowPopup {
                     if let Some(color) = feedback {
                         fill_round_rect(dc, dx, dy, base_rect.w, base_rect.h, 8.0, color);
                     }
+                    let motion = if is_pre_drag { Default::default() } else { self.attention_pulses.motion(&ic.key, now) };
+                    let attention = AttentionFrame::for_tray(
+                        self.attention_effect,
+                        motion,
+                        self.dark,
+                        self.attention_animations_enabled,
+                    );
+                    if attention.plate_fill.a > 0.0 {
+                        fill_round_rect(dc, dx, dy, base_rect.w, base_rect.h, 8.0, attention.plate_fill);
+                    }
+                    if attention.plate_border.a > 0.0 {
+                        stroke_round_rect(
+                            dc,
+                            dx + 0.5,
+                            dy + 0.5,
+                            base_rect.w - 1.0,
+                            base_rect.h - 1.0,
+                            8.0,
+                            1.0,
+                            attention.plate_border,
+                        );
+                    }
+                    let tw_ico = 20.0 * attention.scale_x;
+                    let th_ico = 20.0 * attention.scale_y;
+                    let lift = 5.5 * attention.lift;
+                    let cx_ico = dx + 20.0;
+                    let cy_ico = dy + 20.0 - lift + (20.0 - th_ico) * 0.5;
                     let dst = D2D_RECT_F {
-                        left: dx + 10.0,
-                        top: dy + 10.0,
-                        right: dx + 30.0,
-                        bottom: dy + 30.0,
+                        left: cx_ico - tw_ico * 0.5,
+                        top: cy_ico - th_ico * 0.5,
+                        right: cx_ico + tw_ico * 0.5,
+                        bottom: cy_ico + th_ico * 0.5,
                     };
-                    draw_tray_icon_or_fallback(
+                    draw_tray_icon_or_fallback_alpha(
                         dc,
                         engine,
                         &mut self.icon_bitmaps,
@@ -4073,6 +5073,7 @@ impl TrayOverflowPopup {
                         self.dark,
                         &pal,
                         dst,
+                        attention.opacity,
                     );
                 }
                 self.hit_items.push((base_rect, ic.clone()));
@@ -4137,10 +5138,21 @@ impl TrayOverflowPopup {
         if need_redraw && !self.visible {
             return false;
         }
-        let mat_sig = (self.dark, self.material);
-        if self.last_mat_sig != Some(mat_sig) {
-            apply_window_material(self.hwnd, self.dark, self.material, true);
-            self.last_mat_sig = Some(mat_sig);
+        {
+            let _guard = enter_wndproc_lock(&OVERFLOW_LOCK);
+            self.backdrop.sync_from_params(
+                self.hwnd,
+                self.dark,
+                self.material,
+                self.glass_blur,
+                self.opacity,
+                self.glass_highlight,
+                self.liquid_specular,
+                sc,
+                w_px,
+                h_px,
+                true,
+            );
         }
 
         if reposition {
@@ -4192,10 +5204,8 @@ impl TrayOverflowPopup {
                                 right: wr.left + ((r.x + r.w) * sc_eff).round() as i32,
                                 bottom: wr.top + ((r.y + r.h) * sc_eff).round() as i32,
                             };
-                            p.icon_rects.insert(ic.key.clone(), rc);
-                            if !ic.guid_str.is_empty() {
-                                p.icon_rects.insert(ic.guid_str.clone(), rc);
-                            }
+                            TrayProxy::upsert_icon_rect_in_place(&mut p.icon_rects, &ic.key, rc);
+                            TrayProxy::upsert_icon_rect_in_place(&mut p.icon_rects, &ic.guid_str, rc);
                         }
                     }
                 }
@@ -4207,10 +5217,8 @@ impl TrayOverflowPopup {
     fn record_icon_placement(&self, entry: &TrayIconEntry, rc: RECT) {
         if let Some(store) = &self.placement_store {
             if let Ok(mut p) = store.lock() {
-                p.icon_rects.insert(entry.key.clone(), rc);
-                if !entry.guid_str.is_empty() {
-                    p.icon_rects.insert(entry.guid_str.clone(), rc);
-                }
+                TrayProxy::upsert_icon_rect_in_place(&mut p.icon_rects, &entry.key, rc);
+                TrayProxy::upsert_icon_rect_in_place(&mut p.icon_rects, &entry.guid_str, rc);
             }
         }
     }
@@ -4223,6 +5231,8 @@ impl TrayOverflowPopup {
         self.shown_at = None;
         self.show_focus_reclaims = 0;
         self.last_click = None;
+        self.last_mclick = None;
+        self.suppress_mbutton_up_until = None;
         unsafe {
             let _ = KillTimer(self.hwnd, OVERFLOW_CLICK_CLOSE_TIMER);
             let _ = KillTimer(self.hwnd, OVERFLOW_RECLAIM_FOCUS_TIMER);
@@ -4244,6 +5254,8 @@ impl TrayOverflowPopup {
         if self.visible {
             self.visible = false;
             self.owner_bar_idx = None;
+            self.backdrop
+                .set_visual_transform_anchored(1.0, 0.5, 0.5, 0.0, 0.0);
             let _guard = enter_wndproc_lock(&OVERFLOW_LOCK);
             unsafe {
                 if GetCapture() == self.hwnd {
@@ -4254,7 +5266,6 @@ impl TrayOverflowPopup {
             drop(_guard);
             self.emit_action(OverflowAction::VisibilityChanged);
         }
-        self.surface.shrink_for_hide();
     }
 
     pub fn cancel_stuck_drag_if_any(&mut self) {
@@ -4274,6 +5285,7 @@ impl TrayOverflowPopup {
         self.drag_lift.snap(0.0);
         unsafe {
             if GetCapture() == self.hwnd {
+                let _guard = enter_wndproc_lock(&OVERFLOW_LOCK);
                 let _ = ReleaseCapture();
             }
         }
@@ -4305,10 +5317,6 @@ impl TrayOverflowPopup {
             && self.incoming_drag
             && self.drag_key.as_deref() == Some(drag_key)
             && self.last_icons.iter().any(|ic| ic.key == drag_key)
-    }
-
-    pub fn hit_test(&self, x: f32, y: f32) -> Option<TrayIconEntry> {
-        self.hit_items.iter().find(|(r, _)| r.contains(x, y)).map(|(_, e)| e.clone())
     }
 
     fn emit_action(&mut self, act: OverflowAction) {
@@ -4466,6 +5474,7 @@ struct PendingTrayClickLayer {
     pre_existing_visible_windows: HashSet<isize>,
     is_right_click: bool,
     was_double_click: bool,
+    allow_dblclk_escalation: bool,
     escalated_dblclk: bool,
     foreground_nudged: bool,
     requested_at: Instant,
@@ -4703,7 +5712,8 @@ fn begin_tray_click_layer(entry: &TrayIconEntry, anchor: POINT, msg: u32) {
             pre_existing,
             pre_existing_visible_windows,
             is_right_click: msg == WM_RBUTTONUP,
-            was_double_click: msg == WM_LBUTTONDBLCLK,
+            was_double_click: matches!(msg, WM_LBUTTONDBLCLK | WM_MBUTTONDBLCLK),
+            allow_dblclk_escalation: tray_click_allows_dblclk_escalation(msg),
             escalated_dblclk: false,
             foreground_nudged: false,
             requested_at: Instant::now(),
@@ -4779,11 +5789,7 @@ pub(crate) fn should_nudge_tray_click_foreground(
     fg_is_bar_layer: bool,
     fg_matches_prev_external: bool,
 ) -> bool {
-    if fg_is_null || fg_is_bar_layer {
-        true
-    } else {
-        !is_right_click && fg_matches_prev_external
-    }
+    !is_right_click && (fg_is_null || fg_is_bar_layer || fg_matches_prev_external)
 }
 
 fn prepare_tray_click_before_overflow_hide(overflow_hwnd: HWND) -> bool {
@@ -4807,7 +5813,7 @@ fn prepare_tray_click_before_overflow_hide(overflow_hwnd: HWND) -> bool {
                 &click.pre_existing_visible_windows,
             );
             if let Some(target) = new_win {
-                if !click.foreground_nudged {
+                if !click.is_right_click && !click.foreground_nudged {
                     let _ = SetForegroundWindow(target);
                     click.foreground_nudged = true;
                 }
@@ -4839,17 +5845,19 @@ fn prepare_tray_click_before_overflow_hide(overflow_hwnd: HWND) -> bool {
                 || fg == overflow_hwnd
                 || is_tray_popup_layer(fg)
                 || fg_pid == std::process::id();
-            if should_escalate_tray_single_click_to_dblclk(
-                click.entry.version,
-                click.is_right_click,
-                click.was_double_click,
-                click.escalated_dblclk,
-                !click.pre_existing_visible_windows.is_empty(),
-                false,
-                popup_now.is_some(),
-                fg_is_target,
-                fg_allows,
-            ) {
+            if click.allow_dblclk_escalation
+                && should_escalate_tray_single_click_to_dblclk(
+                    click.entry.version,
+                    click.is_right_click,
+                    click.was_double_click,
+                    click.escalated_dblclk,
+                    !click.pre_existing_visible_windows.is_empty(),
+                    false,
+                    popup_now.is_some(),
+                    fg_is_target,
+                    fg_allows,
+                )
+            {
                 click.escalated_dblclk = true;
                 click.requested_at = Instant::now();
                 click.foreground_nudged = false;
@@ -4993,28 +6001,24 @@ pub(crate) fn sync_tray_popup_layers(
                                 is_bar_layer(fg),
                                 fg_matches_prev_external,
                             ) {
-                                if !click.is_right_click {
-                                    let _ = crate::native::force_activate_window(target);
-                                } else {
-                                    let _ = AllowSetForegroundWindow(click.pid);
-                                    let _ = AllowSetForegroundWindow(ASFW_ANY);
-                                    let _ = SetForegroundWindow(target);
-                                }
+                                let _ = crate::native::force_activate_window(target);
                                 click.foreground_nudged = true;
                             }
                         } else if click.requested_at.elapsed() >= Duration::from_millis(450) {
                             let fg_allows = fg.0.is_null() || is_bar_layer(fg) || fg_matches_prev_external;
-                            if should_escalate_tray_single_click_to_dblclk(
-                                click.entry.version,
-                                click.is_right_click,
-                                click.was_double_click,
-                                click.escalated_dblclk,
-                                !click.pre_existing_visible_windows.is_empty(),
-                                false,
-                                has_popup_now,
-                                false,
-                                fg_allows,
-                            ) {
+                            if click.allow_dblclk_escalation
+                                && should_escalate_tray_single_click_to_dblclk(
+                                    click.entry.version,
+                                    click.is_right_click,
+                                    click.was_double_click,
+                                    click.escalated_dblclk,
+                                    !click.pre_existing_visible_windows.is_empty(),
+                                    false,
+                                    has_popup_now,
+                                    false,
+                                    fg_allows,
+                                )
+                            {
                                 click.escalated_dblclk = true;
                                 click.requested_at = Instant::now();
                                 exposed_escalate = Some((click.entry.clone(), click.anchor));
@@ -5092,7 +6096,7 @@ pub struct TrayTooltipPopup {
     surface: DCompSurface,
     surface_gen: u64,
     pub visible: bool,
-    last_key: Option<(String, i32, i32, i32, i32, bool, bool, u32)>,
+    last_key: Option<(String, i32, i32, i32, i32, bool, bool, u32, (u16, u16, bool))>,
 }
 
 impl TrayTooltipPopup {
@@ -5145,6 +6149,7 @@ impl TrayTooltipPopup {
                 None,
             )
             .ok()?;
+            let hwnd_guard = HwndGuard::new(hwnd);
             let excl_peek: BOOL = BOOL::from(true);
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -5155,7 +6160,7 @@ impl TrayTooltipPopup {
             let surface = DCompSurface::new_popup(&engine, hwnd, 1, 1).ok()?;
             let _ = ShowWindow(hwnd, SW_HIDE);
             Some(Self {
-                hwnd,
+                hwnd: hwnd_guard.disarm(),
                 overflow_hwnd,
                 engine,
                 surface,
@@ -5184,6 +6189,12 @@ impl TrayTooltipPopup {
         }
         let sc = scale.max(1.0);
         let dpi_q = (sc * 100.0).round() as u32;
+        let hi = if pal.liquid_specular { pal.glass_highlight.clamp(0.0, 1.0) } else { 0.0 };
+        let glass_sig = (
+            (pal.flyout_tint.a * 100.0).round() as u16,
+            (hi * 100.0).round() as u16,
+            pal.liquid_specular,
+        );
         let cache_key = (
             norm.clone(),
             anchor_rc.left,
@@ -5193,6 +6204,7 @@ impl TrayTooltipPopup {
             prefer_above,
             dark,
             dpi_q,
+            glass_sig,
         );
         if self.visible
             && self.last_key.as_ref() == Some(&cache_key)
@@ -5240,16 +6252,53 @@ impl TrayTooltipPopup {
                 if dark { 0.42 } else { 0.18 },
             );
             fill_round_rect(dc, shadow_pad, shadow_pad, card_w, card_h, 8.0, pal.tooltip_bg);
-            stroke_round_rect(
-                dc,
-                shadow_pad + 0.5,
-                shadow_pad + 0.5,
-                card_w - 1.0,
-                card_h - 1.0,
-                8.0,
-                1.0,
-                pal.border,
-            );
+            if pal.liquid_specular {
+                let top_a = (0.02 + 0.07 * hi).clamp(0.0, 0.09);
+                let sheen_h = (card_h * 0.45).clamp(12.0, 32.0);
+                fill_vertical_gradient_round_rect(
+                    dc,
+                    shadow_pad,
+                    shadow_pad,
+                    card_w,
+                    sheen_h,
+                    8.0,
+                    Rgba::new(255, 255, 255, top_a),
+                    Rgba::new(255, 255, 255, top_a * 0.25),
+                    Rgba::new(255, 255, 255, 0.0),
+                );
+                let rim_tl = pal.specular.with_alpha((0.22 + 0.34 * hi).clamp(0.16, 0.56));
+                let rim_mid = pal.border.with_alpha((0.16 + 0.14 * hi).clamp(0.12, 0.32));
+                let rim_br = pal.specular.with_alpha((0.08 + 0.10 * hi).clamp(0.06, 0.20));
+                stroke_linear_gradient_round_rect(
+                    dc,
+                    shadow_pad + 0.5,
+                    shadow_pad + 0.5,
+                    card_w - 1.0,
+                    card_h - 1.0,
+                    7.5,
+                    1.0,
+                    &[(0.0, rim_tl), (0.45, rim_mid), (1.0, rim_br)],
+                    windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F {
+                        x: shadow_pad,
+                        y: shadow_pad,
+                    },
+                    windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F {
+                        x: shadow_pad + card_w,
+                        y: shadow_pad + card_h,
+                    },
+                );
+            } else {
+                stroke_round_rect(
+                    dc,
+                    shadow_pad + 0.5,
+                    shadow_pad + 0.5,
+                    card_w - 1.0,
+                    card_h - 1.0,
+                    8.0,
+                    1.0,
+                    pal.border,
+                );
+            }
             draw_text_layout(
                 dc,
                 &layout,
@@ -5402,6 +6451,12 @@ unsafe fn is_owner_classic_menu(owner_tid: u32, owner_hwnd: isize) -> bool {
     false
 }
 
+unsafe fn is_classic_tray_menu(hwnd: HWND) -> bool {
+    let mut class = [0u16; 16];
+    let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+    class[..len].iter().copied().eq("#32768".encode_utf16())
+}
+
 unsafe fn find_external_tray_popup(
     pop_hwnd: HWND,
     owner_pid: u32,
@@ -5422,8 +6477,8 @@ unsafe fn find_external_tray_popup(
             if owner == owner_hwnd {
                 return true;
             }
-            if allow_classic_menu && owner == 0 && owner_tid != 0 && tid == owner_tid {
-                return is_owner_classic_menu(owner_tid, owner_hwnd);
+            if owner == 0 && owner_tid != 0 && tid == owner_tid {
+                return !allow_classic_menu || is_owner_classic_menu(owner_tid, owner_hwnd);
             }
             return false;
         }
@@ -5432,29 +6487,30 @@ unsafe fn find_external_tray_popup(
 
     let fg = GetForegroundWindow();
     if !fg.0.is_null() && fg != pop_hwnd && !pre_existing.contains(&(fg.0 as isize)) {
-        let mut fcls = [0u16; 16];
-        let flen = GetClassNameW(fg, &mut fcls);
-        let fg_is_classic_menu = flen > 0 && String::from_utf16_lossy(&fcls[..flen as usize]) == "#32768";
+        let fg_is_classic_menu = is_classic_tray_menu(fg);
         if fg_is_classic_menu || is_candidate_tray_popup(fg, pop_hwnd, owner_pid) {
             let mut fg_pid = 0u32;
-            let fg_tid = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
             if fg_pid == owner_pid {
                 return Some(fg);
             }
-            let _ = fg_tid;
         }
     }
 
     let mut cur = POINT::default();
     if GetCursorPos(&mut cur).is_ok() {
         let ptw = WindowFromPoint(cur);
-        if !ptw.0.is_null() && ptw != pop_hwnd && IsWindowVisible(ptw).as_bool() {
-            let mut pcls = [0u16; 16];
-            let plen = GetClassNameW(ptw, &mut pcls);
-            let pt_is_classic = plen > 0 && String::from_utf16_lossy(&pcls[..plen as usize]) == "#32768";
+        if !ptw.0.is_null() && ptw != pop_hwnd
+            && !pre_existing.contains(&(ptw.0 as isize))
+            && IsWindowVisible(ptw).as_bool()
+        {
+            let pt_is_classic = is_classic_tray_menu(ptw);
             let mut pt_pid = 0u32;
-            GetWindowThreadProcessId(ptw, Some(&mut pt_pid));
-            if pt_is_classic || pt_pid == owner_pid {
+            let pt_tid = GetWindowThreadProcessId(ptw, Some(&mut pt_pid));
+            if pt_pid == owner_pid
+                && (pt_is_classic || is_candidate_tray_popup(ptw, pop_hwnd, owner_pid))
+                && matches_owner(ptw, pt_tid, pt_is_classic)
+            {
                 return Some(ptw);
             }
         }
@@ -5474,9 +6530,7 @@ unsafe fn find_external_tray_popup(
         if ctx.pre_existing.contains(&(w.0 as isize)) || w.0.is_null() || w == ctx.pop_hwnd || !IsWindowVisible(w).as_bool() {
             return BOOL(1);
         }
-        let mut cls = [0u16; 16];
-        let clen = GetClassNameW(w, &mut cls);
-        if clen > 0 && String::from_utf16_lossy(&cls[..clen as usize]) == "#32768" {
+        if is_classic_tray_menu(w) {
             let mut mpid = 0u32;
             let mtid = GetWindowThreadProcessId(w, Some(&mut mpid));
             let owner = GetWindow(w, GW_OWNER).unwrap_or_default();
@@ -5502,8 +6556,6 @@ unsafe fn find_external_tray_popup(
                 if ctx.menu_fallback.is_none() {
                     ctx.menu_fallback = Some(w);
                 }
-            } else if ctx.menu_fallback.is_none() {
-                ctx.menu_fallback = Some(w);
             }
             return BOOL(1);
         }
@@ -5512,6 +6564,7 @@ unsafe fn find_external_tray_popup(
             let owner_raw = GetWindow(w, GW_OWNER).unwrap_or_default().0 as isize;
             let exact_owner = if ctx.owner_hwnd != 0 {
                 owner_raw == ctx.owner_hwnd
+                    || (owner_raw == 0 && ctx.owner_tid != 0 && tid == ctx.owner_tid)
             } else {
                 ctx.owner_tid != 0 && tid == ctx.owner_tid
             };
@@ -5624,89 +6677,28 @@ unsafe extern "system" fn overflow_wndproc(
             }
             WM_TIMER => {
                 if wparam.0 == OVERFLOW_ANIM_TIMER {
-                    if pop.drag_active && !pop.incoming_drag && !crate::native::is_primary_mouse_button_down() {
-                        let drag_id = pop.drag_id.take();
-                        let drag_key = pop.drag_key.take();
-                        let was_outside = pop.drag_outside;
-                        pop.drag_active = false;
-                        pop.drag_outside = false;
-                        pop.drag_lift.set_target(0.0);
-                        if GetCapture() == hwnd {
-                            let _ = ReleaseCapture();
-                        }
-                        pop.emit_action(OverflowAction::DragPromoteCancel);
-                        pop.emit_action(OverflowAction::DragOutsideState(false));
-                        if was_outside {
-                            if let (Some(id), Some(dkey)) = (drag_id, drag_key) {
-                                let mut cur = POINT::default();
-                                let _ = GetCursorPos(&mut cur);
-                                let src_bar = pop.owner_bar_idx;
-                                pop.emit_action(OverflowAction::PromoteAt {
-                                    id,
-                                    key: dkey,
-                                    screen_x: cur.x,
-                                    screen_y: cur.y,
-                                    source_bar_idx: src_bar,
-                                });
-                            }
-                            pop.hide();
-                            return windows::Win32::Foundation::LRESULT(0);
-                        } else {
-                            pop.redraw(false);
-                        }
-                    }
-                    let now = Instant::now();
-                    let dt = (now - pop.last_frame).as_secs_f32().clamp(0.002, 0.033);
-                    pop.last_frame = now;
-                    let mut moving = pop.drag_lift.step(dt);
-                    let pop_moving = pop.pop_spring.step(dt);
-                    if pop_moving {
-                        pop.apply_pop_transform();
-                        moving = true;
-                    }
-                    let mut grid_moving = pop.drag_lift.value > 0.01 && pop.drag_active;
-                    for sp in &mut pop.offset_x {
-                        sp.set_target(0.0);
-                        if sp.step(dt) {
-                            moving = true;
-                            grid_moving = true;
-                        }
-                        if sp.value.abs() < 0.05 && sp.velocity.abs() < 0.2 {
-                            sp.snap(0.0);
-                        }
-                    }
-                    for sp in &mut pop.offset_y {
-                        sp.set_target(0.0);
-                        if sp.step(dt) {
-                            moving = true;
-                            grid_moving = true;
-                        }
-                        if sp.value.abs() < 0.05 && sp.velocity.abs() < 0.2 {
-                            sp.snap(0.0);
-                        }
-                    }
-                    if pop.visible {
-                        if grid_moving || pop.drag_active {
-                            pop.redraw(false);
-                        } else if pop_moving {
-                            let _ = pop.surface.commit_transform();
-                        }
-                    }
-                    if !moving && !pop.drag_active {
-                        pop.stop_anim_timer();
+                    if pop.anim_timer_running {
+                        pop.step_animation();
                     }
                     return windows::Win32::Foundation::LRESULT(0);
                 } else if wparam.0 == OVERFLOW_MENU_TIMER {
-                    let menu_hwnd_opt = find_external_tray_popup(
-                        hwnd,
-                        pop.menu_owner_pid,
-                        pop.menu_owner_tid,
-                        pop.menu_owner_hwnd,
-                        &pop.menu_pre_existing_popups,
-                    );
+                    if pop.menu_guard_until.is_none() {
+                        return LRESULT(0);
+                    }
+                    let menu_hwnd_opt = if let Some(menu) = pop.attached_context_menu {
+                        IsWindowVisible(menu).as_bool().then_some(menu)
+                    } else {
+                        find_external_tray_popup(
+                            hwnd,
+                            pop.menu_owner_pid,
+                            pop.menu_owner_tid,
+                            pop.menu_owner_hwnd,
+                            &pop.menu_pre_existing_popups,
+                        )
+                    };
                     if let Some(menu_hwnd) = menu_hwnd_opt {
                         pop.menu_seen_popup = true;
-                        if !pop.menu_repositioned {
+                        if !pop.menu_repositioned && is_classic_tray_menu(menu_hwnd) {
                             let mut mr = RECT::default();
                             if GetWindowRect(menu_hwnd, &mut mr).is_ok() {
                                 let ar = pop.menu_anchor_rc;
@@ -5782,7 +6774,8 @@ unsafe extern "system" fn overflow_wndproc(
                     }
                     let fg_is_owner = pop.menu_owner_pid != 0 && fg_win != hwnd && fg_pid == pop.menu_owner_pid;
                     let gui_menu_open = is_owner_classic_menu(pop.menu_owner_tid, pop.menu_owner_hwnd);
-                    let menu_open = menu_hwnd_opt.is_some() || fg_is_owner || gui_menu_open;
+                    let menu_open = menu_hwnd_opt.is_some()
+                        || (pop.attached_context_menu.is_none() && (fg_is_owner || gui_menu_open));
                     let now = Instant::now();
                     if menu_open {
                         pop.menu_seen_popup = true;
@@ -5821,7 +6814,7 @@ unsafe extern "system" fn overflow_wndproc(
                     return windows::Win32::Foundation::LRESULT(0);
                 } else if wparam.0 == OVERFLOW_CLICK_CLOSE_TIMER {
                     let _ = KillTimer(hwnd, OVERFLOW_CLICK_CLOSE_TIMER);
-                    if pop.pending_click_close {
+                    if pop.pending_click_close && pop.menu_guard_until.is_none() {
                         if prepare_tray_click_before_overflow_hide(hwnd) {
                             let _ = SetTimer(hwnd, OVERFLOW_CLICK_CLOSE_TIMER, 240, None);
                         } else {
@@ -6123,6 +7116,10 @@ unsafe extern "system" fn overflow_wndproc(
                             };
                             pop.clear_menu_guard();
                             pop.record_icon_placement(&entry, rc);
+                            pop.emit_action(OverflowAction::IconClicked {
+                                key: entry.key.clone(),
+                                owner_pid: entry.owner_pid,
+                            });
                             forward_tray_mouse(&entry, forward_msg, forward_pt);
                             pop.pending_click_close = true;
                             let close_ms = overflow_click_close_delay_ms(is_dbl, sys_dbl);
@@ -6154,10 +7151,96 @@ unsafe extern "system" fn overflow_wndproc(
                     pop.last_click = None;
                     pop.clear_menu_guard();
                     pop.record_icon_placement(&entry, rc);
+                    pop.emit_action(OverflowAction::IconClicked {
+                        key: entry.key.clone(),
+                        owner_pid: entry.owner_pid,
+                    });
                     forward_tray_mouse(&entry, WM_LBUTTONDBLCLK, forward_pt);
                     pop.pending_click_close = true;
                     let close_ms = overflow_click_close_delay_ms(true, GetDoubleClickTime());
                     let _ = SetTimer(hwnd, OVERFLOW_CLICK_CLOSE_TIMER, close_ms, None);
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
+            }
+            WM_MBUTTONDOWN => {
+                pop.suppress_mbutton_up_until = None;
+                if pop.pending_click_close {
+                    pop.pending_click_close = false;
+                    let _ = KillTimer(hwnd, OVERFLOW_CLICK_CLOSE_TIMER);
+                }
+                if pop.hovered.take().is_some() {
+                    pop.emit_action(OverflowAction::HoverChanged(None));
+                }
+                return windows::Win32::Foundation::LRESULT(0);
+            }
+            WM_MBUTTONUP => {
+                if pop
+                    .suppress_mbutton_up_until
+                    .take()
+                    .is_some_and(|u| Instant::now() < u)
+                {
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
+                let x = (lparam.0 & 0xFFFF) as i16 as f32 / sc;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / sc;
+                if let Some((entry, rc)) = pop.hit_screen_rect(x, y) {
+                    if pop.hovered.take().is_some() {
+                        pop.emit_action(OverflowAction::HoverChanged(None));
+                    }
+                    let forward_pt = POINT {
+                        x: (rc.left + rc.right) / 2,
+                        y: (rc.top + rc.bottom) / 2,
+                    };
+                    let now = Instant::now();
+                    let sys_dbl = GetDoubleClickTime().clamp(250, 1000);
+                    let is_dbl = pop.last_mclick.as_ref().is_some_and(|(k, at)| {
+                        k == &entry.key
+                            && now.duration_since(*at) <= Duration::from_millis(sys_dbl as u64)
+                    });
+                    let forward_msg = if is_dbl {
+                        pop.last_mclick = None;
+                        WM_MBUTTONDBLCLK
+                    } else {
+                        pop.last_mclick = Some((entry.key.clone(), now));
+                        WM_MBUTTONUP
+                    };
+                    pop.clear_menu_guard();
+                    pop.shown_at = None;
+                    pop.record_icon_placement(&entry, rc);
+                    pop.emit_action(OverflowAction::IconClicked {
+                        key: entry.key.clone(),
+                        owner_pid: entry.owner_pid,
+                    });
+                    forward_tray_mouse(&entry, forward_msg, forward_pt);
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
+            }
+            WM_MBUTTONDBLCLK => {
+                if pop.pending_click_close {
+                    pop.pending_click_close = false;
+                    let _ = KillTimer(hwnd, OVERFLOW_CLICK_CLOSE_TIMER);
+                }
+                let x = (lparam.0 & 0xFFFF) as i16 as f32 / sc;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / sc;
+                if let Some((entry, rc)) = pop.hit_screen_rect(x, y) {
+                    if pop.hovered.take().is_some() {
+                        pop.emit_action(OverflowAction::HoverChanged(None));
+                    }
+                    let forward_pt = POINT {
+                        x: (rc.left + rc.right) / 2,
+                        y: (rc.top + rc.bottom) / 2,
+                    };
+                    pop.last_mclick = None;
+                    pop.suppress_mbutton_up_until =
+                        Some(Instant::now() + Duration::from_millis(300));
+                    pop.clear_menu_guard();
+                    pop.shown_at = None;
+                    pop.record_icon_placement(&entry, rc);
+                    pop.emit_action(OverflowAction::IconClicked {
+                        key: entry.key.clone(),
+                        owner_pid: entry.owner_pid,
+                    });
+                    forward_tray_mouse(&entry, WM_MBUTTONDBLCLK, forward_pt);
                     return windows::Win32::Foundation::LRESULT(0);
                 }
             }
@@ -6177,6 +7260,10 @@ unsafe extern "system" fn overflow_wndproc(
                             anchor: pt,
                         });
                     } else {
+                        pop.pending_click_close = false;
+                        let _ = KillTimer(hwnd, OVERFLOW_CLICK_CLOSE_TIMER);
+                        let _ = KillTimer(hwnd, OVERFLOW_RECLAIM_FOCUS_TIMER);
+                        pop.clear_menu_guard();
                         let mut owner_pid = 0u32;
                         let mut owner_tid = 0u32;
                         if entry.owner_hwnd != 0 {
@@ -6196,12 +7283,8 @@ unsafe extern "system" fn overflow_wndproc(
                         pop.menu_absent_ticks = 0;
                         pop.menu_started_at = Some(Instant::now());
                         let _ = SetTimer(hwnd, OVERFLOW_MENU_TIMER, 80, None);
-                        let forward_pt = POINT {
-                            x: (rc.left + rc.right) / 2,
-                            y: (rc.top + rc.bottom) / 2,
-                        };
                         pop.record_icon_placement(&entry, rc);
-                        forward_tray_mouse(&entry, WM_RBUTTONUP, forward_pt);
+                        pop.emit_action(OverflowAction::OpenIconMenu { entry, point: pt });
                     }
                     return windows::Win32::Foundation::LRESULT(0);
                 }
@@ -6253,6 +7336,111 @@ unsafe extern "system" fn overflow_wndproc(
 mod tests {
     use super::*;
 
+    #[test]
+    fn tray_right_click_reaches_hidden_callback_and_detects_the_new_menu() {
+        use windows::core::HSTRING;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::StationsAndDesktops::{
+            CloseDesktop, CreateDesktopW, SetThreadDesktop, DESKTOP_CONTROL_FLAGS,
+            DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, HDESK,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA;
+
+        const CALLBACK: u32 = 0x8001;
+        struct Receiver {
+            menu: HWND,
+            release_at: Option<POINT>,
+        }
+        unsafe extern "system" fn callback(
+            hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            if msg == CALLBACK && (lparam.0 as u32 & 0xffff) == WM_RBUTTONUP {
+                let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Receiver;
+                if let Some(receiver) = data.as_mut() {
+                    receiver.release_at = Some(POINT {
+                        x: wparam.0 as i16 as i32,
+                        y: (wparam.0 >> 16) as i16 as i32,
+                    });
+                    let _ = ShowWindow(receiver.menu, SW_SHOWNOACTIVATE);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        let desktop = unsafe {
+            CreateDesktopW(
+                &HSTRING::from(format!("BattenTrayMenuTest-{}", std::process::id())),
+                PCWSTR::null(), None, DESKTOP_CONTROL_FLAGS(0),
+                DESKTOP_READOBJECTS.0 | DESKTOP_CREATEWINDOW.0 | DESKTOP_WRITEOBJECTS.0,
+                None,
+            )
+        }.unwrap();
+        let desktop_handle = desktop.0 as usize;
+        let result = std::thread::spawn(move || unsafe {
+            SetThreadDesktop(HDESK(desktop_handle as *mut _)).unwrap();
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let instance = GetModuleHandleW(PCWSTR::null()).unwrap();
+            let owner_class = windows::core::w!("BattenTrayCallbackTest");
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(callback),
+                hInstance: instance.into(),
+                lpszClassName: owner_class,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let create = |class| {
+                CreateWindowExW(
+                    Default::default(), class, PCWSTR::null(), WS_POPUP,
+                    25, 25, 200, 120, None, None, instance, None,
+                ).unwrap()
+            };
+            let owner = create(owner_class);
+            let existing = create(windows::core::w!("STATIC"));
+            let menu = create(windows::core::w!("STATIC"));
+            let mut receiver = Receiver { menu, release_at: None };
+            SetWindowLongPtrW(owner, GWLP_USERDATA, (&mut receiver as *mut Receiver) as isize);
+            let _ = ShowWindow(existing, SW_SHOWNOACTIVATE);
+            let pid = std::process::id();
+            let tid = GetWindowThreadProcessId(owner, None);
+            let before = snapshot_process_popups(HWND::default(), pid);
+            let mut entry = mk_tray("test-menu", "fixture.exe");
+            entry.owner_hwnd = owner.0 as isize;
+            let click = POINT { x: -170, y: 208 };
+            forward_tray_mouse(&entry, WM_RBUTTONUP, click);
+            assert_eq!(receiver.release_at, Some(click));
+            assert!(!IsWindowVisible(owner).as_bool());
+            assert!(IsWindowVisible(menu).as_bool());
+            assert_eq!(find_external_tray_popup(HWND::default(), pid, tid, entry.owner_hwnd, &before), Some(menu));
+
+            let engine = Arc::new(RenderEngine::new().unwrap());
+            let mut overflow = TrayOverflowPopup::new(engine, HWND::default()).unwrap();
+            SetWindowPos(
+                overflow.hwnd, None, 50, 50, 300, 200, SWP_NOACTIVATE | SWP_NOZORDER,
+            ).unwrap();
+            overflow.visible = true;
+            overflow.menu_guard_until = Some(Instant::now() + Duration::from_secs(10));
+            overflow.menu_owner_pid = pid;
+            assert!(!overflow.attach_context_menu(menu, POINT { x: 0, y: 0 }));
+            assert!(overflow.attach_context_menu(menu, POINT { x: 100, y: 150 }));
+            assert!(overflow.owns_context_menu(menu));
+            assert!(overflow.menu_seen_popup);
+            overflow.finish_context_menu(existing, false);
+            assert!(overflow.owns_context_menu(menu));
+            overflow.finish_context_menu(menu, true);
+            assert!(overflow.visible);
+            assert!(!overflow.owns_context_menu(menu));
+            assert!(overflow.menu_guard_until.is_none());
+            assert!(!overflow.menu_seen_popup);
+            drop(overflow);
+            for hwnd in [owner, existing, menu] {
+                DestroyWindow(hwnd).unwrap();
+            }
+            CoUninitialize();
+        }).join();
+        unsafe { CloseDesktop(desktop).unwrap() };
+        result.unwrap();
+    }
+
     fn mk_tray(stable_id: &str, exe_name: &str) -> TrayIconEntry {
         TrayIconEntry {
             key: format!("100:{stable_id}"),
@@ -6272,7 +7460,335 @@ mod tests {
             hidden: false,
             version: 4,
             show_standard_tip: true,
+            attention: Default::default(),
         }
+    }
+
+    #[test]
+    fn tray_rect_batch_upserts_and_keeps_existing_keys_in_place() {
+        let proxy = TrayProxy {
+            hwnd: HWND::default(),
+            start_hwnd: HWND::default(),
+            tray_notify_hwnd: HWND::default(),
+            rebar_hwnd: HWND::default(),
+            mstask_sw_hwnd: HWND::default(),
+            mstask_list_hwnd: HWND::default(),
+            _dcomp_target: None,
+            _dcomp_visual: None,
+            icons: Default::default(),
+            native_promoted: Default::default(),
+            native_registry: Default::default(),
+            placement: Default::default(),
+            replace_native_blink: Default::default(),
+            startup_broadcast_done: Default::default(),
+            initial_harvest_until: Default::default(),
+            harvest_retries: Default::default(),
+            last_harvest_at: Default::default(),
+            plugin_clip: Default::default(),
+            registry_watch: None,
+        };
+        let mut entry = mk_tray("1", "fixture.exe");
+        entry.guid_str = "tray-guid".to_owned();
+        let first = RECT { left: 2, top: 4, right: 18, bottom: 20 };
+        let moved = RECT { left: 4, right: 20, ..first };
+        proxy.update_icon_rects_batch(&[]);
+        proxy.update_icon_rects_batch(&[(&entry.key, first), (&entry.guid_str, first), ("", first)]);
+        let key_buffer = proxy.placement.lock().unwrap().icon_rects
+            .get_key_value(entry.key.as_str()).unwrap().0.as_ptr();
+        proxy.update_icon_rects_batch(&[(&entry.key, first), (&entry.key, moved)]);
+        assert_eq!(proxy.placement.lock().unwrap().icon_rects[entry.key.as_str()], moved);
+
+        // The iterator runs under one placement lock for both entries.
+        proxy.update_entry_rects_batch([(&entry, first), (&entry, moved)].into_iter().inspect(|_| {
+            assert!(matches!(proxy.placement.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        }));
+        proxy.update_icon_rects_batch(&[(&entry.key, moved), (&entry.guid_str, moved)]);
+
+        let placement = proxy.placement.lock().unwrap();
+        assert_eq!(placement.icon_rects.len(), 2);
+        let (key, rect) = placement.icon_rects.get_key_value(entry.key.as_str()).unwrap();
+        assert_eq!(key.as_ptr(), key_buffer);
+        assert_eq!(*rect, moved);
+        assert_eq!(placement.icon_rects[entry.guid_str.as_str()], moved);
+    }
+
+    #[test]
+    fn tray_attention_rejects_slow_telemetry_and_detects_fast_reversals() {
+        let start = Instant::now();
+        let mut slow_telemetry = TrayAttention::default();
+        for (index, art) in [67, 68, 67, 68, 67, 68].into_iter().enumerate() {
+            let at = start + Duration::from_millis(1000 * index as u64);
+            assert!(!slow_telemetry.observe(Some(TrayVisual::Pixels(art)), None, index != 0, at));
+            assert!(!slow_telemetry.active_blink);
+            assert!(!slow_telemetry.blank_blink);
+        }
+
+        let mut tracker = TrayAttention::default();
+        for (index, art) in [1, 2, 1, 2, 1, 2].into_iter().enumerate() {
+            let at = start + Duration::from_millis(350 * index as u64);
+            let freeze = tracker.observe(Some(TrayVisual::Pixels(art)), None, index != 0, at);
+            assert_eq!(freeze, index >= 5);
+            assert_eq!(tracker.active_blink, index >= 5);
+            assert!(!tracker.blank_blink);
+        }
+        let first_alert = tracker.started;
+        tracker.observe(Some(TrayVisual::Pixels(1)), None, true, start + Duration::from_millis(2100));
+        assert_eq!(tracker.started, first_alert);
+        assert!(tracker.active_blink);
+        tracker.observe(Some(TrayVisual::Pixels(3)), None, true, start + Duration::from_millis(2500));
+        assert_eq!(tracker.alternating_changes, 0);
+    }
+
+    #[test]
+    fn tray_attention_requires_repeated_blank_transitions_and_coalesces_slow_flashes() {
+        let start = Instant::now();
+        let lit = Some(TrayVisual::Pixels(1));
+        let blank = Some(TrayVisual::Blank);
+
+        // Single stray blank frame must not trigger false attention
+        let mut single = TrayAttention::default();
+        single.observe(lit, None, false, start);
+        assert!(!single.observe(blank, None, true, start + Duration::from_millis(500)));
+        assert!(!single.active_blink);
+        assert!(!single.blank_blink);
+
+        for half_period in [Duration::from_millis(900), Duration::from_millis(650)] {
+            let mut tracker = TrayAttention::default();
+            tracker.observe(lit, None, false, start);
+            let first_alert = start + half_period * 2;
+            let mut at = start;
+            for (step, frame) in [blank, lit].into_iter().cycle().take(12).enumerate() {
+                at += half_period;
+                assert!(!tracker.observe(frame, None, true, at));
+                if step == 0 {
+                    assert!(!tracker.active_blink);
+                } else {
+                    assert_eq!(tracker.started, Some(first_alert));
+                    assert_eq!(tracker.last_blink_at, Some(at));
+                    assert!(tracker.active_blink);
+                    assert!(tracker.blank_blink);
+                }
+            }
+            let next_gap = at + TRAY_BLINK_GAP;
+            tracker.observe(blank, None, true, next_gap);
+            assert_eq!(tracker.started, Some(first_alert));
+            let next_alert = next_gap + half_period;
+            tracker.observe(lit, None, true, next_alert);
+            assert_eq!(tracker.started, Some(next_alert));
+            assert!(tracker.active_blink);
+        }
+    }
+
+    #[test]
+    fn tray_visual_eq_compares_displayed_art_and_ignores_blink_tracking() {
+        let mut before = mk_tray("1", "QQ.exe");
+        let mut after = before.clone();
+        let now = Instant::now();
+        after.attention.started = Some(now);
+        after.attention.last_blink_at = Some(now);
+        after.attention.changed_at = Some(now);
+        after.attention.visual = Some(TrayVisual::Blank);
+        after.attention.previous_visual = Some(TrayVisual::Pixels(1));
+        after.attention.alternating_changes = 3;
+        assert!(before.visual_eq(&after));
+
+        let art = TrayArtwork {
+            revision: before.icon_rev,
+            hicon: 0,
+            _hicon_owner: None,
+            pixels: None,
+        };
+        after.attention.steady_art = Some(art.clone());
+        assert!(!before.visual_eq(&after));
+        before.attention.steady_art = Some(art);
+        after.icon_rev += 1;
+        assert!(before.visual_eq(&after));
+        after.attention.steady_art.as_mut().unwrap().revision += 1;
+        assert!(!before.visual_eq(&after));
+    }
+
+    #[test]
+    fn native_blink_keeps_blank_and_alternating_frames_when_replacement_is_off() {
+        let mut icon = mk_tray("1", "QQ.exe");
+        icon.attention.visual = Some(TrayVisual::Pixels(1));
+        icon.icon_pixels = Some((1, 1, Arc::new(vec![1, 0, 0, 255])));
+        icon.attention.steady_art = Some(TrayArtwork {
+            revision: icon.icon_rev,
+            hicon: 0,
+            _hicon_owner: None,
+            pixels: icon.icon_pixels.clone(),
+        });
+        let mut icons = vec![icon.clone()];
+        let update = |icons: &mut Vec<TrayIconEntry>, visual, pixels| {
+            assert!(apply_notify_icon_state_transition(
+                icons,
+                NotifyIconWireInput {
+                    dw_message: NIM_MODIFY,
+                    owner_hwnd: 100,
+                    owner_pid: 0,
+                    u_id: 1,
+                    u_flags: NIF_ICON,
+                    u_callback_message: 0,
+                    raw_guid: String::new(),
+                    tip: String::new(),
+                    hidden_update: None,
+                    u_timeout_or_version: 0,
+                    raw_hicon: 0,
+                    copied_icon: 0,
+                    copied_owner: None,
+                    extracted_pixels: pixels,
+                    attention: TrayAttentionUpdate { visual: Some(visual), balloon_hash: None },
+                },
+                false,
+                |_| (String::new(), String::new()),
+            ));
+        };
+        update(&mut icons, TrayVisual::Blank, None);
+        assert!(icons[0].attention.native_blank);
+        assert!(icons[0].attention.steady_art.is_none());
+        assert!(icons[0].icon_pixels.is_none());
+        assert!(!icons[0].visual_eq(&icon));
+
+        for art in [1u8, 2, 1, 2, 1, 2] {
+            let previous = icons[0].clone();
+            let pixels = Some((1, 1, Arc::new(vec![art, 0, 0, 255])));
+            update(&mut icons, TrayVisual::Pixels(u64::from(art)), pixels.clone());
+            assert!(!icons[0].attention.native_blank);
+            assert!(icons[0].attention.steady_art.is_none());
+            assert_eq!(icons[0].icon_pixels, pixels);
+            assert!(!icons[0].visual_eq(&previous));
+        }
+        assert!(icons[0].attention.alternating_changes >= 4);
+    }
+
+    #[test]
+    fn tray_message_wire_distinguishes_balloon_and_blank_icon_from_empty_balloon() {
+        let mut icon = mk_tray("1", "QQ.exe");
+        icon.exe_path = r"C:\QQ.exe".into();
+        icon.icon_pixels = Some((1, 1, Arc::new(vec![0, 0, 255, 255])));
+        icon.attention.visual = Some(TrayVisual::Pixels(1));
+        let icons = Arc::new(Mutex::new(vec![icon]));
+        let mut hdr: ShellTrayDataHeader = unsafe { std::mem::zeroed() };
+        hdr.dw_message = NIM_MODIFY;
+        hdr.nid.hwnd = 100;
+        hdr.nid.u_id = 1;
+        hdr.nid.u_flags = NIF_INFO;
+        let replace_native_blink = AtomicBool::new(true);
+
+        assert!(unsafe { handle_notify_icon(&icons, &hdr, &replace_native_blink) });
+        assert!(icons.lock().unwrap()[0].attention.started.is_none());
+        hdr.nid.sz_info[0] = u16::from(b'M');
+        assert!(unsafe { handle_notify_icon(&icons, &hdr, &replace_native_blink) });
+        let first_balloon = icons.lock().unwrap()[0].attention.balloon_at;
+        assert!(first_balloon.is_some());
+        // Duplicate dirty NIF_INFO within 60s must not refresh balloon_at
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(unsafe { handle_notify_icon(&icons, &hdr, &replace_native_blink) });
+        assert_eq!(icons.lock().unwrap()[0].attention.balloon_at, first_balloon);
+
+        hdr.nid.u_flags = NIF_ICON;
+        assert!(unsafe { handle_notify_icon(&icons, &hdr, &replace_native_blink) });
+        let icons = icons.lock().unwrap();
+        assert!(icons[0].icon_pixels.is_some());
+        assert!(icons[0].attention.visual == Some(TrayVisual::Blank));
+    }
+
+    fn stock_icon_wire_handle() -> u32 {
+        use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, IDI_APPLICATION};
+
+        let stock_icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap();
+        let raw = stock_icon.0 as usize as u32;
+        assert_ne!(raw, 0);
+        raw
+    }
+
+    #[test]
+    fn hidden_notify_modify_preserves_pixels_and_invalidates_changed_handle() {
+        let mut icon = mk_tray("1", "fixture.exe");
+        icon.exe_path = r"C:\fixture.exe".into();
+        icon.icon_pixels = Some((1, 1, Arc::new(vec![0, 0, 255, 255])));
+        icon.attention.visual = Some(TrayVisual::Pixels(1));
+        let stock = stock_icon_wire_handle();
+        let prior = stock ^ 2;
+        icon.attention.raw_hicon = prior;
+        let icons = Arc::new(Mutex::new(vec![icon.clone()]));
+        let mut hdr: ShellTrayDataHeader = unsafe { std::mem::zeroed() };
+        hdr.dw_message = NIM_MODIFY;
+        hdr.nid.hwnd = icon.owner_hwnd as u32;
+        hdr.nid.u_id = icon.u_id;
+        hdr.nid.u_flags = NIF_ICON | NIF_STATE;
+        hdr.nid.dw_state = NIS_HIDDEN;
+        hdr.nid.dw_state_mask = NIS_HIDDEN;
+        let replace_native_blink = AtomicBool::new(false);
+
+        for (hicon, expected_raw) in [(prior, prior), (stock, 0), (0, 0)] {
+            hdr.nid.h_icon = hicon;
+            assert!(unsafe { handle_notify_icon(&icons, &hdr, &replace_native_blink) });
+            let list = icons.lock().unwrap();
+            let entry = &list[0];
+            assert!(entry.hidden);
+            assert_eq!(entry.icon_pixels, icon.icon_pixels);
+            assert_eq!(entry.icon_rev, icon.icon_rev);
+            assert_eq!(entry.attention.raw_hicon, expected_raw);
+            assert!(entry.attention.visual == Some(TrayVisual::Pixels(1)));
+            assert!(!entry.attention.native_blank);
+            assert!(entry.attention.started.is_none());
+        }
+    }
+
+    #[test]
+    fn reused_handle_notify_modify_extracts_new_pixels_and_zero_handle_is_blank() {
+        // An app may recycle an HICON handle (DestroyIcon + CreateIconIndirect) while
+        // still delivering fresh pixel artwork; NIF_ICON must still extract when visible.
+        let mut icon = mk_tray("1", "fixture.exe");
+        icon.exe_path = r"C:\fixture.exe".into();
+        icon.icon_pixels = Some((1, 1, Arc::new(vec![0, 0, 255, 255])));
+        icon.attention.visual = Some(TrayVisual::Pixels(1));
+        icon.attention.raw_hicon = stock_icon_wire_handle();
+        let icons = Arc::new(Mutex::new(vec![icon.clone()]));
+        let mut hdr: ShellTrayDataHeader = unsafe { std::mem::zeroed() };
+        hdr.dw_message = NIM_MODIFY;
+        hdr.nid.hwnd = icon.owner_hwnd as u32;
+        hdr.nid.u_id = icon.u_id;
+        hdr.nid.u_flags = NIF_ICON;
+        hdr.nid.h_icon = icon.attention.raw_hicon;
+        let replace_native_blink = AtomicBool::new(false);
+
+        assert!(unsafe { handle_notify_icon(&icons, &hdr, &replace_native_blink) });
+        {
+            let list = icons.lock().unwrap();
+            assert!(list[0].icon_rev > icon.icon_rev);
+            assert!(!list[0].visual_eq(&icon));
+            assert!(!list[0].attention.native_blank);
+            assert!(matches!(list[0].attention.visual, Some(TrayVisual::Pixels(_))));
+        }
+
+        hdr.nid.h_icon = 0;
+        assert!(unsafe { handle_notify_icon(&icons, &hdr, &replace_native_blink) });
+        let list = icons.lock().unwrap();
+        assert!(list[0].attention.visual == Some(TrayVisual::Blank));
+        assert!(list[0].attention.native_blank);
+        assert_eq!(list[0].attention.raw_hicon, 0);
+        assert!(list[0].icon_pixels.is_none());
+    }
+
+    #[test]
+    fn notification_title_selects_the_mail_icon_of_the_same_process() {
+        let mut qq = mk_tray("1", "QQ.exe");
+        qq.owner_pid = 12;
+        qq.tooltip = "QQ".into();
+        let mut mail = mk_tray("2", "QQ.exe");
+        mail.owner_pid = qq.owner_pid;
+        mail.tooltip = "QQ邮箱提醒".into();
+        let item = crate::services::NotificationItem {
+            raw_app_id: "QQ".into(),
+            app_name: "QQ".into(),
+            title: "QQ邮箱提醒".into(),
+            ..Default::default()
+        };
+        let icons = [qq, mail];
+        let target = super::super::attention::ToastAppMatch::new(&item).best_tray(&icons).unwrap();
+        assert_eq!(target.stable_id, "2");
     }
 
     #[test]
@@ -6718,13 +8234,27 @@ mod tests {
             tray_click_messages(WM_RBUTTONUP, 4),
             vec![WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU]
         );
-        // Left-click / dblclick never forces SetForegroundWindow(owner) before callback
-        assert!(!should_set_foreground_tray_owner(WM_LBUTTONUP, false));
-        assert!(!should_set_foreground_tray_owner(WM_LBUTTONUP, true));
-        assert!(!should_set_foreground_tray_owner(WM_LBUTTONDBLCLK, false));
-        // Right-click only activates hidden message-only/helper owner
-        assert!(should_set_foreground_tray_owner(WM_RBUTTONUP, false));
-        assert!(!should_set_foreground_tray_owner(WM_RBUTTONUP, true));
+        assert_eq!(
+            tray_click_messages(WM_MBUTTONUP, 0),
+            vec![WM_MBUTTONDOWN, WM_MBUTTONUP]
+        );
+        assert_eq!(
+            tray_click_messages(WM_MBUTTONUP, 4),
+            vec![WM_MBUTTONDOWN, WM_MBUTTONUP]
+        );
+        assert_eq!(
+            tray_click_messages(WM_MBUTTONDBLCLK, 0),
+            vec![WM_MBUTTONDBLCLK, WM_MBUTTONUP]
+        );
+        assert_eq!(
+            tray_click_messages(WM_MBUTTONDBLCLK, 4),
+            vec![WM_MBUTTONDBLCLK, WM_MBUTTONUP]
+        );
+        assert!(tray_click_allows_dblclk_escalation(WM_LBUTTONUP));
+        assert!(!tray_click_allows_dblclk_escalation(WM_LBUTTONDBLCLK));
+        assert!(!tray_click_allows_dblclk_escalation(WM_RBUTTONUP));
+        assert!(!tray_click_allows_dblclk_escalation(WM_MBUTTONUP));
+        assert!(!tray_click_allows_dblclk_escalation(WM_MBUTTONDBLCLK));
     }
 
     #[test]
@@ -6746,10 +8276,13 @@ mod tests {
                 tip: "Argus".to_string(),
                 hidden_update: None,
                 u_timeout_or_version: 0,
+                raw_hicon: 0,
                 copied_icon: 123,
                 copied_owner: None,
                 extracted_pixels: None,
+                attention: Default::default(),
             },
+            true,
             resolve,
         );
         assert!(!ok_zombie);
@@ -6769,10 +8302,13 @@ mod tests {
                 tip: "App2".to_string(),
                 hidden_update: None,
                 u_timeout_or_version: 4,
+                raw_hicon: 0,
                 copied_icon: 0,
                 copied_owner: None,
                 extracted_pixels: None,
+                attention: Default::default(),
             },
+            true,
             resolve,
         );
         assert!(!ok_mod_cb);
@@ -6794,10 +8330,13 @@ mod tests {
                 tip: "App2 v2".to_string(),
                 hidden_update: None,
                 u_timeout_or_version: 4,
+                raw_hicon: 0,
                 copied_icon: 0,
                 copied_owner: None,
                 extracted_pixels: None,
+                attention: Default::default(),
             },
+            true,
             resolve,
         );
         assert!(ok_guid_refresh);
@@ -6822,10 +8361,13 @@ mod tests {
                 tip: "WeGame".to_string(),
                 hidden_update: None,
                 u_timeout_or_version: 4,
+                raw_hicon: 0,
                 copied_icon: 0,
                 copied_owner: None,
                 extracted_pixels: None,
+                attention: Default::default(),
             },
+            true,
             resolve,
         ));
         assert_eq!(list[1].version, 0);
@@ -6845,10 +8387,13 @@ mod tests {
                 tip: String::new(),
                 hidden_update: None,
                 u_timeout_or_version: 5,
+                raw_hicon: 0,
                 copied_icon: 0,
                 copied_owner: None,
                 extracted_pixels: None,
+                attention: Default::default(),
             },
+            true,
             resolve,
         ));
         assert!(apply_notify_icon_state_transition(
@@ -6864,10 +8409,13 @@ mod tests {
                 tip: String::new(),
                 hidden_update: None,
                 u_timeout_or_version: 3,
+                raw_hicon: 0,
                 copied_icon: 0,
                 copied_owner: None,
                 extracted_pixels: None,
+                attention: Default::default(),
             },
+            true,
             resolve,
         ));
         assert_eq!(list[0].version, 3);
@@ -6879,7 +8427,9 @@ mod tests {
         assert!(should_nudge_tray_click_foreground(false, false, true, false));
         // When overflow hides and OS returns focus to prior Chrome window, left-click still nudges newly opened app
         assert!(should_nudge_tray_click_foreground(false, false, false, true));
-        // Right-click menus must not yank focus back when prior external window holds foreground
+        // A right-click menu claims its own foreground from any of these starting states.
+        assert!(!should_nudge_tray_click_foreground(true, true, false, false));
+        assert!(!should_nudge_tray_click_foreground(true, false, true, false));
         assert!(!should_nudge_tray_click_foreground(true, false, false, true));
         // If user actively switched to a 3rd window, do not steal focus away
         assert!(!should_nudge_tray_click_foreground(false, false, false, false));
@@ -7083,10 +8633,13 @@ mod tests {
                     tip: "Wallpaper Engine".to_string(),
                     hidden_update: None,
                     u_timeout_or_version: 0,
+                    raw_hicon: 0,
                     copied_icon: 0,
                     copied_owner: None,
                     extracted_pixels: px_wp.clone(),
+                    attention: Default::default(),
                 },
+                true,
                 resolve,
             ));
         }
@@ -7107,10 +8660,13 @@ mod tests {
                 tip: "Wallpaper Engine".to_string(),
                 hidden_update: None,
                 u_timeout_or_version: 0,
+                raw_hicon: 0,
                 copied_icon: 0,
                 copied_owner: None,
                 extracted_pixels: px_wp.clone(),
+                attention: Default::default(),
             },
+            true,
             resolve,
         ));
         assert_eq!(list.len(), 1);
@@ -7131,10 +8687,13 @@ mod tests {
                 tip: String::new(),
                 hidden_update: None,
                 u_timeout_or_version: 0,
+                raw_hicon: 0,
                 copied_icon: 0,
                 copied_owner: None,
                 extracted_pixels: None,
+                attention: Default::default(),
             },
+            true,
             resolve,
         ));
         assert_eq!(list.len(), 1);
@@ -7153,10 +8712,13 @@ mod tests {
                 tip: "Wallpaper Engine".to_string(),
                 hidden_update: None,
                 u_timeout_or_version: 0,
+                raw_hicon: 0,
                 copied_icon: 0,
                 copied_owner: None,
                 extracted_pixels: px_wp.clone(),
+                attention: Default::default(),
             },
+            true,
             resolve,
         ));
         assert_eq!(list.len(), 1);
@@ -7178,10 +8740,13 @@ mod tests {
                     tip: "script.ahk".to_string(),
                     hidden_update: None,
                     u_timeout_or_version: 0,
+                    raw_hicon: 0,
                     copied_icon: 0,
                     copied_owner: None,
                     extracted_pixels: px_wp.clone(),
+                    attention: Default::default(),
                 },
+                true,
                 resolve_ahk,
             ));
         }
@@ -7206,13 +8771,247 @@ mod tests {
                     tip: tip.to_string(),
                     hidden_update: None,
                     u_timeout_or_version: 0,
+                    raw_hicon: 0,
                     copied_icon: 0,
                     copied_owner: None,
                     extracted_pixels: px,
+                    attention: Default::default(),
                 },
+                true,
                 resolve_fan,
             ));
         }
         assert_eq!(fan_list.len(), 2);
+    }
+
+    #[test]
+    fn batten_self_tray_survives_add_setversion_and_modify() {
+        let mut list = Vec::new();
+        let resolve_batten = |_: isize| ("batten.exe".to_string(), r"E:\Batten\batten.exe".to_string());
+        let px = Some((2, 2, Arc::new(vec![1u8, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255])));
+        const SELF_TRAY_CB: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 28;
+        assert!(apply_notify_icon_state_transition(
+            &mut list,
+            NotifyIconWireInput {
+                dw_message: NIM_ADD,
+                owner_hwnd: 90001,
+                owner_pid: 4242,
+                u_id: 1,
+                u_flags: NIF_MESSAGE | NIF_TIP | NIF_ICON | NIF_SHOWTIP,
+                u_callback_message: SELF_TRAY_CB,
+                raw_guid: String::new(),
+                tip: "Batten — 已接管".to_string(),
+                hidden_update: None,
+                u_timeout_or_version: 0,
+                raw_hicon: 0,
+                copied_icon: 0,
+                copied_owner: None,
+                extracted_pixels: px.clone(),
+                attention: Default::default(),
+            },
+            true,
+            resolve_batten,
+        ));
+        assert!(apply_notify_icon_state_transition(
+            &mut list,
+            NotifyIconWireInput {
+                dw_message: NIM_SETVERSION,
+                owner_hwnd: 90001,
+                owner_pid: 4242,
+                u_id: 1,
+                u_flags: 0,
+                u_callback_message: 0,
+                raw_guid: String::new(),
+                tip: String::new(),
+                hidden_update: None,
+                u_timeout_or_version: 4,
+                raw_hicon: 0,
+                copied_icon: 0,
+                copied_owner: None,
+                extracted_pixels: None,
+                attention: Default::default(),
+            },
+            true,
+            resolve_batten,
+        ));
+        assert!(apply_notify_icon_state_transition(
+            &mut list,
+            NotifyIconWireInput {
+                dw_message: NIM_MODIFY,
+                owner_hwnd: 90001,
+                owner_pid: 4242,
+                u_id: 1,
+                u_flags: NIF_MESSAGE | NIF_TIP | NIF_ICON | NIF_SHOWTIP,
+                u_callback_message: SELF_TRAY_CB,
+                raw_guid: String::new(),
+                tip: "Batten — Active".to_string(),
+                hidden_update: None,
+                u_timeout_or_version: 0,
+                raw_hicon: 0,
+                copied_icon: 0,
+                copied_owner: None,
+                extracted_pixels: px,
+                attention: Default::default(),
+            },
+            true,
+            resolve_batten,
+        ));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].owner_pid, 4242);
+        assert_eq!(list[0].version, 4);
+        assert_eq!(list[0].tooltip, "Batten — Active");
+        assert!(!list[0].hidden);
+    }
+
+    #[test]
+    fn missing_harvest_exes_includes_running_overflow_apps_and_skips_captured_or_stopped() {
+        let mut reg = NativeTrayRegistryState::default();
+        reg.records.push(NativeTrayRecord {
+            exe_path_lower: r"d:\programs\doubao\doubao.exe".to_string(),
+            exe_name_lower: "doubao.exe".to_string(),
+            is_promoted: None,
+            ..Default::default()
+        });
+        reg.records.push(NativeTrayRecord {
+            exe_path_lower: r"c:\tools\ditto\ditto.exe".to_string(),
+            exe_name_lower: "ditto.exe".to_string(),
+            is_promoted: None,
+            ..Default::default()
+        });
+        reg.records.push(NativeTrayRecord {
+            exe_path_lower: r"c:\tools\stopped\stopped.exe".to_string(),
+            exe_name_lower: "stopped.exe".to_string(),
+            is_promoted: None,
+            ..Default::default()
+        });
+        reg.records.push(NativeTrayRecord {
+            exe_path_lower: r"c:\windows\system32\sndvolsso.dll".to_string(),
+            exe_name_lower: "sndvolsso.dll".to_string(),
+            is_promoted: None,
+            ..Default::default()
+        });
+
+        let mut promoted = NativePromotedMatch::default();
+        promoted.exes.insert("qq.exe".to_string());
+        promoted.exes.insert("memreduct.exe".to_string());
+
+        let running: HashSet<String> = [
+            "qq.exe",
+            "doubao.exe",
+            "ditto.exe",
+            "sndvolsso.dll",
+            "batten.exe",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let captured: HashSet<String> = ["qq.exe".to_string()].into_iter().collect();
+
+        let missing = compute_missing_harvest_exes(
+            &reg,
+            &promoted,
+            &running,
+            &captured,
+            "batten.exe",
+        );
+        assert!(missing.contains("doubao.exe"));
+        assert!(missing.contains("ditto.exe"));
+        assert!(missing.contains("explorer.exe"));
+        assert!(!missing.contains("qq.exe"));
+        assert!(!missing.contains("memreduct.exe"));
+        assert!(!missing.contains("stopped.exe"));
+        assert!(!missing.contains("sndvolsso.dll"));
+        assert!(!missing.contains("batten.exe"));
+    }
+
+    #[test]
+    fn harvest_retry_schedule_escalates_and_caps_at_three_attempts() {
+        assert_eq!(harvest_retry_delay_secs(0), Some(4));
+        assert_eq!(harvest_retry_delay_secs(1), Some(5));
+        assert_eq!(harvest_retry_delay_secs(2), Some(6));
+        assert_eq!(harvest_retry_delay_secs(3), None);
+    }
+
+    #[test]
+    fn harvest_retry_decision_finishes_when_complete_and_backs_off_when_blocked() {
+        assert_eq!(
+            decide_harvest_retry_action(true, true, false, false),
+            HarvestRetryDecision::FinishComplete
+        );
+        assert_eq!(
+            decide_harvest_retry_action(true, true, true, true),
+            HarvestRetryDecision::FinishComplete
+        );
+        assert_eq!(
+            decide_harvest_retry_action(false, true, false, true),
+            HarvestRetryDecision::ProceedBroadcast
+        );
+        assert_eq!(
+            decide_harvest_retry_action(true, false, true, false),
+            HarvestRetryDecision::DeferBackoff
+        );
+        assert_eq!(
+            decide_harvest_retry_action(true, false, false, false),
+            HarvestRetryDecision::ConsumeBackoff
+        );
+        assert_eq!(
+            decide_harvest_retry_action(true, false, false, true),
+            HarvestRetryDecision::ProceedBroadcast
+        );
+
+        let t0 = Instant::now();
+        let retries = AtomicU32::new(0);
+        let last_at = Mutex::new(None);
+        assert!(!apply_harvest_retry_decision(
+            &retries,
+            &last_at,
+            HarvestRetryDecision::DeferBackoff,
+            t0,
+        ));
+        assert_eq!(retries.load(Ordering::SeqCst), 0);
+        assert_eq!(*last_at.lock().unwrap(), Some(t0));
+
+        let t1 = t0 + Duration::from_secs(4);
+        assert!(!apply_harvest_retry_decision(
+            &retries,
+            &last_at,
+            HarvestRetryDecision::ConsumeBackoff,
+            t1,
+        ));
+        assert_eq!(retries.load(Ordering::SeqCst), 1);
+        assert_eq!(*last_at.lock().unwrap(), Some(t1));
+
+        assert!(apply_harvest_retry_decision(
+            &retries,
+            &last_at,
+            HarvestRetryDecision::ProceedBroadcast,
+            t1,
+        ));
+        assert_eq!(retries.load(Ordering::SeqCst), 2);
+        assert!(apply_harvest_retry_decision(
+            &retries,
+            &last_at,
+            HarvestRetryDecision::ProceedBroadcast,
+            t1,
+        ));
+        assert_eq!(retries.load(Ordering::SeqCst), 3);
+        assert!(!apply_harvest_retry_decision(
+            &retries,
+            &last_at,
+            HarvestRetryDecision::ProceedBroadcast,
+            t1,
+        ));
+        assert_eq!(retries.load(Ordering::SeqCst), 3);
+
+        let complete_retries = AtomicU32::new(0);
+        let complete_last_at = Mutex::new(Some(t0));
+        assert!(!apply_harvest_retry_decision(
+            &complete_retries,
+            &complete_last_at,
+            HarvestRetryDecision::FinishComplete,
+            t1,
+        ));
+        assert_eq!(complete_retries.load(Ordering::SeqCst), MAX_HARVEST_RETRIES);
+        assert_eq!(harvest_retry_delay_secs(complete_retries.load(Ordering::SeqCst)), None);
     }
 }

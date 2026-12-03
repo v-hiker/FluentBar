@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
@@ -1154,10 +1155,38 @@ fn static_item_width(
     }
 }
 
+type MonitorWidthCacheKey = (u64, bool, u8, u8, i32);
+
+thread_local! {
+    static MONITOR_WIDTH_CACHE: RefCell<Vec<(MonitorWidthCacheKey, f32)>> =
+        RefCell::new(Vec::with_capacity(16));
+}
+
 /// Computes monitor strip width from static metric metadata with ZERO telemetry clones.
 pub fn compute_monitor_width(cfg: &Config, bar_h: f32, lang: Lang) -> f32 {
     if cfg.sys_monitor_metrics.is_empty() {
         return 0.0;
+    }
+    let mut hasher = DefaultHasher::new();
+    cfg.sys_monitor_metrics.len().hash(&mut hasher);
+    for m in &cfg.sys_monitor_metrics {
+        std::mem::discriminant(m).hash(&mut hasher);
+    }
+    let style = item_effective_style(cfg, bar_h);
+    let key = (
+        hasher.finish(),
+        cfg.sys_monitor_net_bits,
+        lang as u8,
+        style as u8,
+        (bar_h * 10.0).round() as i32,
+    );
+    if let Some(hit) = MONITOR_WIDTH_CACHE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, w)| *w)
+    }) {
+        return hit;
     }
     let metas: Vec<MetricStaticMeta> = cfg
         .sys_monitor_metrics
@@ -1165,7 +1194,7 @@ pub fn compute_monitor_width(cfg: &Config, bar_h: f32, lang: Lang) -> f32 {
         .map(|&m| metric_static_meta(m, cfg.sys_monitor_net_bits, lang))
         .collect();
 
-    match item_effective_style(cfg, bar_h) {
+    let width = match style {
         SysMonitorLayout::Labels => {
             let cols = build_labels_columns_from_meta(&metas);
             let sum: f32 = cols.iter().map(|c| c.col_w).sum();
@@ -1196,7 +1225,15 @@ pub fn compute_monitor_width(cfg: &Config, bar_h: f32, lang: Lang) -> f32 {
             }
             w
         }
-    }
+    };
+    MONITOR_WIDTH_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push((key, width));
+    });
+    width
 }
 
 const FMT_LABEL_SM: u8 = 1;
@@ -1205,8 +1242,8 @@ const FMT_VAL_MD: u8 = 3;
 const FMT_VAL_LG: u8 = 4;
 
 thread_local! {
-    static MON_TEXT_WIDTH_CACHE: RefCell<HashMap<(u8, String), f32>> =
-        RefCell::new(HashMap::with_capacity(64));
+    static MON_TEXT_WIDTH_CACHE: RefCell<HashMap<u8, HashMap<String, f32>>> =
+        RefCell::new(HashMap::with_capacity(8));
 }
 
 fn cached_text_width(
@@ -1221,18 +1258,17 @@ fn cached_text_width(
     }
     MON_TEXT_WIDTH_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if let Some(&w) = cache
-            .iter()
-            .find(|((id, s), _)| *id == fmt_id && s == text)
-            .map(|(_, v)| v)
-        {
+        if let Some(&w) = cache.get(&fmt_id).and_then(|bucket| bucket.get(text)) {
             return w;
         }
         let w = engine.measure_text_width(text, fmt, 200.0, h.max(12.0));
-        if cache.len() >= 192 {
-            cache.clear();
+        let bucket = cache
+            .entry(fmt_id)
+            .or_insert_with(|| HashMap::with_capacity(48));
+        if bucket.len() >= 96 {
+            bucket.clear();
         }
-        cache.insert((fmt_id, text.to_owned()), w);
+        bucket.insert(text.to_owned(), w);
         w
     })
 }

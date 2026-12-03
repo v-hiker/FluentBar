@@ -35,6 +35,37 @@ struct Dot11Ssid {
 }
 
 #[repr(C)]
+struct WlanAssociationAttributes {
+    dot11_ssid: Dot11Ssid,
+    dot11_bss_type: u32,
+    dot11_bssid: [u8; 6],
+    dot11_phy_type: u32,
+    u_dot11_phy_index: u32,
+    wlan_signal_quality: u32,
+    ul_rx_rate: u32,
+    ul_tx_rate: u32,
+}
+
+#[repr(C)]
+struct WlanSecurityAttributes {
+    security_enabled: i32,
+    onex_enabled: i32,
+    dot11_auth_algorithm: u32,
+    dot11_cipher_algorithm: u32,
+}
+
+#[repr(C)]
+struct WlanConnectionAttributes {
+    is_state: u32,
+    wlan_connection_mode: u32,
+    str_profile_name: [u16; 256],
+    wlan_association_attributes: WlanAssociationAttributes,
+    wlan_security_attributes: WlanSecurityAttributes,
+}
+
+const _: () = assert!(std::mem::size_of::<WlanConnectionAttributes>() == 604);
+
+#[repr(C)]
 struct WlanAvailableNetwork {
     profile_name: [u16; 256],
     dot11_ssid: Dot11Ssid,
@@ -87,6 +118,15 @@ type FnWlanOpenHandle = unsafe extern "system" fn(u32, *mut c_void, *mut u32, *m
 type FnWlanCloseHandle = unsafe extern "system" fn(HANDLE, *mut c_void) -> u32;
 type FnWlanEnumInterfaces = unsafe extern "system" fn(HANDLE, *mut c_void, *mut *mut WlanInterfaceInfoList) -> u32;
 type FnWlanFreeMemory = unsafe extern "system" fn(*mut c_void);
+type FnWlanQueryInterface = unsafe extern "system" fn(
+    HANDLE,
+    *const GUID,
+    u32,
+    *mut c_void,
+    *mut u32,
+    *mut *mut c_void,
+    *mut u32,
+) -> u32;
 type FnWlanGetAvailableNetworkList = unsafe extern "system" fn(HANDLE, *const GUID, u32, *mut c_void, *mut *mut WlanAvailableNetworkList) -> u32;
 type FnWlanConnect = unsafe extern "system" fn(HANDLE, *const GUID, *const WlanConnectionParameters, *mut c_void) -> u32;
 type FnWlanDisconnect = unsafe extern "system" fn(HANDLE, *const GUID, *mut c_void) -> u32;
@@ -96,12 +136,15 @@ type FnWlanSetProfile = unsafe extern "system" fn(HANDLE, *const GUID, u32, PCWS
 type FnWlanDeleteProfile = unsafe extern "system" fn(HANDLE, *const GUID, PCWSTR, *mut c_void) -> u32;
 
 const WLAN_PROFILE_USER: u32 = 2;
+const WLAN_INTF_OPCODE_CURRENT_CONNECTION: u32 = 7;
+const WLAN_ERROR_INVALID_STATE: u32 = 5023;
 
 struct WlanApi {
     open: FnWlanOpenHandle,
     close: FnWlanCloseHandle,
     enum_if: FnWlanEnumInterfaces,
     free_mem: FnWlanFreeMemory,
+    query_interface: Option<FnWlanQueryInterface>,
     avail_nets: FnWlanGetAvailableNetworkList,
     connect: FnWlanConnect,
     disconnect: FnWlanDisconnect,
@@ -127,6 +170,7 @@ fn wlan_api() -> Option<&'static WlanApi> {
             close: load!("WlanCloseHandle", FnWlanCloseHandle)?,
             enum_if: load!("WlanEnumInterfaces", FnWlanEnumInterfaces)?,
             free_mem: load!("WlanFreeMemory", FnWlanFreeMemory)?,
+            query_interface: load!("WlanQueryInterface", FnWlanQueryInterface),
             avail_nets: load!("WlanGetAvailableNetworkList", FnWlanGetAvailableNetworkList)?,
             connect: load!("WlanConnect", FnWlanConnect)?,
             disconnect: load!("WlanDisconnect", FnWlanDisconnect)?,
@@ -265,6 +309,54 @@ unsafe fn read_saved_profiles(api: &WlanApi, client: HANDLE, iface_guid: &GUID) 
     out
 }
 
+fn extract_current_connection(attrs: &WlanConnectionAttributes) -> (String, u32) {
+    if attrs.is_state != 1 {
+        return (String::new(), 0);
+    }
+    let association = &attrs.wlan_association_attributes;
+    let ssid = &association.dot11_ssid;
+    let len = (ssid.ssid_length as usize).min(ssid.ssid.len());
+    (
+        String::from_utf8_lossy(&ssid.ssid[..len]).into_owned(),
+        association.wlan_signal_quality,
+    )
+}
+
+unsafe fn query_current_connection(
+    api: &WlanApi,
+    client: HANDLE,
+    iface_guid: &GUID,
+) -> Option<(String, u32)> {
+    let query = api.query_interface?;
+    let mut data_size = 0;
+    let mut data_ptr = std::ptr::null_mut();
+    let rc = query(
+        client,
+        iface_guid,
+        WLAN_INTF_OPCODE_CURRENT_CONNECTION,
+        std::ptr::null_mut(),
+        &mut data_size,
+        &mut data_ptr,
+        std::ptr::null_mut(),
+    );
+    let connection = if rc == 0
+        && !data_ptr.is_null()
+        && data_size as usize >= std::mem::size_of::<WlanConnectionAttributes>()
+    {
+        Some(extract_current_connection(
+            &*data_ptr.cast::<WlanConnectionAttributes>(),
+        ))
+    } else if rc == WLAN_ERROR_INVALID_STATE {
+        Some((String::new(), 0))
+    } else {
+        None
+    };
+    if !data_ptr.is_null() {
+        (api.free_mem)(data_ptr);
+    }
+    connection
+}
+
 pub fn refresh(state: &Arc<Mutex<SystemState>>) {
     refresh_wifi_internal(state, true);
     refresh_battery(state);
@@ -315,80 +407,93 @@ fn refresh_wifi_internal(state: &Arc<Mutex<SystemState>>, include_networks: bool
                 let first = pick_primary_interface(infos);
                 enabled = first.state != 0;
 
-                if include_networks {
+                let current_connection = if include_networks {
                     saved_names = read_saved_profiles(api, client, &first.interface_guid);
-                }
-                let saved_set: HashSet<&str> = saved_names.iter().map(|s| s.as_str()).collect();
+                    None
+                } else {
+                    query_current_connection(api, client, &first.interface_guid)
+                };
+                if let Some((ssid, signal)) = current_connection {
+                    current_ssid = ssid;
+                    current_signal = signal;
+                } else {
+                    let saved_set: HashSet<&str> = saved_names.iter().map(|s| s.as_str()).collect();
 
-                let mut net_list: *mut WlanAvailableNetworkList = std::ptr::null_mut();
-                let mut net_rc =
-                    (api.avail_nets)(client, &first.interface_guid, 2, std::ptr::null_mut(), &mut net_list);
-                if net_rc != 0 || net_list.is_null() {
-                    net_list = std::ptr::null_mut();
-                    net_rc = (api.avail_nets)(
-                        client,
-                        &first.interface_guid,
-                        0,
-                        std::ptr::null_mut(),
-                        &mut net_list,
-                    );
-                }
-                if net_rc == 0 && !net_list.is_null() {
-                    let ncount = (*net_list).number_of_items as usize;
-                    let nets = std::slice::from_raw_parts((*net_list).network.as_ptr(), ncount);
-                    let mut idx_by_ssid: HashMap<String, usize> = HashMap::new();
-                    for n in nets {
-                        let slen = (n.dot11_ssid.ssid_length as usize).min(32);
-                        let ssid = String::from_utf8_lossy(&n.dot11_ssid.ssid[..slen]).to_string();
-                        if ssid.is_empty() {
-                            continue;
+                    let mut net_list: *mut WlanAvailableNetworkList = std::ptr::null_mut();
+                    let mut net_rc =
+                        (api.avail_nets)(client, &first.interface_guid, 2, std::ptr::null_mut(), &mut net_list);
+                    if net_rc != 0 || net_list.is_null() {
+                        if !net_list.is_null() {
+                            (api.free_mem)(net_list.cast());
                         }
-                        let is_conn = (n.flags & 0x1) != 0;
-                        let plen = n
-                            .profile_name
-                            .iter()
-                            .position(|&c| c == 0)
-                            .unwrap_or(n.profile_name.len());
-                        let prof = String::from_utf16_lossy(&n.profile_name[..plen]);
-                        if is_conn {
-                            current_ssid = ssid.clone();
-                            current_signal = current_signal.max(n.wlan_signal_quality);
-                        }
-                        if include_networks {
-                            let is_saved_entry = !prof.is_empty()
-                                || saved_set.contains(ssid.as_str())
-                                || (!prof.is_empty() && saved_set.contains(prof.as_str()));
-                            if let Some(&existing_idx) = idx_by_ssid.get(&ssid) {
-                                let entry = &mut nets_out[existing_idx];
-                                entry.signal = entry.signal.max(n.wlan_signal_quality);
-                                entry.connected |= is_conn;
-                                entry.secured |= n.security_enabled != 0;
-                                entry.is_saved |= is_saved_entry;
-                                if entry.profile_name.is_empty() && !prof.is_empty() {
-                                    entry.profile_name = prof;
+                        net_list = std::ptr::null_mut();
+                        net_rc = (api.avail_nets)(
+                            client,
+                            &first.interface_guid,
+                            0,
+                            std::ptr::null_mut(),
+                            &mut net_list,
+                        );
+                    }
+                    if net_rc == 0 && !net_list.is_null() {
+                        let ncount = (*net_list).number_of_items as usize;
+                        let nets = std::slice::from_raw_parts((*net_list).network.as_ptr(), ncount);
+                        let mut idx_by_ssid: HashMap<String, usize> = HashMap::new();
+                        for n in nets {
+                            let slen = (n.dot11_ssid.ssid_length as usize).min(32);
+                            let ssid = String::from_utf8_lossy(&n.dot11_ssid.ssid[..slen]).to_string();
+                            if ssid.is_empty() {
+                                continue;
+                            }
+                            let is_conn = (n.flags & 0x1) != 0;
+                            let plen = n
+                                .profile_name
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(n.profile_name.len());
+                            let prof = String::from_utf16_lossy(&n.profile_name[..plen]);
+                            if is_conn {
+                                current_ssid = ssid.clone();
+                                current_signal = current_signal.max(n.wlan_signal_quality);
+                            }
+                            if include_networks {
+                                let is_saved_entry = !prof.is_empty()
+                                    || saved_set.contains(ssid.as_str())
+                                    || (!prof.is_empty() && saved_set.contains(prof.as_str()));
+                                if let Some(&existing_idx) = idx_by_ssid.get(&ssid) {
+                                    let entry = &mut nets_out[existing_idx];
+                                    entry.signal = entry.signal.max(n.wlan_signal_quality);
+                                    entry.connected |= is_conn;
+                                    entry.secured |= n.security_enabled != 0;
+                                    entry.is_saved |= is_saved_entry;
+                                    if entry.profile_name.is_empty() && !prof.is_empty() {
+                                        entry.profile_name = prof;
+                                    }
+                                    if entry.auth_algo == 0 && n.dot11_default_auth_algorithm != 0 {
+                                        entry.auth_algo = n.dot11_default_auth_algorithm;
+                                    }
+                                    if entry.cipher_algo == 0 && n.dot11_default_cipher_algorithm != 0 {
+                                        entry.cipher_algo = n.dot11_default_cipher_algorithm;
+                                    }
+                                } else {
+                                    idx_by_ssid.insert(ssid.clone(), nets_out.len());
+                                    nets_out.push(WifiNetworkInfo {
+                                        ssid,
+                                        signal: n.wlan_signal_quality,
+                                        secured: n.security_enabled != 0,
+                                        connected: is_conn,
+                                        is_saved: is_saved_entry,
+                                        profile_name: prof,
+                                        auth_algo: n.dot11_default_auth_algorithm,
+                                        cipher_algo: n.dot11_default_cipher_algorithm,
+                                    });
                                 }
-                                if entry.auth_algo == 0 && n.dot11_default_auth_algorithm != 0 {
-                                    entry.auth_algo = n.dot11_default_auth_algorithm;
-                                }
-                                if entry.cipher_algo == 0 && n.dot11_default_cipher_algorithm != 0 {
-                                    entry.cipher_algo = n.dot11_default_cipher_algorithm;
-                                }
-                            } else {
-                                idx_by_ssid.insert(ssid.clone(), nets_out.len());
-                                nets_out.push(WifiNetworkInfo {
-                                    ssid,
-                                    signal: n.wlan_signal_quality,
-                                    secured: n.security_enabled != 0,
-                                    connected: is_conn,
-                                    is_saved: is_saved_entry,
-                                    profile_name: prof,
-                                    auth_algo: n.dot11_default_auth_algorithm,
-                                    cipher_algo: n.dot11_default_cipher_algorithm,
-                                });
                             }
                         }
                     }
-                    (api.free_mem)(net_list as *mut _);
+                    if !net_list.is_null() {
+                        (api.free_mem)(net_list.cast());
+                    }
                 }
             }
             (api.free_mem)(if_list as *mut _);
@@ -990,6 +1095,23 @@ const _KEEP_HWND: Option<HWND> = None;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_connection_layout_and_status() {
+        assert_eq!(std::mem::size_of::<WlanConnectionAttributes>(), 604);
+        // All fields are integers or integer arrays, so zero is valid throughout.
+        let mut attrs: WlanConnectionAttributes = unsafe { std::mem::zeroed() };
+        attrs.is_state = 1;
+        attrs.wlan_association_attributes.dot11_ssid.ssid_length = 4;
+        attrs.wlan_association_attributes.dot11_ssid.ssid[..4].copy_from_slice(b"Home");
+        attrs.wlan_association_attributes.wlan_signal_quality = 73;
+        assert_eq!(extract_current_connection(&attrs), ("Home".to_owned(), 73));
+
+        attrs.wlan_association_attributes.dot11_ssid.ssid_length = 64;
+        assert_eq!(extract_current_connection(&attrs).0.len(), 32);
+        attrs.is_state = 4;
+        assert_eq!(extract_current_connection(&attrs), (String::new(), 0));
+    }
 
     #[test]
     fn wlan_profile_xml_encodes_wpa2_wpa3_open_and_escapes_special_chars() {

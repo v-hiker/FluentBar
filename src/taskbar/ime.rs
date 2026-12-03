@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    BOOL, CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, E_NOINTERFACE, E_POINTER, FreeLibrary,
+    BOOL, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, E_NOINTERFACE, E_POINTER, FreeLibrary,
     HANDLE, HWND, LPARAM, POINT, RECT, S_OK, WAIT_EVENT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1DeviceContext};
@@ -20,7 +21,7 @@ use windows::Win32::System::Registry::{
     REG_MULTI_SZ, REG_SZ,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, GetCurrentThreadId, INFINITE, SetEvent,
+    CreateEventW, GetCurrentProcessId, GetCurrentThreadId, ResetEvent, SetEvent, INFINITE,
 };
 use windows::Win32::UI::Input::Ime::{ImmGetDefaultIMEWnd, ImmIsIME};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -43,13 +44,14 @@ use windows::Win32::UI::TextServices::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu,
     DispatchMessageW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetTopWindow,
-    GetWindow, GetWindowThreadProcessId, IsHungAppWindow, IsWindow, IsWindowVisible,
-    MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, SendMessageTimeoutW,
-    SetForegroundWindow, SetMenuItemBitmaps, TrackPopupMenu, TranslateMessage, ASFW_ANY,
-    GUITHREADINFO, GW_HWNDNEXT, HICON, HMENU, HWND_BROADCAST, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SMTO_BLOCK,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
-    TPM_VERTICAL, WM_INPUTLANGCHANGEREQUEST, WM_SETTINGCHANGE,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow,
+    IsWindow, IsWindowVisible, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
+    SendMessageTimeoutW, SetForegroundWindow, SetMenuItemBitmaps, TrackPopupMenu, TranslateMessage,
+    ASFW_ANY, GUITHREADINFO, GWL_EXSTYLE, GW_HWNDNEXT, HICON, HMENU, HWND_BROADCAST, MF_BYCOMMAND,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, QS_ALLINPUT,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, TPM_VERTICAL, WM_INPUTLANGCHANGEREQUEST, WM_NULL, WM_SETTINGCHANGE,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::native::to_wide;
@@ -805,7 +807,7 @@ unsafe fn probe_tsf_input_mode(
     (TsfModeProbe::Present, mode_icon, mode_text, tooltip, svc_clsid)
 }
 
-fn foreground_is_chinese_mode(focus_hwnd: HWND, top_hwnd: HWND, lang_id: u16) -> bool {
+fn foreground_is_chinese_mode(focus_hwnd: HWND, top_hwnd: HWND) -> Option<bool> {
     unsafe {
         let mut ime_wnd = if !focus_hwnd.0.is_null() {
             ImmGetDefaultIMEWnd(focus_hwnd)
@@ -829,7 +831,7 @@ fn foreground_is_chinese_mode(focus_hwnd: HWND, top_hwnd: HWND, lang_id: u16) ->
             .0 != 0;
             if got_open {
                 if open_val == 0 {
-                    return false;
+                    return Some(false);
                 }
                 let mut conv_val = 0usize;
                 if SendMessageTimeoutW(
@@ -843,23 +845,24 @@ fn foreground_is_chinese_mode(focus_hwnd: HWND, top_hwnd: HWND, lang_id: u16) ->
                 )
                 .0 != 0
                 {
-                    return (conv_val & 0x0001) != 0;
+                    return Some((conv_val & 0x0001) != 0);
                 }
-                return true;
+                return Some(true);
             }
         }
-        is_cjk_lang_id(lang_id)
+        None
     }
 }
 
 pub fn query_ime_status_for(fallback_fg_hwnd: Option<HWND>) -> ImeStatus {
-    query_ime_status_inner(fallback_fg_hwnd, None, None)
+    query_ime_status_inner(fallback_fg_hwnd, None, None, None)
 }
 
 fn query_ime_status_inner(
     fallback_fg_hwnd: Option<HWND>,
     cached_prof_mgr: Option<&ITfInputProcessorProfileMgr>,
     _cached_lbm: Option<&ITfLangBarMgr>,
+    prev_status: Option<&ImeStatus>,
 ) -> ImeStatus {
     unsafe {
         let self_pid = GetCurrentProcessId();
@@ -1003,8 +1006,14 @@ fn query_ime_status_inner(
         let has_mode_button =
             should_show_ime_mode_button(is_tip_profile, hkl_is_imm_ime, lang_id, tsf_probe);
 
+        let lang_short = ime_lang_short_code(lang_id);
         let is_chinese_mode = if has_mode_button {
-            foreground_is_chinese_mode(focus_hwnd, top_hwnd, lang_id)
+            foreground_is_chinese_mode(focus_hwnd, top_hwnd).unwrap_or_else(|| {
+                prev_status
+                    .filter(|prev| prev.has_mode_button && prev.lang_short == lang_short)
+                    .map(|prev| prev.is_chinese_mode)
+                    .unwrap_or_else(|| is_cjk_lang_id(lang_id))
+            })
         } else {
             false
         };
@@ -1022,7 +1031,6 @@ fn query_ime_status_inner(
         if profile_name.is_empty() {
             profile_name = fallback_ime_desc(lang_id, is_tip_profile);
         }
-        let lang_short = ime_lang_short_code(lang_id);
 
         ImeStatus {
             has_mode_button,
@@ -1921,7 +1929,9 @@ unsafe fn send_shift_tap_fallback() {
     SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
 }
 
-fn try_toggle_ime_via_imm_control(fallback_fg_hwnd: Option<HWND>) -> bool {
+fn try_toggle_ime_via_imm_control(
+    fallback_fg_hwnd: Option<HWND>, is_stopped: impl Fn() -> bool,
+) -> bool {
     unsafe {
         let self_pid = GetCurrentProcessId();
         let mut top_hwnd = GetForegroundWindow();
@@ -2007,6 +2017,9 @@ fn try_toggle_ime_via_imm_control(fallback_fg_hwnd: Option<HWND>) -> bool {
         let (need_open, next_conv) = compute_toggled_ime_conversion_mode(open_val != 0, conv_val);
         let mut ignored = 0usize;
         let mut ok_open = true;
+        if is_stopped() {
+            return false;
+        }
         if need_open {
             ok_open = SendMessageTimeoutW(
                 ime_wnd,
@@ -2019,6 +2032,9 @@ fn try_toggle_ime_via_imm_control(fallback_fg_hwnd: Option<HWND>) -> bool {
             )
             .0 != 0;
         }
+        if is_stopped() {
+            return false;
+        }
         let ok_conv = SendMessageTimeoutW(
             ime_wnd,
             WM_IME_CONTROL,
@@ -2029,7 +2045,7 @@ fn try_toggle_ime_via_imm_control(fallback_fg_hwnd: Option<HWND>) -> bool {
             Some(&mut ignored),
         )
         .0 != 0;
-        if !ok_open && !ok_conv {
+        if is_stopped() || (!ok_open && !ok_conv) {
             return false;
         }
 
@@ -2064,7 +2080,7 @@ fn try_toggle_ime_via_imm_control(fallback_fg_hwnd: Option<HWND>) -> bool {
 }
 
 pub fn toggle_chinese_english_mode_for(fallback_fg_hwnd: Option<HWND>) {
-    if try_toggle_ime_via_imm_control(fallback_fg_hwnd) {
+    if try_toggle_ime_via_imm_control(fallback_fg_hwnd, || false) {
         return;
     }
     // Fallback tap Shift (most Chinese TSF IMEs toggle Zh/En on Shift tap)
@@ -2294,6 +2310,96 @@ pub enum TsfRightClickOutcome {
     NotHandled,
 }
 
+/// Parameters captured in `overlay_wndproc` for dispatch outside `OVERLAY_REENTRANT`.
+#[derive(Debug, Clone, Copy)]
+pub struct TsfRightClickRequest {
+    pub hwnd: HWND,
+    pub icon_rect: RECT,
+    pub click_pt: POINT,
+    /// Anchor for the caller's modern menu.
+    #[allow(dead_code)] // Consumed by the Wave 2 caller.
+    pub anchor_pt: POINT,
+    pub is_top: bool,
+    pub is_brand: bool,
+    pub last_external_fg_tid: u32,
+    pub restore_fg_hwnd: Option<HWND>,
+}
+
+pub enum TsfPreparedRightClick {
+    ModernMenu {
+        items: Vec<TsfMenuItem>,
+        button: TsfLangBarButton,
+    },
+    NativePopup(PendingNativeTsfPopup),
+    HandledNative,
+    NotHandled,
+}
+
+pub struct PendingNativeTsfPopup {
+    hmenu: HMENU,
+    itf_menu: Option<ITfMenu>,
+    raw: *mut ManualTfMenu,
+    button: TsfLangBarButton,
+    owner_pid: u32,
+    hwnd: HWND,
+    icon_rect: RECT,
+    click_pt: POINT,
+    is_top: bool,
+    restore_fg_hwnd: Option<HWND>,
+    cleaned_up: bool,
+}
+
+impl PendingNativeTsfPopup {
+    /// Displays the prepared menu on its owning thread and returns whether a command was selected.
+    pub fn show_modal(mut self) -> bool {
+        let cmd = unsafe {
+            let _ = SetForegroundWindow(self.hwnd);
+            let align = if self.is_top { TPM_TOPALIGN } else { TPM_BOTTOMALIGN };
+            let y = if self.is_top {
+                self.icon_rect.bottom + 4
+            } else {
+                self.icon_rect.top - 4
+            };
+            let cmd = TrackPopupMenu(
+                self.hmenu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | align
+                    | TPM_RIGHTBUTTON | TPM_VERTICAL,
+                self.click_pt.x,
+                y,
+                0,
+                self.hwnd,
+                None,
+            )
+            .0 as u32;
+            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            cmd
+        };
+        self.cleanup();
+        if cmd != 0 {
+            restore_tsf_external_focus(self.owner_pid, self.restore_fg_hwnd);
+            let _ = self.button.on_menu_select(cmd);
+        }
+        cmd != 0
+    }
+
+    fn cleanup(&mut self) {
+        if !self.cleaned_up {
+            self.cleaned_up = true;
+            unsafe {
+                let _ = DestroyMenu(self.hmenu);
+                drop(self.itf_menu.take());
+                tf_menu_release(self.raw.cast());
+            }
+        }
+    }
+}
+
+impl Drop for PendingNativeTsfPopup {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 #[repr(C)]
 struct ManualTfMenu {
     vtable: *const ITfMenu_Vtbl,
@@ -2415,17 +2521,17 @@ unsafe extern "system" fn tf_menu_add_item(
         me.has_submenu = true;
         if !me.hmenu.0.is_null() {
             if let Ok(sub_hmenu) = CreatePopupMenu() {
-                let sub_ptr = ManualTfMenu::alloc(sub_hmenu);
-                *ppmenu = sub_ptr as *mut c_void;
-                flags |= MF_POPUP;
-                let _ = AppendMenuW(
+                if AppendMenuW(
                     me.hmenu,
-                    flags,
+                    flags | MF_POPUP,
                     sub_hmenu.0 as usize,
                     PCWSTR(label_w.as_ptr()),
-                );
-                me.item_count += 1;
-                return S_OK;
+                ).is_ok() {
+                    *ppmenu = ManualTfMenu::alloc(sub_hmenu).cast();
+                    me.item_count += 1;
+                    return S_OK;
+                }
+                let _ = DestroyMenu(sub_hmenu);
             }
         }
     }
@@ -2715,7 +2821,7 @@ pub fn try_native_tsf_left_click(
     anchor_pt: POINT,
     last_external_fg_tid: u32,
 ) -> bool {
-    try_native_tsf_left_click_with_com(icon_rect, anchor_pt, last_external_fg_tid, None)
+    try_native_tsf_left_click_with_com(icon_rect, anchor_pt, last_external_fg_tid, None, || false)
 }
 
 fn try_native_tsf_left_click_with_com(
@@ -2723,6 +2829,7 @@ fn try_native_tsf_left_click_with_com(
     anchor_pt: POINT,
     last_external_fg_tid: u32,
     cached_lbm: Option<&ITfLangBarMgr>,
+    is_stopped: impl Fn() -> bool,
 ) -> bool {
     unsafe fn try_tid(
         lbm: &ITfLangBarMgr,
@@ -2730,10 +2837,11 @@ fn try_native_tsf_left_click_with_com(
         anchor_pt: POINT,
         tid: u32,
         owner_pid: u32,
+        is_stopped: &impl Fn() -> bool,
     ) -> bool {
         let mut imgr: Option<ITfLangBarItemMgr> = None;
         let mut out_tid = 0u32;
-        if lbm.GetThreadLangBarItemMgr(tid, &mut imgr, &mut out_tid).is_err() {
+        if lbm.GetThreadLangBarItemMgr(tid, &mut imgr, &mut out_tid).is_err() || is_stopped() {
             return false;
         }
         let Some(mgr) = imgr else {
@@ -2742,8 +2850,11 @@ fn try_native_tsf_left_click_with_com(
         let Some(item) = find_tsf_input_mode_item(&mgr) else {
             return false;
         };
+        if is_stopped() {
+            return false;
+        }
         let status = item.GetStatus().unwrap_or(0);
-        if (status & TF_LBI_STATUS_DISABLED) != 0 {
+        if (status & TF_LBI_STATUS_DISABLED) != 0 || is_stopped() {
             return false;
         }
         let btn_opt = item
@@ -2754,6 +2865,9 @@ fn try_native_tsf_left_click_with_com(
                     .map(TsfLangBarButton::BitmapButton)
             });
         if let Ok(btn) = btn_opt {
+            if is_stopped() {
+                return false;
+            }
             let _ = AllowSetForegroundWindow(ASFW_ANY);
             if owner_pid != 0 {
                 let _ = AllowSetForegroundWindow(owner_pid);
@@ -2780,7 +2894,10 @@ fn try_native_tsf_left_click_with_com(
         };
         let primary_tids = collect_target_tsf_tids(last_external_fg_tid);
         for &(tid, owner_pid) in &primary_tids {
-            if try_tid(lbm, icon_rect, anchor_pt, tid, owner_pid) {
+            if is_stopped() {
+                break;
+            }
+            if try_tid(lbm, icon_rect, anchor_pt, tid, owner_pid, &is_stopped) {
                 return true;
             }
         }
@@ -2796,94 +2913,100 @@ pub fn try_native_tsf_right_click(
     last_external_fg_tid: u32,
     restore_fg_hwnd: Option<HWND>,
 ) -> TsfRightClickOutcome {
-    unsafe {
-        let items = collect_candidate_langbar_buttons(last_external_fg_tid);
-        if items.is_empty() {
-            return TsfRightClickOutcome::NotHandled;
-        }
+    run_native_tsf_right_click(&TsfRightClickRequest {
+        hwnd,
+        icon_rect,
+        click_pt,
+        anchor_pt: click_pt,
+        is_top,
+        is_brand: false,
+        last_external_fg_tid,
+        restore_fg_hwnd,
+    })
+}
 
-        let restore_ext_focus_if_matching = |owner_pid: u32| {
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
-            if owner_pid != 0 {
-                let _ = AllowSetForegroundWindow(owner_pid);
-            }
-            if let Some(ext) = restore_fg_hwnd {
-                if !ext.0.is_null() && IsWindow(ext).as_bool() && IsWindowVisible(ext).as_bool() {
-                    let mut ext_pid = 0u32;
-                    GetWindowThreadProcessId(ext, Some(&mut ext_pid));
-                    if owner_pid == 0 || ext_pid == owner_pid {
-                        let _ = SetForegroundWindow(ext);
-                    }
+pub fn run_native_tsf_right_click(req: &TsfRightClickRequest) -> TsfRightClickOutcome {
+    match prepare_native_tsf_right_click(req) {
+        TsfPreparedRightClick::ModernMenu { items, button } => {
+            TsfRightClickOutcome::ModernMenu { items, button }
+        }
+        TsfPreparedRightClick::NativePopup(popup) => {
+            let _ = popup.show_modal();
+            TsfRightClickOutcome::HandledNative
+        }
+        TsfPreparedRightClick::HandledNative => TsfRightClickOutcome::HandledNative,
+        TsfPreparedRightClick::NotHandled => TsfRightClickOutcome::NotHandled,
+    }
+}
+
+fn restore_tsf_external_focus(owner_pid: u32, restore_fg_hwnd: Option<HWND>) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if owner_pid != 0 {
+            let _ = AllowSetForegroundWindow(owner_pid);
+        }
+        if let Some(ext) = restore_fg_hwnd {
+            if !ext.0.is_null() && IsWindow(ext).as_bool() && IsWindowVisible(ext).as_bool() {
+                let mut ext_pid = 0;
+                GetWindowThreadProcessId(ext, Some(&mut ext_pid));
+                if owner_pid == 0 || ext_pid == owner_pid {
+                    let _ = SetForegroundWindow(ext);
                 }
             }
-        };
+        }
+    }
+}
 
-        for (info, btn, owner_pid, _) in &items {
+pub fn prepare_native_tsf_right_click(req: &TsfRightClickRequest) -> TsfPreparedRightClick {
+    unsafe {
+        for (info, btn, owner_pid, _) in collect_candidate_langbar_buttons(req.last_external_fg_tid) {
             let try_click_first =
                 should_try_tsf_right_onclick_first(info.dwStyle, info.guidItem == GUID_LBI_INPUTMODE);
             if try_click_first {
-                restore_ext_focus_if_matching(*owner_pid);
-                if btn.on_click_hr(true, click_pt, &icon_rect) == S_OK {
-                    return TsfRightClickOutcome::HandledNative;
+                restore_tsf_external_focus(owner_pid, req.restore_fg_hwnd);
+                if btn.on_click_hr(true, req.click_pt, &req.icon_rect) == S_OK {
+                    return TsfPreparedRightClick::HandledNative;
                 }
             }
 
             if let Ok(hmenu) = CreatePopupMenu() {
                 let raw = ManualTfMenu::alloc(hmenu);
                 tf_menu_addref(raw as *mut c_void);
-                let itf_menu = ITfMenu::from_raw(raw as *mut c_void);
-                let init_ok = btn.init_menu(&itf_menu);
-                let count = (*raw).item_count;
-                let has_sub = (*raw).has_submenu;
-                let has_bmp = (*raw).has_bitmap;
-                let collected = std::mem::take(&mut (*raw).items);
-
-                if init_ok && count > 0 {
-                    if !has_sub && !has_bmp && !collected.is_empty() {
-                        let _ = DestroyMenu(hmenu);
-                        drop(itf_menu);
-                        tf_menu_release(raw as *mut c_void);
-                        return TsfRightClickOutcome::ModernMenu {
-                            items: collected,
-                            button: btn.clone(),
+                let popup = PendingNativeTsfPopup {
+                    hmenu,
+                    itf_menu: Some(ITfMenu::from_raw(raw.cast())),
+                    raw,
+                    button: btn.clone(),
+                    owner_pid,
+                    hwnd: req.hwnd,
+                    icon_rect: req.icon_rect,
+                    click_pt: req.click_pt,
+                    is_top: req.is_top,
+                    restore_fg_hwnd: req.restore_fg_hwnd,
+                    cleaned_up: false,
+                };
+                if popup.itf_menu.as_ref().is_some_and(|menu| btn.init_menu(menu))
+                    && (*raw).item_count > 0
+                {
+                    if !(*raw).has_submenu && !(*raw).has_bitmap && !(*raw).items.is_empty() {
+                        return TsfPreparedRightClick::ModernMenu {
+                            items: std::mem::take(&mut (*raw).items),
+                            button: btn,
                         };
                     }
-                    let _ = SetForegroundWindow(hwnd);
-                    let align = if is_top { TPM_TOPALIGN } else { TPM_BOTTOMALIGN };
-                    let tpm_y = if is_top { icon_rect.bottom + 4 } else { icon_rect.top - 4 };
-                    let cmd = TrackPopupMenu(
-                        hmenu,
-                        TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | align | TPM_RIGHTBUTTON | TPM_VERTICAL,
-                        click_pt.x,
-                        tpm_y,
-                        0,
-                        hwnd,
-                        None,
-                    )
-                    .0 as u32;
-                    let _ = DestroyMenu(hmenu);
-                    drop(itf_menu);
-                    tf_menu_release(raw as *mut c_void);
-                    if cmd != 0 {
-                        restore_ext_focus_if_matching(*owner_pid);
-                        let _ = btn.on_menu_select(cmd);
-                    }
-                    return TsfRightClickOutcome::HandledNative;
+                    return TsfPreparedRightClick::NativePopup(popup);
                 }
-                let _ = DestroyMenu(hmenu);
-                drop(itf_menu);
-                tf_menu_release(raw as *mut c_void);
             }
 
             if !try_click_first {
-                restore_ext_focus_if_matching(*owner_pid);
-                if btn.on_click_hr(true, click_pt, &icon_rect) == S_OK {
-                    return TsfRightClickOutcome::HandledNative;
+                restore_tsf_external_focus(owner_pid, req.restore_fg_hwnd);
+                if btn.on_click_hr(true, req.click_pt, &req.icon_rect) == S_OK {
+                    return TsfPreparedRightClick::HandledNative;
                 }
             }
         }
 
-        TsfRightClickOutcome::NotHandled
+        TsfPreparedRightClick::NotHandled
     }
 }
 
@@ -2917,16 +3040,71 @@ struct PendingImeToggle {
     extra_tid: u32,
 }
 
-static IME_WAKE_EVENT: AtomicIsize = AtomicIsize::new(0);
+const IME_WATCHER_STOP_TIMEOUT: Duration = Duration::from_millis(250);
+
+struct ImeWatcherRunState {
+    stop: AtomicBool,
+    done: Mutex<bool>,
+    done_cv: Condvar,
+}
+
+impl ImeWatcherRunState {
+    fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            done: Mutex::new(false),
+            done_cv: Condvar::new(),
+        }
+    }
+
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    fn mark_done(&self) {
+        if let Ok(mut done) = self.done.lock() {
+            *done = true;
+            self.done_cv.notify_all();
+        }
+    }
+
+    fn wait_done_timeout(&self, timeout: Duration) -> bool {
+        let Ok(done) = self.done.lock() else {
+            return false;
+        };
+        let Ok((done, _)) = self.done_cv.wait_timeout_while(done, timeout, |done| !*done) else {
+            return false;
+        };
+        *done
+    }
+}
+
+struct WatcherDoneGuard(Arc<ImeWatcherRunState>);
+
+impl Drop for WatcherDoneGuard {
+    fn drop(&mut self) {
+        self.0.mark_done();
+    }
+}
+
+struct ImeWatcherHandle {
+    state: Arc<ImeWatcherRunState>,
+    join: std::thread::JoinHandle<()>,
+}
+
+static IME_WAKE_EVENT: OnceLock<isize> = OnceLock::new();
 static IME_SWITCH_KEY_SEQ: AtomicU64 = AtomicU64::new(0);
-static IME_WATCHER_STOP: AtomicBool = AtomicBool::new(false);
 static IME_WATCHER_NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
 static IME_WATCHER_FALLBACK_FG: AtomicIsize = AtomicIsize::new(0);
 static IME_WATCHER_ENABLED: AtomicBool = AtomicBool::new(false);
 static IME_WATCHER_HAS_KB_HOOK: AtomicBool = AtomicBool::new(false);
 static IME_PENDING_TOGGLE: Mutex<Option<PendingImeToggle>> = Mutex::new(None);
 static IME_LATEST_STATUS: Mutex<Option<ImeStatus>> = Mutex::new(None);
-static IME_WATCHER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+static IME_WATCHER_HANDLE: Mutex<Option<ImeWatcherHandle>> = Mutex::new(None);
 
 pub(crate) fn compute_ime_watcher_wait_ms(
     enabled: bool,
@@ -2949,12 +3127,22 @@ pub(crate) fn compute_ime_watcher_wait_ms(
     }
 }
 
+fn get_or_init_ime_wake_event() -> Option<HANDLE> {
+    let raw = *IME_WAKE_EVENT.get_or_init(|| unsafe {
+        CreateEventW(None, false, false, PCWSTR::null())
+            .map(|event| event.0 as isize)
+            .unwrap_or(0)
+    });
+    (raw != 0).then(|| HANDLE(raw as *mut _))
+}
+
 #[inline]
 fn signal_ime_wake_event() {
-    let raw = IME_WAKE_EVENT.load(Ordering::Acquire);
-    if raw != 0 {
-        unsafe {
-            let _ = SetEvent(HANDLE(raw as *mut _));
+    if let Some(&raw) = IME_WAKE_EVENT.get() {
+        if raw != 0 {
+            unsafe {
+                let _ = SetEvent(HANDLE(raw as *mut _));
+            }
         }
     }
 }
@@ -3022,14 +3210,82 @@ pub fn set_ime_watcher_flags(show_ime: bool, kb_hook_active: bool) {
     }
 }
 
-fn publish_ime_status_if_changed(last_published: &mut Option<ImeStatus>, status: ImeStatus) -> bool {
+pub(crate) fn should_freeze_ime_for_foreground(
+    is_self_pid: bool,
+    visible: bool,
+    width: i32,
+    height: i32,
+    ex_style: u32,
+    class_name: &str,
+) -> bool {
+    if is_self_pid {
+        return !matches!(
+            class_name,
+            "BattenSearchEditHost"
+                | "BattenStartMenu"
+                | "BattenLauncher"
+                | "FluentBarSettingsV3"
+        );
+    }
+    matches!(
+        class_name,
+        "#32768"
+            | "SysShadow"
+            | "tooltips_class32"
+            | "ComboLBox"
+            | "DropDown"
+            | "NotifyIconOverflowWindow"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Xaml_WindowedPopupClass"
+    ) || !visible
+        || width <= 4
+        || height <= 4
+        || ((ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0)
+        || (ex_style & WS_EX_NOACTIVATE.0) != 0
+}
+
+fn foreground_should_freeze_ime_watcher() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        let is_self_pid = pid != 0 && pid == GetCurrentProcessId();
+        let visible = IsWindowVisible(fg).as_bool();
+        let mut rc = RECT::default();
+        let (width, height) = if GetWindowRect(fg, &mut rc).is_ok() {
+            (rc.right - rc.left, rc.bottom - rc.top)
+        } else {
+            (0, 0)
+        };
+        let ex_style = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
+        let mut cls = [0u16; 96];
+        let clen = GetClassNameW(fg, &mut cls).max(0) as usize;
+        let cname = String::from_utf16_lossy(&cls[..clen]);
+        should_freeze_ime_for_foreground(is_self_pid, visible, width, height, ex_style, &cname)
+    }
+}
+
+fn publish_ime_status_if_changed(
+    state: &ImeWatcherRunState,
+    last_published: &mut Option<ImeStatus>,
+    status: ImeStatus,
+) -> bool {
     if last_published.as_ref() == Some(&status) {
         return false;
     }
-    *last_published = Some(status.clone());
-    if let Ok(mut slot) = IME_LATEST_STATUS.lock() {
-        *slot = Some(status);
+    let Ok(mut slot) = IME_LATEST_STATUS.lock() else {
+        return false;
+    };
+    // Hold the slot through the notification so shutdown can drain both together.
+    if state.is_stopped() {
+        return false;
     }
+    *last_published = Some(status.clone());
+    *slot = Some(status);
     let notify_raw = IME_WATCHER_NOTIFY_HWND.load(Ordering::Acquire);
     if notify_raw != 0 {
         unsafe {
@@ -3044,41 +3300,44 @@ fn publish_ime_status_if_changed(last_published: &mut Option<ImeStatus>, status:
     true
 }
 
-fn run_ime_watcher_loop() {
+fn run_ime_watcher_loop(state: Arc<ImeWatcherRunState>, ev_raw: isize) {
+    let _done = WatcherDoneGuard(Arc::clone(&state));
+    if state.is_stopped() {
+        return;
+    }
     let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let prof_mgr = unsafe {
+    let prof_mgr = (!state.is_stopped()).then(|| unsafe {
         CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
-            &CLSID_TF_InputProcessorProfiles,
-            None,
-            CLSCTX_INPROC_SERVER,
-        )
-        .ok()
-    };
-    let lbm = unsafe {
+            &CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER,
+        ).ok()
+    }).flatten();
+    let lbm = (!state.is_stopped()).then(|| unsafe {
         CoCreateInstance::<_, ITfLangBarMgr>(&CLSID_TF_LangBarMgr, None, CLSCTX_INPROC_SERVER).ok()
-    };
+    }).flatten();
 
     let mut last_published: Option<ImeStatus> = None;
     let mut last_switch_seq = IME_SWITCH_KEY_SEQ.load(Ordering::Acquire);
     let mut followup_stage: u8 = 0;
 
-    while !IME_WATCHER_STOP.load(Ordering::Acquire) {
-        let ev_raw = IME_WAKE_EVENT.load(Ordering::Acquire);
-        if ev_raw == 0 {
-            break;
-        }
+    let handles = [HANDLE(ev_raw as *mut _)];
+    while !state.is_stopped() {
         let enabled = IME_WATCHER_ENABLED.load(Ordering::Acquire);
         let kb_hook = IME_WATCHER_HAS_KB_HOOK.load(Ordering::Acquire);
         let wait_ms = compute_ime_watcher_wait_ms(enabled, followup_stage, kb_hook);
-        let handles = [HANDLE(ev_raw as *mut _)];
         let wr = unsafe { MsgWaitForMultipleObjects(Some(&handles), false, wait_ms, QS_ALLINPUT) };
-        if IME_WATCHER_STOP.load(Ordering::Acquire) {
+        if state.is_stopped() {
+            // An exiting waiter can consume the auto-reset event for its successor.
+            if wr == WAIT_OBJECT_0 {
+                signal_ime_wake_event();
+            }
             break;
         }
         if wr == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
             unsafe {
                 let mut msg = MSG::default();
-                while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                while !state.is_stopped()
+                    && PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool()
+                {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -3090,10 +3349,18 @@ fn run_ime_watcher_loop() {
             continue;
         }
 
-        let pending_toggle = IME_PENDING_TOGGLE.lock().ok().and_then(|mut g| g.take());
+        let pending_toggle = IME_PENDING_TOGGLE.lock().ok().and_then(|mut pending| {
+            if state.is_stopped() { None } else { pending.take() }
+        });
+        if state.is_stopped() {
+            break;
+        }
         if let Some(tog) = pending_toggle {
             let fb_hwnd = (tog.fallback_fg != 0).then(|| HWND(tog.fallback_fg as *mut _));
-            let toggled_sync = try_toggle_ime_via_imm_control(fb_hwnd);
+            let toggled_sync = try_toggle_ime_via_imm_control(fb_hwnd, || state.is_stopped());
+            if state.is_stopped() {
+                break;
+            }
             if !toggled_sync {
                 let clicked = if tog.icon_rect.right > tog.icon_rect.left {
                     try_native_tsf_left_click_with_com(
@@ -3101,22 +3368,31 @@ fn run_ime_watcher_loop() {
                         tog.anchor_pt,
                         tog.extra_tid,
                         lbm.as_ref(),
+                        || state.is_stopped(),
                     )
                 } else {
                     false
                 };
+                if state.is_stopped() {
+                    break;
+                }
                 if !clicked {
                     unsafe {
                         send_shift_tap_fallback();
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(12));
-                if IME_WATCHER_STOP.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(12));
+                if state.is_stopped() {
                     break;
                 }
             }
-            let st = query_ime_status_inner(fb_hwnd, prof_mgr.as_ref(), lbm.as_ref());
-            if publish_ime_status_if_changed(&mut last_published, st) {
+            let st = query_ime_status_inner(
+                fb_hwnd,
+                prof_mgr.as_ref(),
+                lbm.as_ref(),
+                last_published.as_ref(),
+            );
+            if publish_ime_status_if_changed(&state, &mut last_published, st) {
                 followup_stage = 0;
             } else {
                 followup_stage = 1;
@@ -3132,20 +3408,37 @@ fn run_ime_watcher_loop() {
             let cur_seq = IME_SWITCH_KEY_SEQ.load(Ordering::Acquire);
             let is_switch = cur_seq != last_switch_seq;
             last_switch_seq = cur_seq;
+            if !is_switch && last_published.is_some() && foreground_should_freeze_ime_watcher() {
+                continue;
+            }
             let delay_ms = if is_switch { 12 } else { 20 };
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            if IME_WATCHER_STOP.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            if state.is_stopped() {
                 break;
             }
-            let st = query_ime_status_inner(fb_hwnd, prof_mgr.as_ref(), lbm.as_ref());
-            if publish_ime_status_if_changed(&mut last_published, st) {
+            let st = query_ime_status_inner(
+                fb_hwnd,
+                prof_mgr.as_ref(),
+                lbm.as_ref(),
+                last_published.as_ref(),
+            );
+            if publish_ime_status_if_changed(&state, &mut last_published, st) {
                 followup_stage = 0;
             } else if is_switch {
                 followup_stage = 1;
             }
         } else {
-            let st = query_ime_status_inner(fb_hwnd, prof_mgr.as_ref(), lbm.as_ref());
-            if publish_ime_status_if_changed(&mut last_published, st) {
+            if last_published.is_some() && foreground_should_freeze_ime_watcher() {
+                followup_stage = 0;
+                continue;
+            }
+            let st = query_ime_status_inner(
+                fb_hwnd,
+                prof_mgr.as_ref(),
+                lbm.as_ref(),
+                last_published.as_ref(),
+            );
+            if publish_ime_status_if_changed(&state, &mut last_published, st) {
                 followup_stage = 0;
             } else {
                 followup_stage = match followup_stage {
@@ -3166,45 +3459,47 @@ fn run_ime_watcher_loop() {
 }
 
 pub fn start_ime_watcher(notify_hwnd: HWND) {
-    stop_ime_watcher();
+    let Ok(mut handle) = IME_WATCHER_HANDLE.lock() else {
+        return;
+    };
+    stop_ime_watcher_run(handle.take());
     if notify_hwnd.0.is_null() {
         return;
     }
-    let Ok(ev) = (unsafe { CreateEventW(None, false, false, PCWSTR::null()) }) else {
+    let Some(ev) = get_or_init_ime_wake_event() else {
         return;
     };
-    IME_WATCHER_STOP.store(false, Ordering::SeqCst);
+    unsafe {
+        let _ = ResetEvent(ev);
+    }
     IME_WATCHER_NOTIFY_HWND.store(notify_hwnd.0 as isize, Ordering::SeqCst);
-    IME_WAKE_EVENT.store(ev.0 as isize, Ordering::SeqCst);
-    if let Ok(mut tg) = IME_WATCHER_THREAD.lock() {
-        match std::thread::Builder::new()
-            .name("batten-ime-watcher".into())
-            .spawn(run_ime_watcher_loop)
-        {
-            Ok(h) => *tg = Some(h),
-            Err(_) => {
-                IME_WAKE_EVENT.store(0, Ordering::SeqCst);
-                unsafe {
-                    let _ = CloseHandle(ev);
-                }
-            }
-        }
+    let state = Arc::new(ImeWatcherRunState::new());
+    let worker_state = Arc::clone(&state);
+    let ev_raw = ev.0 as isize;
+    match std::thread::Builder::new()
+        .name("batten-ime-watcher".into())
+        .spawn(move || run_ime_watcher_loop(worker_state, ev_raw))
+    {
+        Ok(join) => *handle = Some(ImeWatcherHandle { state, join }),
+        Err(_) => IME_WATCHER_NOTIFY_HWND.store(0, Ordering::SeqCst),
     }
 }
 
 pub fn stop_ime_watcher() {
-    IME_WATCHER_STOP.store(true, Ordering::SeqCst);
-    IME_WATCHER_NOTIFY_HWND.store(0, Ordering::SeqCst);
-    signal_ime_wake_event();
-    if let Ok(mut tg) = IME_WATCHER_THREAD.lock() {
-        if let Some(h) = tg.take() {
-            let _ = h.join();
-        }
+    if let Ok(mut handle) = IME_WATCHER_HANDLE.lock() {
+        stop_ime_watcher_run(handle.take());
     }
-    let ev_raw = IME_WAKE_EVENT.swap(0, Ordering::SeqCst);
-    if ev_raw != 0 {
-        unsafe {
-            let _ = CloseHandle(HANDLE(ev_raw as *mut _));
+}
+
+fn stop_ime_watcher_run(handle: Option<ImeWatcherHandle>) {
+    IME_WATCHER_NOTIFY_HWND.store(0, Ordering::SeqCst);
+    if let Some(handle) = handle {
+        handle.state.request_stop();
+        signal_ime_wake_event();
+        if handle.state.wait_done_timeout(IME_WATCHER_STOP_TIMEOUT) {
+            let _ = handle.join.join();
+        } else {
+            drop(handle.join);
         }
     }
     if let Ok(mut p) = IME_PENDING_TOGGLE.lock() {
@@ -3246,6 +3541,28 @@ pub fn activate_ime_profile_by_index(idx: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ime_watcher_done_wait_returns_immediately_after_completion() {
+        let state = Arc::new(ImeWatcherRunState::new());
+        drop(WatcherDoneGuard(Arc::clone(&state)));
+        let started = std::time::Instant::now();
+        assert!(state.wait_done_timeout(IME_WATCHER_STOP_TIMEOUT));
+        assert!(started.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn ime_watcher_done_wait_times_out_without_resetting_the_old_stop_flag() {
+        let old = ImeWatcherRunState::new();
+        old.request_stop();
+        let timeout = Duration::from_millis(40);
+        let started = std::time::Instant::now();
+        assert!(!old.wait_done_timeout(timeout));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= timeout && elapsed < IME_WATCHER_STOP_TIMEOUT);
+        assert!(!ImeWatcherRunState::new().is_stopped());
+        assert!(old.is_stopped());
+    }
 
     #[test]
     fn format_tip_profile_string_and_language_helpers_work() {
@@ -3640,5 +3957,34 @@ mod tests {
         assert_eq!(compute_toggled_ime_conversion_mode(true, 0x0408), (false, 0x0409));
         // Switching Closed -> Zh requests open = true and sets bit 0x1.
         assert_eq!(compute_toggled_ime_conversion_mode(false, 0x0000), (true, 0x0001));
+    }
+
+    #[test]
+    fn ime_watcher_freezes_on_tray_menus_and_chrome_but_allows_text_inputs() {
+        assert!(should_freeze_ime_for_foreground(true, true, 320, 400, 0, "BattenTrayOverflow"));
+        assert!(should_freeze_ime_for_foreground(true, true, 220, 320, 0, "BattenContextMenu"));
+        assert!(!should_freeze_ime_for_foreground(true, true, 400, 40, 0, "BattenSearchEditHost"));
+        assert!(!should_freeze_ime_for_foreground(true, true, 720, 640, 0, "BattenStartMenu"));
+        assert!(!should_freeze_ime_for_foreground(true, true, 960, 700, 0, "FluentBarSettingsV3"));
+
+        assert!(should_freeze_ime_for_foreground(false, true, 240, 300, 0, "#32768"));
+        assert!(should_freeze_ime_for_foreground(false, false, 400, 300, 0, "TrayHostWindow"));
+        assert!(should_freeze_ime_for_foreground(false, true, 0, 0, 0, "HiddenHelper"));
+        assert!(should_freeze_ime_for_foreground(
+            false,
+            true,
+            240,
+            300,
+            WS_EX_TOOLWINDOW.0,
+            "Popup"
+        ));
+        assert!(!should_freeze_ime_for_foreground(
+            false,
+            true,
+            1280,
+            800,
+            WS_EX_APPWINDOW.0,
+            "Chrome_WidgetWin_1"
+        ));
     }
 }

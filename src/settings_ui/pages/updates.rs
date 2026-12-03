@@ -680,11 +680,21 @@ impl SettingsWindow {
                 20.0,
                 fc.ink_secondary,
             );
+            let upd_prog = with_ui_anim(
+                if cfg.update_show_notes_after { 1.0 } else { 0.0 },
+                |anim, en| {
+                    anim.toggle_progress(
+                        UiAnimState::hash_key(&"upd_show_notes"),
+                        cfg.update_show_notes_after,
+                        en,
+                    )
+                },
+            );
             draw_fluent_toggle(
                 dc,
                 x + w - 56.0,
                 cy_tog,
-                if cfg.update_show_notes_after { 1.0 } else { 0.0 },
+                upd_prog,
                 pal,
                 st_t,
             );

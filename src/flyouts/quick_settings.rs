@@ -594,6 +594,43 @@ impl QuickSettingsFlyout {
         })
     }
 
+    #[allow(dead_code)]
+    pub fn is_animating(&self) -> bool {
+        self.host.is_animating()
+    }
+
+    #[allow(dead_code)]
+    pub fn tick_vsync(&mut self) -> bool {
+        let host_moving = self.host.tick_vsync();
+        if !host_moving
+            && self.host.visible
+            && self.has_pending_internal_anim()
+            && !self.host.is_vsync_driven()
+        {
+            self.host.ensure_anim_timer();
+        }
+        host_moving
+    }
+
+    pub fn is_animating_with(&self, cfg: &Config, sys: &SystemState) -> bool {
+        self.host.is_animating() || self.needs_continuous_anim(cfg, sys)
+    }
+
+    pub fn tick_vsync_with(
+        &mut self,
+        engine: &RenderEngine,
+        cfg: &Config,
+        sys: &SystemState,
+    ) -> bool {
+        if !self.host.visible {
+            return false;
+        }
+        self.host.cancel_anim_timer();
+        let host_moving = self.host.tick_vsync();
+        let internal_moving = self.step_internal_anim(engine, cfg, sys);
+        host_moving || internal_moving
+    }
+
     pub fn show(
         &mut self,
         engine: &RenderEngine,
@@ -624,7 +661,7 @@ impl QuickSettingsFlyout {
         self.last_mon = Some(mon.clone());
         self.render(engine, cfg, sys);
         self.present_after_render(engine, cfg, sys, true, cfg.animations_enabled);
-        if self.needs_continuous_anim(cfg, sys) {
+        if self.needs_continuous_anim(cfg, sys) && !self.host.is_vsync_driven() {
             self.host.ensure_anim_timer();
         }
     }
@@ -689,20 +726,25 @@ impl QuickSettingsFlyout {
                 self.render(engine, cfg, sys);
             }
             self.present_after_render(engine, cfg, sys, false, false);
-            if self.needs_continuous_anim(cfg, sys) {
+            if self.needs_continuous_anim(cfg, sys) && !self.host.is_vsync_driven() {
                 self.host.ensure_anim_timer();
             }
         }
+    }
+
+    fn has_pending_internal_anim(&self) -> bool {
+        self.page_anim_start.is_some()
+            || (self.bt_toggle_spring.value - self.bt_toggle_spring.target).abs() > 0.005
+            || self.bt_toggle_spring.velocity.abs() > 0.005
+            || (self.wifi_toggle_spring.value - self.wifi_toggle_spring.target).abs() > 0.005
+            || self.wifi_toggle_spring.velocity.abs() > 0.005
     }
 
     fn needs_continuous_anim(&self, cfg: &Config, sys: &SystemState) -> bool {
         if !self.host.visible || !cfg.animations_enabled {
             return false;
         }
-        if self.page_anim_start.is_some()
-            || (self.bt_toggle_spring.value - self.bt_toggle_spring.target).abs() > 0.005
-            || (self.wifi_toggle_spring.value - self.wifi_toggle_spring.target).abs() > 0.005
-        {
+        if self.has_pending_internal_anim() {
             return true;
         }
         let bt_busy = sys.bt_scanning || sys.bt_toggling || sys.bt_devices.iter().any(|d| d.busy);
@@ -717,6 +759,26 @@ impl QuickSettingsFlyout {
             QsPage::Audio => sys.bt_devices.iter().any(|d| d.is_audio && d.busy),
             QsPage::Projection | QsPage::Accessibility => false,
         }
+    }
+
+    fn step_internal_anim(&mut self, engine: &RenderEngine, cfg: &Config, sys: &SystemState) -> bool {
+        if !self.host.visible {
+            return false;
+        }
+        let now = Instant::now();
+        let dt = (now - self.last_toggle_tick).as_secs_f32().clamp(0.001, 0.033);
+        self.last_toggle_tick = now;
+
+        let had_internal = self.has_pending_internal_anim();
+        let bt_moving = self.bt_toggle_spring.step(dt);
+        let wifi_moving = self.wifi_toggle_spring.step(dt);
+        let need_redraw =
+            had_internal || bt_moving || wifi_moving || self.needs_continuous_anim(cfg, sys);
+        if need_redraw {
+            self.render(engine, cfg, sys);
+            self.end_and_present_with_recover(engine, cfg, sys);
+        }
+        bt_moving || wifi_moving || self.needs_continuous_anim(cfg, sys)
     }
 
     fn tile_meta<'a>(
@@ -996,7 +1058,7 @@ impl QuickSettingsFlyout {
                 pal.text_secondary.with_alpha(0.54)
             } else if id == QsControlId::MediaPlayPause {
                 fill_round_rect(dc, rect.x, rect.y, rect.w, rect.h, 9.0, pal.accent);
-                Self::paint_tile_half_overlay(dc, rect, 9.0, true, cfg.is_dark(), pal, state);
+                Self::paint_tile_half_overlay(dc, rect, rect, 9.0, true, cfg.is_dark(), pal, state);
                 pal.accent_text
             } else {
                 Self::draw_subtle_btn(dc, rect, 8.0, pal, state);
@@ -1090,7 +1152,7 @@ impl QuickSettingsFlyout {
             (pref_w, pref_h)
         };
 
-        let pal = ThemePalette::from_config(cfg);
+        let pal = ThemePalette::for_flyout(cfg);
         let lang = Lang::resolve(cfg.language);
         let s = strings(lang);
         let dark = cfg.is_dark();
@@ -1149,7 +1211,14 @@ impl QuickSettingsFlyout {
         let wf = w as f32;
         let hf = h as f32;
 
-        dc.draw_flyout_surface(wf, hf, pal.flyout_tint, &pal, cfg.material);
+        dc.draw_flyout_surface_with_noise(
+            wf,
+            hf,
+            pal.flyout_tint,
+            &pal,
+            cfg.effective_flyout_material(),
+            self.host.surface.acrylic_noise_brush.as_ref(),
+        );
 
         let mut y = 16.0f32;
 
@@ -1318,10 +1387,13 @@ impl QuickSettingsFlyout {
                             self.ui.ctrl_state(&id_rm)
                         };
                         let r_rm = HitRect::new(pill_r.x + pill_r.w - 22.0, pill_r.y + 3.0, 19.0, 19.0);
-                        let rm_bg = match st_rm {
-                            ControlVisualState::Pressed => pal.danger,
-                            ControlVisualState::Hover => pal.danger.with_alpha(0.85),
-                            _ => pal.card_active,
+                        let (rm_bg, rm_fg) = match st_rm {
+                            ControlVisualState::Pressed => (pal.danger, Rgba::new(255, 255, 255, 1.0)),
+                            ControlVisualState::Hover => {
+                                (pal.danger.with_alpha(0.85), Rgba::new(255, 255, 255, 1.0))
+                            }
+                            _ if active => (pal.accent_text.with_alpha(0.14), pal.accent_text),
+                            _ => (pal.card_active, pal.text_primary),
                         };
                         fill_round_rect(dc, r_rm.x, r_rm.y, r_rm.w, r_rm.h, 4.0, rm_bg);
                         draw_text(
@@ -1332,11 +1404,7 @@ impl QuickSettingsFlyout {
                             r_rm.y,
                             r_rm.w,
                             r_rm.h,
-                            if st_rm == ControlVisualState::Rest {
-                                pal.text_primary
-                            } else {
-                                Rgba::new(255, 255, 255, 1.0)
-                            },
+                            rm_fg,
                         );
                         if !suppress_hits {
                             Self::push_clipped_hit(
@@ -1456,17 +1524,17 @@ impl QuickSettingsFlyout {
                     if let Some(sp) = sub_page {
                         let main_r = HitRect::new(pill_r.x, pill_r.y, main_w, pill_r.h);
 
-                        Self::paint_tile_half_overlay(dc, main_r, 5.0, active, dark, &pal, st_main);
-                        Self::paint_tile_half_overlay(dc, trailing_r, 5.0, active, dark, &pal, st_chev);
+                        Self::paint_tile_half_overlay(dc, pill_r, main_r, 6.0, active, dark, &pal, st_main);
+                        Self::paint_tile_half_overlay(dc, pill_r, trailing_r, 6.0, active, dark, &pal, st_chev);
 
-                        let border_col = if any_interactive {
-                            if active {
-                                Rgba::new(255, 255, 255, 0.35)
+                        let border_col = if active {
+                            if any_interactive {
+                                pal.accent_text.with_alpha(if pal.accent_text.r < 0.5 { 0.24 } else { 0.30 })
                             } else {
-                                pal.border.with_alpha((pal.border.a * 1.8).clamp(0.18, 0.45))
+                                pal.accent_text.with_alpha(0.10)
                             }
-                        } else if active {
-                            Rgba::new(255, 255, 255, 0.12)
+                        } else if any_interactive {
+                            pal.border.with_alpha((pal.border.a * 1.8).clamp(0.18, 0.45))
                         } else {
                             pal.border
                         };
@@ -1476,13 +1544,13 @@ impl QuickSettingsFlyout {
                             pill_r.y + 0.5,
                             pill_r.w - 1.0,
                             pill_r.h - 1.0,
-                            6.0,
+                            5.5,
                             1.0,
                             border_col,
                         );
 
                         let div_col = if active {
-                            Rgba::new(255, 255, 255, 0.28)
+                            pal.accent_text.with_alpha(0.22)
                         } else {
                             pal.border
                         };
@@ -1540,15 +1608,15 @@ impl QuickSettingsFlyout {
                             false,
                         );
                     } else {
-                        Self::paint_tile_half_overlay(dc, pill_r, 6.0, active, dark, &pal, st_main);
-                        let border_col = if st_main != ControlVisualState::Rest {
-                            if active {
-                                Rgba::new(255, 255, 255, 0.35)
+                        Self::paint_tile_half_overlay(dc, pill_r, pill_r, 6.0, active, dark, &pal, st_main);
+                        let border_col = if active {
+                            if st_main != ControlVisualState::Rest {
+                                pal.accent_text.with_alpha(if pal.accent_text.r < 0.5 { 0.24 } else { 0.30 })
                             } else {
-                                pal.border.with_alpha((pal.border.a * 1.8).clamp(0.18, 0.45))
+                                pal.accent_text.with_alpha(0.10)
                             }
-                        } else if active {
-                            Rgba::new(255, 255, 255, 0.12)
+                        } else if st_main != ControlVisualState::Rest {
+                            pal.border.with_alpha((pal.border.a * 1.8).clamp(0.18, 0.45))
                         } else {
                             pal.border
                         };
@@ -1558,7 +1626,7 @@ impl QuickSettingsFlyout {
                             pill_r.y + 0.5,
                             pill_r.w - 1.0,
                             pill_r.h - 1.0,
-                            6.0,
+                            5.5,
                             1.0,
                             border_col,
                         );
@@ -1583,16 +1651,32 @@ impl QuickSettingsFlyout {
                         );
                     }
                     if let Some((glyph, font, color)) = trailing_icon {
-                        draw_text(
-                            dc,
-                            glyph,
-                            font,
-                            trailing_r.x,
-                            trailing_r.y,
-                            trailing_r.w,
-                            trailing_r.h,
-                            color,
-                        );
+                        if glyph == "\u{E76C}" {
+                            let nudge_x = match st_chev {
+                                ControlVisualState::Hover => 1.5,
+                                ControlVisualState::Pressed => -0.5,
+                                _ => 0.0,
+                            };
+                            dc.draw_animated_chevron(
+                                trailing_r.x + trailing_r.w * 0.5 + nudge_x,
+                                trailing_r.y + trailing_r.h * 0.5,
+                                8.5,
+                                1.3,
+                                -90.0,
+                                color,
+                            );
+                        } else {
+                            draw_text(
+                                dc,
+                                glyph,
+                                font,
+                                trailing_r.x,
+                                trailing_r.y,
+                                trailing_r.w,
+                                trailing_r.h,
+                                color,
+                            );
+                        }
                     }
 
                     crate::render::draw_text_clipped(
@@ -1729,7 +1813,7 @@ impl QuickSettingsFlyout {
                             r_sl.y,
                             r_sl.w,
                             r_sl.h,
-                            1.0,
+                            0.0,
                             &pal,
                             ControlVisualState::Disabled,
                         );
@@ -1937,14 +2021,17 @@ impl QuickSettingsFlyout {
                     let st_audio_sub = self.ui.ctrl_state(&id_audio_sub);
                     let r_audio_sub = HitRect::new(wf - 44.0 + slide_dx, vy, 30.0, 34.0);
                     Self::draw_subtle_btn(dc, r_audio_sub, 4.0, &pal, st_audio_sub);
-                    draw_text(
-                        dc,
-                        "\u{E76C}",
-                        &engine.fonts.icon_sm,
-                        r_audio_sub.x,
-                        r_audio_sub.y,
-                        r_audio_sub.w,
-                        r_audio_sub.h,
+                    let audio_nudge_x = match st_audio_sub {
+                        ControlVisualState::Hover => 1.5,
+                        ControlVisualState::Pressed => -0.5,
+                        _ => 0.0,
+                    };
+                    dc.draw_animated_chevron(
+                        r_audio_sub.x + r_audio_sub.w * 0.5 + audio_nudge_x,
+                        r_audio_sub.y + r_audio_sub.h * 0.5,
+                        8.5,
+                        1.3,
+                        -90.0,
                         pal.text_secondary,
                     );
                     Self::push_clipped_hit(
@@ -2227,8 +2314,8 @@ impl QuickSettingsFlyout {
                             22.0,
                             pal.text_primary,
                         );
-                        draw_text(
-                            dc,
+                        crate::render::draw_text_clipped(
+                            dc.dc,
                             s.bt_off_hint,
                             &engine.fonts.caption_wrap,
                             50.0 + slide_dx,
@@ -3531,8 +3618,8 @@ impl QuickSettingsFlyout {
 
                     if others.is_empty() && !sys.wifi_networks.iter().any(|n| n.connected) {
                         if cy + 40.0 >= clip_top && cy <= clip_bottom {
-                            draw_text(
-                                dc,
+                            crate::render::draw_text_clipped(
+                                dc.dc,
                                 s.wifi_no_nearby,
                                 &engine.fonts.caption_wrap,
                                 18.0 + slide_dx,
@@ -3821,9 +3908,9 @@ impl QuickSettingsFlyout {
                                                 dc,
                                                 r_input.x + 9.0,
                                                 r_input.y + 7.0,
-                                                1.5,
+                                                2.2,
                                                 r_input.h - 14.0,
-                                                0.5,
+                                                1.1,
                                                 pal.text_primary,
                                             );
                                         }
@@ -3850,9 +3937,9 @@ impl QuickSettingsFlyout {
                                                 dc,
                                                 cx,
                                                 r_input.y + 7.0,
-                                                1.5,
+                                                2.2,
                                                 r_input.h - 14.0,
-                                                0.5,
+                                                1.1,
                                                 pal.text_primary,
                                             );
                                         }
@@ -4589,7 +4676,24 @@ impl QuickSettingsFlyout {
         }
         self.publish_controls(cfg, sys);
         if let Some(r) = crate::accessibility::focus_rect(self.host.hwnd) {
-            stroke_round_rect(dc, r.x + 1.5, r.y + 1.5, (r.w - 3.0).max(1.0), (r.h - 3.0).max(1.0), 4.0, 2.0, pal.text_primary);
+            let base_r: f32 = match crate::accessibility::focused_key(self.host.hwnd).as_deref() {
+                Some("AddTileBtn" | "BtRadioToggle" | "WifiRadioToggle") => 16.0,
+                Some("MediaPlayPause") => 9.0,
+                Some("MediaPrev" | "MediaNext" | "WifiConnectedCard") => 8.0,
+                Some(k)
+                    if k.starts_with("BtDeviceRow(")
+                        || k.starts_with("WifiNetworkRow(")
+                        || k.starts_with("WifiSavedRow(")
+                        || k.starts_with("AudioOutput(")
+                        || k.starts_with("ProjOption(")
+                        || k.starts_with("A11yItem(") =>
+                {
+                    8.0
+                }
+                _ => 6.0,
+            };
+            let focus_outer_r = base_r.min(r.w.min(r.h) * 0.5);
+            dc.draw_fluent_focus_ring(r, focus_outer_r, &pal);
         }
     }
 
@@ -4633,20 +4737,23 @@ impl QuickSettingsFlyout {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_tile_half_overlay(
         dc: DrawCtx<'_>,
-        r: HitRect,
+        outer_r: HitRect,
+        clip_r: HitRect,
         radius: f32,
         active: bool,
         dark: bool,
         pal: &ThemePalette,
         state: ControlVisualState,
     ) {
+        let dark_on_accent = pal.accent_text.r < 0.5;
         let overlay = match state {
             ControlVisualState::Rest | ControlVisualState::Disabled => return,
             ControlVisualState::Hover => {
                 if active {
-                    Rgba::new(255, 255, 255, 0.14)
+                    pal.accent_text.with_alpha(if dark_on_accent { 0.10 } else { 0.14 })
                 } else if dark {
                     Rgba::new(255, 255, 255, 0.08)
                 } else {
@@ -4655,7 +4762,11 @@ impl QuickSettingsFlyout {
             }
             ControlVisualState::Pressed | ControlVisualState::Dragging => {
                 if active {
-                    Rgba::new(0, 0, 0, 0.16)
+                    if dark_on_accent {
+                        pal.accent_text.with_alpha(0.18)
+                    } else {
+                        Rgba::new(0, 0, 0, 0.16)
+                    }
                 } else if dark {
                     Rgba::new(255, 255, 255, 0.04)
                 } else {
@@ -4663,8 +4774,27 @@ impl QuickSettingsFlyout {
                 }
             }
         };
-        let _ = pal;
-        fill_round_rect(dc, r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0, radius, overlay);
+        let needs_clip = (clip_r.x - outer_r.x).abs() > 0.01
+            || (clip_r.y - outer_r.y).abs() > 0.01
+            || (clip_r.w - outer_r.w).abs() > 0.01
+            || (clip_r.h - outer_r.h).abs() > 0.01;
+        if needs_clip {
+            unsafe {
+                dc.dc.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: clip_r.x,
+                        top: clip_r.y,
+                        right: clip_r.x + clip_r.w,
+                        bottom: clip_r.y + clip_r.h,
+                    },
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+            }
+        }
+        fill_round_rect(dc, outer_r.x, outer_r.y, outer_r.w, outer_r.h, radius, overlay);
+        if needs_clip {
+            unsafe { dc.dc.PopAxisAlignedClip() };
+        }
     }
 
     fn draw_btn(
@@ -4733,19 +4863,8 @@ impl QuickSettingsFlyout {
             }
             PopupEvent::AnimTick => {
                 let _ = self.host.tick_anim();
-                let now = Instant::now();
-                let dt = (now - self.last_toggle_tick)
-                    .as_secs_f32()
-                    .clamp(0.002, 0.033);
-                self.last_toggle_tick = now;
-                let bt_moving = self.bt_toggle_spring.step(dt);
-                let wifi_moving = self.wifi_toggle_spring.step(dt);
-                if bt_moving || wifi_moving || self.needs_continuous_anim(cfg, sys) {
-                    self.render(engine, cfg, sys);
-                    self.end_and_present_with_recover(engine, cfg, sys);
-                    if self.needs_continuous_anim(cfg, sys) {
-                        self.host.ensure_anim_timer();
-                    }
+                if self.step_internal_anim(engine, cfg, sys) && !self.host.is_vsync_driven() {
+                    self.host.ensure_anim_timer();
                 }
                 QsSideEffect::None
             }
@@ -5153,7 +5272,7 @@ impl QuickSettingsFlyout {
                 };
                 self.redraw_if_visible(engine, cfg, sys);
                 if let Some(key) = self.return_focus.take() { crate::accessibility::focus_control(self.host.hwnd, &key); }
-                if self.page_anim_start.is_some() {
+                if self.page_anim_start.is_some() && !self.host.is_vsync_driven() {
                     self.host.ensure_anim_timer();
                 }
             }
@@ -5193,7 +5312,7 @@ impl QuickSettingsFlyout {
                 }
                 self.redraw_if_visible(engine, cfg, sys);
                 if self.return_focus.is_some() { crate::accessibility::focus_control(self.host.hwnd, "SubBack"); }
-                if self.needs_continuous_anim(cfg, sys) {
+                if self.needs_continuous_anim(cfg, sys) && !self.host.is_vsync_driven() {
                     self.host.ensure_anim_timer();
                 }
             }

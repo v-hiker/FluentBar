@@ -4,6 +4,21 @@ All notable changes to **Batten** are documented in this file following [Keep a 
 
 > Publishing workflow: when pushing a `v0.0.x` tag, GitHub Actions extracts the matching `## [v0.0.x]` section from this file as the Release notes; if no manual entry exists yet, commits since the previous tag are automatically parsed and grouped (`⚠️ Breaking Changes` / `✨ Features` / `🐛 Bug Fixes` / `⚡ Performance` / `♻️ Refactor` / `📝 Documentation` / `🔧 Build & CI` / `📦 Other Changes`).
 
+## [v0.0.9]
+
+### ✨ Features
+- **animations**: upgrade expand/collapse chevrons and native-style controls across the Taskbar, Notification Center, Quick Settings, Task View, and Settings to smooth spring-driven Direct2D vector animations (honoring the reduced-motion / animations toggle).
+- **start-menu**: add an embedded native Win32 IME-ready search box (`SearchEdit`), Windows Start native pin synchronization (`Export-StartLayout`) with local pin preservation, unified A–Z letter jump rail with drag bubble, and shared async app icon caching.
+- **flyouts & taskbar**: add independent flyout backdrop material/opacity/blur settings using WinRT `HostBackdropBrush`, PerMonitorV2 + Common Controls v6 application manifest (`assets/batten.manifest`), first-run native Windows taskbar preference import, configurable taskbar/tray attention effects, and configurable notification history limits.
+
+### 🐛 Bug Fixes
+- **start-menu**: eliminate first-open and intermittent flicker via synchronous WinRT `Compositor` commits, startup backdrop warmup, RAII DWM cloaking + `GdiFlush`/`DwmFlush` atomic first-frame reveal, unchanged background index refresh deduplication, selective icon cache eviction, and pinned-icon prefetching.
+- **render**: fix `DrawCtx::draw_rotating_text` transform matrix translation error causing rotated icons to drift off-center on HiDPI displays.
+- **taskbar & services**: improve window minimize/restore warp transitions (with native fallback for Remote Desktop), move Jump List loading onto an async worker with hash caching, harden TSF IME right-click menus, tray icon harvesting/retry, WPN notification DB caching, and re-entry-safe Wi-Fi/Bluetooth actions.
+
+### 🔧 Build & Packaging
+- **installer**: replace PowerShell 7-only 3-argument `[IO.File]::Move` in `scripts/build-installer.ps1` with `Move-Item -Force` for Windows PowerShell 5.1 compatibility.
+
 ## [v0.0.8]
 
 This is the first public release under the Batten name. If you are upgrading from FluentBar v0.0.5 or earlier, choose `Batten-x64-setup.exe` for an installed copy or `Batten.exe` for a portable copy.

@@ -11,7 +11,7 @@ pub mod updates;
 pub mod wifi;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -31,7 +31,7 @@ pub struct AudioEndpointInfo {
     pub container_id: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AppAudioSession {
     pub pid: u32,
     pub id: String,
@@ -48,7 +48,7 @@ pub struct AppAudioSession {
     pub is_default_device: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothDeviceInfo {
     pub address: u64,
     pub name: String,
@@ -202,7 +202,7 @@ impl Default for BatteryInfo {
     }
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct NotificationItem {
     pub id: i64,
@@ -281,13 +281,19 @@ struct ServiceMedSig {
     ac_online: bool,
     unread_notif: usize,
     notif_len: usize,
-    first_notif_id: i64,
+    notif_identity: u64,
     notif_hist_len: usize,
     notif_hist_pinned: usize,
     notif_hist_read: usize,
 }
 
 fn service_med_sig(st: &SystemState) -> ServiceMedSig {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut notifications = DefaultHasher::new();
+    for item in &st.notifications {
+        (item.id, item.arrival_time).hash(&mut notifications);
+    }
     ServiceMedSig {
         vol_pct: (st.master_volume * 100.0).round() as u16,
         muted: st.master_muted,
@@ -297,7 +303,7 @@ fn service_med_sig(st: &SystemState) -> ServiceMedSig {
         ac_online: st.battery.ac_online,
         unread_notif: st.unread_notifications,
         notif_len: st.notifications.len(),
-        first_notif_id: st.notifications.first().map(|n| n.id).unwrap_or(0),
+        notif_identity: notifications.finish(),
         notif_hist_len: st.notification_history.len(),
         notif_hist_pinned: st.notification_history.iter().filter(|n| n.pinned).count(),
         notif_hist_read: st.notification_history.iter().filter(|n| n.read).count(),
@@ -367,6 +373,7 @@ pub enum ServiceCmd {
     ClearNotificationHistory,
     TogglePinNotification(i64),
     SetPinNotification(i64, bool),
+    SetNotifHistoryLimit(usize),
     Shutdown,
 }
 
@@ -375,11 +382,50 @@ struct ActiveHubStop {
     tx: Sender<ServiceCmd>,
     shutdown_flag: Arc<AtomicBool>,
     bright_pending: Arc<(Mutex<(HashMap<String, u32>, bool)>, Condvar)>,
-    notify_raw: Arc<std::sync::atomic::AtomicIsize>,
+    notify_raw: Arc<AtomicIsize>,
+    state: Arc<Mutex<SystemState>>,
+    published: Arc<Mutex<PublishedState>>,
+    publish_seq: Arc<AtomicU64>,
 }
 
-static ACTIVE_HUB_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static ACTIVE_HUB_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_HUBS: Mutex<Vec<ActiveHubStop>> = Mutex::new(Vec::new());
+static WIFI_ACTION_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+// The audio callback skips zero. HWND_TOPMOST (-1) is reserved and cannot be a delivery target.
+const HEADLESS_NOTIFY_RAW: isize = -1;
+
+struct WifiActionGuard;
+
+impl WifiActionGuard {
+    fn try_acquire() -> Option<Self> {
+        WIFI_ACTION_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for WifiActionGuard {
+    fn drop(&mut self) {
+        WIFI_ACTION_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+struct PublishedState {
+    seq: u64,
+    snap: Arc<SystemState>,
+}
+
+impl PublishedState {
+    fn replace_if_current(&mut self, seq: u64, next: Arc<SystemState>) -> Arc<SystemState> {
+        if seq < self.seq {
+            return next;
+        }
+        self.seq = seq;
+        std::mem::replace(&mut self.snap, next)
+    }
+}
 
 pub fn stop_all_service_delivery() {
     if let Ok(g) = ACTIVE_HUBS.lock() {
@@ -399,17 +445,49 @@ pub fn stop_all_service_delivery() {
 pub struct ServiceHub {
     hub_id: u64,
     pub state: Arc<Mutex<SystemState>>,
+    published: Arc<Mutex<PublishedState>>,
+    publish_seq: Arc<AtomicU64>,
     tx: Sender<ServiceCmd>,
     ready: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
     bright_pending: Arc<(Mutex<(HashMap<String, u32>, bool)>, Condvar)>,
-    notify_raw: Arc<std::sync::atomic::AtomicIsize>,
+    notify_raw: Arc<AtomicIsize>,
     svc_thread: Option<std::thread::JoinHandle<()>>,
     bright_thread: Option<std::thread::JoinHandle<()>>,
 }
 
-pub(crate) fn post_update_hwnd(notify_raw: isize) {
-    if notify_raw != 0 {
+fn publish_snapshot(
+    state: &Arc<Mutex<SystemState>>,
+    published: &Arc<Mutex<PublishedState>>,
+    publish_seq: &Arc<AtomicU64>,
+) {
+    let (seq, next) = {
+        let Ok(g) = state.lock() else {
+            return;
+        };
+        let seq = publish_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        (seq, Arc::new(g.clone()))
+    };
+    let discarded = match published.lock() {
+        Ok(mut slot) => slot.replace_if_current(seq, next),
+        Err(_) => next,
+    };
+    drop(discarded);
+}
+
+fn published_differs(
+    state: &Arc<Mutex<SystemState>>,
+    published: &Arc<Mutex<PublishedState>>,
+    differs: impl FnOnce(&SystemState, &SystemState) -> bool,
+) -> bool {
+    let Ok(snap) = published.lock().map(|slot| Arc::clone(&slot.snap)) else {
+        return false;
+    };
+    state.lock().is_ok_and(|current| differs(&current, &snap))
+}
+
+fn post_update_hwnd_raw(notify_raw: isize) {
+    if notify_raw != 0 && notify_raw != HEADLESS_NOTIFY_RAW {
         unsafe {
             let _ = PostMessageW(
                 HWND(notify_raw as *mut _),
@@ -419,6 +497,41 @@ pub(crate) fn post_update_hwnd(notify_raw: isize) {
             );
         }
     }
+}
+
+fn publish_and_post(
+    state: &Arc<Mutex<SystemState>>,
+    published: &Arc<Mutex<PublishedState>>,
+    publish_seq: &Arc<AtomicU64>,
+    notify_raw: isize,
+) {
+    publish_snapshot(state, published, publish_seq);
+    post_update_hwnd_raw(notify_raw);
+}
+
+pub(crate) fn post_update_hwnd(notify_raw: isize) {
+    let targets: Vec<_> = ACTIVE_HUBS
+        .lock()
+        .map(|hubs| {
+            hubs.iter()
+                .filter(|h| {
+                    !h.shutdown_flag.load(Ordering::Acquire)
+                        && h.notify_raw.load(Ordering::Acquire) == notify_raw
+                })
+                .map(|h| {
+                    (
+                        Arc::clone(&h.state),
+                        Arc::clone(&h.published),
+                        Arc::clone(&h.publish_seq),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for (state, published, publish_seq) in targets {
+        publish_snapshot(&state, &published, &publish_seq);
+    }
+    post_update_hwnd_raw(notify_raw);
 }
 
 /// Only adjacent slider updates to the same target can replace each other.
@@ -452,17 +565,43 @@ fn coalesce_slider_commands(
 impl ServiceHub {
     pub fn start(notify_hwnd: Option<HWND>, telemetry_active: bool) -> Self {
         let state = Arc::new(Mutex::new(SystemState::default()));
+        let published = Arc::new(Mutex::new(PublishedState {
+            seq: 0,
+            snap: Arc::new(SystemState::default()),
+        }));
+        let publish_seq = Arc::new(AtomicU64::new(0));
         let ready = Arc::new(AtomicBool::new(false));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<ServiceCmd>();
         let state_bg = Arc::clone(&state);
+        let published_bg = Arc::clone(&published);
+        let publish_seq_bg = Arc::clone(&publish_seq);
         let ready_bg = Arc::clone(&ready);
         let shutdown_bg = Arc::clone(&shutdown_flag);
-        let notify_raw_arc = Arc::new(std::sync::atomic::AtomicIsize::new(
-            notify_hwnd.map(|h| h.0 as isize).unwrap_or(0),
+        let notify_raw_arc = Arc::new(AtomicIsize::new(
+            notify_hwnd
+                .filter(|h| !h.0.is_null())
+                .map_or(HEADLESS_NOTIFY_RAW, |h| h.0 as isize),
         ));
         let notify_bg = Arc::clone(&notify_raw_arc);
         let tx_clone = tx.clone();
+
+        // Register before either callback can publish its initial state.
+        let bright_pending: Arc<(Mutex<(HashMap<String, u32>, bool)>, Condvar)> =
+            Arc::new((Mutex::new((HashMap::new(), false)), Condvar::new()));
+        let hub_id = ACTIVE_HUB_COUNTER.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut g) = ACTIVE_HUBS.lock() {
+            g.push(ActiveHubStop {
+                id: hub_id,
+                tx: tx.clone(),
+                shutdown_flag: Arc::clone(&shutdown_flag),
+                bright_pending: Arc::clone(&bright_pending),
+                notify_raw: Arc::clone(&notify_raw_arc),
+                state: Arc::clone(&state),
+                published: Arc::clone(&published),
+                publish_seq: Arc::clone(&publish_seq),
+            });
+        }
         let media = media::MediaWorker::start(
             Arc::clone(&state),
             Arc::clone(&notify_raw_arc),
@@ -471,10 +610,10 @@ impl ServiceHub {
         media.refresh();
 
         // Dedicated non-blocking brightness writer (latest-value-wins per display id)
-        let bright_pending: Arc<(Mutex<(HashMap<String, u32>, bool)>, Condvar)> =
-            Arc::new((Mutex::new((HashMap::new(), false)), Condvar::new()));
         let bright_worker = Arc::clone(&bright_pending);
         let state_bright = Arc::clone(&state);
+        let published_bright = Arc::clone(&published);
+        let publish_seq_bright = Arc::clone(&publish_seq);
         let notify_bright = Arc::clone(&notify_raw_arc);
         let shutdown_bright = Arc::clone(&shutdown_flag);
         let bright_thread = std::thread::Builder::new()
@@ -506,7 +645,12 @@ impl ServiceHub {
                         let (mn, mx) = hints.get(&id).copied().unwrap_or((0, 0));
                         brightness::set_brightness_fast(&state_bright, &id, val, mn, mx);
                     }
-                    post_update_hwnd(notify_bright.load(Ordering::Acquire));
+                    publish_and_post(
+                        &state_bright,
+                        &published_bright,
+                        &publish_seq_bright,
+                        notify_bright.load(Ordering::Acquire),
+                    );
                 }
                 CoUninitialize();
             })
@@ -518,7 +662,24 @@ impl ServiceHub {
             .spawn(move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
-                let post_update = || post_update_hwnd(notify_bg.load(Ordering::Acquire));
+                let post_update = || {
+                    publish_and_post(
+                        &state_bg,
+                        &published_bg,
+                        &publish_seq_bg,
+                        notify_bg.load(Ordering::Acquire),
+                    );
+                };
+                let worker_update = || {
+                    let published = Arc::clone(&published_bg);
+                    let publish_seq = Arc::clone(&publish_seq_bg);
+                    let notify = Arc::clone(&notify_bg);
+                    move |state: &Arc<Mutex<SystemState>>| {
+                        publish_and_post(
+                            state, &published, &publish_seq, notify.load(Ordering::Acquire),
+                        );
+                    }
+                };
                 let mut telemetry_active = telemetry_active;
                 let mut telemetry_demand = telemetry::TelemetryDemand::default();
                 let mut telemetry = telemetry_active.then(|| SysTelemetrySampler::new(telemetry_demand));
@@ -621,7 +782,7 @@ impl ServiceHub {
                                     }
                                     post_update();
                                     let st_w = Arc::clone(&state_bg);
-                                    let nb_w = Arc::clone(&notify_bg);
+                                    let update = worker_update();
                                     std::thread::spawn(move || {
                                         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                                         bluetooth::refresh_with_scan(&st_w);
@@ -630,7 +791,7 @@ impl ServiceHub {
                                         if let Ok(mut g) = st_w.lock() {
                                             g.bt_scanning = false;
                                         }
-                                        post_update_hwnd(nb_w.load(Ordering::Acquire));
+                                        update(&st_w);
                                         CoUninitialize();
                                     });
                                 }
@@ -702,6 +863,10 @@ impl ServiceHub {
                                     let next_slow = state_bg.lock().ok().map(|st| service_slow_sig(&st));
                                     if prev_slow != next_slow {
                                         post_update();
+                                    } else if published_differs(&state_bg, &published_bg, |a, b| {
+                                        a.app_sessions != b.app_sessions
+                                    }) {
+                                        publish_snapshot(&state_bg, &published_bg, &publish_seq_bg);
                                     }
                                 }
                             }
@@ -740,7 +905,7 @@ impl ServiceHub {
                                     }
                                     post_update();
                                     let st_w = Arc::clone(&state_bg);
-                                    let nb_w = Arc::clone(&notify_bg);
+                                    let update = worker_update();
                                     std::thread::spawn(move || {
                                         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                                         bluetooth::set_radio_power(on);
@@ -756,7 +921,7 @@ impl ServiceHub {
                                         if let Ok(mut g) = st_w.lock() {
                                             g.bt_toggling = false;
                                         }
-                                        post_update_hwnd(nb_w.load(Ordering::Acquire));
+                                        update(&st_w);
                                         CoUninitialize();
                                     });
                                 }
@@ -774,7 +939,7 @@ impl ServiceHub {
                                 if let Some((name, cid, is_audio)) = dev_meta {
                                     post_update();
                                     let st_w = Arc::clone(&state_bg);
-                                    let nb_w = Arc::clone(&notify_bg);
+                                    let update = worker_update();
                                     std::thread::spawn(move || {
                                         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                                         let _ok = bluetooth::perform_connection_toggle(
@@ -785,7 +950,7 @@ impl ServiceHub {
                                             audio::refresh(&st_w);
                                             bluetooth::refresh(&st_w);
                                             bluetooth::reconcile_state_audio(&st_w);
-                                            post_update_hwnd(nb_w.load(Ordering::Acquire));
+                                            update(&st_w);
                                             let reached = st_w
                                                 .lock()
                                                 .ok()
@@ -817,7 +982,7 @@ impl ServiceHub {
                                         audio::refresh(&st_w);
                                         bluetooth::refresh(&st_w);
                                         bluetooth::reconcile_state_audio(&st_w);
-                                        post_update_hwnd(nb_w.load(Ordering::Acquire));
+                                        update(&st_w);
                                         CoUninitialize();
                                     });
                                 }
@@ -831,7 +996,7 @@ impl ServiceHub {
                                     }
                                     post_update();
                                     let st_w = Arc::clone(&state_bg);
-                                    let nb_w = Arc::clone(&notify_bg);
+                                    let update = worker_update();
                                     std::thread::spawn(move || {
                                         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                                         wifi::trigger_scan();
@@ -840,7 +1005,7 @@ impl ServiceHub {
                                         if let Ok(mut g) = st_w.lock() {
                                             g.wifi_scanning = false;
                                         }
-                                        post_update_hwnd(nb_w.load(Ordering::Acquire));
+                                        update(&st_w);
                                         CoUninitialize();
                                     });
                                 }
@@ -854,7 +1019,7 @@ impl ServiceHub {
                                     }
                                     post_update();
                                     let st_w = Arc::clone(&state_bg);
-                                    let nb_w = Arc::clone(&notify_bg);
+                                    let update = worker_update();
                                     std::thread::spawn(move || {
                                         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                                         wifi::set_radio_power(on);
@@ -868,7 +1033,7 @@ impl ServiceHub {
                                         if let Ok(mut g) = st_w.lock() {
                                             g.wifi_toggling = false;
                                         }
-                                        post_update_hwnd(nb_w.load(Ordering::Acquire));
+                                        update(&st_w);
                                         CoUninitialize();
                                     });
                                 }
@@ -880,6 +1045,9 @@ impl ServiceHub {
                                     true,
                                     Arc::clone(&state_bg),
                                     Arc::clone(&notify_bg),
+                                    Arc::clone(&shutdown_bg),
+                                    Arc::clone(&published_bg),
+                                    Arc::clone(&publish_seq_bg),
                                 );
                             }
                             ServiceCmd::ConnectWifiWithPassword {
@@ -893,33 +1061,19 @@ impl ServiceHub {
                                     auto_connect,
                                     Arc::clone(&state_bg),
                                     Arc::clone(&notify_bg),
+                                    Arc::clone(&shutdown_bg),
+                                    Arc::clone(&published_bg),
+                                    Arc::clone(&publish_seq_bg),
                                 );
                             }
                             ServiceCmd::DisconnectWifi => {
-                                if let Ok(mut g) = state_bg.lock() {
-                                    g.wifi_disconnecting = true;
-                                    g.wifi_busy_ssid = None;
-                                    g.wifi_error = None;
-                                }
-                                post_update();
-                                let st_w = Arc::clone(&state_bg);
-                                let nb_w = Arc::clone(&notify_bg);
-                                std::thread::spawn(move || {
-                                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                                    wifi::disconnect();
-                                    for _ in 0..5 {
-                                        std::thread::sleep(Duration::from_millis(300));
-                                        wifi::refresh(&st_w);
-                                        if st_w.lock().map(|g| g.wifi_ssid.is_empty()).unwrap_or(false) {
-                                            break;
-                                        }
-                                    }
-                                    if let Ok(mut g) = st_w.lock() {
-                                        g.wifi_disconnecting = false;
-                                    }
-                                    post_update_hwnd(nb_w.load(Ordering::Acquire));
-                                    CoUninitialize();
-                                });
+                                spawn_wifi_disconnect(
+                                    Arc::clone(&state_bg),
+                                    Arc::clone(&notify_bg),
+                                    Arc::clone(&shutdown_bg),
+                                    Arc::clone(&published_bg),
+                                    Arc::clone(&publish_seq_bg),
+                                );
                             }
                             ServiceCmd::SetBrightness(id, val) => {
                                 if let Ok(mut g) = state_bg.lock() {
@@ -927,6 +1081,7 @@ impl ServiceHub {
                                         d.current = val.min(100);
                                     }
                                 }
+                                publish_snapshot(&state_bg, &published_bg, &publish_seq_bg);
                                 let (lock, cv) = &*bright_bg;
                                 if let Ok(mut g) = lock.lock() {
                                     g.0.insert(id, val);
@@ -982,12 +1137,18 @@ impl ServiceHub {
                                 notifications::set_pin(&state_bg, id, pinned);
                                 post_update();
                             }
+                            ServiceCmd::SetNotifHistoryLimit(limit) => {
+                                if notifications::apply_history_limit(&state_bg, limit) {
+                                    post_update();
+                                }
+                            }
                         }
                         },
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                     let mut updated = false;
+                    let mut snapshot_dirty = false;
                     if telemetry_active && last_telemetry_poll.elapsed() >= telemetry_interval {
                         if let Some(sampler) = telemetry.as_mut() {
                             sampler.refresh(&state_bg);
@@ -1003,7 +1164,7 @@ impl ServiceHub {
                             media.refresh();
                             last_media_poll = Instant::now();
                         }
-                        notifications::refresh(&state_bg);
+                        snapshot_dirty |= notifications::refresh_changed(&state_bg);
                         last_med_poll = Instant::now();
                         let next_sig = state_bg.lock().ok().map(|st| service_med_sig(&st));
                         updated |= prev_sig != next_sig;
@@ -1019,9 +1180,14 @@ impl ServiceHub {
                         last_slow_poll = Instant::now();
                         let next_sig = state_bg.lock().ok().map(|st| service_slow_sig(&st));
                         updated |= prev_sig != next_sig;
+                        snapshot_dirty |= published_differs(&state_bg, &published_bg, |a, b| {
+                            a.bt_devices != b.bt_devices || a.app_sessions != b.app_sessions
+                        });
                     }
                     if updated {
                         post_update();
+                    } else if snapshot_dirty {
+                        publish_snapshot(&state_bg, &published_bg, &publish_seq_bg);
                     }
                 }
                 drop(vol_sub);
@@ -1035,20 +1201,11 @@ impl ServiceHub {
             })
             .ok();
 
-        let hub_id = ACTIVE_HUB_COUNTER.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut g) = ACTIVE_HUBS.lock() {
-            g.push(ActiveHubStop {
-                id: hub_id,
-                tx: tx.clone(),
-                shutdown_flag: Arc::clone(&shutdown_flag),
-                bright_pending: Arc::clone(&bright_pending),
-                notify_raw: Arc::clone(&notify_raw_arc),
-            });
-        }
-
         Self {
             hub_id,
             state,
+            published,
+            publish_seq,
             tx,
             ready,
             shutdown_flag,
@@ -1074,37 +1231,54 @@ impl ServiceHub {
 
     pub fn dismiss_notification_now(&self, id: i64) {
         notifications::dismiss_in_memory(&self.state, id);
+        publish_snapshot(&self.state, &self.published, &self.publish_seq);
         self.send(ServiceCmd::DismissNotification(id));
     }
 
     pub fn dismiss_app_notifications_now(&self, app_id: String) {
         notifications::dismiss_app_in_memory(&self.state, &app_id);
+        publish_snapshot(&self.state, &self.published, &self.publish_seq);
         self.send(ServiceCmd::DismissAppNotifications(app_id));
     }
 
     pub fn clear_notifications_now(&self) {
         notifications::clear_all_in_memory(&self.state);
+        publish_snapshot(&self.state, &self.published, &self.publish_seq);
         self.send(ServiceCmd::ClearNotifications);
     }
 
     pub fn delete_history_notification_now(&self, id: i64) {
         notifications::delete_history_in_memory(&self.state, id);
+        publish_snapshot(&self.state, &self.published, &self.publish_seq);
         self.send(ServiceCmd::DeleteHistoryNotification(id));
     }
 
     pub fn clear_notification_history_now(&self) {
         notifications::clear_history_in_memory(&self.state);
+        publish_snapshot(&self.state, &self.published, &self.publish_seq);
         self.send(ServiceCmd::ClearNotificationHistory);
     }
 
     pub fn toggle_pin_notification_now(&self, id: i64) {
-        if let Some(pinned) = notifications::toggle_pin_in_memory(&self.state, id) {
+        let pinned = notifications::toggle_pin_in_memory(&self.state, id);
+        publish_snapshot(&self.state, &self.published, &self.publish_seq);
+        if let Some(pinned) = pinned {
             self.send(ServiceCmd::SetPinNotification(id, pinned));
         }
     }
 
     pub fn snapshot(&self) -> SystemState {
         self.state.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn snapshot_arc(&self) -> Arc<SystemState> {
+        self.published
+            .lock()
+            .map(|g| Arc::clone(&g.snap))
+            .unwrap_or_else(|poisoned| {
+                drop(poisoned);
+                Arc::new(self.snapshot())
+            })
     }
 
     pub fn stop_delivery(&self) {
@@ -1153,82 +1327,191 @@ impl Drop for ServiceHub {
     }
 }
 
+struct WifiWorkerCom(bool);
+
+impl WifiWorkerCom {
+    fn initialize() -> Self {
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() })
+    }
+}
+
+impl Drop for WifiWorkerCom {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 fn spawn_wifi_connect(
     ssid: String,
     password: Option<String>,
     auto_connect: bool,
     state_bg: Arc<Mutex<SystemState>>,
-    notify_bg: Arc<std::sync::atomic::AtomicIsize>,
+    notify_bg: Arc<AtomicIsize>,
+    shutdown_bg: Arc<AtomicBool>,
+    published_bg: Arc<Mutex<PublishedState>>,
+    publish_seq_bg: Arc<AtomicU64>,
 ) {
+    if shutdown_bg.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(action_guard) = WifiActionGuard::try_acquire() else {
+        return;
+    };
     if let Ok(mut g) = state_bg.lock() {
         g.wifi_busy_ssid = Some(ssid.clone());
         g.wifi_disconnecting = false;
         g.wifi_error = None;
     }
-    post_update_hwnd(notify_bg.load(Ordering::Acquire));
+    publish_and_post(&state_bg, &published_bg, &publish_seq_bg, notify_bg.load(Ordering::Acquire));
 
-    std::thread::spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    let st_w = Arc::clone(&state_bg);
+    let notify_w = Arc::clone(&notify_bg);
+    let shutdown_w = Arc::clone(&shutdown_bg);
+    let published_w = Arc::clone(&published_bg);
+    let publish_seq_w = Arc::clone(&publish_seq_bg);
+    let spawned = std::thread::Builder::new()
+        .name("batten-wifi-connect".into())
+        .spawn(move || {
+            let _action_guard = action_guard;
+            let _com = WifiWorkerCom::initialize();
+            let mut refresh = false;
+            let mut open_enterprise_settings = false;
+            let mut error = None;
+            if !shutdown_w.load(Ordering::Acquire) {
+                match wifi::connect_ssid_with_password(&ssid, password.as_deref(), auto_connect) {
+                    wifi::WifiConnectOutcome::Initiated { created_profile } => {
+                        let mut joined = false;
+                        for _ in 0..16 {
+                            if shutdown_w.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(500));
+                            if shutdown_w.load(Ordering::Acquire) {
+                                break;
+                            }
+                            wifi::refresh(&st_w);
+                            if shutdown_w.load(Ordering::Acquire) {
+                                break;
+                            }
+                            publish_and_post(
+                                &st_w, &published_w, &publish_seq_w, notify_w.load(Ordering::Acquire),
+                            );
+                            if st_w.lock().map(|g| g.wifi_ssid == ssid).unwrap_or(false) {
+                                joined = true;
+                                break;
+                            }
+                        }
+                        if !shutdown_w.load(Ordering::Acquire) {
+                            if !joined {
+                                if let Some(prof_name) = created_profile {
+                                    wifi::delete_profile(&prof_name);
+                                }
+                                error = Some(WifiConnectError::BadPasswordOrTimeout);
+                            }
+                            refresh = true;
+                        }
+                    }
+                    wifi::WifiConnectOutcome::NeedsPassword => {
+                        error = Some(WifiConnectError::PasswordRequired);
+                    }
+                    wifi::WifiConnectOutcome::NeedsEnterpriseSettings => {
+                        error = Some(WifiConnectError::EnterpriseRequired);
+                        open_enterprise_settings = true;
+                    }
+                    wifi::WifiConnectOutcome::Failed(err) => {
+                        error = Some(err);
+                    }
+                }
+            }
+            if let Ok(mut g) = st_w.lock() {
+                g.wifi_busy_ssid = None;
+                if !shutdown_w.load(Ordering::Acquire) {
+                    g.wifi_error = error.map(|err| (ssid, err));
+                }
+            }
+            if refresh && !shutdown_w.load(Ordering::Acquire) {
+                wifi::refresh(&st_w);
+            }
+            if shutdown_w.load(Ordering::Acquire) {
+                publish_snapshot(&st_w, &published_w, &publish_seq_w);
+            } else {
+                publish_and_post(&st_w, &published_w, &publish_seq_w, notify_w.load(Ordering::Acquire));
+                if open_enterprise_settings && !shutdown_w.load(Ordering::Acquire) {
+                    crate::native::shell_open("ms-settings:network-wifi", None);
+                }
+            }
+        });
+    if spawned.is_err() {
+        if let Ok(mut g) = state_bg.lock() {
+            g.wifi_busy_ssid = None;
         }
-        let outcome = wifi::connect_ssid_with_password(&ssid, password.as_deref(), auto_connect);
-        match outcome {
-            wifi::WifiConnectOutcome::Initiated { created_profile } => {
-                let mut joined = false;
-                for _ in 0..16 {
-                    std::thread::sleep(Duration::from_millis(500));
-                    wifi::refresh(&state_bg);
-                    post_update_hwnd(notify_bg.load(Ordering::Acquire));
-                    if state_bg
-                        .lock()
-                        .map(|g| g.wifi_ssid == ssid)
-                        .unwrap_or(false)
-                    {
-                        joined = true;
+        publish_and_post(&state_bg, &published_bg, &publish_seq_bg, notify_bg.load(Ordering::Acquire));
+    }
+}
+
+fn spawn_wifi_disconnect(
+    state_bg: Arc<Mutex<SystemState>>,
+    notify_bg: Arc<AtomicIsize>,
+    shutdown_bg: Arc<AtomicBool>,
+    published_bg: Arc<Mutex<PublishedState>>,
+    publish_seq_bg: Arc<AtomicU64>,
+) {
+    if shutdown_bg.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(action_guard) = WifiActionGuard::try_acquire() else {
+        return;
+    };
+    if let Ok(mut g) = state_bg.lock() {
+        g.wifi_disconnecting = true;
+        g.wifi_busy_ssid = None;
+        g.wifi_error = None;
+    }
+    publish_and_post(&state_bg, &published_bg, &publish_seq_bg, notify_bg.load(Ordering::Acquire));
+
+    let st_w = Arc::clone(&state_bg);
+    let notify_w = Arc::clone(&notify_bg);
+    let shutdown_w = Arc::clone(&shutdown_bg);
+    let published_w = Arc::clone(&published_bg);
+    let publish_seq_w = Arc::clone(&publish_seq_bg);
+    let spawned = std::thread::Builder::new()
+        .name("batten-wifi-disconnect".into())
+        .spawn(move || {
+            let _action_guard = action_guard;
+            let _com = WifiWorkerCom::initialize();
+            if !shutdown_w.load(Ordering::Acquire) {
+                wifi::disconnect();
+                for _ in 0..5 {
+                    if shutdown_w.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                    if shutdown_w.load(Ordering::Acquire) {
+                        break;
+                    }
+                    wifi::refresh(&st_w);
+                    if st_w.lock().map(|g| g.wifi_ssid.is_empty()).unwrap_or(false) {
                         break;
                     }
                 }
-                if !joined {
-                    if let Some(prof_name) = created_profile {
-                        wifi::delete_profile(&prof_name);
-                    }
-                    if let Ok(mut g) = state_bg.lock() {
-                        g.wifi_error = Some((ssid.clone(), WifiConnectError::BadPasswordOrTimeout));
-                    }
-                }
-                if let Ok(mut g) = state_bg.lock() {
-                    g.wifi_busy_ssid = None;
-                }
-                wifi::refresh(&state_bg);
-                post_update_hwnd(notify_bg.load(Ordering::Acquire));
             }
-            wifi::WifiConnectOutcome::NeedsPassword => {
-                if let Ok(mut g) = state_bg.lock() {
-                    g.wifi_busy_ssid = None;
-                    g.wifi_error = Some((ssid, WifiConnectError::PasswordRequired));
-                }
-                post_update_hwnd(notify_bg.load(Ordering::Acquire));
+            if let Ok(mut g) = st_w.lock() {
+                g.wifi_disconnecting = false;
             }
-            wifi::WifiConnectOutcome::NeedsEnterpriseSettings => {
-                if let Ok(mut g) = state_bg.lock() {
-                    g.wifi_busy_ssid = None;
-                    g.wifi_error = Some((ssid, WifiConnectError::EnterpriseRequired));
-                }
-                post_update_hwnd(notify_bg.load(Ordering::Acquire));
-                crate::native::shell_open("ms-settings:network-wifi", None);
+            if shutdown_w.load(Ordering::Acquire) {
+                publish_snapshot(&st_w, &published_w, &publish_seq_w);
+            } else {
+                publish_and_post(&st_w, &published_w, &publish_seq_w, notify_w.load(Ordering::Acquire));
             }
-            wifi::WifiConnectOutcome::Failed(err) => {
-                if let Ok(mut g) = state_bg.lock() {
-                    g.wifi_busy_ssid = None;
-                    g.wifi_error = Some((ssid, err));
-                }
-                post_update_hwnd(notify_bg.load(Ordering::Acquire));
-            }
+        });
+    if spawned.is_err() {
+        if let Ok(mut g) = state_bg.lock() {
+            g.wifi_disconnecting = false;
         }
-        unsafe {
-            CoUninitialize();
-        }
-    });
+        publish_and_post(&state_bg, &published_bg, &publish_seq_bg, notify_bg.load(Ordering::Acquire));
+    }
 }
 
 pub(crate) fn compute_service_wait_timeout(
@@ -1248,6 +1531,46 @@ pub(crate) fn compute_service_wait_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_snapshot_updates_without_accepting_stale_sequences() {
+        let original = Arc::new(SystemState::default());
+        let state = Arc::new(Mutex::new(SystemState {
+            master_volume: 0.5,
+            ..Default::default()
+        }));
+        let published = Arc::new(Mutex::new(PublishedState {
+            seq: 0,
+            snap: Arc::clone(&original),
+        }));
+        let seq = Arc::new(AtomicU64::new(0));
+
+        publish_snapshot(&state, &published, &seq);
+        assert_eq!(original.master_volume, 0.0);
+        let snap = {
+            let mut slot = published.lock().unwrap();
+            assert_eq!(slot.seq, 1);
+            assert_eq!(slot.snap.master_volume, 0.5);
+            let stale = Arc::new(SystemState::default());
+            assert!(Arc::ptr_eq(&slot.replace_if_current(0, Arc::clone(&stale)), &stale));
+            assert_eq!(slot.seq, 1);
+            Arc::clone(&slot.snap)
+        };
+        state.lock().unwrap().master_volume = 0.75;
+        publish_snapshot(&state, &published, &seq);
+        assert_eq!(snap.master_volume, 0.5);
+        let slot = published.lock().unwrap();
+        assert_eq!(slot.seq, 2);
+        assert_eq!(slot.snap.master_volume, 0.75);
+    }
+
+    #[test]
+    fn wifi_action_guard_excludes_reentry_and_releases_on_drop() {
+        let guard = WifiActionGuard::try_acquire().expect("initial Wi-Fi action");
+        assert!(WifiActionGuard::try_acquire().is_none());
+        drop(guard);
+        assert!(WifiActionGuard::try_acquire().is_some());
+    }
 
     #[test]
     fn coalesce_slider_commands_keeps_latest_volume_and_preserves_others() {

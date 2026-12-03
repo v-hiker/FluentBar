@@ -17,8 +17,8 @@ use crate::flyouts::{PopupCursor, PopupEvent, PopupHost};
 use crate::i18n::{strings, Lang};
 use crate::native::{shell_open, MonitorDesc};
 use crate::render::{
-    brush, draw_flyout_surface, draw_text, draw_text_clipped, fill_round_rect,
-    make_scaled_center_text_format, stroke_round_rect, HitRect, RenderEngine, Rgba, ThemePalette,
+    brush, draw_text, draw_text_clipped, fill_round_rect, make_scaled_center_text_format,
+    stroke_round_rect, HitRect, RenderEngine, Rgba, ThemePalette,
 };
 use crate::taskbar::window::format_clock_string;
 
@@ -924,6 +924,14 @@ impl CalendarFlyout {
         })
     }
 
+    pub fn is_animating(&self) -> bool {
+        self.host.is_animating()
+    }
+
+    pub fn tick_vsync(&mut self) -> bool {
+        self.host.tick_vsync()
+    }
+
     pub fn show(&mut self, engine: &RenderEngine, cfg: &Config, anchor: POINT, mon: &MonitorDesc) {
         let st = unsafe { GetLocalTime() };
         self.host.begin_show_round();
@@ -1019,18 +1027,23 @@ impl CalendarFlyout {
             (pref_w, pref_h)
         };
 
-        let pal = ThemePalette::from_config(cfg);
+        let pal = ThemePalette::for_flyout(cfg);
         let s = strings(lang);
         let dark = cfg.is_dark();
         self.hits.clear();
         self.day_hit_rects.clear();
 
         self.host.begin_draw();
+        self.host.draw_surface(
+            w as f32,
+            h as f32,
+            pal.flyout_tint,
+            &pal,
+            cfg.effective_flyout_material(),
+        );
         let dc = &self.host.surface.dc;
         let wf = w as f32;
         let hf = h as f32;
-
-        draw_flyout_surface(dc, wf, hf, pal.flyout_tint, &pal, cfg.material);
 
         match self.view {
             CalView::Almanac => {

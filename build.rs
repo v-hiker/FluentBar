@@ -7,6 +7,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=assets/batten.rc");
     println!("cargo:rerun-if-changed=assets/batten.ico");
+    println!("cargo:rerun-if-changed=assets/batten.manifest");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-env-changed=WINDRES");
 

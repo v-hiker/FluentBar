@@ -21,7 +21,7 @@ pub enum EntryKind {
     Folder,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchEntry {
     pub name: String,
     pub subtitle: String,
@@ -31,7 +31,7 @@ pub struct SearchEntry {
     pub installed_secs: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecentEntry {
     pub name: String,
     pub subtitle: String,
@@ -244,6 +244,35 @@ fn resolve_uwp_install_secs(
 }
 
 impl IndexStore {
+    pub(crate) fn update_apps_and_recent(
+        &mut self,
+        apps: Vec<SearchEntry>,
+        recent: Vec<RecentEntry>,
+    ) -> bool {
+        let mut changed = false;
+        if self.apps.as_ref() != apps.as_slice() {
+            self.apps = apps.into();
+            changed = true;
+        }
+        if self.recent.as_ref() != recent.as_slice() {
+            self.recent = recent.into();
+            changed = true;
+        }
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        changed
+    }
+
+    pub(crate) fn update_files(&mut self, files: Vec<SearchEntry>) -> bool {
+        if self.files.as_ref() == files.as_slice() {
+            return false;
+        }
+        self.files = files.into();
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
     pub fn start_background(notify_hwnd: Option<HWND>) -> Arc<Mutex<Self>> {
         let store = Arc::new(Mutex::new(Self::default()));
         let bg = Arc::clone(&store);
@@ -256,22 +285,21 @@ impl IndexStore {
                 let apps = scan_start_menu_apps();
                 let recent = scan_recent_items(12);
                 LAST_APPS_SCAN_SECS.store(current_unix_secs(), Ordering::Relaxed);
-                if let Ok(mut g) = bg.lock() {
-                    g.apps = apps.into();
-                    g.recent = recent.into();
-                    g.generation = g.generation.wrapping_add(1);
-                }
-                if raw != 0 {
+                let changed = bg
+                    .lock()
+                    .map(|mut g| g.update_apps_and_recent(apps, recent))
+                    .unwrap_or(false);
+                if changed && raw != 0 {
                     unsafe {
                         let _ = PostMessageW(HWND(raw as *mut _), WM_APP_INDEX_UPDATED, WPARAM(0), LPARAM(0));
                     }
                 }
                 let files = scan_user_files();
-                if let Ok(mut g) = bg.lock() {
-                    g.files = files.into();
-                    g.generation = g.generation.wrapping_add(1);
-                }
-                if raw != 0 {
+                let files_changed = bg
+                    .lock()
+                    .map(|mut g| g.update_files(files))
+                    .unwrap_or(false);
+                if files_changed && raw != 0 {
                     unsafe {
                         let _ = PostMessageW(HWND(raw as *mut _), WM_APP_INDEX_UPDATED, WPARAM(0), LPARAM(0));
                     }
@@ -301,12 +329,11 @@ impl IndexStore {
                     let apps = scan_start_menu_apps();
                     let recent = scan_recent_items(12);
                     LAST_APPS_SCAN_SECS.store(current_unix_secs(), Ordering::Relaxed);
-                    if let Ok(mut g) = bg.lock() {
-                        g.apps = apps.into();
-                        g.recent = recent.into();
-                        g.generation = g.generation.wrapping_add(1);
-                    }
-                    if raw != 0 {
+                    let changed = bg
+                        .lock()
+                        .map(|mut g| g.update_apps_and_recent(apps, recent))
+                        .unwrap_or(false);
+                    if changed && raw != 0 {
                         unsafe {
                             let _ = PostMessageW(HWND(raw as *mut _), WM_APP_INDEX_UPDATED, WPARAM(0), LPARAM(0));
                         }
@@ -362,19 +389,29 @@ impl IndexStore {
     }
 
     pub fn search(&self, query: &str, max_results: usize) -> Vec<SearchEntry> {
+        if max_results == 0 {
+            return Vec::new();
+        }
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return self.apps.iter().take(max_results).cloned().collect();
         }
-        let mut scored: Vec<(i32, &SearchEntry)> = Vec::new();
-        for entry in self.apps.iter().chain(self.files.iter()) {
+        let mut scored = Vec::new();
+        for (position, entry) in self.apps.iter().chain(self.files.iter()).enumerate() {
             if let Some(s) = fuzzy_score(&entry.name, &q) {
                 let bonus = if entry.kind == EntryKind::App { 25 } else { 0 };
-                scored.push((s + bonus, entry));
+                scored.push((s + bonus, entry.name.len(), position, entry));
             }
         }
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.name.len().cmp(&b.1.name.len())));
-        scored.into_iter().take(max_results).map(|(_, e)| e.clone()).collect()
+        let rank = |a: &(i32, usize, usize, &SearchEntry), b: &(i32, usize, usize, &SearchEntry)| {
+            b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+        };
+        if scored.len() > max_results {
+            scored.select_nth_unstable_by(max_results, rank);
+            scored.truncate(max_results);
+        }
+        scored.sort_unstable_by(rank);
+        scored.into_iter().map(|(_, _, _, entry)| entry.clone()).collect()
     }
 }
 
@@ -944,6 +981,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn search_top_results_preserve_original_tie_order() {
+        let entry = |path: &str, kind| SearchEntry {
+            name: "Note".into(), subtitle: String::new(), path: PathBuf::from(path),
+            kind, initial: 'N', installed_secs: 0,
+        };
+        let index = IndexStore {
+            apps: vec![entry("second.lnk", EntryKind::App), entry("first.lnk", EntryKind::App)].into(),
+            files: vec![entry("note.txt", EntryKind::File)].into(),
+            ..Default::default()
+        };
+        assert_eq!(index.search("note", 1)[0].path, Path::new("second.lnk"));
+        assert_eq!(index.search("note", 2)[1].path, Path::new("first.lnk"));
+        assert_eq!(index.search("note", 8)[2].path, Path::new("note.txt"));
+        assert!(index.search("note", 0).is_empty());
+    }
+
+    #[test]
     fn math_fuzzy_and_pinyin_work() {
         assert!((eval_math("128 * 1.15").unwrap() - 147.2).abs() < 1e-6);
         assert!((eval_math("(100 + 20) / 4").unwrap() - 30.0).abs() < 1e-6);
@@ -1025,5 +1079,45 @@ mod tests {
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[0].name, "NewApp");
         assert_eq!(recent[1].name, "MidApp");
+    }
+
+    #[test]
+    fn unchanged_index_refresh_keeps_generation_and_arc_pointers() {
+        let make_app = |name: &str, secs: u64| SearchEntry {
+            name: name.into(),
+            subtitle: "App".into(),
+            path: PathBuf::from(format!("C:\\{name}.lnk")),
+            kind: EntryKind::App,
+            initial: 'A',
+            installed_secs: secs,
+        };
+        let make_recent = |name: &str| RecentEntry {
+            name: name.into(),
+            subtitle: "Doc".into(),
+            path: PathBuf::from(format!("C:\\{name}.txt")),
+            is_app: false,
+            modified_secs: 100,
+        };
+        let mut store = IndexStore::default();
+        assert!(store.update_apps_and_recent(vec![make_app("Alpha", 10)], vec![make_recent("Notes")]));
+        let gen_after_init = store.generation;
+        let apps_ptr = Arc::as_ptr(&store.apps);
+        let recent_ptr = Arc::as_ptr(&store.recent);
+
+        assert!(!store.update_apps_and_recent(vec![make_app("Alpha", 10)], vec![make_recent("Notes")]));
+        assert_eq!(store.generation, gen_after_init);
+        assert_eq!(Arc::as_ptr(&store.apps), apps_ptr);
+        assert_eq!(Arc::as_ptr(&store.recent), recent_ptr);
+
+        assert!(store.update_files(vec![make_app("Readme", 0)]));
+        let files_ptr = Arc::as_ptr(&store.files);
+        let gen_after_files = store.generation;
+        assert!(!store.update_files(vec![make_app("Readme", 0)]));
+        assert_eq!(store.generation, gen_after_files);
+        assert_eq!(Arc::as_ptr(&store.files), files_ptr);
+
+        assert!(store.update_apps_and_recent(vec![make_app("Alpha", 20)], vec![make_recent("Notes")]));
+        assert_eq!(store.generation, gen_after_files + 1);
+        assert_ne!(Arc::as_ptr(&store.apps), apps_ptr);
     }
 }
