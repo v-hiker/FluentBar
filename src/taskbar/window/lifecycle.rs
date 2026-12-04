@@ -1337,7 +1337,7 @@ impl TaskbarManager {
             if geom_changed && cfg.auto_hide && !bar.auto_hidden && !bar.hidden_for_fullscreen {
                 sync_bar_auto_hide_transform(bar, cfg, true);
             }
-            let bar_vis = bars_active && !bar.hidden_for_fullscreen && !bar.auto_hidden;
+            let bar_vis = bars_active && bar_is_effectively_visible(bar);
             let want_bd_vis = bar_vis && bar_needs_backdrop_host(cfg) && bar.rounded_backdrop.is_some();
             if was_bd_vis != want_bd_vis {
                 bd_toggled.push(idx);
@@ -1364,7 +1364,7 @@ impl TaskbarManager {
                     None
                 };
                 unsafe {
-                    let vis = bars_active && !self.bars[idx].hidden_for_fullscreen && !self.bars[idx].auto_hidden;
+                    let vis = bars_active && bar_is_effectively_visible(&self.bars[idx]);
                     enforce_bar_z_order(&self.bars[idx], cfg, vis, above_anchor);
                 }
             }
@@ -1377,11 +1377,13 @@ impl TaskbarManager {
             self.last_plugin_slot = None;
         }
         if (geom_changed_any || !bd_toggled.is_empty()) && !crate::native::is_screenshot_overlay_active() {
-            self.plugins.keep_above_bar();
             let host_anchor = self.host_overlay_above_anchor();
             if let Some(host_bar) = self.bars.get(proxy_host_idx).or_else(|| self.bars.first()) {
+                let host_vis = bars_active && bar_is_effectively_visible(host_bar);
+                if host_vis {
+                    self.plugins.keep_above_bar();
+                }
                 if let Some(proxy) = &self.tray_proxy {
-                    let host_vis = !host_bar.hidden_for_fullscreen && !host_bar.auto_hidden;
                     proxy.set_visible(host_vis);
                     if host_vis {
                         proxy.keep_topmost(true, bar_bottom_visible_hwnd(host_bar, cfg));
@@ -1394,7 +1396,7 @@ impl TaskbarManager {
                             );
                         }
                     }
-                } else if !host_bar.hidden_for_fullscreen && !host_bar.auto_hidden {
+                } else if host_vis {
                     if let Some(ah) = self.plugins.primary_overlay_anchor() {
                         unsafe {
                             enforce_bar_z_order(host_bar, cfg, true, Some(ah));
@@ -1459,7 +1461,7 @@ impl TaskbarManager {
                 };
                 let was_bd_vis = unsafe { IsWindowVisible(bar.backdrop_hwnd).as_bool() };
                 sync_bar_backdrop(bar, &geom, cfg);
-                let bar_vis = bars_active && !bar.hidden_for_fullscreen && !bar.auto_hidden;
+                let bar_vis = bars_active && bar_is_effectively_visible(bar);
                 let want_bd = bar_vis && bar_needs_backdrop_host(cfg) && bar.rounded_backdrop.is_some();
                 if want_bd != was_bd_vis {
                     z_toggle_bars.push((idx, bar_vis));
@@ -1602,7 +1604,7 @@ impl TaskbarManager {
                     .as_ref()
                     .zip(self.bars.get(host_idx).or_else(|| self.bars.first()))
                 {
-                    let host_vis = self.bars_active() && !host_bar.hidden_for_fullscreen && !host_bar.auto_hidden;
+                    let host_vis = self.bars_active() && bar_is_effectively_visible(host_bar);
                     p.set_visible(host_vis);
                     if host_vis {
                         p.keep_topmost(true, bar_bottom_visible_hwnd(host_bar, cfg));
@@ -1695,6 +1697,7 @@ impl TaskbarManager {
                 }
                 if (was_hidden || unsafe { !IsWindowVisible(b.overlay_hwnd).as_bool() })
                     && !b.hidden_for_fullscreen
+                    && b.pre_hidden_for_fullscreen_until.is_none()
                 {
                     if b_idx == proxy_host_idx {
                         if let Some(proxy) = &self.tray_proxy {
@@ -1828,7 +1831,7 @@ impl TaskbarManager {
         if self.bars_active() {
             let proxy_host_idx = self.tray_host_bar_idx().unwrap_or(0);
             for idx in 0..self.bars.len() {
-                let show_bar = !self.bars[idx].hidden_for_fullscreen && !self.bars[idx].auto_hidden;
+                let show_bar = bar_is_effectively_visible(&self.bars[idx]);
                 if idx == proxy_host_idx {
                     if let Some(proxy) = &self.tray_proxy {
                         proxy.set_visible(show_bar);
@@ -1846,7 +1849,13 @@ impl TaskbarManager {
                     enforce_bar_z_order(&self.bars[idx], &self.cfg, show_bar, anchor);
                 }
             }
-            if !crate::native::is_screenshot_overlay_active() {
+            if !crate::native::is_screenshot_overlay_active()
+                && self
+                    .bars
+                    .get(proxy_host_idx)
+                    .or_else(|| self.bars.first())
+                    .is_some_and(bar_is_effectively_visible)
+            {
                 self.plugins.keep_above_bar();
             }
         }

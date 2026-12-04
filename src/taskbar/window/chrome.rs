@@ -934,6 +934,11 @@ pub(super) fn bar_bottom_visible_hwnd(bar: &BarViewState, cfg: &Config) -> HWND 
     }
 }
 
+#[inline]
+pub(super) fn bar_is_effectively_visible(bar: &BarViewState) -> bool {
+    !bar.hidden_for_fullscreen && !bar.auto_hidden && bar.pre_hidden_for_fullscreen_until.is_none()
+}
+
 pub(super) fn clear_bar_transient_hover(bar: &mut BarViewState) {
     bar.hovered_control = None;
     bar.pressed_control = None;

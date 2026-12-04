@@ -833,6 +833,15 @@ impl TaskbarManager {
                 if (changed_hide || restore_topmost_after_pre_hide) && !hide_fs {
                     need_render = true;
                 }
+            } else if should_rehide_leaked_fullscreen_bar(
+                hide_fs,
+                self.bars[idx].hidden_for_fullscreen,
+                unsafe { IsWindowVisible(self.bars[idx].overlay_hwnd).as_bool() },
+                unsafe { IsWindowVisible(self.bars[idx].backdrop_hwnd).as_bool() },
+            ) {
+                unsafe {
+                    enforce_bar_z_order(&self.bars[idx], &self.cfg, false, None);
+                }
             }
         }
         TRACKED_FS_HWND.store(tracked_fs_raw, Ordering::Relaxed);
@@ -1362,7 +1371,14 @@ impl TaskbarManager {
                 }
             }
             if any_revealed {
-                self.plugins.keep_above_bar();
+                if self
+                    .bars
+                    .get(proxy_host_idx)
+                    .or_else(|| self.bars.first())
+                    .is_some_and(bar_is_effectively_visible)
+                {
+                    self.plugins.keep_above_bar();
+                }
                 self.wake_vsync();
             }
             if need_render && !self.is_animating {
@@ -1396,8 +1412,7 @@ impl TaskbarManager {
         let now = Instant::now();
         let mut any_changed = false;
         for bar in &mut self.bars {
-            if bar.hidden_for_fullscreen
-                || bar.auto_hidden
+            if !bar_is_effectively_visible(bar)
                 || !bar.first_frame_presented
                 || bar.hovered_slot.is_some()
                 || bar.drag_active
@@ -1663,9 +1678,10 @@ impl TaskbarManager {
             return;
         }
         let host_idx = self.tray_host_bar_idx().unwrap_or(0);
-        let any_visible = self.bars.iter().any(|b| {
-            !b.hidden_for_fullscreen && !b.auto_hidden && b.pre_hidden_for_fullscreen_until.is_none()
-        });
+        let vis_state = compute_slow_tick_bar_visibility(
+            self.bars.iter().map(bar_is_effectively_visible),
+            host_idx,
+        );
 
         if self.cfg.hide_native_taskbar {
             let mut need_self_tray_sync = false;
@@ -1691,7 +1707,7 @@ impl TaskbarManager {
             if need_self_tray_sync {
                 self.queue_self_tray_sync_if_missing();
             }
-            if any_visible {
+            if vis_state.host_visible {
                 let pmon = self.bars.get(host_idx).or_else(|| self.bars.first()).map(|b| b.mon.clone());
                 let proxy_hwnd = self.tray_proxy.as_ref().map(|p| p.hwnd);
                 self.plugins
@@ -1719,7 +1735,7 @@ impl TaskbarManager {
             }
         }
 
-        if !any_visible {
+        if !vis_state.any_visible {
             if need_render {
                 for b in &mut self.bars {
                     b.needs_render = true;
@@ -1745,7 +1761,7 @@ impl TaskbarManager {
         let any_flyout_open = self.open_flyouts.any_open()
             || self.tray_overflow.as_ref().map(|p| p.visible).unwrap_or(false)
             || self.app_overflow.as_ref().map(|p| p.visible).unwrap_or(false);
-        if any_visible && !screenshot_active && !any_flyout_open && self.bars_active() {
+        if vis_state.host_visible && !screenshot_active && !any_flyout_open && self.bars_active() {
             let host_bar_ref = self.bars.get(host_idx).or_else(|| self.bars.first());
             let bar_protected = host_bar_ref.is_some_and(|hb| {
                 let bar_rc = RECT {
@@ -1799,7 +1815,7 @@ impl TaskbarManager {
                     }
                 }
             }
-        } else if any_visible && !screenshot_active && any_flyout_open && self.bars_active() {
+        } else if vis_state.host_visible && !screenshot_active && any_flyout_open && self.bars_active() {
             let host_bar_ref = self.bars.get(host_idx).or_else(|| self.bars.first());
             if let (Some(hb), Some(anchor)) = (host_bar_ref, above_anchor_now) {
                 if unsafe {
@@ -1839,11 +1855,7 @@ impl TaskbarManager {
         if !screenshot_active && self.bars_active() {
             let want_bd = bar_needs_backdrop_host(&self.cfg);
             for (idx, bar) in self.bars.iter().enumerate() {
-                if idx == host_idx
-                    || bar.hidden_for_fullscreen
-                    || bar.auto_hidden
-                    || bar.pre_hidden_for_fullscreen_until.is_some()
-                {
+                if idx == host_idx || !bar_is_effectively_visible(bar) {
                     continue;
                 }
                 let bar_rc = RECT {

@@ -202,20 +202,20 @@ pub fn current_version_changelog(lang: Lang) -> (&'static str, &'static [&'stati
         (
             concat!("Batten v", env!("CARGO_PKG_VERSION"), " · 稳定版"),
             &[
-                "• 统一所有任务栏与浮窗共用线程级 WinRT Composition 合成会话与 HostBackdropBrush，并将设置界面与任务栏主控按职责拆分为清晰子模块。",
-                "• 全面加固系统稳定性：修复 Win32 内存缓冲区对齐、SEH/COM/Wlan 句柄生命周期、窗口重入锁、模态框借用冲突、命令注入防护及配置/更新原子落盘。",
-                "• 优化热路径与渲染性能：引入全屏/托盘增量过滤、系统监控与通知文本/图标缓存、虚拟桌面接口复用，并在提醒动画静止间隙自动休眠 VSync 降耗。",
-                "• 打磨高分屏与动效细节：补齐悬浮任务栏与窗口最小化/还原形变的 HiDPI 缩放、溢出浮窗双层缩放轴心对齐、任务视图多屏同步无闪烁显现及快捷设置标题滑入裁剪。",
+                "• 修复多屏环境下主屏全屏播放视频时，因慢定时器误用全局可见性导致主任务栏被重新拉出并持续遮挡视频的问题。",
+                "• 为全屏隐藏任务栏增加漏显自愈与插件置顶守卫，确保全屏期间宿主栏与第三方组件不会意外浮出。",
+                "• 结合 DWM 可见边框改进保留工作区下的全屏播放器识别，并优化多窗口背景 Z 序扫描计数。",
+                "• 继承 v0.0.10 共享 WinRT Composition 会话、模块化重构及系统稳定性与性能优化。",
             ],
         )
     } else {
         (
             concat!("Batten v", env!("CARGO_PKG_VERSION"), " · Stable"),
             &[
-                "• Unified per-window WinRT Composition sessions and HostBackdropBrush per UI thread, and modularized Settings UI and Taskbar Window subsystems.",
-                "• Hardened stability across Win32 buffer alignment, SEH/COM/WLAN RAII cleanup, re-entrancy/modal locking, toast launch sanitization, and atomic persistence.",
-                "• Optimized hot paths and idle power draw with fullscreen/tray pre-filtering, telemetry/notification/VDM caches, and VSync sleep during attention bounce rests.",
-                "• Refined HiDPI blur & warp geometry scaling, aligned overflow popup dual-layer pivots, synchronized multi-monitor Task View cloaked reveal, and Quick Settings header clipping.",
+                "• Fixed a multi-monitor regression where slow_tick used global bar visibility for the host taskbar watchdog, re-showing the primary taskbar over fullscreen videos.",
+                "• Added self-healing hide enforcement for fullscreen-hidden taskbars and tightened host-visibility guards around third-party plugin Z-order promotion.",
+                "• Improved fullscreen detection for maximized framed players spanning reserved work areas via DWM extended frame bounds and refined background Z-scan budgeting.",
+                "• Includes the shared WinRT Composition session, modular refactor, and stability/performance overhaul from v0.0.10.",
             ],
         )
     }

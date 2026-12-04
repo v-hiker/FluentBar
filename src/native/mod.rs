@@ -29,9 +29,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
-    DWMWA_CLOAKED, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_HOSTBACKDROPBRUSH,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW,
-    DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_HOSTBACKDROPBRUSH, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW,
@@ -2685,6 +2686,47 @@ fn is_maximized_framed_window(maximized: bool, style: u32) -> bool {
     maximized && ((style & WS_CAPTION.0) == WS_CAPTION.0 || (style & WS_THICKFRAME.0) != 0)
 }
 
+pub(crate) fn monitor_has_reserved_work_area(mon_bounds: RECT, work_area: RECT) -> bool {
+    work_area.right > work_area.left
+        && work_area.bottom > work_area.top
+        && ((work_area.left - mon_bounds.left) >= 16
+            || (work_area.top - mon_bounds.top) >= 16
+            || (mon_bounds.right - work_area.right) >= 16
+            || (mon_bounds.bottom - work_area.bottom) >= 16)
+}
+
+pub(crate) fn is_maximized_non_fullscreen_window(
+    maximized: bool,
+    style: u32,
+    visible_rc: RECT,
+    mon_bounds: RECT,
+    work_area: RECT,
+) -> bool {
+    if !is_maximized_framed_window(maximized, style) {
+        return false;
+    }
+    !(monitor_has_reserved_work_area(mon_bounds, work_area)
+        && rect_covers_monitor_bounds(visible_rc, mon_bounds))
+}
+
+unsafe fn window_visible_bounds(hwnd: HWND, fallback: RECT) -> RECT {
+    let mut ext = RECT::default();
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut ext as *mut _ as *mut _,
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok()
+        && ext.right > ext.left
+        && ext.bottom > ext.top
+    {
+        ext
+    } else {
+        fallback
+    }
+}
+
 pub(crate) fn rect_covers_monitor_bounds(rc: RECT, mon_bounds: RECT) -> bool {
     rc.left <= mon_bounds.left + 2
         && rc.top <= mon_bounds.top + 2
@@ -2760,14 +2802,27 @@ unsafe fn window_class_and_exe_if_fullscreen_candidate(hwnd: HWND) -> Option<(u3
     Some((style, ex_style, rc))
 }
 
-unsafe fn hwnd_looks_fullscreen_on_monitor(hwnd: HWND, mon: &MonitorDesc) -> bool {
+unsafe fn hwnd_looks_fullscreen_on_monitor_with_work_area(
+    hwnd: HWND,
+    mon: &MonitorDesc,
+    work_area: RECT,
+) -> bool {
     let Some((style, _ex_style, rc)) = window_class_and_exe_if_fullscreen_candidate(hwnd) else {
         return false;
     };
     if !rect_covers_monitor_bounds(rc, mon.bounds) {
         return false;
     }
-    !is_maximized_framed_window(IsZoomed(hwnd).as_bool(), style)
+    let maximized = IsZoomed(hwnd).as_bool();
+    if !is_maximized_framed_window(maximized, style) {
+        return true;
+    }
+    let visible_rc = window_visible_bounds(hwnd, rc);
+    !is_maximized_non_fullscreen_window(maximized, style, visible_rc, mon.bounds, work_area)
+}
+
+unsafe fn hwnd_looks_fullscreen_on_monitor(hwnd: HWND, mon: &MonitorDesc) -> bool {
+    hwnd_looks_fullscreen_on_monitor_with_work_area(hwnd, mon, mon.work_area())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2796,9 +2851,10 @@ pub fn active_fullscreen_hwnd_on_monitor_ex(
     mon: &MonitorDesc,
     allow_background_z_scan: bool,
 ) -> Option<HWND> {
+    let work_area = mon.work_area();
     unsafe {
         let fg = GetForegroundWindow();
-        if hwnd_looks_fullscreen_on_monitor(fg, mon) {
+        if hwnd_looks_fullscreen_on_monitor_with_work_area(fg, mon, work_area) {
             return Some(fg);
         }
         if !fg.0.is_null()
@@ -2839,16 +2895,30 @@ pub fn active_fullscreen_hwnd_on_monitor_ex(
             while !cur.0.is_null() && walked < 4096 && inspected_visible < 128 {
                 walked += 1;
                 if IsWindowVisible(cur).as_bool() && !IsIconic(cur).as_bool() {
-                    inspected_visible += 1;
                     let mut rc_pre = RECT::default();
                     if GetWindowRect(cur, &mut rc_pre).is_ok()
                         && rect_intersects_monitor_meaningfully(rc_pre, mon.bounds)
                     {
+                        inspected_visible += 1;
                         if let Some((style, ex_style, rc)) = window_class_and_exe_if_fullscreen_candidate(cur) {
                             if rect_intersects_monitor_meaningfully(rc, mon.bounds) {
+                                let covers_mon = rect_covers_monitor_bounds(rc, mon.bounds);
+                                let maximized = IsZoomed(cur).as_bool();
+                                let is_max_non_fs = if covers_mon && is_maximized_framed_window(maximized, style) {
+                                    let visible_rc = window_visible_bounds(cur, rc);
+                                    is_maximized_non_fullscreen_window(
+                                        maximized,
+                                        style,
+                                        visible_rc,
+                                        mon.bounds,
+                                        work_area,
+                                    )
+                                } else {
+                                    is_maximized_framed_window(maximized, style)
+                                };
                                 let step = classify_fullscreen_z_scan_window(
-                                    rect_covers_monitor_bounds(rc, mon.bounds),
-                                    is_maximized_framed_window(IsZoomed(cur).as_bool(), style),
+                                    covers_mon,
+                                    is_max_non_fs,
                                     (ex_style & WS_EX_TOPMOST.0) != 0,
                                     cur == fg,
                                 );
@@ -6114,6 +6184,52 @@ mod tests {
                 | windows::Win32::UI::WindowsAndMessaging::WS_MAXIMIZEBOX.0
         ));
         assert!(!is_maximized_framed_window(false, WS_THICKFRAME.0));
+    }
+
+    #[test]
+    fn maximized_framed_fullscreen_covering_reserved_work_area_is_detected() {
+        let mon = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
+        let reserved_work = RECT { left: 0, top: 0, right: 3840, bottom: 2064 };
+        let unreserved_work = mon;
+
+        assert!(monitor_has_reserved_work_area(mon, reserved_work));
+        assert!(!monitor_has_reserved_work_area(mon, unreserved_work));
+
+        assert!(is_maximized_non_fullscreen_window(
+            true,
+            WS_CAPTION.0 | WS_THICKFRAME.0,
+            reserved_work,
+            mon,
+            reserved_work,
+        ));
+        assert!(!is_maximized_non_fullscreen_window(
+            true,
+            WS_CAPTION.0 | WS_THICKFRAME.0,
+            mon,
+            mon,
+            reserved_work,
+        ));
+        assert!(is_maximized_non_fullscreen_window(
+            true,
+            WS_CAPTION.0 | WS_THICKFRAME.0,
+            mon,
+            mon,
+            unreserved_work,
+        ));
+        assert!(!is_maximized_non_fullscreen_window(
+            true,
+            WS_POPUP.0,
+            mon,
+            mon,
+            unreserved_work,
+        ));
+        assert!(!is_maximized_non_fullscreen_window(
+            false,
+            WS_CAPTION.0 | WS_THICKFRAME.0,
+            mon,
+            mon,
+            unreserved_work,
+        ));
     }
 
     #[test]

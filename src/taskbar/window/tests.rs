@@ -828,6 +828,51 @@ use crate::config::SysMonitorLayout;
     }
 
     #[test]
+    fn slow_tick_separates_host_bar_visibility_from_secondary_bar_visibility() {
+        assert_eq!(
+            compute_slow_tick_bar_visibility([false, true], 0),
+            SlowTickBarVisibility {
+                host_visible: false,
+                any_visible: true,
+            }
+        );
+        assert_eq!(
+            compute_slow_tick_bar_visibility([true, false], 0),
+            SlowTickBarVisibility {
+                host_visible: true,
+                any_visible: true,
+            }
+        );
+        assert_eq!(
+            compute_slow_tick_bar_visibility([false, false], 0),
+            SlowTickBarVisibility {
+                host_visible: false,
+                any_visible: false,
+            }
+        );
+        assert_eq!(
+            compute_slow_tick_bar_visibility([true, false], 1),
+            SlowTickBarVisibility {
+                host_visible: false,
+                any_visible: true,
+            }
+        );
+        assert_eq!(
+            compute_slow_tick_bar_visibility(std::iter::empty::<bool>(), 0),
+            SlowTickBarVisibility {
+                host_visible: false,
+                any_visible: false,
+            }
+        );
+
+        assert!(should_rehide_leaked_fullscreen_bar(true, true, true, false));
+        assert!(should_rehide_leaked_fullscreen_bar(true, true, false, true));
+        assert!(!should_rehide_leaked_fullscreen_bar(true, true, false, false));
+        assert!(!should_rehide_leaked_fullscreen_bar(true, false, true, true));
+        assert!(!should_rehide_leaked_fullscreen_bar(false, true, true, true));
+    }
+
+    #[test]
     fn taskbar_blank_context_menu_puts_task_manager_top_and_removes_win_settings() {
         let s = crate::i18n::strings(Lang::ZhCn);
         let items = TaskbarManager::build_taskbar_blank_menu_items(s);

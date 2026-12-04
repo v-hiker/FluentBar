@@ -302,7 +302,14 @@ impl TaskbarManager {
         }
         if any_revealed {
             self.extend_fullscreen_transition_grace(Duration::from_millis(360));
-            self.plugins.keep_above_bar();
+            if self
+                .bars
+                .get(proxy_host_idx)
+                .or_else(|| self.bars.first())
+                .is_some_and(bar_is_effectively_visible)
+            {
+                self.plugins.keep_above_bar();
+            }
             self.wake_vsync();
             self.render_all();
         }

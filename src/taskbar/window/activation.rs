@@ -258,6 +258,43 @@ pub(crate) fn should_hold_fullscreen_pre_hide(
     within_deadline && target_matches_or_iconic && fg_is_chrome_or_target
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SlowTickBarVisibility {
+    pub host_visible: bool,
+    pub any_visible: bool,
+}
+
+pub(crate) fn compute_slow_tick_bar_visibility(
+    bars_visible: impl IntoIterator<Item = bool>,
+    host_idx: usize,
+) -> SlowTickBarVisibility {
+    let mut first: Option<bool> = None;
+    let mut host: Option<bool> = None;
+    let mut any_visible = false;
+    for (idx, vis) in bars_visible.into_iter().enumerate() {
+        if idx == 0 {
+            first = Some(vis);
+        }
+        if idx == host_idx {
+            host = Some(vis);
+        }
+        any_visible |= vis;
+    }
+    SlowTickBarVisibility {
+        host_visible: host.or(first).unwrap_or(false),
+        any_visible,
+    }
+}
+
+pub(crate) fn should_rehide_leaked_fullscreen_bar(
+    hide_fs: bool,
+    already_hidden_for_fs: bool,
+    overlay_visible: bool,
+    backdrop_visible: bool,
+) -> bool {
+    hide_fs && already_hidden_for_fs && (overlay_visible || backdrop_visible)
+}
+
 pub(crate) fn update_outside_corridor_thumb_dwell(
     current: Option<(usize, usize, Instant, Duration)>,
     bar_idx: usize,
