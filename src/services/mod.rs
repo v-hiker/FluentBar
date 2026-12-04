@@ -660,7 +660,7 @@ impl ServiceHub {
         let svc_thread = std::thread::Builder::new()
             .name("batten-services".into())
             .spawn(move || unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let _com = ComMtaGuard::initialize();
 
                 let post_update = || {
                     publish_and_post(
@@ -763,7 +763,6 @@ impl ServiceHub {
                                     );
                                 }
                                 bluetooth::refresh(&state_bg);
-                                bluetooth::reconcile_state_audio(&state_bg);
                                 wifi::refresh(&state_bg);
                                 brightness::refresh(&state_bg);
                                 notifications::refresh(&state_bg);
@@ -771,7 +770,6 @@ impl ServiceHub {
                             }
                             ServiceCmd::RefreshBluetooth => {
                                 bluetooth::refresh(&state_bg);
-                                bluetooth::reconcile_state_audio(&state_bg);
                                 post_update();
                             }
                             ServiceCmd::ScanBluetooth => {
@@ -784,7 +782,7 @@ impl ServiceHub {
                                     let st_w = Arc::clone(&state_bg);
                                     let update = worker_update();
                                     std::thread::spawn(move || {
-                                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                                        let _com = ComMtaGuard::initialize();
                                         bluetooth::refresh_with_scan(&st_w);
                                         audio::refresh(&st_w);
                                         bluetooth::reconcile_state_audio(&st_w);
@@ -792,7 +790,6 @@ impl ServiceHub {
                                             g.bt_scanning = false;
                                         }
                                         update(&st_w);
-                                        CoUninitialize();
                                     });
                                 }
                             }
@@ -907,7 +904,7 @@ impl ServiceHub {
                                     let st_w = Arc::clone(&state_bg);
                                     let update = worker_update();
                                     std::thread::spawn(move || {
-                                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                                        let _com = ComMtaGuard::initialize();
                                         bluetooth::set_radio_power(on);
                                         for _ in 0..4 {
                                             std::thread::sleep(Duration::from_millis(350));
@@ -922,7 +919,6 @@ impl ServiceHub {
                                             g.bt_toggling = false;
                                         }
                                         update(&st_w);
-                                        CoUninitialize();
                                     });
                                 }
                             }
@@ -941,7 +937,7 @@ impl ServiceHub {
                                     let st_w = Arc::clone(&state_bg);
                                     let update = worker_update();
                                     std::thread::spawn(move || {
-                                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                                        let _com = ComMtaGuard::initialize();
                                         let _ok = bluetooth::perform_connection_toggle(
                                             addr, &name, &cid, is_audio, connect,
                                         );
@@ -949,7 +945,6 @@ impl ServiceHub {
                                             std::thread::sleep(Duration::from_millis(wait_ms));
                                             audio::refresh(&st_w);
                                             bluetooth::refresh(&st_w);
-                                            bluetooth::reconcile_state_audio(&st_w);
                                             update(&st_w);
                                             let reached = st_w
                                                 .lock()
@@ -981,9 +976,7 @@ impl ServiceHub {
                                         }
                                         audio::refresh(&st_w);
                                         bluetooth::refresh(&st_w);
-                                        bluetooth::reconcile_state_audio(&st_w);
                                         update(&st_w);
-                                        CoUninitialize();
                                     });
                                 }
                             }
@@ -1175,7 +1168,6 @@ impl ServiceHub {
                             audio::refresh_sessions_only(&state_bg);
                         }
                         bluetooth::refresh(&state_bg);
-                        bluetooth::reconcile_state_audio(&state_bg);
                         wifi::refresh_status_only(&state_bg);
                         last_slow_poll = Instant::now();
                         let next_sig = state_bg.lock().ok().map(|st| service_slow_sig(&st));
@@ -1197,7 +1189,6 @@ impl ServiceHub {
                     g.1 = true;
                     cv.notify_all();
                 }
-                CoUninitialize();
             })
             .ok();
 
@@ -1323,6 +1314,23 @@ impl Drop for ServiceHub {
         self.shutdown();
         if let Ok(mut g) = ACTIVE_HUBS.lock() {
             g.retain(|h| h.id != self.hub_id);
+        }
+    }
+}
+
+struct ComMtaGuard(bool);
+
+impl ComMtaGuard {
+    fn initialize() -> Self {
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() })
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        audio::clear_thread_cache();
+        if self.0 {
+            unsafe { CoUninitialize() };
         }
     }
 }

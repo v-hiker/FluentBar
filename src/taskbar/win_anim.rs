@@ -365,6 +365,7 @@ struct ActiveAnim {
     icon_local: RECT,
     overlay_w: f32,
     overlay_h: f32,
+    dpi_scale: f32,
     dock_bottom: bool,
     started: Instant,
     duration_ms: f32,
@@ -895,6 +896,12 @@ impl WindowAnimator {
             right: rc.right - union.left,
             bottom: rc.bottom - union.top,
         };
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let dpi_scale = if dpi >= 96 {
+            (dpi as f32 / 96.0).clamp(1.0, 3.0)
+        } else {
+            1.0
+        };
         let mut active = ActiveAnim {
             target: hwnd,
             foreground: TransitionForeground { last: foreground, handed_off: false },
@@ -914,6 +921,7 @@ impl WindowAnimator {
             icon_local: local(icon),
             overlay_w: width as f32,
             overlay_h: height as f32,
+            dpi_scale,
             dock_bottom: icon.top + icon.bottom >= win.top + win.bottom,
             started: Instant::now(),
             duration_ms: match (style, minimize) {
@@ -1095,14 +1103,31 @@ impl CaptureDib {
         let width = self.size.width as usize;
         let height = self.size.height as usize;
         let pixels = std::slice::from_raw_parts(self.bits, width * height);
-        // Ignore alpha and the window frame when detecting blank captures.
-        let mut inner = pixels
-            .chunks_exact(width)
-            .skip(height / 8)
-            .take(height - 2 * (height / 8))
-            .flat_map(|row| &row[width / 8..width - width / 8])
-            .map(|pixel| pixel & 0x00ff_ffff);
-        inner.next().is_some_and(|first| inner.any(|pixel| pixel != first))
+        // Sample a 16x16 interior grid (ignoring alpha & borders) instead of scanning every pixel.
+        let x_start = width / 8;
+        let x_end = width - width / 8;
+        let y_start = height / 8;
+        let y_end = height - height / 8;
+        let inner_w = x_end.saturating_sub(x_start);
+        let inner_h = y_end.saturating_sub(y_start);
+        if inner_w == 0 || inner_h == 0 {
+            return false;
+        }
+        let step_x = (inner_w / 16).max(1);
+        let step_y = (inner_h / 16).max(1);
+        let mut first = None;
+        for y in (y_start..y_end).step_by(step_y) {
+            let row = &pixels[y * width..y * width + width];
+            for x in (x_start..x_end).step_by(step_x) {
+                let rgb = row[x] & 0x00ff_ffff;
+                match first {
+                    None => first = Some(rgb),
+                    Some(prev) if rgb != prev => return true,
+                    Some(_) => {}
+                }
+            }
+        }
+        false
     }
 }
 
@@ -1216,9 +1241,11 @@ fn render_warp_frame(
     icon_f: (f32, f32, f32, f32),
     overlay_w: f32,
     overlay_h: f32,
+    dpi_scale: f32,
     dock_bottom: bool,
     restore: bool,
 ) -> windows::core::Result<()> {
+    let sc = dpi_scale.clamp(1.0, 3.0);
     let bmp_sz = unsafe { bmp.GetSize() };
     let bw = bmp_sz.width.max(1.0);
     let bh = bmp_sz.height.max(1.0);
@@ -1259,7 +1286,7 @@ fn render_warp_frame(
         let cur_w = (sr.right - sr.left).max(1.0);
         let cur_h = (sr.bottom - sr.top).max(1.0);
         let detach = smoothstep(0.0, 0.14, collapse);
-        let rad = (2.0 + 8.0 * detach).min((cur_w.min(cur_h) * 0.18).max(2.0));
+        let rad = ((2.0 + 8.0 * detach) * sc).min((cur_w.min(cur_h) * 0.18).max(2.0 * sc));
         let rrect = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: sr.left,
@@ -1280,10 +1307,10 @@ fn render_warp_frame(
         if let Some(ref mask) = mask_geo {
             let mut params = D2D1_LAYER_PARAMETERS1 {
                 contentBounds: D2D_RECT_F {
-                    left: sr.left - 1.0,
-                    top: sr.top - 1.0,
-                    right: sr.right + 1.0,
-                    bottom: sr.bottom + 1.0,
+                    left: sr.left - 1.0 * sc,
+                    top: sr.top - 1.0 * sc,
+                    right: sr.right + 1.0 * sc,
+                    bottom: sr.bottom + 1.0 * sc,
                 },
                 geometricMask: ManuallyDrop::new(Some(mask.clone())),
                 maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -1306,12 +1333,13 @@ fn render_warp_frame(
             right: bw,
             bottom: bh,
         };
+        let bleed = 0.75 * sc;
         let dst = if pushed_layer {
             D2D_RECT_F {
-                left: sr.left - 0.75,
-                top: sr.top - 0.75,
-                right: sr.right + 0.75,
-                bottom: sr.bottom + 0.75,
+                left: sr.left - bleed,
+                top: sr.top - bleed,
+                right: sr.right + bleed,
+                bottom: sr.bottom + bleed,
             }
         } else {
             D2D_RECT_F {
@@ -1342,7 +1370,7 @@ fn render_warp_frame(
                 unsafe {
                     surf.brush
                         .SetColor(&Rgba::new(255, 255, 255, edge_alpha).to_d2d());
-                    surf.dc.DrawGeometry(geo, &surf.brush, 0.85, None);
+                    surf.dc.DrawGeometry(geo, &surf.brush, 0.85 * sc, None);
                 }
             }
         }
@@ -1398,23 +1426,24 @@ fn render_warp_frame(
     let mask_geo: Option<ID2D1Geometry> = silhouette.as_ref().and_then(|g| g.cast().ok());
     let mut pushed_layer = false;
     if let Some(ref mask) = mask_geo {
+        let pad = 2.0 * sc;
         let cb_left = if min_x.is_finite() {
-            (min_x - 2.0).clamp(0.0, overlay_w)
+            (min_x - pad).clamp(0.0, overlay_w)
         } else {
             0.0
         };
         let cb_top = if min_y.is_finite() {
-            (min_y - 2.0).clamp(0.0, overlay_h)
+            (min_y - pad).clamp(0.0, overlay_h)
         } else {
             0.0
         };
         let cb_right = if max_x.is_finite() {
-            (max_x + 2.0).clamp(cb_left, overlay_w)
+            (max_x + pad).clamp(cb_left, overlay_w)
         } else {
             overlay_w
         };
         let cb_bottom = if max_y.is_finite() {
-            (max_y + 2.0).clamp(cb_top, overlay_h)
+            (max_y + pad).clamp(cb_top, overlay_h)
         } else {
             overlay_h
         };
@@ -1491,7 +1520,7 @@ fn render_warp_frame(
                 unsafe {
                     surf.brush
                         .SetColor(&Rgba::new(255, 255, 255, edge_alpha).to_d2d());
-                    surf.dc.DrawGeometry(geo, &surf.brush, 0.85, None);
+                    surf.dc.DrawGeometry(geo, &surf.brush, 0.85 * sc, None);
                 }
             }
         }
@@ -1557,6 +1586,7 @@ impl WindowAnimator {
                         icon_f,
                         w as f32,
                         h as f32 + 80.0,
+                        1.0,
                         true,
                         restore,
                     )
@@ -1584,7 +1614,7 @@ impl WindowAnimator {
         render_warp_frame(
             &self.engine.d2d_factory, surf, &active.bmp, active.style, collapse, alpha,
             as_floats(active.win_local), as_floats(active.icon_local), active.overlay_w,
-            active.overlay_h, active.dock_bottom, !active.minimize,
+            active.overlay_h, active.dpi_scale, active.dock_bottom, !active.minimize,
         )
         .is_ok() && !surf.needs_recover_redraw
     }

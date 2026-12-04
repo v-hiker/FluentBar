@@ -373,6 +373,16 @@ impl ThumbnailPopup {
             };
             let _ = RegisterClassW(&wc);
             let title = to_wide("BattenThumb");
+            struct HwndGuard(HWND);
+            impl Drop for HwndGuard {
+                fn drop(&mut self) {
+                    if !self.0.0.is_null() {
+                        unsafe {
+                            let _ = DestroyWindow(self.0);
+                        }
+                    }
+                }
+            }
             let hwnd = CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 PCWSTR(cls.as_ptr()),
@@ -388,6 +398,7 @@ impl ThumbnailPopup {
                 None,
             )
             .ok()?;
+            let mut hwnd_guard = HwndGuard(hwnd);
             let excl_peek: BOOL = BOOL::from(true);
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -396,6 +407,7 @@ impl ThumbnailPopup {
                 std::mem::size_of::<BOOL>() as u32,
             );
             let surface = DCompSurface::new_popup(&engine, hwnd, 1, 1).ok()?;
+            hwnd_guard.0 = HWND::default();
             let _ = ShowWindow(hwnd, SW_HIDE);
             Some(Self {
                 hwnd,
@@ -1004,25 +1016,25 @@ impl ThumbnailPopup {
         let pos_changed = next_x != self.cur_win_x;
         self.cur_win_x = next_x;
         self.cur_win_w = next_w;
-        if size_changed {
-            let _ = self.surface.resize(next_w, self.cur_win_h);
-            self.backdrop.sync_from_params(
-                self.hwnd,
-                self.last_dark,
-                self.last_material,
-                self.last_pal.glass_blur,
-                self.last_opacity,
-                self.last_pal.glass_highlight,
-                self.last_pal.liquid_specular,
-                self.scale,
-                next_w,
-                self.cur_win_h,
-                true,
-            );
-            let _ = self.redraw_cards();
-        }
-        if pos_changed || size_changed {
+        if size_changed || pos_changed {
             let _lock = enter_wndproc_lock(&THUMB_LOCK);
+            if size_changed {
+                let _ = self.surface.resize(next_w, self.cur_win_h);
+                self.backdrop.sync_from_params(
+                    self.hwnd,
+                    self.last_dark,
+                    self.last_material,
+                    self.last_pal.glass_blur,
+                    self.last_opacity,
+                    self.last_pal.glass_highlight,
+                    self.last_pal.liquid_specular,
+                    self.scale,
+                    next_w,
+                    self.cur_win_h,
+                    true,
+                );
+                let _ = self.redraw_cards();
+            }
             let sizing = if size_changed { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOSIZE };
             unsafe {
                 let _ = SetWindowPos(

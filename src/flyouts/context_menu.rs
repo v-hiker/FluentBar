@@ -1151,13 +1151,37 @@ impl ModernContextMenu {
             }
             PopupEvent::KeyDown(vk) if vk == VK_RIGHT.0 => {
                 if let Some(hi) = self.selected_idx.or(self.hovered) {
-                    if matches!(self.entry_at_hit(hi), Some(ContextMenuEntry::Item { action: ContextMenuAction::OpenSubmenu(_), .. })) {
+                    if let Some(ContextMenuEntry::Item {
+                        action: ContextMenuAction::OpenSubmenu(items),
+                        ..
+                    }) = self.entry_at_hit(hi).cloned()
+                    {
+                        if !self.self_test_hidden && self.open_floating_submenu(hi, &items, engine, cfg) {
+                            self.sub_selected_idx = (!self.sub_hits.is_empty()).then_some(0);
+                            self.redraw_submenu(engine, cfg);
+                            self.present_submenu_after_redraw(engine, cfg);
+                            self.redraw(engine, cfg);
+                            self.present_after_redraw(engine, cfg);
+                            unsafe {
+                                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(
+                                    self.sub_host.hwnd,
+                                );
+                            }
+                            return ContextMenuSideEffect::None;
+                        }
                         return self.activate_hit(hi, engine, cfg);
                     }
                 }
                 ContextMenuSideEffect::None
             }
             PopupEvent::Wheel(delta) => {
+                if self.sub_host.visible {
+                    self.close_submenu();
+                    if self.max_scroll <= 0.5 {
+                        self.redraw(engine, cfg);
+                        self.present_after_redraw(engine, cfg);
+                    }
+                }
                 if self.max_scroll > 0.5 {
                     let step = -(delta as f32 / 120.0) * 36.0;
                     let next = (self.scroll_y + step).clamp(0.0, self.max_scroll);
@@ -1302,6 +1326,9 @@ impl ModernContextMenu {
                         return ContextMenuSideEffect::None;
                     }
                     return self.activate_hit(hi, engine, cfg);
+                } else if pressed.is_some() {
+                    self.redraw(engine, cfg);
+                    self.present_after_redraw(engine, cfg);
                 }
                 ContextMenuSideEffect::None
             }
@@ -1314,11 +1341,18 @@ impl ModernContextMenu {
         self.req.as_ref()?.items.get(*item)
     }
 
-    fn step_selection(&mut self, engine: &RenderEngine, cfg: &Config, forward: bool) {
-        let Some(req) = &self.req else { return };
+    fn compute_step_target(
+        items: &[ContextMenuEntry],
+        hits: &[(HitRect, usize, bool)],
+        selected_idx: Option<usize>,
+        forward: bool,
+        viewport_h: i32,
+        scroll_y: f32,
+        max_scroll: f32,
+    ) -> Option<(usize, bool, f32)> {
         let mut targets = Vec::new();
         let mut top = 6.0;
-        for (item, entry) in req.items.iter().enumerate() {
+        for (item, entry) in items.iter().enumerate() {
             let bottom = top + entry.height() as f32;
             match entry {
                 ContextMenuEntry::Item { action, .. } if !matches!(action, ContextMenuAction::Noop) => {
@@ -1333,10 +1367,10 @@ impl ModernContextMenu {
             top = bottom;
         }
         if targets.is_empty() {
-            return;
+            return None;
         }
-        let current = self.selected_idx
-            .and_then(|hit| self.hits.get(hit))
+        let current = selected_idx
+            .and_then(|hit| hits.get(hit))
             .and_then(|&(_, item, toggle)| {
                 targets.iter().position(|&(row, switch, _, _)| row == item && switch == toggle)
             });
@@ -1347,14 +1381,32 @@ impl ModernContextMenu {
             (_, false) => targets.len() - 1,
         };
         let (item, toggle, top, bottom) = targets[next];
-        let viewport_bottom = self.viewport_h as f32 - 4.0;
-        let visible_scroll = if top < self.scroll_y + 4.0 {
+        let viewport_bottom = viewport_h as f32 - 4.0;
+        let visible_scroll = if top < scroll_y + 4.0 {
             top - 4.0
-        } else if bottom > self.scroll_y + viewport_bottom {
+        } else if bottom > scroll_y + viewport_bottom {
             bottom - viewport_bottom
         } else {
-            self.scroll_y
-        }.clamp(0.0, self.max_scroll);
+            scroll_y
+        }
+        .clamp(0.0, max_scroll);
+        Some((item, toggle, visible_scroll))
+    }
+
+    fn step_selection(&mut self, engine: &RenderEngine, cfg: &Config, forward: bool) {
+        let Some((item, toggle, visible_scroll)) = self.req.as_ref().and_then(|req| {
+            Self::compute_step_target(
+                &req.items,
+                &self.hits,
+                self.selected_idx,
+                forward,
+                self.viewport_h,
+                self.scroll_y,
+                self.max_scroll,
+            )
+        }) else {
+            return;
+        };
         if visible_scroll != self.scroll_y {
             self.scroll_y = visible_scroll;
             self.hovered = None;
@@ -1473,6 +1525,13 @@ impl ModernContextMenu {
                 self.close_submenu();
                 self.redraw(engine, cfg);
                 self.present_after_redraw(engine, cfg);
+                if !self.self_test_hidden {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(
+                            self.host.hwnd,
+                        );
+                    }
+                }
                 ContextMenuSideEffect::None
             }
             PopupEvent::KeyDown(vk) if vk == VK_DOWN.0 => {
@@ -1565,9 +1624,31 @@ impl ModernContextMenu {
                 ContextMenuSideEffect::None
             }
             PopupEvent::Up(x, y) => {
-                self.sub_pressed = None;
+                let pressed = self.sub_pressed.take();
                 if let Some(hi) = self.sub_hits.iter().position(|(r, _, _)| r.contains(x, y)) {
+                    if pressed != Some(hi)
+                        && self
+                            .sub_hits
+                            .get(hi)
+                            .and_then(|&(_, item_idx, _)| self.sub_items.get(item_idx))
+                            .is_some_and(|entry| {
+                                matches!(
+                                    entry,
+                                    ContextMenuEntry::Item {
+                                        action: ContextMenuAction::Power(_),
+                                        ..
+                                    }
+                                )
+                            })
+                    {
+                        self.redraw_submenu(engine, cfg);
+                        self.present_submenu_after_redraw(engine, cfg);
+                        return ContextMenuSideEffect::None;
+                    }
                     return self.activate_sub_hit(hi, engine, cfg);
+                } else if pressed.is_some() {
+                    self.redraw_submenu(engine, cfg);
+                    self.present_submenu_after_redraw(engine, cfg);
                 }
                 ContextMenuSideEffect::None
             }
@@ -1576,16 +1657,27 @@ impl ModernContextMenu {
     }
 
     fn step_sub_selection(&mut self, engine: &RenderEngine, cfg: &Config, forward: bool) {
-        if self.sub_hits.is_empty() {
+        let Some((item, toggle, visible_scroll)) = Self::compute_step_target(
+            &self.sub_items,
+            &self.sub_hits,
+            self.sub_selected_idx,
+            forward,
+            self.sub_viewport_h,
+            self.sub_scroll_y,
+            self.sub_max_scroll,
+        ) else {
             return;
+        };
+        if visible_scroll != self.sub_scroll_y {
+            self.sub_scroll_y = visible_scroll;
+            self.sub_hovered = None;
+            self.sub_selected_idx = None;
+            self.redraw_submenu(engine, cfg);
         }
-        let len = self.sub_hits.len();
-        self.sub_selected_idx = Some(match (self.sub_selected_idx, forward) {
-            (Some(i), true) => (i + 1) % len,
-            (Some(i), false) if i > 0 => i - 1,
-            (_, true) => 0,
-            (_, false) => len - 1,
-        });
+        self.sub_selected_idx = self
+            .sub_hits
+            .iter()
+            .position(|&(_, row, switch)| row == item && switch == toggle);
         self.redraw_submenu(engine, cfg);
         self.present_submenu_after_redraw(engine, cfg);
     }

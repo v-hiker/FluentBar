@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{GUID, PCWSTR};
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Win32::Foundation::{HANDLE, HMODULE, HWND};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
 use crate::native::to_wide;
@@ -157,8 +159,9 @@ struct WlanApi {
 fn wlan_api() -> Option<&'static WlanApi> {
     static API: OnceLock<Option<WlanApi>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let name = to_wide("wlanapi.dll");
-        let hmod: HMODULE = LoadLibraryW(PCWSTR(name.as_ptr())).ok()?;
+        let hmod: HMODULE =
+            LoadLibraryExW(windows::core::w!("wlanapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                .ok()?;
         macro_rules! load {
             ($sym:expr, $ty:ty) => {{
                 let p = GetProcAddress(hmod, windows::core::PCSTR(concat!($sym, "\0").as_ptr()));
@@ -209,10 +212,18 @@ struct PowerApi {
 fn power_api() -> Option<&'static PowerApi> {
     static API: OnceLock<Option<PowerApi>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let p_name = to_wide("powrprof.dll");
-        let k_name = to_wide("kernel32.dll");
-        let hp = LoadLibraryW(PCWSTR(p_name.as_ptr())).ok()?;
-        let hk = LoadLibraryW(PCWSTR(k_name.as_ptr())).ok()?;
+        let hp = LoadLibraryExW(
+            windows::core::w!("powrprof.dll"),
+            None,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .ok()?;
+        let hk = LoadLibraryExW(
+            windows::core::w!("kernel32.dll"),
+            None,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .ok()?;
         let get_s = GetProcAddress(hp, windows::core::PCSTR(b"PowerGetActiveScheme\0".as_ptr()))?;
         let set_s = GetProcAddress(hp, windows::core::PCSTR(b"PowerSetActiveScheme\0".as_ptr()))?;
         let lf = GetProcAddress(hk, windows::core::PCSTR(b"LocalFree\0".as_ptr()))?;
@@ -792,10 +803,26 @@ pub fn connect_ssid_with_password(
                 let mut auth_algo = 0u32;
                 let mut cipher_algo = 0u32;
 
+                struct WlanMemGuard {
+                    free_mem: FnWlanFreeMemory,
+                    ptr: *mut c_void,
+                }
+                impl Drop for WlanMemGuard {
+                    fn drop(&mut self) {
+                        if !self.ptr.is_null() {
+                            unsafe { (self.free_mem)(self.ptr) };
+                        }
+                    }
+                }
                 let mut net_list: *mut WlanAvailableNetworkList = std::ptr::null_mut();
                 let mut net_rc =
                     (api.avail_nets)(client, &first.interface_guid, 2, std::ptr::null_mut(), &mut net_list);
+                let mut net_guard = WlanMemGuard {
+                    free_mem: api.free_mem,
+                    ptr: net_list.cast(),
+                };
                 if net_rc != 0 || net_list.is_null() {
+                    drop(net_guard);
                     net_list = std::ptr::null_mut();
                     net_rc = (api.avail_nets)(
                         client,
@@ -804,6 +831,10 @@ pub fn connect_ssid_with_password(
                         std::ptr::null_mut(),
                         &mut net_list,
                     );
+                    net_guard = WlanMemGuard {
+                        free_mem: api.free_mem,
+                        ptr: net_list.cast(),
+                    };
                 }
                 if net_rc == 0 && !net_list.is_null() {
                     let ncount = (*net_list).number_of_items as usize;
@@ -836,8 +867,8 @@ pub fn connect_ssid_with_password(
                             }
                         }
                     }
-                    (api.free_mem)(net_list as *mut _);
                 }
+                drop(net_guard);
 
                 if matched_profile.is_none() {
                     matched_profile = saved

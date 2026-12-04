@@ -71,7 +71,7 @@ enum RightTarget {
     FileOrFolder(String, PathBuf),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PowerConfirmKind {
     Restart,
     Shutdown,
@@ -92,6 +92,7 @@ pub enum StartSideEffect {
     None,
     OpenSettings,
     ToggleGridList,
+    PickCustomShortcut,
     PinnedItemsChanged(Vec<StartShortcut>),
     ShowContextMenu(ContextMenuRequest),
     Power(PowerAction),
@@ -130,6 +131,7 @@ pub struct StartMenuFlyout {
     scrollbar_grab: Option<f32>,
     power_menu_open: bool,
     power_confirm: Option<PowerConfirmKind>,
+    power_overlay_hits_start: Option<usize>,
     scroll_y: f32,
     apps_top_offset: f32,
     pending_scroll_to_all_apps: bool,
@@ -756,6 +758,7 @@ impl StartMenuFlyout {
             scrollbar_grab: None,
             power_menu_open: false,
             power_confirm: None,
+            power_overlay_hits_start: None,
             scroll_y: 0.0,
             apps_top_offset: 0.0,
             pending_scroll_to_all_apps: false,
@@ -808,6 +811,7 @@ impl StartMenuFlyout {
         self.browse_frame_pending = false;
         self.power_menu_open = false;
         self.power_confirm = None;
+        self.power_overlay_hits_start = None;
         self.scroll_y = 0.0;
         self.apps_top_offset = 0.0;
         self.max_scroll = 0.0;
@@ -977,6 +981,7 @@ impl StartMenuFlyout {
 
         let pal = ThemePalette::for_flyout(cfg);
         self.hits.clear();
+        self.power_overlay_hits_start = None;
         self.right_hits.clear();
         self.pinned_tile_rects.clear();
         self.letter_rail = None;
@@ -1686,7 +1691,8 @@ impl StartMenuFlyout {
         }
 
         // Floating Power Popover / Secondary Confirmation Overlay
-        if self.power_menu_open {
+        if self.power_menu_open || self.power_confirm.is_some() {
+            self.power_overlay_hits_start = Some(self.hits.len());
             let avail_pop_h = (footer_top - 12.0).max(40.0);
             if let Some(conf) = self.power_confirm {
                 let mw = 252.0;
@@ -1968,12 +1974,12 @@ impl StartMenuFlyout {
         }
     }
 
-    fn pick_custom_shortcut(&self) -> Option<StartShortcut> {
+    pub fn pick_custom_shortcut(owner_hwnd: windows::Win32::Foundation::HWND) -> Option<StartShortcut> {
         let mut file_buf = [0u16; 520];
         let filter = to_wide("Programs & Shortcuts (*.exe;*.lnk)\0*.exe;*.lnk\0All Files (*.*)\0*.*\0\0");
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-            hwndOwner: self.host.hwnd,
+            hwndOwner: owner_hwnd,
             lpstrFilter: PCWSTR(filter.as_ptr()),
             lpstrFile: PWSTR(file_buf.as_mut_ptr()),
             nMaxFile: file_buf.len() as u32,
@@ -2044,6 +2050,9 @@ impl StartMenuFlyout {
         self.letter_hover_y = None;
         self.browse_scroll = None;
         self.browse_frame_pending = false;
+        self.power_menu_open = false;
+        self.power_confirm = None;
+        self.power_overlay_hits_start = None;
         self.app_icons.pause();
         self.host.set_refresh_timer_interval(None);
         self.host.hide();
@@ -2177,6 +2186,8 @@ impl StartMenuFlyout {
                         self.present_after_render(engine, cfg, index, pinned, false, false);
                     } else if self.power_menu_open {
                         self.power_menu_open = false;
+                        self.power_confirm = None;
+                        self.power_overlay_hits_start = None;
                         self.render(engine, cfg, index, pinned);
                         self.present_after_render(engine, cfg, index, pinned, false, false);
                     } else if self.letter_overlay {
@@ -2221,6 +2232,7 @@ impl StartMenuFlyout {
             PopupEvent::SearchActivated => {
                 self.power_menu_open = false;
                 self.power_confirm = None;
+                self.power_overlay_hits_start = None;
                 self.redraw_browse_frame(engine, cfg, index, pinned);
             }
             PopupEvent::SearchChanged(query) => {
@@ -2237,6 +2249,7 @@ impl StartMenuFlyout {
                     self.hovered = None;
                     self.power_menu_open = false;
                     self.power_confirm = None;
+                    self.power_overlay_hits_start = None;
                     self.render(engine, cfg, index, pinned);
                     self.present_after_render(engine, cfg, index, pinned, false, false);
                 } else if !cfg.start_show_search_bar
@@ -2357,9 +2370,20 @@ impl StartMenuFlyout {
                         return StartSideEffect::None;
                     }
                 }
-                let nh = self.hits.iter().rposition(|(r, _)| r.contains(x, y));
-                let sh = self.search_rect.contains(x, y);
-                let lh = if self.power_menu_open || self.power_confirm.is_some() {
+                let overlay_open = self.power_menu_open || self.power_confirm.is_some();
+                let nh = if overlay_open {
+                    self.power_overlay_hits_start.and_then(|start| {
+                        self.hits
+                            .get(start..)?
+                            .iter()
+                            .rposition(|(r, _)| r.contains(x, y))
+                            .map(|i| start + i)
+                    })
+                } else {
+                    self.hits.iter().rposition(|(r, _)| r.contains(x, y))
+                };
+                let sh = !overlay_open && self.search_rect.contains(x, y);
+                let lh = if overlay_open {
                     None
                 } else {
                     self.rail_section_at(x, y).map(|section| section.initial)
@@ -2370,7 +2394,7 @@ impl StartMenuFlyout {
                     (None, None) => false,
                     _ => true,
                 };
-                let scrollbar_hover = !self.power_menu_open && self.home_scrollbar.is_some_and(|bar| bar.track.contains(x, y));
+                let scrollbar_hover = !overlay_open && self.home_scrollbar.is_some_and(|bar| bar.track.contains(x, y));
                 let cursor = if nh.is_some() || lh.is_some() || scrollbar_hover {
                     PopupCursor::Hand
                 } else if sh {
@@ -2662,8 +2686,25 @@ impl StartMenuFlyout {
                 if self.end_pin_drag() {
                     self.queue_browse_frame();
                 }
+                let overlay_open = self.power_menu_open || self.power_confirm.is_some();
+                let hit_act = if overlay_open {
+                    self.power_overlay_hits_start.and_then(|start| {
+                        self.hits
+                            .get(start..)?
+                            .iter()
+                            .rev()
+                            .find(|(r, _)| r.contains(x, y))
+                            .map(|(_, act)| act.clone())
+                    })
+                } else {
+                    self.hits
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| r.contains(x, y))
+                        .map(|(_, act)| act.clone())
+                };
                 // Reverse iterate so topmost overlays (Power Menu Popover) receive hits first!
-                if let Some((_, act)) = self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).cloned() {
+                if let Some(act) = hit_act {
                     match act {
                         StartAction::Launch(p) => {
                             self.hide();
@@ -2692,14 +2733,7 @@ impl StartMenuFlyout {
                             return StartSideEffect::ToggleGridList;
                         }
                         StartAction::AddShortcut => {
-                            if let Some(sc_item) = self.pick_custom_shortcut() {
-                                let mut list = self.effective_pinned(cfg, index);
-                                let key = pin_path_key(&sc_item.path);
-                                if !list.iter().any(|item| pin_path_key(&item.path) == key) {
-                                    list.push(sc_item);
-                                    return StartSideEffect::PinnedItemsChanged(list);
-                                }
-                            }
+                            return StartSideEffect::PickCustomShortcut;
                         }
                         StartAction::OpenLetterJump => {
                             self.end_letter_drag();
@@ -2746,28 +2780,27 @@ impl StartMenuFlyout {
                         StartAction::CancelPowerConfirm => {
                             self.power_confirm = None;
                             self.power_menu_open = false;
+                            self.power_overlay_hits_start = None;
                             self.render(engine, cfg, index, pinned);
                             self.present_after_render(engine, cfg, index, pinned, false, false);
                         }
                         StartAction::ExecPower(action) => {
                             self.power_confirm = None;
                             self.power_menu_open = false;
+                            self.power_overlay_hits_start = None;
                             self.hide();
                             return StartSideEffect::Power(action);
                         }
                     }
-                } else if self.search_rect.contains(x, y) {
-                    self.host.focus_search();
-                    if self.power_menu_open {
-                        self.power_menu_open = false;
-                        self.power_confirm = None;
-                    }
-                    self.render(engine, cfg, index, pinned);
-                    self.present_after_render(engine, cfg, index, pinned, false, false);
-                } else if self.power_menu_open || self.power_confirm.is_some() {
+                } else if overlay_open {
                     self.power_menu_open = false;
                     self.power_confirm = None;
+                    self.power_overlay_hits_start = None;
                     self.redraw_browse_frame(engine, cfg, index, pinned);
+                } else if self.search_rect.contains(x, y) {
+                    self.host.focus_search();
+                    self.render(engine, cfg, index, pinned);
+                    self.present_after_render(engine, cfg, index, pinned, false, false);
                 }
             }
         }
@@ -3402,5 +3435,52 @@ mod tests {
             ),
             exercise,
         );
+    }
+
+    #[test]
+    fn power_overlay_blocks_background_clicks_and_dismisses_cleanly() {
+        let engine = RenderEngine::new().expect("render engine");
+        let cfg = Config::default();
+        let index = IndexStore::default();
+        let mon = MonitorDesc {
+            handle: 1,
+            bounds: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            dpi: 96,
+            is_primary: true,
+            device_name: "DISPLAY1".to_string(),
+            refresh_hz: 60,
+        };
+        unsafe fn dummy_cb(_tag: usize, _ev: PopupEvent) {}
+        let mut menu = StartMenuFlyout::new(&engine, 99, dummy_cb).expect("start menu");
+        menu.last_mon = Some(mon.clone());
+        menu.last_anchor = POINT { x: 960, y: 1020 };
+        menu.host.set_size_and_place(784, 580, menu.last_anchor, &mon, true, &cfg);
+        menu.host.visible = true;
+        menu.search_presented_ok = true;
+        menu.power_menu_open = true;
+        menu.hits = vec![
+            (HitRect::new(40.0, 120.0, 80.0, 80.0), StartAction::Launch(PathBuf::from("C:\\nonexistent\\app.exe"))),
+            (HitRect::new(500.0, 420.0, 152.0, 32.0), StartAction::ConfirmRestart),
+        ];
+        menu.power_overlay_hits_start = Some(1);
+
+        // Hover over background tile behind open power menu must not highlight background tile.
+        let _ = menu.handle_event(PopupEvent::Move(60.0, 140.0), &engine, &cfg, &index, &[]);
+        assert_eq!(menu.hovered, None);
+
+        // Hover over overlay button inside slice must highlight index 1.
+        let _ = menu.handle_event(PopupEvent::Move(520.0, 430.0), &engine, &cfg, &index, &[]);
+        assert_eq!(menu.hovered, Some(1));
+
+        // Clicking overlay button triggers ConfirmRestart -> sets power_confirm without closing overlay.
+        let _ = menu.handle_event(PopupEvent::Up(520.0, 430.0), &engine, &cfg, &index, &[]);
+        assert_eq!(menu.power_confirm, Some(PowerConfirmKind::Restart));
+
+        // Clicking background hit outside overlay dismisses overlay instead of launching background tile.
+        menu.search_presented_ok = true;
+        let _ = menu.handle_event(PopupEvent::Up(60.0, 140.0), &engine, &cfg, &index, &[]);
+        assert!(!menu.power_menu_open);
+        assert_eq!(menu.power_confirm, None);
+        menu.host.visible = false;
     }
 }

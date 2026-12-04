@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, FILETIME, HMODULE, HWND, LPARAM, RECT, SYSTEMTIME};
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD,
     REG_OPTION_NON_VOLATILE,
@@ -60,8 +62,12 @@ struct WinSqlite {
 fn winsqlite() -> Option<&'static WinSqlite> {
     static API: OnceLock<Option<WinSqlite>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let name = to_wide("winsqlite3.dll");
-        let hmod: HMODULE = LoadLibraryW(PCWSTR(name.as_ptr())).ok()?;
+        let hmod: HMODULE = LoadLibraryExW(
+            windows::core::w!("winsqlite3.dll"),
+            None,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .ok()?;
         macro_rules! load {
             ($sym:expr, $ty:ty) => {{
                 let p = GetProcAddress(hmod, windows::core::PCSTR(concat!($sym, "\0").as_ptr()));
@@ -380,27 +386,13 @@ pub fn notification_matches_query(item: &NotificationItem, query: &str) -> bool 
 
 fn save_notification_history(items: &[NotificationItem]) {
     let path = history_store_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let payload = NotificationHistoryFile {
         items: items.to_vec(),
     };
     let Ok(body) = toml::to_string_pretty(&payload) else {
         return;
     };
-    let tmp = path.with_extension("toml.tmp");
-    if fs::write(&tmp, body.as_bytes()).is_ok() {
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&path);
-            if fs::rename(&tmp, &path).is_err() {
-                let _ = fs::write(&path, body.as_bytes());
-                let _ = fs::remove_file(&tmp);
-            }
-        }
-    } else {
-        let _ = fs::write(&path, body.as_bytes());
-    }
+    let _ = crate::config::Config::write_toml_atomically(&path, &body, None);
 }
 
 fn dismissed_store_path() -> PathBuf {
@@ -542,22 +534,8 @@ pub fn prune_dismissed_ids(dismissed: &mut HashSet<i64>, live_ids: &HashSet<i64>
 
 fn save_dismissed_state(state: &DismissedState) {
     let path = dismissed_store_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let body = format_dismissed_state(state);
-    let tmp = path.with_extension("txt.tmp");
-    if fs::write(&tmp, body.as_bytes()).is_ok() {
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&path);
-            if fs::rename(&tmp, &path).is_err() {
-                let _ = fs::write(&path, body.as_bytes());
-                let _ = fs::remove_file(&tmp);
-            }
-        }
-    } else {
-        let _ = fs::write(&path, body.as_bytes());
-    }
+    let _ = crate::config::Config::write_toml_atomically(&path, &body, None);
 }
 
 fn notif_runtime() -> &'static Mutex<NotificationRuntime> {
@@ -1508,7 +1486,15 @@ pub fn open_app_notification_settings(raw_app_id: &str, app_name: &str) {
                 EnumWindows, GetClassNameW, IsWindowVisible,
             };
 
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            struct ComGuard(bool);
+            impl Drop for ComGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        unsafe { CoUninitialize() };
+                    }
+                }
+            }
+            let _com = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
 
             // 1. Try Windows 11 native COM direct activation (verified against NotificationController.dll):
             //    page=SettingsPageAppsNotifications&target=SystemSettings_Notifications_AppList&selectpath=<app_id>
@@ -1588,16 +1574,12 @@ pub fn open_app_notification_settings(raw_app_id: &str, app_name: &str) {
                 CLSCTX_INPROC_SERVER,
             ) {
                 Ok(u) => u,
-                Err(_) => {
-                    CoUninitialize();
-                    return;
-                }
+                Err(_) => return,
             };
 
             let mut settings_hwnd = HWND::default();
             for _ in 0..16 {
                 if NOTIF_NAV_GEN.load(Ordering::SeqCst) != gen {
-                    CoUninitialize();
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(160));
@@ -1607,7 +1589,6 @@ pub fn open_app_notification_settings(raw_app_id: &str, app_name: &str) {
                 }
             }
             if settings_hwnd.0.is_null() {
-                CoUninitialize();
                 return;
             }
 
@@ -1620,12 +1601,10 @@ pub fn open_app_notification_settings(raw_app_id: &str, app_name: &str) {
             // Give COM navigation a moment to settle into either the detail page or sender list
             std::thread::sleep(std::time::Duration::from_millis(320));
             if NOTIF_NAV_GEN.load(Ordering::SeqCst) != gen {
-                CoUninitialize();
                 return;
             }
 
             let Ok(root) = uia.ElementFromHandle(settings_hwnd) else {
-                CoUninitialize();
                 return;
             };
 
@@ -1651,7 +1630,6 @@ pub fn open_app_notification_settings(raw_app_id: &str, app_name: &str) {
                     }
                 }
                 if already_there {
-                    CoUninitialize();
                     return;
                 }
             }
@@ -1664,7 +1642,6 @@ pub fn open_app_notification_settings(raw_app_id: &str, app_name: &str) {
                 }
                 for _ in 0..10 {
                     if NOTIF_NAV_GEN.load(Ordering::SeqCst) != gen {
-                        CoUninitialize();
                         return;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(200));
@@ -1779,7 +1756,6 @@ pub fn open_app_notification_settings(raw_app_id: &str, app_name: &str) {
                         let var = windows_core::VARIANT::from(cand.as_str());
                         if let Ok(item) = icp.FindItemByProperty(None, UIA_NamePropertyId, &var) {
                             if invoke_safe_nav_in_row(&item) {
-                                CoUninitialize();
                                 return;
                             }
                         }
@@ -1817,7 +1793,6 @@ pub fn open_app_notification_settings(raw_app_id: &str, app_name: &str) {
                             for idx in 0..count {
                                 if let Ok(row) = items.GetElement(idx) {
                                     if is_matching_row(&row) && invoke_safe_nav_in_row(&row) {
-                                        CoUninitialize();
                                         return;
                                     }
                                 }
@@ -1836,8 +1811,6 @@ pub fn open_app_notification_settings(raw_app_id: &str, app_name: &str) {
                     std::thread::sleep(std::time::Duration::from_millis(120));
                 }
             }
-
-            CoUninitialize();
         })
         .ok();
 }
@@ -3058,22 +3031,24 @@ unsafe fn invoke_custom_toast_activator(
             || lower.contains("%1");
         if is_toast_cli {
             if let Some((exe, args_opt)) = crate::native::parse_registry_command_line(&cmd_line) {
-                let args_built = args_opt.map(|a| {
-                    if a.contains("%1") && !invoked_args.is_empty() {
-                        a.replace("%1", invoked_args)
-                    } else if a.ends_with(':') && !invoked_args.is_empty() {
-                        format!("{a}{invoked_args}")
-                    } else {
-                        a
-                    }
-                });
+                let args_built = args_opt.and_then(|a| substitute_toast_launch_args(&a, invoked_args));
+                let args_final = if is_toast_cli && invoked_args.is_empty() {
+                    args_built
+                } else if args_built.is_some() {
+                    args_built
+                } else {
+                    None
+                };
+                if !invoked_args.is_empty() && args_final.is_none() {
+                    return false;
+                }
                 let dir = std::path::Path::new(&exe)
                     .parent()
                     .filter(|p| p.is_dir())
                     .map(|p| p.to_string_lossy().to_string());
                 if crate::native::shell_exec_via_explorer(
                     &exe,
-                    args_built.as_deref(),
+                    args_final.as_deref(),
                     dir.as_deref(),
                     None,
                 ) {
@@ -3165,6 +3140,60 @@ pub(crate) fn build_custom_toast_invoked_args(launch: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn escape_windows_argv_inner(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 4);
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                if backslashes > 0 {
+                    out.extend(std::iter::repeat_n('\\', backslashes));
+                    backslashes = 0;
+                }
+                out.push(ch);
+            }
+        }
+    }
+    if backslashes > 0 {
+        out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    }
+    out
+}
+
+pub(crate) fn sanitize_toast_launch_arg(arg: &str) -> Option<String> {
+    if arg.chars().any(|c| (c as u32) < 0x20 || c == '\x7f') {
+        return None;
+    }
+    Some(escape_windows_argv_inner(arg))
+}
+
+pub(crate) fn substitute_toast_launch_args(template: &str, invoked_args: &str) -> Option<String> {
+    if invoked_args.is_empty() {
+        return Some(template.to_string());
+    }
+    let escaped = sanitize_toast_launch_arg(invoked_args)?;
+    if template.contains("\"%1\"") {
+        return Some(template.replace("\"%1\"", &format!("\"{escaped}\"")));
+    }
+    if template.contains("%1") {
+        return Some(template.replace("%1", &format!("\"{escaped}\"")));
+    }
+    if template.ends_with(':') {
+        let needs_quote = invoked_args.chars().any(|c| c.is_whitespace() || c == '"');
+        if needs_quote {
+            return Some(format!("{template}\"{escaped}\""));
+        }
+        return Some(format!("{template}{escaped}"));
+    }
+    Some(template.to_string())
 }
 
 pub(crate) fn is_dead_electron_toast_stub_values(
@@ -4526,5 +4555,36 @@ mod tests {
         assert_eq!(trimmed_ids, [2, 3, 10].into_iter().collect());
         assert!(!rt.apply_history_limit(0));
         assert!(!rt.apply_history_limit(100));
+    }
+
+    #[test]
+    fn substitute_toast_launch_args_escapes_quotes_and_rejects_control_chars() {
+        assert_eq!(
+            super::substitute_toast_launch_args("-ToastActivated \"%1\"", "thread=42"),
+            Some("-ToastActivated \"thread=42\"".to_string())
+        );
+        assert_eq!(
+            super::substitute_toast_launch_args("-ToastActivated %1", "a b\\"),
+            Some("-ToastActivated \"a b\\\\\"".to_string())
+        );
+        assert_eq!(
+            super::substitute_toast_launch_args(
+                "-ToastActivated \"%1\"",
+                "foo\" --remote-debugging-port=9222 \""
+            ),
+            Some("-ToastActivated \"foo\\\" --remote-debugging-port=9222 \\\"\"".to_string())
+        );
+        assert_eq!(
+            super::substitute_toast_launch_args("-AppNotificationActivated:", "foo\" --evil"),
+            Some("-AppNotificationActivated:\"foo\\\" --evil\"".to_string())
+        );
+        assert_eq!(
+            super::substitute_toast_launch_args("-ToastActivated \"%1\"", "bad\narg"),
+            None
+        );
+        assert_eq!(
+            super::substitute_toast_launch_args("-ToastActivated \"%1\"", "bad\0arg"),
+            None
+        );
     }
 }

@@ -217,12 +217,13 @@ unsafe extern "system" fn mouse_event(code: i32, message: WPARAM, extra: LPARAM)
     {
         let point = (*(extra.0 as *const MSLLHOOKSTRUCT)).pt;
         WATCH.with(|slot| {
-            let Ok(slot) = slot.try_borrow() else { return };
-            let Some(watch) = slot.as_ref() else { return };
+            let Ok(mut slot) = slot.try_borrow_mut() else { return };
+            let Some(watch) = slot.as_mut() else { return };
             let Some((hwnd, _)) = watch.flyout else {
                 return;
             };
             let Some((panel, monitor)) = flyout_regions(hwnd, watch) else {
+                watch.stop_mouse_watch();
                 return;
             };
             if outside_both(point, panel, monitor) {

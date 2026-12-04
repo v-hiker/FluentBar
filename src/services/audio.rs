@@ -41,6 +41,8 @@ const PKEY_CONTAINER_ID: PROPERTYKEY = PROPERTYKEY {
     pid: 2,
 };
 
+const BATTEN_AUDIO_CTX_GUID: GUID = GUID::from_u128(0x9b5a14d2_8e31_4f7a_9c62_0d8a5e7b31c4);
+
 // Undocumented PolicyConfig COM class & interface used by EarTrumpet / SoundSwitch
 const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
@@ -142,10 +144,11 @@ impl IAudioEndpointVolumeCallback_Impl for MasterVolCallback_Impl {
         if pnotify.is_null() || self.shutdown_flag.load(Ordering::Acquire) {
             return Ok(());
         }
-        let (vol, muted) = unsafe {
+        let (vol, muted, from_self) = unsafe {
             (
                 (*pnotify).fMasterVolume.clamp(0.0, 1.0),
                 (*pnotify).bMuted.as_bool(),
+                (*pnotify).guidEventContext == BATTEN_AUDIO_CTX_GUID,
             )
         };
         if let Ok(mut g) = self.state.lock() {
@@ -160,7 +163,7 @@ impl IAudioEndpointVolumeCallback_Impl for MasterVolCallback_Impl {
             }
         }
         let prev = self.last_synced_muted.swap(u8::from(muted), Ordering::AcqRel);
-        if prev != u8::from(muted) && !self.shutdown_flag.load(Ordering::Acquire) {
+        if !from_self && prev != u8::from(muted) && !self.shutdown_flag.load(Ordering::Acquire) {
             let _ = std::thread::Builder::new()
                 .name("batten-bt-mute-sync".into())
                 .spawn(move || unsafe {
@@ -218,6 +221,14 @@ unsafe fn cached_device_enumerator() -> Result<IMMDeviceEnumerator, windows::cor
 }
 
 unsafe fn invalidate_cached_device_enumerator() {
+    AUDIO_ENUMERATOR_CACHE.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            *g = None;
+        }
+    });
+}
+
+pub(crate) fn clear_thread_cache() {
     AUDIO_ENUMERATOR_CACHE.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
             *g = None;
@@ -609,13 +620,13 @@ unsafe fn sync_companion_render_endpoints(
             if let Some(target_vol) = level {
                 let cur = ep.GetMasterVolumeLevelScalar().unwrap_or(target_vol);
                 if (cur - target_vol).abs() > 0.005 {
-                    let _ = ep.SetMasterVolumeLevelScalar(target_vol, std::ptr::null());
+                    let _ = ep.SetMasterVolumeLevelScalar(target_vol, &BATTEN_AUDIO_CTX_GUID);
                 }
             }
             if let Some(target_mute) = mute {
                 let cur_m = ep.GetMute().map(|b| b.as_bool()).unwrap_or(!target_mute);
                 if cur_m != target_mute {
-                    let _ = ep.SetMute(target_mute, std::ptr::null());
+                    let _ = ep.SetMute(target_mute, &BATTEN_AUDIO_CTX_GUID);
                 }
             }
         }
@@ -857,9 +868,9 @@ pub fn set_master_volume(state: &Arc<Mutex<SystemState>>, level: f32) {
         if let Ok(enumerator) = cached_device_enumerator() {
             if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
                 if let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
-                    let _ = ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null());
+                    let _ = ep.SetMasterVolumeLevelScalar(clamped, &BATTEN_AUDIO_CTX_GUID);
                     if unmute {
-                        let _ = ep.SetMute(false, std::ptr::null());
+                        let _ = ep.SetMute(false, &BATTEN_AUDIO_CTX_GUID);
                     }
                 }
             }
@@ -893,7 +904,7 @@ pub fn toggle_mute(state: &Arc<Mutex<SystemState>>) {
                 if let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
                     let cur = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
                     let target = !cur;
-                    let _ = ep.SetMute(target, std::ptr::null());
+                    let _ = ep.SetMute(target, &BATTEN_AUDIO_CTX_GUID);
                     sync_companion_render_endpoints(&enumerator, None, Some(target));
                     if let Ok(mut g) = state.lock() {
                         g.master_muted = target;

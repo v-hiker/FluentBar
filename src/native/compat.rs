@@ -4,7 +4,9 @@ use std::thread::LocalKey;
 use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::Graphics::Dwm::DwmIsCompositionEnabled;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 
 use crate::config::BackdropMaterial;
 
@@ -180,35 +182,39 @@ pub fn apply_swca_accent(hwnd: HWND, dark: bool, material: BackdropMaterial) {
     }
 }
 
+struct WtsApi {
+    register: unsafe extern "system" fn(HWND, u32) -> BOOL,
+    unregister: unsafe extern "system" fn(HWND) -> BOOL,
+}
+
+fn wts_api() -> Option<&'static WtsApi> {
+    static API: OnceLock<Option<WtsApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let dll = windows::core::w!("wtsapi32.dll");
+        let hmod = LoadLibraryExW(dll, None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let reg = GetProcAddress(hmod, windows::core::s!("WTSRegisterSessionNotification"))?;
+        let unreg = GetProcAddress(hmod, windows::core::s!("WTSUnRegisterSessionNotification"))?;
+        Some(WtsApi {
+            register: std::mem::transmute::<_, unsafe extern "system" fn(HWND, u32) -> BOOL>(reg),
+            unregister: std::mem::transmute::<_, unsafe extern "system" fn(HWND) -> BOOL>(unreg),
+        })
+    })
+    .as_ref()
+}
+
 pub fn register_wts_session_notification(hwnd: HWND) -> bool {
-    type WtsRegFn = unsafe extern "system" fn(HWND, u32) -> BOOL;
     const NOTIFY_FOR_THIS_SESSION: u32 = 0;
-    unsafe {
-        let dll: Vec<u16> = "wtsapi32.dll\0".encode_utf16().collect();
-        let Ok(hmod) = LoadLibraryW(PCWSTR(dll.as_ptr())) else {
-            return false;
-        };
-        let Some(p) = GetProcAddress(hmod, PCSTR(b"WTSRegisterSessionNotification\0".as_ptr())) else {
-            return false;
-        };
-        let f: WtsRegFn = std::mem::transmute(p);
-        f(hwnd, NOTIFY_FOR_THIS_SESSION).as_bool()
-    }
+    let Some(api) = wts_api() else {
+        return false;
+    };
+    unsafe { (api.register)(hwnd, NOTIFY_FOR_THIS_SESSION).as_bool() }
 }
 
 pub fn unregister_wts_session_notification(hwnd: HWND) -> bool {
-    type WtsUnregFn = unsafe extern "system" fn(HWND) -> BOOL;
-    unsafe {
-        let dll: Vec<u16> = "wtsapi32.dll\0".encode_utf16().collect();
-        let Ok(hmod) = LoadLibraryW(PCWSTR(dll.as_ptr())) else {
-            return false;
-        };
-        let Some(p) = GetProcAddress(hmod, PCSTR(b"WTSUnRegisterSessionNotification\0".as_ptr())) else {
-            return false;
-        };
-        let f: WtsUnregFn = std::mem::transmute(p);
-        f(hwnd).as_bool()
-    }
+    let Some(api) = wts_api() else {
+        return false;
+    };
+    unsafe { (api.unregister)(hwnd).as_bool() }
 }
 
 pub fn allow_uipi_window_message(hwnd: HWND, msg: u32) -> bool {

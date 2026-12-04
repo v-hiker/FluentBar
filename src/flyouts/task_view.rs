@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 use std::time::Instant;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Dwm::{
-    DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmSetWindowAttribute,
-    DwmUnregisterThumbnail, DwmUpdateThumbnailProperties, DWMWA_EXCLUDED_FROM_PEEK,
-    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
-    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
+    DwmFlush, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmSetWindowAttribute,
+    DwmUnregisterThumbnail, DwmUpdateThumbnailProperties, DWMWA_CLOAK, DWMWA_EXCLUDED_FROM_PEEK,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
+    DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
 };
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -63,6 +63,7 @@ pub struct TaskViewContextRequest {
 struct WindowCard {
     win: LiveWindow,
     aspect: f32,
+    src_size: Option<(i32, i32)>,
     card_rect: HitRect,
     close_rect: HitRect,
     thumb_rect: HitRect,
@@ -103,6 +104,7 @@ struct TaskViewPane {
     cur_desktop_idx: usize,
     new_desktop_rect: HitRect,
     hovered: Option<HoverTarget>,
+    mouse_leave_tracked: bool,
     selected_idx: Option<usize>,
     scroll_y: f32,
     max_scroll: f32,
@@ -130,6 +132,16 @@ impl TaskViewPane {
             let w_px = (wa.right - wa.left).max(1);
             let h_px = (wa.bottom - wa.top).max(1);
             let ud = (pane_idx + 1) as *const std::ffi::c_void;
+            struct HwndGuard(HWND);
+            impl Drop for HwndGuard {
+                fn drop(&mut self) {
+                    if !self.0.0.is_null() {
+                        unsafe {
+                            let _ = DestroyWindow(self.0);
+                        }
+                    }
+                }
+            }
             let hwnd = CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 PCWSTR(cls.as_ptr()),
@@ -145,6 +157,7 @@ impl TaskViewPane {
                 Some(ud),
             )
             .ok()?;
+            let mut hwnd_guard = HwndGuard(hwnd);
             let excl_peek: BOOL = BOOL::from(true);
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -152,7 +165,15 @@ impl TaskViewPane {
                 &excl_peek as *const _ as *const _,
                 std::mem::size_of::<BOOL>() as u32,
             );
+            let disable_trans: BOOL = BOOL::from(true);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &disable_trans as *const _ as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            );
             let surface = DCompSurface::new_popup(engine, hwnd, 1, 1).ok()?;
+            hwnd_guard.0 = HWND::default();
             apply_window_material(hwnd, true, BackdropMaterial::Solid, false);
             let _ = ShowWindow(hwnd, SW_HIDE);
             let scale = mon.scale().max(1.0);
@@ -172,6 +193,7 @@ impl TaskViewPane {
                 cur_desktop_idx: 0,
                 new_desktop_rect: HitRect::new(0.0, 0.0, 0.0, 0.0),
                 hovered: None,
+                mouse_leave_tracked: false,
                 selected_idx: None,
                 scroll_y: 0.0,
                 max_scroll: 0.0,
@@ -271,14 +293,13 @@ impl TaskViewPane {
                 continue;
             }
 
-            let mut fit_rc = match unsafe { DwmQueryThumbnailSourceSize(c.thumb_handle) } {
-                Ok(src_sz) if src_sz.cx > 0 && src_sz.cy > 0 => {
-                    let src_sz: SIZE = src_sz;
-                    let sx = dst_w as f32 / src_sz.cx as f32;
-                    let sy = dst_h as f32 / src_sz.cy as f32;
+            let mut fit_rc = match c.src_size {
+                Some((src_cx, src_cy)) if src_cx > 0 && src_cy > 0 => {
+                    let sx = dst_w as f32 / src_cx as f32;
+                    let sy = dst_h as f32 / src_cy as f32;
                     let s = sx.min(sy).min(1.5);
-                    let fw = (src_sz.cx as f32 * s).round().max(1.0) as i32;
-                    let fh = (src_sz.cy as f32 * s).round().max(1.0) as i32;
+                    let fw = (src_cx as f32 * s).round().max(1.0) as i32;
+                    let fh = (src_cy as f32 * s).round().max(1.0) as i32;
                     let ox = dst_x + (dst_w - fw) / 2;
                     let oy = dst_y + (dst_h - fh) / 2;
                     RECT {
@@ -489,12 +510,15 @@ pub(crate) fn should_hide_task_view_on_deactivate(
     true
 }
 
-fn aspect_for_window(hwnd: HWND, thumb_handle: isize) -> f32 {
+fn aspect_and_src_size_for_window(hwnd: HWND, thumb_handle: isize) -> (f32, Option<(i32, i32)>) {
     unsafe {
         if thumb_handle != 0 {
             if let Ok(sz) = DwmQueryThumbnailSourceSize(thumb_handle) {
                 if sz.cx > 0 && sz.cy > 0 {
-                    return (sz.cx as f32 / sz.cy as f32).clamp(0.65, 2.25);
+                    return (
+                        (sz.cx as f32 / sz.cy as f32).clamp(0.65, 2.25),
+                        Some((sz.cx, sz.cy)),
+                    );
                 }
             }
         }
@@ -503,11 +527,11 @@ fn aspect_for_window(hwnd: HWND, thumb_handle: isize) -> f32 {
             let w = (rc.right - rc.left) as f32;
             let h = (rc.bottom - rc.top) as f32;
             if w > 10.0 && h > 10.0 {
-                return (w / h).clamp(0.65, 2.25);
+                return ((w / h).clamp(0.65, 2.25), None);
             }
         }
     }
-    16.0 / 10.0
+    (16.0 / 10.0, None)
 }
 
 pub struct TaskViewFlyout {
@@ -678,6 +702,44 @@ impl TaskViewFlyout {
             .position(|p| p.mon.handle == active_mon.handle)
             .unwrap_or(0);
 
+        struct PaneCloakGuard(Vec<HWND>);
+        impl PaneCloakGuard {
+            fn cloak(hwnds: Vec<HWND>) -> Self {
+                let on: BOOL = BOOL::from(true);
+                for &hwnd in &hwnds {
+                    unsafe {
+                        let _ = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_CLOAK,
+                            &on as *const _ as *const _,
+                            std::mem::size_of::<BOOL>() as u32,
+                        );
+                    }
+                }
+                Self(hwnds)
+            }
+        }
+        impl Drop for PaneCloakGuard {
+            fn drop(&mut self) {
+                let off: BOOL = BOOL::from(false);
+                for &hwnd in &self.0 {
+                    unsafe {
+                        let _ = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_CLOAK,
+                            &off as *const _ as *const _,
+                            std::mem::size_of::<BOOL>() as u32,
+                        );
+                    }
+                }
+            }
+        }
+
+        let dwm_on = crate::native::is_dwm_composition_enabled();
+        let cloak_guard = dwm_on.then(|| {
+            PaneCloakGuard::cloak(self.panes.iter().map(|p| p.hwnd).collect())
+        });
+
         {
             let _lock = enter_wndproc_lock(&TASK_VIEW_LOCK);
             for (pi, pane) in self.panes.iter().enumerate() {
@@ -702,6 +764,12 @@ impl TaskViewFlyout {
 
         self.visible = true;
         self.sync_all_thumbnails();
+        if dwm_on {
+            unsafe {
+                let _ = DwmFlush();
+            }
+        }
+        drop(cloak_guard);
         if self.is_animating() && !self.vsync_driven {
             if let Some(pane) = self.panes.first() {
                 let interval = crate::native::frame_interval_ms(pane.mon.refresh_hz);
@@ -719,6 +787,7 @@ impl TaskViewFlyout {
         self.drag_source = None;
         self.drag_active = false;
         self.drag_drop_target = None;
+        self.pending_new_desktop_hwnd = None;
         unsafe {
             let _ = ReleaseCapture();
         }
@@ -731,6 +800,7 @@ impl TaskViewFlyout {
             pane.cards.clear();
             pane.desktops.clear();
             pane.hovered = None;
+            pane.mouse_leave_tracked = false;
             pane.selected_idx = None;
         }
         if self.visible {
@@ -746,8 +816,6 @@ impl TaskViewFlyout {
         }
         self.apply_entry_transforms(true);
         for pane in &mut self.panes {
-            pane.wallpaper_bmp = None;
-            pane.icons.clear();
             pane.surface.shrink_for_hide();
         }
     }
@@ -885,13 +953,16 @@ impl TaskViewFlyout {
         let cur_desktop_idx = vd_list.iter().position(|d| d.is_current).unwrap_or(0);
 
         for (pane, pane_wins) in self.panes.iter_mut().zip(partitioned.into_iter()) {
+            let mut aspect_sizes = Vec::with_capacity(pane_wins.len());
             let mut aspects = Vec::with_capacity(pane_wins.len());
             let mut thumbs = Vec::with_capacity(pane_wins.len());
             for w in &pane_wins {
                 let th = unsafe {
                     DwmRegisterThumbnail(pane.hwnd, HWND(w.hwnd as *mut _)).unwrap_or(0)
                 };
-                aspects.push(aspect_for_window(HWND(w.hwnd as *mut _), th));
+                let (asp, src_size) = aspect_and_src_size_for_window(HWND(w.hwnd as *mut _), th);
+                aspects.push(asp);
+                aspect_sizes.push((asp, src_size));
                 thumbs.push(th);
             }
             let (max_scroll, rects) = compute_proportional_card_rects(
@@ -901,14 +972,15 @@ impl TaskViewFlyout {
                 &mut pane.scroll_y,
             );
             pane.max_scroll = max_scroll;
-            for ((w, (asp, th)), (card_rect, close_rect, thumb_rect)) in pane_wins
+            for ((w, ((asp, src_size), th)), (card_rect, close_rect, thumb_rect)) in pane_wins
                 .into_iter()
-                .zip(aspects.into_iter().zip(thumbs.into_iter()))
+                .zip(aspect_sizes.into_iter().zip(thumbs.into_iter()))
                 .zip(rects)
             {
                 pane.cards.push(WindowCard {
                     win: w,
                     aspect: asp,
+                    src_size,
                     card_rect,
                     close_rect,
                     thumb_rect,
@@ -1674,19 +1746,24 @@ unsafe extern "system" fn task_view_wndproc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSEMOVE => {
-            let mut tme = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: hwnd,
-                dwHoverTime: 0,
-            };
-            let _ = TrackMouseEvent(&mut tme);
+            if !tv.panes[pi].mouse_leave_tracked {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tme).is_ok() {
+                    tv.panes[pi].mouse_leave_tracked = true;
+                }
+            }
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             tv.handle_mouse_move(pi, x, y);
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            tv.panes[pi].mouse_leave_tracked = false;
             if !tv.drag_active && tv.panes[pi].hovered.is_some() {
                 tv.panes[pi].hovered = None;
                 tv.redraw_pane(pi, false);

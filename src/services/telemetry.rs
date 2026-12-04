@@ -1,9 +1,9 @@
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{FILETIME, FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -542,6 +542,29 @@ struct PdhSample {
     disk_active_pct: Option<f32>,
 }
 
+struct PdhApi {
+    open_q: FnPdhOpenQueryW,
+    close_q: FnPdhCloseQuery,
+    add_c: FnPdhAddEnglishCounterW,
+    collect: FnPdhCollectQueryData,
+    get_array: FnPdhGetFormattedCounterArrayW,
+}
+
+fn pdh_api() -> Option<&'static PdhApi> {
+    static API: OnceLock<Option<PdhApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let hmod = LoadLibraryExW(w!("pdh.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        Some(PdhApi {
+            open_q: load_export(hmod, windows::core::s!("PdhOpenQueryW"))?,
+            close_q: load_export(hmod, windows::core::s!("PdhCloseQuery"))?,
+            add_c: load_export(hmod, windows::core::s!("PdhAddEnglishCounterW"))?,
+            collect: load_export(hmod, windows::core::s!("PdhCollectQueryData"))?,
+            get_array: load_export(hmod, windows::core::s!("PdhGetFormattedCounterArrayW"))?,
+        })
+    })
+    .as_ref()
+}
+
 struct PdhSampler {
     query: isize,
     net_recv: isize,
@@ -554,7 +577,7 @@ struct PdhSampler {
     disk_read: isize,
     disk_write: isize,
     disk_active: isize,
-    scratch: Vec<u8>,
+    scratch: Vec<u64>,
     collect: FnPdhCollectQueryData,
     get_array: FnPdhGetFormattedCounterArrayW,
     close: FnPdhCloseQuery,
@@ -576,20 +599,13 @@ impl PdhSampler {
         if !demand.needs_any_pdh(has_nvml) {
             return None;
         }
+        let api = pdh_api()?;
+        let open_q = api.open_q;
+        let close_q = api.close_q;
+        let add_c = api.add_c;
+        let collect = api.collect;
+        let get_array = api.get_array;
         unsafe {
-            let name = crate::native::to_wide("pdh.dll");
-            let hmod = LoadLibraryW(PCWSTR(name.as_ptr())).ok()?;
-            let open_q: FnPdhOpenQueryW =
-                load_export(hmod, windows::core::s!("PdhOpenQueryW"))?;
-            let close_q: FnPdhCloseQuery =
-                load_export(hmod, windows::core::s!("PdhCloseQuery"))?;
-            let add_c: FnPdhAddEnglishCounterW =
-                load_export(hmod, windows::core::s!("PdhAddEnglishCounterW"))?;
-            let collect: FnPdhCollectQueryData =
-                load_export(hmod, windows::core::s!("PdhCollectQueryData"))?;
-            let get_array: FnPdhGetFormattedCounterArrayW =
-                load_export(hmod, windows::core::s!("PdhGetFormattedCounterArrayW"))?;
-
             let mut query = 0isize;
             if open_q(std::ptr::null(), 0, &mut query) != 0 || query == 0 {
                 return None;
@@ -678,7 +694,7 @@ impl PdhSampler {
                 disk_read,
                 disk_write,
                 disk_active,
-                scratch: Vec::with_capacity(8192),
+                scratch: Vec::with_capacity(1024),
                 collect,
                 get_array,
                 close: close_q,
@@ -708,11 +724,12 @@ impl PdhSampler {
             if st != PDH_MORE_DATA || buf_sz == 0 || buf_sz > 2 * 1024 * 1024 {
                 return;
             }
-            if self.scratch.len() < buf_sz as usize {
-                self.scratch.resize(buf_sz as usize, 0);
+            let need_words = (buf_sz as usize).div_ceil(8);
+            if self.scratch.len() < need_words {
+                self.scratch.resize(need_words, 0);
             }
             let items_ptr = self.scratch.as_mut_ptr() as *mut PdhFmtCounterValueItemW;
-            let mut actual_sz = self.scratch.len() as u32;
+            let mut actual_sz = (self.scratch.len() * 8) as u32;
             if (self.get_array)(
                 counter,
                 PDH_FMT_DOUBLE,
@@ -723,7 +740,7 @@ impl PdhSampler {
             {
                 return;
             }
-            let max_items = self.scratch.len() / std::mem::size_of::<PdhFmtCounterValueItemW>();
+            let max_items = (self.scratch.len() * 8) / std::mem::size_of::<PdhFmtCounterValueItemW>();
             let items = std::slice::from_raw_parts(items_ptr, (item_cnt as usize).min(max_items));
             let mut name_buf = String::with_capacity(64);
             for it in items {

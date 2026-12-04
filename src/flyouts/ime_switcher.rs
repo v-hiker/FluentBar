@@ -38,7 +38,7 @@ pub struct ImeSwitcherFlyout {
     sel_spring: Spring,
     last_sel_tick: Instant,
     ime_icons: ImeIconCache,
-    row_rects: Vec<HitRect>,
+    row_rects: Vec<(usize, HitRect)>,
     scroll_y: f32,
     max_scroll: f32,
     surface_gen: u64,
@@ -175,6 +175,12 @@ impl ImeSwitcherFlyout {
             let anchor = Self::anchor_for_monitor(cfg, mon);
             self.host
                 .set_size_and_place(w_log, h_log, anchor, mon, false, cfg);
+            let list_h = (h_log as f32 - 40.0 - 28.0 - 6.0).max(54.0);
+            self.max_scroll = (self.profiles.len() as f32 * 54.0 - list_h).max(0.0);
+            if !cfg.animations_enabled {
+                self.sel_spring.snap(self.selected_idx as f32);
+            }
+            self.ensure_selected_visible(list_h);
             self.render(engine, cfg);
             if !self.host.try_present_and_show(false, cfg.animations_enabled) {
                 self.render(engine, cfg);
@@ -185,8 +191,16 @@ impl ImeSwitcherFlyout {
         } else {
             self.selected_idx =
                 step_ime_switcher_index(self.selected_idx, self.profiles.len(), backward);
-            self.sel_spring.set_target(self.selected_idx as f32);
+            if cfg.animations_enabled {
+                self.sel_spring.set_target(self.selected_idx as f32);
+            } else {
+                self.sel_spring.snap(self.selected_idx as f32);
+            }
             self.last_sel_tick = Instant::now();
+            let hf = (self.host.height as f32 / self.host.scale.max(1.0)).max(120.0);
+            let list_h = (hf - 40.0 - 28.0 - 6.0).max(54.0);
+            self.max_scroll = (self.profiles.len() as f32 * 54.0 - list_h).max(0.0);
+            self.ensure_selected_visible(list_h);
             self.render(engine, cfg);
             let _ = self.host.try_present_and_show(false, false);
         }
@@ -222,7 +236,11 @@ impl ImeSwitcherFlyout {
         match ev {
             PopupEvent::Access(_) => {}
             PopupEvent::Move(lx, ly) => {
-                let next_hov = self.row_rects.iter().position(|r| r.contains(lx, ly));
+                let next_hov = self
+                    .row_rects
+                    .iter()
+                    .find(|(_, r)| r.contains(lx, ly))
+                    .map(|(i, _)| *i);
                 self.host.set_cursor(if next_hov.is_some() {
                     PopupCursor::Hand
                 } else {
@@ -242,7 +260,12 @@ impl ImeSwitcherFlyout {
                 }
             }
             PopupEvent::Up(lx, ly) => {
-                if let Some(idx) = self.row_rects.iter().position(|r| r.contains(lx, ly)) {
+                if let Some((idx, _)) = self
+                    .row_rects
+                    .iter()
+                    .find(|(_, r)| r.contains(lx, ly))
+                    .copied()
+                {
                     self.selected_idx = idx;
                     return self.commit_and_hide();
                 }
@@ -259,9 +282,11 @@ impl ImeSwitcherFlyout {
                 self.cancel_and_hide();
             }
             PopupEvent::AnimTick => {
-                let host_moving = self.host.tick_anim();
+                let host_moving = self.host.tick_anim_keep_timer();
                 let (sel_was_active, sel_moving) = self.step_sel_spring();
-                if sel_moving && !host_moving && !self.host.is_vsync_driven() {
+                if !(host_moving || sel_moving) || self.host.is_vsync_driven() {
+                    self.host.cancel_anim_timer();
+                } else {
                     self.host.ensure_anim_timer();
                 }
                 if self.host.visible && (sel_moving || sel_was_active) {
@@ -270,9 +295,12 @@ impl ImeSwitcherFlyout {
                 }
             }
             PopupEvent::RecoverRedraw => {
-                if self.host.visible {
+                if self.host.visible || self.host.pending_show.is_some() {
+                    let (act, anim) = self.host.pending_show.unwrap_or((false, false));
                     self.render(engine, cfg);
-                    let _ = self.host.try_present_and_show(false, false);
+                    if !self.host.try_present_and_show(act, anim) {
+                        self.host.schedule_recover_retry();
+                    }
                 }
             }
             PopupEvent::Down(_, _)
@@ -333,7 +361,7 @@ impl ImeSwitcherFlyout {
         let list_h = (hf - list_top - foot_h - 6.0).max(54.0);
         let total_rows_h = self.profiles.len() as f32 * 54.0;
         self.max_scroll = (total_rows_h - list_h).max(0.0);
-        self.ensure_selected_visible(list_h);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
 
         self.host.begin_draw();
         self.host.draw_surface(
@@ -406,9 +434,14 @@ impl ImeSwitcherFlyout {
         for (i, prof) in self.profiles.iter().enumerate() {
             let ry = list_top + i as f32 * 54.0 + 3.0 - self.scroll_y;
             let rr = HitRect::new(10.0, ry, wf - 20.0, 48.0);
-            self.row_rects.push(rr);
-            if ry + 48.0 < list_top || ry > list_top + list_h {
+            if ry + 48.0 <= list_top || ry >= list_top + list_h {
                 continue;
+            }
+            let vis_y0 = ry.max(list_top);
+            let vis_y1 = (ry + 48.0).min(list_top + list_h);
+            if vis_y1 > vis_y0 {
+                self.row_rects
+                    .push((i, HitRect::new(rr.x, vis_y0, rr.w, vis_y1 - vis_y0)));
             }
             if self.hovered_idx == Some(i) && i != self.selected_idx {
                 fill_round_rect(dc, rr.x, rr.y, rr.w, rr.h, 8.0, pal.card_hover);

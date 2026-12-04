@@ -221,7 +221,7 @@ impl QuickSettingsFlyout {
                 enabled,
             });
         }
-        accessibility::publish(
+        accessibility::publish_if_changed(
             self.host.hwnd,
             s.quick_settings_title,
             self.host.scale,

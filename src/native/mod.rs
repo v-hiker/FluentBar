@@ -14,13 +14,18 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, BSTR, PCWSTR, PWSTR, VARIANT};
+use windows::Win32::Devices::Display::{
+    GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_TOPOLOGY_ID, QDC_DATABASE_CURRENT, SDC_APPLY,
+    SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL, SDC_TOPOLOGY_INTERNAL,
+};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT,
-    WPARAM,
+    CloseHandle, BOOL, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LRESULT,
+    POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
@@ -137,6 +142,21 @@ static NATIVE_HOOK_TID: AtomicU32 = AtomicU32::new(0);
 static WATCHED_EXPLORER_PID: AtomicU32 = AtomicU32::new(0);
 static HOTKEY_RESYNC_NEEDED: AtomicBool = AtomicBool::new(false);
 static EMERGENCY_RESTORE_SIGNALED: AtomicBool = AtomicBool::new(false);
+static TRACKED_NATIVE_TASKBARS: [AtomicIsize; 8] = [const { AtomicIsize::new(0) }; 8];
+
+fn sync_tracked_native_taskbars(snap: &[(isize, bool)]) {
+    let mut slot = 0usize;
+    for &(raw, was_vis) in snap {
+        if was_vis && raw != 0 && slot < TRACKED_NATIVE_TASKBARS.len() {
+            TRACKED_NATIVE_TASKBARS[slot].store(raw, Ordering::Relaxed);
+            slot += 1;
+        }
+    }
+    while slot < TRACKED_NATIVE_TASKBARS.len() {
+        TRACKED_NATIVE_TASKBARS[slot].store(0, Ordering::Relaxed);
+        slot += 1;
+    }
+}
 
 pub fn init_emergency_restore_event() -> Option<HANDLE> {
     // Existing releases signal this same event during a taskbar handoff.
@@ -1310,6 +1330,7 @@ pub fn set_native_taskbar_visible_ex(visible: bool, enable_autohide: bool) -> bo
     // Record snapshot and install watcher BEFORE dispatching SW_HIDE, and avoid blocking
     // the UI thread with synchronous sleep/IsWindowVisible polling (which deadlocks
     // Explorer's synchronous WM_SETTINGCHANGE(SPI_SETWORKAREA) broadcast to our windows).
+    sync_tracked_native_taskbars(&snap);
     if let Ok(mut g) = NATIVE_PREV_VISIBLE.lock() {
         *g = snap;
     }
@@ -1486,11 +1507,13 @@ fn restore_native_taskbar_inner_ex(
             .filter(|(raw, was_vis)| *was_vis && unverified_raws.contains(raw))
             .collect();
         if !remaining.is_empty() {
+            sync_tracked_native_taskbars(&remaining);
             if let Ok(mut g) = NATIVE_PREV_VISIBLE.lock() {
                 *g = remaining;
             }
         }
     } else if all_bars_ok {
+        sync_tracked_native_taskbars(&[]);
         if let Ok(mut g) = NATIVE_ORIG_RESERVED.lock() {
             *g = None;
         }
@@ -2318,7 +2341,16 @@ impl Drop for NativeTaskbarGuard {
 }
 
 unsafe extern "system" fn seh_restore_taskbar_filter(_info: *const std::ffi::c_void) -> i32 {
-    restore_native_taskbar_now();
+    for slot in &TRACKED_NATIVE_TASKBARS {
+        let raw = slot.load(Ordering::Relaxed);
+        if raw != 0 {
+            let _ = ShowWindowAsync(HWND(raw as *mut _), SW_SHOW);
+        }
+    }
+    let last_tray = LAST_SHELL_TRAY.load(Ordering::Relaxed);
+    if last_tray != 0 {
+        let _ = ShowWindowAsync(HWND(last_tray as *mut _), SW_SHOW);
+    }
     0 // EXCEPTION_CONTINUE_SEARCH
 }
 
@@ -2329,11 +2361,10 @@ pub fn install_panic_restore_hook() {
         prev(info);
     }));
     unsafe {
-        let k32 = to_wide("kernel32.dll");
-        if let Ok(hmod) = windows::Win32::System::LibraryLoader::LoadLibraryW(PCWSTR(k32.as_ptr())) {
+        if let Ok(hmod) = GetModuleHandleW(windows::core::w!("kernel32.dll")) {
             if let Some(p) = windows::Win32::System::LibraryLoader::GetProcAddress(
                 hmod,
-                windows::core::PCSTR(b"SetUnhandledExceptionFilter\0".as_ptr()),
+                windows::core::s!("SetUnhandledExceptionFilter"),
             ) {
                 type FnSetUef = unsafe extern "system" fn(
                     Option<unsafe extern "system" fn(*const std::ffi::c_void) -> i32>,
@@ -2777,25 +2808,25 @@ pub fn active_fullscreen_hwnd_on_monitor_ex(
         {
             let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
             if !is_maximized_framed_window(IsZoomed(fg).as_bool(), style) {
-                let mut cls = [0u16; 96];
-                let len = GetClassNameW(fg, &mut cls);
-                let cname = if len > 0 {
-                    String::from_utf16_lossy(&cls[..len as usize])
-                } else {
-                    String::new()
-                };
-                let ex_style = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
-                let exe = window_exe_name(fg);
-                if !is_excluded_fullscreen_window(exe.as_deref(), &cname, ex_style) {
-                    #[link(name = "shell32")]
-                    extern "system" {
-                        fn SHQueryUserNotificationState(pquns: *mut i32) -> windows::core::HRESULT;
-                    }
-                    let mut quns = 0i32;
-                    // QUNS_BUSY can also describe presentation settings, independently of this window.
-                    if SHQueryUserNotificationState(&mut quns).is_ok()
-                        && quns == windows::Win32::UI::Shell::QUNS_RUNNING_D3D_FULL_SCREEN.0
-                    {
+                #[link(name = "shell32")]
+                extern "system" {
+                    fn SHQueryUserNotificationState(pquns: *mut i32) -> windows::core::HRESULT;
+                }
+                let mut quns = 0i32;
+                // QUNS_BUSY can also describe presentation settings, independently of this window.
+                if SHQueryUserNotificationState(&mut quns).is_ok()
+                    && quns == windows::Win32::UI::Shell::QUNS_RUNNING_D3D_FULL_SCREEN.0
+                {
+                    let mut cls = [0u16; 96];
+                    let len = GetClassNameW(fg, &mut cls);
+                    let cname = if len > 0 {
+                        String::from_utf16_lossy(&cls[..len as usize])
+                    } else {
+                        String::new()
+                    };
+                    let ex_style = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
+                    let exe = window_exe_name(fg);
+                    if !is_excluded_fullscreen_window(exe.as_deref(), &cname, ex_style) {
                         return Some(fg);
                     }
                 }
@@ -2809,18 +2840,23 @@ pub fn active_fullscreen_hwnd_on_monitor_ex(
                 walked += 1;
                 if IsWindowVisible(cur).as_bool() && !IsIconic(cur).as_bool() {
                     inspected_visible += 1;
-                    if let Some((style, ex_style, rc)) = window_class_and_exe_if_fullscreen_candidate(cur) {
-                        if rect_intersects_monitor_meaningfully(rc, mon.bounds) {
-                            let step = classify_fullscreen_z_scan_window(
-                                rect_covers_monitor_bounds(rc, mon.bounds),
-                                is_maximized_framed_window(IsZoomed(cur).as_bool(), style),
-                                (ex_style & WS_EX_TOPMOST.0) != 0,
-                                cur == fg,
-                            );
-                            match step {
-                                FullscreenZScanStep::FullscreenMatch => return Some(cur),
-                                FullscreenZScanStep::BlockedByNonFullscreen => break,
-                                FullscreenZScanStep::SkipFloatingTopmost => {}
+                    let mut rc_pre = RECT::default();
+                    if GetWindowRect(cur, &mut rc_pre).is_ok()
+                        && rect_intersects_monitor_meaningfully(rc_pre, mon.bounds)
+                    {
+                        if let Some((style, ex_style, rc)) = window_class_and_exe_if_fullscreen_candidate(cur) {
+                            if rect_intersects_monitor_meaningfully(rc, mon.bounds) {
+                                let step = classify_fullscreen_z_scan_window(
+                                    rect_covers_monitor_bounds(rc, mon.bounds),
+                                    is_maximized_framed_window(IsZoomed(cur).as_bool(), style),
+                                    (ex_style & WS_EX_TOPMOST.0) != 0,
+                                    cur == fg,
+                                );
+                                match step {
+                                    FullscreenZScanStep::FullscreenMatch => return Some(cur),
+                                    FullscreenZScanStep::BlockedByNonFullscreen => break,
+                                    FullscreenZScanStep::SkipFloatingTopmost => {}
+                                }
                             }
                         }
                     }
@@ -2920,17 +2956,18 @@ pub fn is_window_elevated(hwnd: HWND) -> bool {
             let _ = CloseHandle(tok);
             return false;
         }
-        let mut buf = vec![0u8; need_len as usize];
+        let mut buf = vec![0u64; (need_len as usize).div_ceil(8)];
+        let buf_bytes = (buf.len() * 8) as u32;
         let ok = GetTokenInformation(
             tok,
             TokenIntegrityLevel,
             Some(buf.as_mut_ptr() as *mut _),
-            need_len,
+            buf_bytes,
             &mut need_len,
         )
         .is_ok();
         let _ = CloseHandle(tok);
-        if !ok {
+        if !ok || (need_len as usize) < std::mem::size_of::<TOKEN_MANDATORY_LABEL>() {
             return false;
         }
         let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
@@ -3264,75 +3301,52 @@ pub enum DisplayTopology {
     External,
 }
 
-#[link(name = "user32")]
-extern "system" {
-    fn GetDisplayConfigBufferSizes(
-        flags: u32,
-        num_path_array_elements: *mut u32,
-        num_mode_info_array_elements: *mut u32,
-    ) -> i32;
-    fn QueryDisplayConfig(
-        flags: u32,
-        num_path_array_elements: *mut u32,
-        path_array: *mut u8,
-        num_mode_info_array_elements: *mut u32,
-        mode_info_array: *mut u8,
-        current_topology_id: *mut u32,
-    ) -> i32;
-    fn SetDisplayConfig(
-        num_path_array_elements: u32,
-        path_array: *const u8,
-        num_mode_info_array_elements: u32,
-        mode_info_array: *const u8,
-        flags: u32,
-    ) -> i32;
-}
-
 pub fn query_display_topology() -> Option<DisplayTopology> {
-    const QDC_DATABASE_CURRENT: u32 = 0x0000_0004;
-    let mut n_paths = 0u32;
-    let mut n_modes = 0u32;
-    unsafe {
-        if GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &mut n_paths, &mut n_modes) != 0 {
-            return None;
-        }
-        let mut paths = vec![0u8; (n_paths.max(1) as usize) * 72];
-        let mut modes = vec![0u8; (n_modes.max(1) as usize) * 64];
-        let mut topo = 0u32;
-        if QueryDisplayConfig(
-            QDC_DATABASE_CURRENT,
-            &mut n_paths,
-            paths.as_mut_ptr(),
-            &mut n_modes,
-            modes.as_mut_ptr(),
-            &mut topo,
-        ) != 0
-        {
-            return None;
-        }
-        match topo {
-            1 => Some(DisplayTopology::Internal),
-            2 => Some(DisplayTopology::Clone),
-            4 => Some(DisplayTopology::Extend),
-            8 => Some(DisplayTopology::External),
-            _ => None,
+    for _ in 0..3 {
+        let mut n_paths = 0u32;
+        let mut n_modes = 0u32;
+        unsafe {
+            if GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &mut n_paths, &mut n_modes)
+                != ERROR_SUCCESS
+            {
+                return None;
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); (n_paths as usize).max(1)];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); (n_modes as usize).max(1)];
+            let mut topo = DISPLAYCONFIG_TOPOLOGY_ID::default();
+            let rc = QueryDisplayConfig(
+                QDC_DATABASE_CURRENT,
+                &mut n_paths,
+                paths.as_mut_ptr(),
+                &mut n_modes,
+                modes.as_mut_ptr(),
+                Some(&mut topo),
+            );
+            if rc == ERROR_SUCCESS {
+                return match topo.0 as u32 {
+                    1 => Some(DisplayTopology::Internal),
+                    2 => Some(DisplayTopology::Clone),
+                    4 => Some(DisplayTopology::Extend),
+                    8 => Some(DisplayTopology::External),
+                    _ => None,
+                };
+            }
+            if rc != ERROR_INSUFFICIENT_BUFFER {
+                return None;
+            }
         }
     }
+    None
 }
 
 pub fn set_display_topology(topo: DisplayTopology) -> bool {
-    const SDC_APPLY: u32 = 0x0000_0080;
-    const SDC_TOPOLOGY_INTERNAL: u32 = 0x0000_0001;
-    const SDC_TOPOLOGY_CLONE: u32 = 0x0000_0002;
-    const SDC_TOPOLOGY_EXTEND: u32 = 0x0000_0004;
-    const SDC_TOPOLOGY_EXTERNAL: u32 = 0x0000_0008;
     let (flag, arg) = match topo {
         DisplayTopology::Internal => (SDC_TOPOLOGY_INTERNAL, "/internal"),
         DisplayTopology::Clone => (SDC_TOPOLOGY_CLONE, "/clone"),
         DisplayTopology::Extend => (SDC_TOPOLOGY_EXTEND, "/extend"),
         DisplayTopology::External => (SDC_TOPOLOGY_EXTERNAL, "/external"),
     };
-    let rc = unsafe { SetDisplayConfig(0, std::ptr::null(), 0, std::ptr::null(), flag | SDC_APPLY) };
+    let rc = unsafe { SetDisplayConfig(None, None, flag | SDC_APPLY) };
     if rc == 0 {
         return true;
     }
@@ -3827,30 +3841,57 @@ pub fn shell_open_uri_deelevated(uri: &str) -> bool {
 
 /// Launches `target` at Medium IL via Explorer when elevated, falling back to `ShellExecuteW`.
 pub fn shell_open_deelevated(target: &str, args: Option<&str>) -> bool {
+    shell_open_deelevated_in_dir(target, args, None)
+}
+
+/// Launches `target` in an optional `working_dir` at Medium IL via Explorer when elevated, falling back to `ShellExecuteW`.
+pub fn shell_open_deelevated_in_dir(
+    target: &str,
+    args: Option<&str>,
+    working_dir: Option<&str>,
+) -> bool {
     if args.is_none() && is_file_explorer_shortcut_path(target) {
         return open_default_file_manager();
     }
+    let resolved_dir = working_dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && Path::new(d).is_dir())
+        .map(str::to_string)
+        .or_else(|| {
+            Path::new(target)
+                .parent()
+                .filter(|p| p.is_dir())
+                .map(|p| p.to_string_lossy().to_string())
+        });
     let lower = target.to_ascii_lowercase();
     if is_current_process_elevated() && !target.contains("://") && !lower.starts_with("ms-") {
-        let dir = Path::new(target)
-            .parent()
-            .filter(|p| p.is_dir())
-            .map(|p| p.to_string_lossy().to_string());
-        if shell_exec_via_explorer(target, args, dir.as_deref(), None) {
+        if shell_exec_via_explorer(target, args, resolved_dir.as_deref(), None) {
             return true;
         }
     }
-    try_shell_open_raw(target, args)
+    try_shell_open_raw_in_dir(target, args, resolved_dir.as_deref())
 }
 
 fn try_shell_open_raw(target: &str, args: Option<&str>) -> bool {
-    let op = to_wide("open");
-    let file = to_wide(target);
-    let params = args.map(to_wide);
     let dir = Path::new(target)
         .parent()
         .filter(|p| p.is_dir())
-        .map(|p| to_wide(&p.to_string_lossy()));
+        .map(|p| p.to_string_lossy().to_string());
+    try_shell_open_raw_in_dir(target, args, dir.as_deref())
+}
+
+fn try_shell_open_raw_in_dir(
+    target: &str,
+    args: Option<&str>,
+    working_dir: Option<&str>,
+) -> bool {
+    let op = to_wide("open");
+    let file = to_wide(target);
+    let params = args.map(to_wide);
+    let dir = working_dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && Path::new(d).is_dir())
+        .map(to_wide);
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let res = ShellExecuteW(
@@ -4053,6 +4094,10 @@ pub fn shell_show_properties(path: &Path) -> bool {
 }
 
 pub fn shell_activate_aumid(aumid_or_prefixed: &str) -> bool {
+    shell_activate_aumid_with_args(aumid_or_prefixed, None)
+}
+
+pub fn shell_activate_aumid_with_args(aumid_or_prefixed: &str, args: Option<&str>) -> bool {
     use windows::Win32::System::Com::CLSCTX_LOCAL_SERVER;
     use windows::Win32::UI::Shell::{
         ApplicationActivationManager, IApplicationActivationManager, AO_NONE,
@@ -4064,6 +4109,7 @@ pub fn shell_activate_aumid(aumid_or_prefixed: &str) -> bool {
     if aumid.is_empty() {
         return false;
     }
+    let trimmed_args = args.map(str::trim).filter(|s| !s.is_empty());
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -4074,8 +4120,12 @@ pub fn shell_activate_aumid(aumid_or_prefixed: &str) -> bool {
             CLSCTX_LOCAL_SERVER,
         ) {
             let aumid_w = to_wide(aumid);
+            let args_w = trimmed_args.map(to_wide);
+            let args_ptr = args_w
+                .as_ref()
+                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
             if mgr
-                .ActivateApplication(PCWSTR(aumid_w.as_ptr()), PCWSTR::null(), AO_NONE)
+                .ActivateApplication(PCWSTR(aumid_w.as_ptr()), args_ptr, AO_NONE)
                 .is_ok()
             {
                 return true;
@@ -4109,18 +4159,19 @@ fn current_user_sid_string() -> Option<String> {
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
             return None;
         }
-        let mut buf = [0u8; std::mem::size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize];
+        let mut buf =
+            [0u64; (std::mem::size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(8)];
         let mut ret_len = 0u32;
         let ok = GetTokenInformation(
             token,
             TokenUser,
             Some(buf.as_mut_ptr().cast()),
-            buf.len() as u32,
+            std::mem::size_of_val(&buf) as u32,
             &mut ret_len,
         )
         .is_ok();
         let _ = CloseHandle(token);
-        if !ok {
+        if !ok || (ret_len as usize) < std::mem::size_of::<TOKEN_USER>() {
             return None;
         }
         let tu = &*(buf.as_ptr() as *const TOKEN_USER);
@@ -4475,33 +4526,62 @@ pub fn guid_from_le_bytes(b: [u8; 16]) -> windows::core::GUID {
     windows::core::GUID::from_values(d1, d2, d3, d4)
 }
 
-pub fn is_window_on_current_virtual_desktop(hwnd: HWND) -> Option<bool> {
+thread_local! {
+    static VDM_CACHE: std::cell::RefCell<Option<windows::Win32::UI::Shell::IVirtualDesktopManager>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Drops the thread-local `IVirtualDesktopManager` COM proxy before `CoUninitialize`.
+pub fn clear_virtual_desktop_manager_cache() {
+    VDM_CACHE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+fn with_virtual_desktop_manager<T>(
+    mut op: impl FnMut(&windows::Win32::UI::Shell::IVirtualDesktopManager) -> Option<T>,
+) -> Option<T> {
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
-    unsafe {
-        let mgr: IVirtualDesktopManager =
-            CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok()?;
-        mgr.IsWindowOnCurrentVirtualDesktop(hwnd).ok().map(|b| b.as_bool())
-    }
+    VDM_CACHE.with(|cell| {
+        if cell.borrow().is_none() {
+            let mgr: IVirtualDesktopManager =
+                unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) }.ok()?;
+            *cell.borrow_mut() = Some(mgr);
+        }
+        let first_attempt = {
+            let guard = cell.borrow();
+            guard.as_ref().and_then(|mgr| op(mgr))
+        };
+        if first_attempt.is_some() {
+            return first_attempt;
+        }
+        // Explorer restarts invalidate the old COM stub; re-instantiate once cleanly.
+        let fresh: IVirtualDesktopManager =
+            unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) }.ok()?;
+        *cell.borrow_mut() = Some(fresh);
+        let guard = cell.borrow();
+        guard.as_ref().and_then(|mgr| op(mgr))
+    })
+}
+
+pub fn is_window_on_current_virtual_desktop(hwnd: HWND) -> Option<bool> {
+    with_virtual_desktop_manager(|mgr| unsafe {
+        mgr.IsWindowOnCurrentVirtualDesktop(hwnd)
+            .ok()
+            .map(|b| b.as_bool())
+    })
 }
 
 pub fn move_window_to_virtual_desktop(hwnd: HWND, desktop_guid: [u8; 16]) -> bool {
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
-    use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
     if desktop_guid == [0u8; 16] {
         return false;
     }
-    unsafe {
-        let Ok(mgr) = CoCreateInstance::<_, IVirtualDesktopManager>(
-            &VirtualDesktopManager,
-            None,
-            CLSCTX_ALL,
-        ) else {
-            return false;
-        };
-        let guid = guid_from_le_bytes(desktop_guid);
-        mgr.MoveWindowToDesktop(hwnd, &guid).is_ok()
-    }
+    let guid = guid_from_le_bytes(desktop_guid);
+    with_virtual_desktop_manager(|mgr| unsafe {
+        mgr.MoveWindowToDesktop(hwnd, &guid).ok().map(|()| true)
+    })
+    .unwrap_or(false)
 }
 
 pub fn snap_window_to_monitor_half(hwnd: HWND, mon: &MonitorDesc, left_half: bool) -> bool {

@@ -10,19 +10,18 @@ use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRI
 use windows::Win32::System::Com::StructuredStorage::StgOpenStorage;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistStream,
-    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, STATFLAG_NONAME,
-    STATSTG, STGM_READ, STGM_SHARE_DENY_WRITE, STGM_SHARE_EXCLUSIVE,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STATFLAG_NONAME, STATSTG, STGM_READ,
+    STGM_SHARE_DENY_WRITE, STGM_SHARE_EXCLUSIVE,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::Win32::UI::Shell::{
-    ApplicationActivationManager, FOLDERID_Recent, IApplicationActivationManager, IShellItem,
-    IShellLinkW, SHCreateItemFromParsingName, SHCreateMemStream, SHGetKnownFolderPath,
-    SHLoadIndirectString, ShellLink, AO_NONE, KF_FLAG_DEFAULT, SIGDN_DESKTOPABSOLUTEPARSING,
-    SIGDN_NORMALDISPLAY, SLGP_RAWPATH,
+    FOLDERID_Recent, IShellItem, IShellLinkW, SHCreateItemFromParsingName, SHCreateMemStream,
+    SHGetKnownFolderPath, SHLoadIndirectString, ShellLink, KF_FLAG_DEFAULT,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SLGP_RAWPATH,
 };
 
 use crate::i18n::{strings, Lang};
-use crate::native::{shell_open_deelevated, to_wide};
+use crate::native::{shell_activate_aumid_with_args, shell_open_deelevated_in_dir, to_wide};
 use crate::taskbar::{expand_env_vars, TaskbarEntry};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1580,6 +1579,7 @@ fn load_jumplist_sections_from_spec(
 }
 
 pub fn launch_jumplist_item(item: &JumpListLaunch) {
+    let working_dir = (!item.working_dir.trim().is_empty()).then(|| expand_env_vars(&item.working_dir));
     if !item.program.is_empty() {
         let prog = expand_env_vars(&item.program);
         let args = if item.args.trim().is_empty() {
@@ -1587,35 +1587,19 @@ pub fn launch_jumplist_item(item: &JumpListLaunch) {
         } else {
             Some(item.args.as_str())
         };
-        let _ = shell_open_deelevated(&prog, args);
+        let _ = shell_open_deelevated_in_dir(&prog, args, working_dir.as_deref());
     } else if item.is_folder && !item.target.is_empty() {
         if item.target.starts_with("::") || item.target.starts_with("shell:") {
-            let _ = shell_open_deelevated("explorer.exe", Some(&item.target));
+            let _ = shell_open_deelevated_in_dir("explorer.exe", Some(&item.target), working_dir.as_deref());
         } else {
-            let _ = shell_open_deelevated(&item.target, None);
+            let _ = shell_open_deelevated_in_dir(&item.target, None, working_dir.as_deref());
         }
     } else if !item.target.is_empty() {
         let target = expand_env_vars(&item.target);
-        let _ = shell_open_deelevated(&target, None);
+        let _ = shell_open_deelevated_in_dir(&target, None, working_dir.as_deref());
     } else if let Some(ref aumid) = item.aumid {
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
-                windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
-            );
-            if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
-                &ApplicationActivationManager,
-                None,
-                CLSCTX_LOCAL_SERVER,
-            ) {
-                let aw = to_wide(aumid);
-                let args_w = (!item.args.trim().is_empty()).then(|| to_wide(&item.args));
-                let args_ptr = args_w
-                    .as_ref()
-                    .map(|v| PCWSTR(v.as_ptr()))
-                    .unwrap_or_else(PCWSTR::null);
-                let _ = mgr.ActivateApplication(PCWSTR(aw.as_ptr()), args_ptr, AO_NONE);
-            }
-        }
+        let args = (!item.args.trim().is_empty()).then_some(item.args.as_str());
+        let _ = shell_activate_aumid_with_args(aumid, args);
     }
 }
 

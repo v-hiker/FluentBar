@@ -673,6 +673,20 @@ pub(crate) fn find_upcoming_events(
     include_lunar: bool,
     lang: Lang,
 ) -> Vec<(i32, &'static str)> {
+    use std::cell::RefCell;
+    thread_local! {
+        static CACHE: RefCell<Vec<((i32, i32, i32, bool, u8), Vec<(i32, &'static str)>)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+    let key = (y, m, d, include_lunar, lang as u8);
+    if let Some(hit) = CACHE.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone())
+    }) {
+        return hit;
+    }
     let mut found = Vec::new();
     for offset in 1..=45 {
         let (ny, nm, nd) = shift_gregorian_days(y, m, d, offset);
@@ -680,11 +694,21 @@ pub(crate) fn find_upcoming_events(
             if !found.iter().any(|(_, existing)| *existing == name) {
                 found.push((offset, name));
                 if found.len() >= 2 {
-                    return found;
+                    break;
                 }
             }
         }
+        if found.len() >= 2 {
+            break;
+        }
     }
+    CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        if g.len() >= 8 {
+            g.remove(0);
+        }
+        g.push((key, found.clone()));
+    });
     found
 }
 

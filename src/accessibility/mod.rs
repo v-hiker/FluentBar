@@ -76,7 +76,7 @@ fn next_id() -> usize {
 
 /// The caller's signature covers hit geometry, localized names and enabled/value states.
 pub fn needs_update(hwnd: HWND, signature: u64) -> bool {
-    let mut all = surfaces().lock().unwrap();
+    let mut all = surfaces().lock().unwrap_or_else(|e| e.into_inner());
     let s = all.entry(hwnd.0 as isize).or_insert_with(|| Surface {
         generation: next_id(),
         ..Default::default()
@@ -84,10 +84,56 @@ pub fn needs_update(hwnd: HWND, signature: u64) -> bool {
     s.signature.replace(signature) != Some(signature)
 }
 
+/// Computes a deterministic signature for an accessibility control snapshot.
+pub fn signature(name: &str, scale: f32, controls: &[Control]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    (scale * 100.0).round().to_bits().hash(&mut hasher);
+    controls.len().hash(&mut hasher);
+    for c in controls {
+        c.key.hash(&mut hasher);
+        c.name.hash(&mut hasher);
+        c.enabled.hash(&mut hasher);
+        (c.rect.x * 10.0).round().to_bits().hash(&mut hasher);
+        (c.rect.y * 10.0).round().to_bits().hash(&mut hasher);
+        (c.rect.w * 10.0).round().to_bits().hash(&mut hasher);
+        (c.rect.h * 10.0).round().to_bits().hash(&mut hasher);
+        match &c.role {
+            Role::Button => 0u8.hash(&mut hasher),
+            Role::Toggle(v) => {
+                1u8.hash(&mut hasher);
+                v.hash(&mut hasher);
+            }
+            Role::Text(t) => {
+                2u8.hash(&mut hasher);
+                t.hash(&mut hasher);
+            }
+            Role::Password => 3u8.hash(&mut hasher),
+            Role::Slider { value, min, max, step } => {
+                4u8.hash(&mut hasher);
+                (value * 100.0).round().to_bits().hash(&mut hasher);
+                (min * 100.0).round().to_bits().hash(&mut hasher);
+                (max * 100.0).round().to_bits().hash(&mut hasher);
+                (step * 100.0).round().to_bits().hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
+
+/// Publishes accessibility controls only when the computed signature changed.
+pub fn publish_if_changed(hwnd: HWND, name: &str, scale: f32, controls: Vec<Control>) {
+    let sig = signature(name, scale, &controls);
+    if needs_update(hwnd, sig) {
+        publish(hwnd, name, scale, controls);
+    }
+}
+
 pub fn publish(hwnd: HWND, name: &str, scale: f32, controls: Vec<Control>) {
     let mut events = Vec::new();
     {
-        let mut all = surfaces().lock().unwrap();
+        let mut all = surfaces().lock().unwrap_or_else(|e| e.into_inner());
         let s = all.entry(hwnd.0 as isize).or_insert_with(|| Surface {
             generation: next_id(),
             ..Default::default()
@@ -135,7 +181,11 @@ fn with_surface<T>(hwnd: HWND, f: impl FnOnce(&Surface) -> T) -> Option<T> {
 }
 
 pub fn clear_focus(hwnd: HWND) {
-    if let Some(s) = surfaces().lock().unwrap().get_mut(&(hwnd.0 as isize)) {
+    if let Some(s) = surfaces()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&(hwnd.0 as isize))
+    {
         s.focus = None;
         s.pending.clear();
     }
@@ -171,7 +221,7 @@ pub fn focus_rect(hwnd: HWND) -> Option<HitRect> {
 
 fn post(hwnd: HWND, generation: usize, request: Request) -> bool {
     let token = next_id();
-    let mut all = surfaces().lock().unwrap();
+    let mut all = surfaces().lock().unwrap_or_else(|e| e.into_inner());
     let Some(s) = all
         .get_mut(&(hwnd.0 as isize))
         .filter(|s| s.generation == generation)

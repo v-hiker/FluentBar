@@ -712,9 +712,17 @@ pub fn load_native_tray_registry_state() -> NativeTrayRegistryState {
                         }
                     } else if gty == REG_SZ && gsz >= 4 {
                         let u16_len = (gsz as usize / 2).min(64);
-                        let sl = std::slice::from_raw_parts(gbuf.as_ptr() as *const u16, u16_len);
-                        let slen = sl.iter().position(|&c| c == 0).unwrap_or(sl.len());
-                        let s = normalize_guid_str(&String::from_utf16_lossy(&sl[..slen]));
+                        let mut u16_buf = [0u16; 64];
+                        let mut count = 0usize;
+                        for chunk in gbuf[..u16_len * 2].chunks_exact(2) {
+                            let code = u16::from_le_bytes([chunk[0], chunk[1]]);
+                            if code == 0 {
+                                break;
+                            }
+                            u16_buf[count] = code;
+                            count += 1;
+                        }
+                        let s = normalize_guid_str(&String::from_utf16_lossy(&u16_buf[..count]));
                         if !s.is_empty() {
                             rec.guid_norm = Some(s);
                         }
@@ -1701,6 +1709,7 @@ pub struct TrayProxy {
     last_harvest_at: Arc<Mutex<Option<Instant>>>,
     plugin_clip: RefCell<Option<Vec<RECT>>>,
     registry_watch: Option<TrayRegistryWatch>,
+    last_registry_poll_at: Option<Instant>,
 }
 
 const MAX_HARVEST_RETRIES: u32 = 3;
@@ -2183,6 +2192,7 @@ impl TrayProxy {
                 last_harvest_at,
                 plugin_clip: RefCell::new(None),
                 registry_watch,
+                last_registry_poll_at: None,
             };
             proxy.sync_plugin_clip();
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -2695,6 +2705,9 @@ impl TrayProxy {
     }
 
     pub fn refresh_native_registry_if_changed(&mut self) {
+        if !os_capabilities().supports_notify_icon_settings {
+            return;
+        }
         if let Some(watch) = &self.registry_watch {
             if unsafe { WaitForSingleObject(watch.event, 0) } != WAIT_OBJECT_0 {
                 return;
@@ -2702,7 +2715,13 @@ impl TrayProxy {
             if !watch.arm() {
                 self.registry_watch = None;
             }
+        } else if self
+            .last_registry_poll_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return;
         }
+        self.last_registry_poll_at = Some(Instant::now());
         self.refresh_native_registry();
     }
 
@@ -4153,7 +4172,8 @@ impl TrayOverflowPopup {
             BarEdge::Bottom => 1.0,
         };
         let dy = prog * 5.0 * self.scale * dir;
-        self.surface.set_visual_transform(s, 0.0, dy, 1.0);
+        self.surface
+            .set_visual_transform_anchored(s, 0.5, py, 0.0, dy);
         self.backdrop
             .set_visual_transform_anchored(s, 0.5, py, 0.0, dy);
     }
@@ -4280,8 +4300,12 @@ impl TrayOverflowPopup {
         if self.visible {
             if grid_moving || self.drag_active {
                 self.redraw(false);
+                if pop_moving || pop_was_active {
+                    self.backdrop.commit_sync();
+                }
             } else if pop_moving || pop_was_active {
                 let _ = self.surface.commit_transform();
+                self.backdrop.commit_sync();
             }
         }
         if !moving && !self.drag_active {
@@ -4611,7 +4635,6 @@ impl TrayOverflowPopup {
         self.offset_x.clear();
         self.offset_y.clear();
         self.sync_springs();
-        self.apply_pop_transform();
         if !self.redraw_positioned(true, true) && !self.visible {
             return;
         }
@@ -4679,6 +4702,8 @@ impl TrayOverflowPopup {
         self.last_deactivated_at = None;
         self.pop_spring.snap(1.0);
         self.surface.set_visual_transform(1.0, 0.0, 0.0, 1.0);
+        self.backdrop
+            .set_visual_transform_anchored(1.0, 0.5, 0.5, 0.0, 0.0);
         self.drag_lift.snap(0.0);
         self.drag_lift.set_target(1.0);
         self.offset_x.clear();
@@ -5156,6 +5181,9 @@ impl TrayOverflowPopup {
         }
 
         if reposition {
+            self.apply_pop_transform();
+            let _ = self.surface.commit_transform();
+            self.backdrop.commit_sync();
             let mon_bounds = self.last_mon.as_ref().map(|m| m.work_area()).unwrap_or(RECT {
                 left: 0,
                 top: 0,
@@ -5602,20 +5630,26 @@ unsafe fn snapshot_process_visible_top_windows(owner_pid: u32, exe_dir_lower: &s
         owner_pid: u32,
         own_pid: u32,
         exe_dir_lower: &'a str,
+        pid_cache: HashMap<u32, bool>,
         set: HashSet<isize>,
     }
     unsafe extern "system" fn cb(w: HWND, lp: LPARAM) -> BOOL {
         let ctx = &mut *(lp.0 as *mut WinSnapCtx<'_>);
-        if w.0.is_null() {
+        if w.0.is_null() || !is_activatable_tray_app_window(w) {
             return BOOL(1);
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(w, Some(&mut pid));
-        if (pid == ctx.owner_pid
-            || (pid != 0 && pid != ctx.own_pid && process_exe_dir_matches(pid, ctx.exe_dir_lower)))
-            && is_activatable_tray_app_window(w)
-        {
+        if pid == ctx.owner_pid {
             ctx.set.insert(w.0 as isize);
+        } else if pid != 0 && pid != ctx.own_pid {
+            let matches = *ctx
+                .pid_cache
+                .entry(pid)
+                .or_insert_with(|| process_exe_dir_matches(pid, ctx.exe_dir_lower));
+            if matches {
+                ctx.set.insert(w.0 as isize);
+            }
         }
         BOOL(1)
     }
@@ -5623,6 +5657,7 @@ unsafe fn snapshot_process_visible_top_windows(owner_pid: u32, exe_dir_lower: &s
         owner_pid,
         own_pid: std::process::id(),
         exe_dir_lower,
+        pid_cache: HashMap::new(),
         set,
     };
     let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut WinSnapCtx<'_> as isize));
@@ -5642,33 +5677,33 @@ unsafe fn find_newly_shown_process_window(
         own_pid: u32,
         exe_dir_lower: &'a str,
         pre_existing: &'a HashSet<isize>,
+        pid_cache: HashMap<u32, bool>,
         exact_found: Option<HWND>,
         sibling_found: Option<HWND>,
     }
     unsafe extern "system" fn cb(w: HWND, lp: LPARAM) -> BOOL {
         let ctx = &mut *(lp.0 as *mut NewWinCtx<'_>);
-        if w.0.is_null() || ctx.pre_existing.contains(&(w.0 as isize)) {
+        if w.0.is_null()
+            || ctx.pre_existing.contains(&(w.0 as isize))
+            || !is_activatable_tray_app_window(w)
+        {
             return BOOL(1);
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(w, Some(&mut pid));
-        let is_exact = pid == ctx.owner_pid;
-        let is_sibling = !is_exact
-            && pid != 0
-            && pid != ctx.own_pid
-            && ctx.sibling_found.is_none()
-            && process_exe_dir_matches(pid, ctx.exe_dir_lower);
-        if !is_exact && !is_sibling {
-            return BOOL(1);
-        }
-        if !is_activatable_tray_app_window(w) {
-            return BOOL(1);
-        }
-        if is_exact {
+        if pid == ctx.owner_pid {
             ctx.exact_found = Some(w);
             return BOOL(0);
         }
-        ctx.sibling_found = Some(w);
+        if pid != 0 && pid != ctx.own_pid && ctx.sibling_found.is_none() {
+            let matches = *ctx
+                .pid_cache
+                .entry(pid)
+                .or_insert_with(|| process_exe_dir_matches(pid, ctx.exe_dir_lower));
+            if matches {
+                ctx.sibling_found = Some(w);
+            }
+        }
         BOOL(1)
     }
     let mut ctx = NewWinCtx {
@@ -5676,6 +5711,7 @@ unsafe fn find_newly_shown_process_window(
         own_pid: std::process::id(),
         exe_dir_lower,
         pre_existing,
+        pid_cache: HashMap::new(),
         exact_found: None,
         sibling_found: None,
     };
@@ -5702,7 +5738,10 @@ fn begin_tray_click_layer(entry: &TrayIconEntry, anchor: POINT, msg: u32) {
     let pre_existing_visible_windows =
         unsafe { snapshot_process_visible_top_windows(pid, &exe_dir_lower) };
     TRAY_POPUP_LAYERS.with(|layers| {
-        layers.borrow_mut().click = Some(PendingTrayClickLayer {
+        let Ok(mut layers) = layers.try_borrow_mut() else {
+            return;
+        };
+        layers.click = Some(PendingTrayClickLayer {
             entry: entry.clone(),
             owner_hwnd: entry.owner_hwnd,
             pid,
@@ -5798,7 +5837,9 @@ fn prepare_tray_click_before_overflow_hide(overflow_hwnd: HWND) -> bool {
         let Ok(mut layers) = layers.try_borrow_mut() else {
             return;
         };
-        let Some(click) = layers.click.as_mut() else {
+        let layers_ref = &mut *layers;
+        let active_layers = &layers_ref.active;
+        let Some(click) = layers_ref.click.as_mut() else {
             return;
         };
         if click.is_right_click || click.pid == 0 {
@@ -5843,7 +5884,7 @@ fn prepare_tray_click_before_overflow_hide(overflow_hwnd: HWND) -> bool {
                 fg_pid == click.pid || process_exe_dir_matches(fg_pid, &click.exe_dir_lower);
             let fg_allows = fg.0.is_null()
                 || fg == overflow_hwnd
-                || is_tray_popup_layer(fg)
+                || active_layers.iter().any(|p| p.hwnd == fg)
                 || fg_pid == std::process::id();
             if click.allow_dblclk_escalation
                 && should_escalate_tray_single_click_to_dblclk(
@@ -5881,7 +5922,10 @@ pub(crate) fn sync_tray_popup_layers(
     is_bar_layer: impl Fn(HWND) -> bool,
 ) {
     TRAY_POPUP_LAYERS.with(|layers| {
-        let mut layers = layers.borrow_mut();
+        let Ok(mut layers) = layers.try_borrow_mut() else {
+            return;
+        };
+        let mut activate_target: Option<HWND> = None;
         layers.active.retain(|popup| unsafe {
             let mut pid = 0;
             let tid = GetWindowThreadProcessId(popup.hwnd, Some(&mut pid));
@@ -6001,7 +6045,7 @@ pub(crate) fn sync_tray_popup_layers(
                                 is_bar_layer(fg),
                                 fg_matches_prev_external,
                             ) {
-                                let _ = crate::native::force_activate_window(target);
+                                activate_target = Some(target);
                                 click.foreground_nudged = true;
                             }
                         } else if click.requested_at.elapsed() >= Duration::from_millis(450) {
@@ -6029,6 +6073,9 @@ pub(crate) fn sync_tray_popup_layers(
             }
         }
         drop(layers);
+        if let Some(target) = activate_target {
+            let _ = crate::native::force_activate_window(target);
+        }
         if let Some((entry, anchor)) = exposed_escalate {
             forward_tray_mouse_inner(&entry, WM_LBUTTONDBLCLK, anchor, false);
         }
@@ -7486,6 +7533,7 @@ mod tests {
             last_harvest_at: Default::default(),
             plugin_clip: Default::default(),
             registry_watch: None,
+            last_registry_poll_at: None,
         };
         let mut entry = mk_tray("1", "fixture.exe");
         entry.guid_str = "tray-guid".to_owned();

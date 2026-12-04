@@ -531,6 +531,115 @@ pub fn metric_live_short(
     }
 }
 
+fn metric_history<'a>(metric: SysMonitorMetric, sys: &'a SystemState) -> &'a [f32] {
+    let t = &sys.telemetry;
+    match metric {
+        SysMonitorMetric::Cpu => &t.history.cpu,
+        SysMonitorMetric::CpuPower => &t.history.cpu_power,
+        SysMonitorMetric::CpuTemp => &t.history.cpu_temp,
+        SysMonitorMetric::CpuClock => &t.history.cpu_clock,
+        SysMonitorMetric::Gpu => &t.history.gpu,
+        SysMonitorMetric::GpuPower => &t.history.gpu_power,
+        SysMonitorMetric::GpuTemp => &t.history.gpu_temp,
+        SysMonitorMetric::GpuVram => &t.history.gpu_vram,
+        SysMonitorMetric::GpuClock => &t.history.gpu_clock,
+        SysMonitorMetric::GpuFan => &t.history.gpu_fan,
+        SysMonitorMetric::Memory | SysMonitorMetric::MemoryUsed => &t.history.memory,
+        SysMonitorMetric::Disk => &t.history.disk_rate,
+        SysMonitorMetric::DiskActive => &t.history.disk_active,
+        SysMonitorMetric::Network => &t.history.net_rate,
+        SysMonitorMetric::Battery => &t.history.battery,
+        SysMonitorMetric::Uptime => &[],
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MonitorItemsCacheKey {
+    metrics_hash: u64,
+    sample_seq: u64,
+    fallback_stats: Option<(u8, u8, u8, u64, u64)>,
+    battery_present: bool,
+    battery_charging: bool,
+    battery_percent: u8,
+    uptime_secs: u64,
+    high_threshold: u8,
+    high_alert: bool,
+    net_bits: bool,
+    lang: u8,
+}
+
+thread_local! {
+    static MONITOR_ITEMS_CACHE: RefCell<Option<(MonitorItemsCacheKey, Vec<(DeviceGroup, MonitorTone, MonitorItemKind)>)>> =
+        const { RefCell::new(None) };
+}
+
+fn cached_monitor_items<'a>(sys: &'a SystemState, cfg: &Config, lang: Lang) -> Vec<MonitorItem<'a>> {
+    let mut hasher = DefaultHasher::new();
+    cfg.sys_monitor_metrics.len().hash(&mut hasher);
+    for m in &cfg.sys_monitor_metrics {
+        std::mem::discriminant(m).hash(&mut hasher);
+    }
+    let fallback_stats = (sys.telemetry.sample_seq == 0).then_some((
+        sys.sys_cpu_pct,
+        sys.sys_gpu_pct,
+        sys.sys_mem_pct,
+        sys.sys_net_down_bps,
+        sys.sys_net_up_bps,
+    ));
+    let key = MonitorItemsCacheKey {
+        metrics_hash: hasher.finish(),
+        sample_seq: sys.telemetry.sample_seq,
+        fallback_stats,
+        battery_present: sys.battery.present,
+        battery_charging: sys.battery.charging,
+        battery_percent: sys.battery.percent,
+        uptime_secs: sys.telemetry.uptime_secs,
+        high_threshold: cfg.sys_monitor_high_threshold,
+        high_alert: cfg.sys_monitor_high_alert,
+        net_bits: cfg.sys_monitor_net_bits,
+        lang: lang as u8,
+    };
+    let cached_kinds = MONITOR_ITEMS_CACHE.with(|cell| {
+        if let Ok(g) = cell.try_borrow() {
+            if let Some((k, items)) = g.as_ref() {
+                if *k == key {
+                    return Some(items.clone());
+                }
+            }
+        }
+        None
+    });
+    let kinds = match cached_kinds {
+        Some(v) => v,
+        None => {
+            let built: Vec<(DeviceGroup, MonitorTone, MonitorItemKind)> = cfg
+                .sys_monitor_metrics
+                .iter()
+                .map(|&m| {
+                    let it = build_monitor_item(m, sys, cfg, lang);
+                    (it.group, it.tone, it.kind)
+                })
+                .collect();
+            MONITOR_ITEMS_CACHE.with(|cell| {
+                if let Ok(mut g) = cell.try_borrow_mut() {
+                    *g = Some((key, built.clone()));
+                }
+            });
+            built
+        }
+    };
+    cfg.sys_monitor_metrics
+        .iter()
+        .zip(kinds)
+        .map(|(&m, (group, tone, kind))| MonitorItem {
+            group,
+            tone,
+            kind,
+            history: metric_history(m, sys),
+        })
+        .collect()
+}
+
 pub fn build_monitor_item<'a>(
     metric: SysMonitorMetric,
     sys: &'a SystemState,
@@ -1410,11 +1519,7 @@ pub fn draw_monitor_strip(
         .iter()
         .map(|&m| metric_static_meta(m, cfg.sys_monitor_net_bits, lang))
         .collect();
-    let items: Vec<MonitorItem<'_>> = cfg
-        .sys_monitor_metrics
-        .iter()
-        .map(|&m| build_monitor_item(m, sys, cfg, lang))
-        .collect();
+    let items: Vec<MonitorItem<'_>> = cached_monitor_items(sys, cfg, lang);
     if items.is_empty() {
         return 0.0;
     }

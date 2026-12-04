@@ -241,6 +241,7 @@ pub struct HostedPlugin {
     pub observed_rect: RECT,
     pub self_positioned: bool,
     pub attached_to_proxy: bool,
+    pub last_applied_rect: Option<(i32, i32, i32, i32)>,
 }
 
 struct DockedArgus {
@@ -656,6 +657,7 @@ impl PluginHostManager {
                             observed_rect: rc,
                             self_positioned: true,
                             attached_to_proxy: true,
+                            last_applied_rect: None,
                         },
                     );
                 } else {
@@ -943,6 +945,7 @@ impl PluginHostManager {
             self.adopted.insert(raw, HostedPlugin {
                 hwnd: raw, width_px: rect.right - rect.left, height_px: rect.bottom - rect.top,
                 observed_rect: rect, self_positioned: false, attached_to_proxy: false,
+                last_applied_rect: None,
             });
         }
     }
@@ -970,28 +973,46 @@ impl PluginHostManager {
     }
 
     pub fn layout_in_slot(&mut self, slot_right_screen_x: i32, bar_top_screen_y: i32, bar_h_px: i32, _overlay_hwnd: HWND) {
+        let mut keys: Vec<isize> = self
+            .adopted
+            .iter()
+            .filter(|(_, p)| !p.self_positioned)
+            .map(|(k, _)| *k)
+            .collect();
+        keys.sort_unstable_by_key(|k| {
+            self.adopted
+                .get(k)
+                .map_or((0, *k), |p| (-p.observed_rect.right, *k))
+        });
         let mut rx = slot_right_screen_x - 4;
-        for p in self.adopted.values().filter(|p| !p.self_positioned) {
+        for key in keys {
+            let Some(p) = self.adopted.get_mut(&key) else {
+                continue;
+            };
             rx -= p.width_px;
-            let h = p.height_px.min(bar_h_px - 4);
+            let h = p.height_px.min((bar_h_px - 4).max(1)).max(1);
             let y_off = (bar_h_px - h) / 2;
-            unsafe {
-                let hwnd = HWND(p.hwnd as *mut _);
-                let result = SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    rx,
-                    bar_top_screen_y + y_off,
-                    p.width_px,
-                    h,
-                    SWP_NOACTIVATE,
-                );
-                let mut pid = 0;
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                if let Err(e) = result {
-                    self.issues.insert((p.hwnd, pid), ComponentStatus::Failed("SetWindowPos", e.code().0));
-                } else {
-                    self.issues.remove(&(p.hwnd, pid));
+            let target_rect = (rx, bar_top_screen_y + y_off, p.width_px.max(1), h);
+            if p.last_applied_rect != Some(target_rect) {
+                unsafe {
+                    let hwnd = HWND(p.hwnd as *mut _);
+                    let result = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        target_rect.0,
+                        target_rect.1,
+                        target_rect.2,
+                        target_rect.3,
+                        SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                    );
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if let Err(e) = result {
+                        self.issues.insert((p.hwnd, pid), ComponentStatus::Failed("SetWindowPos", e.code().0));
+                    } else {
+                        self.issues.remove(&(p.hwnd, pid));
+                        p.last_applied_rect = Some(target_rect);
+                    }
                 }
             }
             rx -= 8;
@@ -1108,6 +1129,12 @@ impl PluginHostManager {
         self.last_reattach_diag.clear();
         self.last_top_level_scan = None;
         true
+    }
+}
+
+impl Drop for PluginHostManager {
+    fn drop(&mut self) {
+        self.restore_all();
     }
 }
 

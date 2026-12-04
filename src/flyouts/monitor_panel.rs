@@ -623,9 +623,9 @@ impl MonitorPanelFlyout {
                 MonitorPanelSideEffect::None
             }
             PopupEvent::RecoverRedraw => {
-                if self.host.pending_show.is_some() {
+                if self.host.visible || self.host.pending_show.is_some() {
                     self.render(engine, cfg, sys);
-                    let (act, anim) = self.host.pending_show.unwrap_or((true, cfg.animations_enabled));
+                    let (act, anim) = self.host.pending_show.unwrap_or((false, false));
                     if !self.host.try_present_and_show(act, anim) {
                         self.host.schedule_recover_retry();
                     }

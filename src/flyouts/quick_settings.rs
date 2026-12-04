@@ -753,7 +753,7 @@ impl QuickSettingsFlyout {
             || sys.wifi_busy_ssid.is_some()
             || sys.wifi_disconnecting;
         match self.page {
-            QsPage::Main => sys.bt_toggling || sys.wifi_toggling || bt_busy || wifi_busy,
+            QsPage::Main => sys.bt_toggling || sys.wifi_toggling,
             QsPage::Bluetooth => bt_busy,
             QsPage::Wifi => wifi_busy,
             QsPage::Audio => sys.bt_devices.iter().any(|d| d.is_audio && d.busy),
@@ -776,7 +776,11 @@ impl QuickSettingsFlyout {
             had_internal || bt_moving || wifi_moving || self.needs_continuous_anim(cfg, sys);
         if need_redraw {
             self.render(engine, cfg, sys);
-            self.end_and_present_with_recover(engine, cfg, sys);
+            if self.host.placement_is_current() {
+                self.end_and_present_with_recover(engine, cfg, sys);
+            } else {
+                self.present_after_render(engine, cfg, sys, false, false);
+            }
         }
         bt_moving || wifi_moving || self.needs_continuous_anim(cfg, sys)
     }
@@ -2198,6 +2202,20 @@ impl QuickSettingsFlyout {
                 );
                 self.ui.push_hit(id_back, r_back, Some(QsAction::BackMain), false);
 
+                let header_clipped = slide_dx.abs() > 0.01;
+                if header_clipped {
+                    unsafe {
+                        dc.dc.PushAxisAlignedClip(
+                            &D2D_RECT_F {
+                                left: 48.0,
+                                top: (y - 6.0).max(0.0),
+                                right: wf - 8.0,
+                                bottom: y + 34.0,
+                            },
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        );
+                    }
+                }
                 draw_text(
                     dc,
                     s.bluetooth,
@@ -2226,6 +2244,11 @@ impl QuickSettingsFlyout {
                     Some(QsAction::ToggleBtRadio),
                     false,
                 );
+                if header_clipped {
+                    unsafe {
+                        dc.dc.PopAxisAlignedClip();
+                    }
+                }
                 y += 38.0;
 
                 let bt_busy_any =
@@ -2726,6 +2749,20 @@ impl QuickSettingsFlyout {
                     pal.text_primary,
                 );
                 self.ui.push_hit(id_back, r_back, Some(QsAction::BackMain), false);
+                let header_clipped = slide_dx.abs() > 0.01;
+                if header_clipped {
+                    unsafe {
+                        dc.dc.PushAxisAlignedClip(
+                            &D2D_RECT_F {
+                                left: 48.0,
+                                top: (y - 6.0).max(0.0),
+                                right: wf - 8.0,
+                                bottom: y + 34.0,
+                            },
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        );
+                    }
+                }
                 draw_text(
                     dc,
                     s.audio_outputs_title,
@@ -2736,6 +2773,11 @@ impl QuickSettingsFlyout {
                     30.0,
                     pal.text_primary,
                 );
+                if header_clipped {
+                    unsafe {
+                        dc.dc.PopAxisAlignedClip();
+                    }
+                }
                 y += 38.0;
 
                 if sys.bt_devices.iter().any(|d| d.is_audio && d.busy) {
@@ -3293,6 +3335,20 @@ impl QuickSettingsFlyout {
                 );
                 self.ui.push_hit(id_back, r_back, Some(QsAction::BackMain), false);
 
+                let header_clipped = slide_dx.abs() > 0.01;
+                if header_clipped {
+                    unsafe {
+                        dc.dc.PushAxisAlignedClip(
+                            &D2D_RECT_F {
+                                left: 48.0,
+                                top: (y - 6.0).max(0.0),
+                                right: wf - 8.0,
+                                bottom: y + 34.0,
+                            },
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        );
+                    }
+                }
                 draw_text(
                     dc,
                     s.wifi,
@@ -3321,6 +3377,11 @@ impl QuickSettingsFlyout {
                     Some(QsAction::ToggleWifiRadio),
                     false,
                 );
+                if header_clipped {
+                    unsafe {
+                        dc.dc.PopAxisAlignedClip();
+                    }
+                }
                 y += 38.0;
 
                 if sys.wifi_scanning
@@ -4384,6 +4445,20 @@ impl QuickSettingsFlyout {
                 );
                 self.ui.push_hit(id_back, r_back, Some(QsAction::BackMain), false);
 
+                let header_clipped = slide_dx.abs() > 0.01;
+                if header_clipped {
+                    unsafe {
+                        dc.dc.PushAxisAlignedClip(
+                            &D2D_RECT_F {
+                                left: 48.0,
+                                top: (y - 6.0).max(0.0),
+                                right: wf - 8.0,
+                                bottom: y + 34.0,
+                            },
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        );
+                    }
+                }
                 draw_text(
                     dc,
                     s.projection,
@@ -4394,6 +4469,11 @@ impl QuickSettingsFlyout {
                     30.0,
                     pal.text_primary,
                 );
+                if header_clipped {
+                    unsafe {
+                        dc.dc.PopAxisAlignedClip();
+                    }
+                }
                 y += 38.0;
 
                 let clip_top = y + 2.0;
@@ -4542,6 +4622,20 @@ impl QuickSettingsFlyout {
                 );
                 self.ui.push_hit(id_back, r_back, Some(QsAction::BackMain), false);
 
+                let header_clipped = slide_dx.abs() > 0.01;
+                if header_clipped {
+                    unsafe {
+                        dc.dc.PushAxisAlignedClip(
+                            &D2D_RECT_F {
+                                left: 48.0,
+                                top: (y - 6.0).max(0.0),
+                                right: wf - 8.0,
+                                bottom: y + 34.0,
+                            },
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        );
+                    }
+                }
                 draw_text(
                     dc,
                     s.accessibility,
@@ -4552,6 +4646,11 @@ impl QuickSettingsFlyout {
                     30.0,
                     pal.text_primary,
                 );
+                if header_clipped {
+                    unsafe {
+                        dc.dc.PopAxisAlignedClip();
+                    }
+                }
                 y += 38.0;
 
                 let clip_top = y + 2.0;
@@ -4846,6 +4945,21 @@ impl QuickSettingsFlyout {
         }
     }
 
+    pub fn hide(&mut self) {
+        if self.ui.dragging_slider_id.is_some() || self.tile_drag.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        self.ui.clear_pointer();
+        self.active_slider = None;
+        self.drag_settle_until = None;
+        self.edit_mode = false;
+        self.add_picker_open = false;
+        self.close_wifi_pw_prompt();
+        self.host.hide();
+    }
+
     pub fn handle_event(
         &mut self,
         ev: PopupEvent,
@@ -4862,8 +4976,11 @@ impl QuickSettingsFlyout {
                 self.handle_event(PopupEvent::Wheel(if up { 480 } else { -480 }), engine, cfg, sys, hub)
             }
             PopupEvent::AnimTick => {
-                let _ = self.host.tick_anim();
-                if self.step_internal_anim(engine, cfg, sys) && !self.host.is_vsync_driven() {
+                let host_moving = self.host.tick_anim_keep_timer();
+                let internal_moving = self.step_internal_anim(engine, cfg, sys);
+                if !(host_moving || internal_moving) || self.host.is_vsync_driven() {
+                    self.host.cancel_anim_timer();
+                } else {
                     self.host.ensure_anim_timer();
                 }
                 QsSideEffect::None
@@ -4883,18 +5000,7 @@ impl QuickSettingsFlyout {
                 QsSideEffect::None
             }
             PopupEvent::Deactivate => {
-                if self.ui.dragging_slider_id.is_some() || self.tile_drag.take().is_some() {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
-                }
-                self.ui.clear_pointer();
-                self.active_slider = None;
-                self.drag_settle_until = None;
-                self.edit_mode = false;
-                self.add_picker_open = false;
-                self.close_wifi_pw_prompt();
-                self.host.hide();
+                self.hide();
                 QsSideEffect::None
             }
             PopupEvent::CaretTick => {
@@ -4992,7 +5098,7 @@ impl QuickSettingsFlyout {
                     self.redraw_if_visible(engine, cfg, sys);
                     return QsSideEffect::None;
                 }
-                self.host.hide();
+                self.hide();
                 QsSideEffect::None
             }
             PopupEvent::Wheel(delta) => {

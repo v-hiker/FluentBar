@@ -29,6 +29,7 @@ pub struct LauncherFlyout {
     calc_rect: Option<HitRect>,
     selected: usize,
     scroll: usize,
+    sync_scroll_to_selected: bool,
     row_rects: Vec<(usize, HitRect)>,
     results_presented_ok: bool,
     copy_failed: bool,
@@ -57,6 +58,7 @@ impl LauncherFlyout {
             calc_rect: None,
             selected: 0,
             scroll: 0,
+            sync_scroll_to_selected: true,
             row_rects: Vec::new(),
             results_presented_ok: false,
             copy_failed: false,
@@ -153,11 +155,19 @@ impl LauncherFlyout {
             };
             if est_vis == 0 {
                 self.scroll = 0;
-            } else if self.selected < self.scroll {
-                self.scroll = self.selected;
-            } else if self.selected >= self.scroll + est_vis {
-                self.scroll = self.selected + 1 - est_vis;
+            } else if self.sync_scroll_to_selected {
+                if self.selected < self.scroll {
+                    self.scroll = self.selected;
+                } else if self.selected >= self.scroll + est_vis {
+                    self.scroll = self.selected + 1 - est_vis;
+                }
+            } else {
+                let max_scroll = total_selectable.saturating_sub(est_vis);
+                if self.scroll > max_scroll {
+                    self.scroll = max_scroll;
+                }
             }
+            self.sync_scroll_to_selected = false;
         }
 
         if self.host.surface.device_generation != self.surface_gen {
@@ -366,11 +376,13 @@ impl LauncherFlyout {
                     self.hide();
                 } else if vk == VK_DOWN.0 && total > 0 {
                     self.selected = (self.selected + 1) % total;
+                    self.sync_scroll_to_selected = true;
                     self.copy_failed = false;
                     self.render(engine, cfg, index);
                     self.present_after_render(engine, cfg, index, false, false);
                 } else if vk == VK_UP.0 && total > 0 {
                     self.selected = if self.selected == 0 { total - 1 } else { self.selected - 1 };
+                    self.sync_scroll_to_selected = true;
                     self.copy_failed = false;
                     self.render(engine, cfg, index);
                     self.present_after_render(engine, cfg, index, false, false);
@@ -412,10 +424,35 @@ impl LauncherFlyout {
                     self.query = query;
                     self.selected = 0;
                     self.scroll = 0;
+                    self.sync_scroll_to_selected = true;
                     self.hovered_row = None;
                     self.copy_failed = false;
                     self.render(engine, cfg, index);
                     self.present_after_render(engine, cfg, index, false, false);
+                }
+            }
+            PopupEvent::Wheel(delta) => {
+                if delta != 0 && total > 0 {
+                    let hf = (self.host.height as f32 / self.host.scale.max(1.0)).max(120.0);
+                    let est_vis = if hf - 30.0 >= 66.0 + 44.0 {
+                        (((hf - 30.0 - 66.0) / 48.0).floor().max(1.0)) as usize
+                    } else {
+                        1
+                    };
+                    let max_scroll = total.saturating_sub(est_vis);
+                    let steps = (delta.abs() / 120).max(1) as usize;
+                    let next = if delta > 0 {
+                        self.scroll.saturating_sub(steps)
+                    } else {
+                        (self.scroll + steps).min(max_scroll)
+                    };
+                    if next != self.scroll {
+                        self.scroll = next;
+                        self.sync_scroll_to_selected = false;
+                        self.hovered_row = None;
+                        self.render(engine, cfg, index);
+                        self.present_after_render(engine, cfg, index, false, false);
+                    }
                 }
             }
             PopupEvent::Move(x, y) => {

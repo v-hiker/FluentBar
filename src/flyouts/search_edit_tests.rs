@@ -431,7 +431,7 @@ unsafe fn exercise_opening_spring() {
         assert!(host.try_present_and_show(false, true));
         assert_eq!(host.pop_spring.value, initial);
         assert!(host.is_animating());
-        assert!(!host.pop_timer_armed);
+        assert!(!host.pop_timer_armed.get());
 
         host.last_tick = std::time::Instant::now() - Duration::from_millis(16);
         assert!(host.tick_vsync());

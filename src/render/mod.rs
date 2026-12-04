@@ -1017,6 +1017,12 @@ impl DCompSurface {
                 Ok(swap_chain) => {
                     self.swap_chain = swap_chain;
                     self.visual.SetContent(&self.swap_chain)?;
+                    if self.dcomp_target.is_none() {
+                        self.dcomp_target = Some(
+                            self.dcomp_device
+                                .CreateTargetForHwnd(self.hwnd, self.topmost_over_children)?,
+                        );
+                    }
                     if let Some(ref tgt) = self.dcomp_target {
                         tgt.SetRoot(&self.visual)?;
                     }
@@ -1059,7 +1065,6 @@ impl DCompSurface {
                     let adapter = dxgi_device.GetAdapter()?;
                     let dxgi_factory: IDXGIFactory2 = adapter.GetParent()?;
                     let d2d_device = self.d2d_factory.CreateDevice(&dxgi_device)?;
-                    self.acrylic_noise_brush = None;
                     let dc = d2d_device.CreateDeviceContext(Default::default())?;
                     let brush = dc.CreateSolidColorBrush(&Rgba::new(255, 255, 255, 1.0).to_d2d(), None)?;
                     let acrylic_noise_brush = create_acrylic_noise_brush(&dc);
@@ -1711,14 +1716,11 @@ impl<'a> DrawCtx<'a> {
         };
 
         if let Ok(geo) = unsafe { engine.d2d_factory.CreatePathGeometry() } {
-            let style_props = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                ..Default::default()
-            };
-            let stroke_style = unsafe {
-                ID2D1Factory::CreateStrokeStyle(&engine.d2d_factory, &style_props, None).ok()
-            };
+            let stroke_style = engine
+                .d2d_factory
+                .cast::<ID2D1Factory>()
+                .ok()
+                .and_then(|f| cached_round_cap_stroke_style(&f));
             self.set_color(color);
             unsafe {
                 if let Ok(sink) = geo.Open() {
@@ -1939,6 +1941,10 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static ROUND_JOIN_STROKE_STYLE: std::cell::RefCell<Option<(usize, ID2D1StrokeStyle)>> =
         const { std::cell::RefCell::new(None) };
+    static UNIT_CHEVRON_GEO: std::cell::RefCell<Option<(usize, ID2D1PathGeometry)>> =
+        const { std::cell::RefCell::new(None) };
+    static WIC_FACTORY_CACHE: std::cell::RefCell<Option<windows::Win32::Graphics::Imaging::IWICImagingFactory>> =
+        const { std::cell::RefCell::new(None) };
     static START_EMBLEM_GRAD_CACHE: std::cell::RefCell<Vec<((usize, [u32; 8]), ID2D1LinearGradientBrush)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static LINEAR_GRAD_CACHE: std::cell::RefCell<[Option<(LinearGradKey, ID2D1LinearGradientBrush)>; 24]> =
@@ -1978,6 +1984,82 @@ impl LinearGradKey {
 #[inline]
 fn rgba_bits(c: Rgba) -> [u32; 4] {
     [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
+}
+
+#[inline]
+pub fn clear_render_thread_caches() {
+    WIC_FACTORY_CACHE.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = None;
+        }
+    });
+    ROUND_CAP_STROKE_STYLE.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = None;
+        }
+    });
+    ROUND_JOIN_STROKE_STYLE.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = None;
+        }
+    });
+    UNIT_CHEVRON_GEO.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = None;
+        }
+    });
+    ACTIVE_DC_BRUSH.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = None;
+        }
+    });
+    APP_LOGO_BITMAP.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = None;
+        }
+    });
+    START_EMBLEM_UNIT_GEO.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = None;
+        }
+    });
+    START_EMBLEM_GRAD_CACHE.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            g.clear();
+        }
+    });
+    LINEAR_GRAD_CACHE.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            for e in g.iter_mut() {
+                *e = None;
+            }
+        }
+    });
+    MICA_BITMAP_BRUSH_CACHE.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            g.clear();
+        }
+    });
+    shutdown_shared_winrt_compositor();
+}
+
+fn cached_wic_factory() -> Option<windows::Win32::Graphics::Imaging::IWICImagingFactory> {
+    use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    WIC_FACTORY_CACHE.with(|cell| {
+        if let Ok(g) = cell.try_borrow() {
+            if let Some(f) = g.as_ref() {
+                return Some(f.clone());
+            }
+        }
+        let f: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .ok()?;
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = Some(f.clone());
+        }
+        Some(f)
+    })
 }
 
 #[inline]
@@ -2776,6 +2858,32 @@ pub(crate) fn chevron_points(cx: f32, cy: f32, size: f32, angle_deg: f32) -> [(f
     [rot(-hw, -hh), rot(0.0, hh), rot(hw, -hh)]
 }
 
+fn cached_unit_chevron_geo(factory: &ID2D1Factory) -> Option<ID2D1PathGeometry> {
+    let fraw = factory.as_raw() as usize;
+    if let Some(hit) = UNIT_CHEVRON_GEO.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|(f, _)| *f == fraw).map(|(_, geo)| geo.clone()))
+    }) {
+        return Some(hit);
+    }
+    let geo = unsafe { factory.CreatePathGeometry().ok()? };
+    unsafe {
+        let sink = geo.Open().ok()?;
+        sink.BeginFigure(D2D_POINT_2F { x: -0.44, y: -0.22 }, D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddLine(D2D_POINT_2F { x: 0.0, y: 0.22 });
+        sink.AddLine(D2D_POINT_2F { x: 0.44, y: -0.22 });
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        sink.Close().ok()?;
+    }
+    UNIT_CHEVRON_GEO.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = Some((fraw, geo.clone()));
+        }
+    });
+    Some(geo)
+}
+
 fn draw_chevron_with_brush(
     dc: &ID2D1DeviceContext,
     b: &ID2D1SolidColorBrush,
@@ -2785,22 +2893,36 @@ fn draw_chevron_with_brush(
     stroke_w: f32,
     angle_deg: f32,
 ) {
-    let [p0, p1, p2] = chevron_points(cx, cy, size, angle_deg);
+    let eff_size = size.max(1e-3);
     unsafe {
         if let Ok(factory) = dc.GetFactory() {
-            if let Ok(geo) = factory.CreatePathGeometry() {
-                if let Ok(sink) = geo.Open() {
-                    sink.BeginFigure(D2D_POINT_2F { x: p0.0, y: p0.1 }, D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddLine(D2D_POINT_2F { x: p1.0, y: p1.1 });
-                    sink.AddLine(D2D_POINT_2F { x: p2.0, y: p2.1 });
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    if sink.Close().is_ok() {
-                        let style = cached_round_join_stroke_style(&factory);
-                        dc.DrawGeometry(&geo, b, stroke_w, style.as_ref());
-                        return;
-                    }
-                }
+            if let Some(geo) = cached_unit_chevron_geo(&factory) {
+                let (sin, cos) = angle_deg.to_radians().sin_cos();
+                let local_to_world = Matrix3x2 {
+                    M11: eff_size * cos,
+                    M12: eff_size * sin,
+                    M21: -eff_size * sin,
+                    M22: eff_size * cos,
+                    M31: cx,
+                    M32: cy,
+                };
+                let mut prev = Matrix3x2::default();
+                dc.GetTransform(&mut prev);
+                let combined = Matrix3x2 {
+                    M11: local_to_world.M11 * prev.M11 + local_to_world.M12 * prev.M21,
+                    M12: local_to_world.M11 * prev.M12 + local_to_world.M12 * prev.M22,
+                    M21: local_to_world.M21 * prev.M11 + local_to_world.M22 * prev.M21,
+                    M22: local_to_world.M21 * prev.M12 + local_to_world.M22 * prev.M22,
+                    M31: local_to_world.M31 * prev.M11 + local_to_world.M32 * prev.M21 + prev.M31,
+                    M32: local_to_world.M31 * prev.M12 + local_to_world.M32 * prev.M22 + prev.M32,
+                };
+                let style = cached_round_join_stroke_style(&factory);
+                dc.SetTransform(&combined);
+                dc.DrawGeometry(&geo, b, stroke_w / eff_size, style.as_ref());
+                dc.SetTransform(&prev);
+                return;
             }
+            let [p0, p1, p2] = chevron_points(cx, cy, size, angle_deg);
             let style = cached_round_cap_stroke_style(&factory);
             let dp0 = D2D_POINT_2F { x: p0.0, y: p0.1 };
             let dp1 = D2D_POINT_2F { x: p1.0, y: p1.1 };
@@ -4327,19 +4449,16 @@ pub fn load_wallpaper_d2d_bitmap(
 ) -> Option<ID2D1Bitmap> {
     use windows::core::PCWSTR;
     use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-        WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
-        WICDecodeMetadataCacheOnLoad,
+        GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
     };
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
     if path.is_empty() || !std::path::Path::new(path).exists() {
         return None;
     }
     let wide = to_wide(path);
     unsafe {
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wic = cached_wic_factory()?;
         let dec = wic
             .CreateDecoderFromFilename(
                 PCWSTR(wide.as_ptr()),
@@ -4414,19 +4533,16 @@ pub fn decode_wallpaper_scaled_bgra(
 ) -> Option<(Vec<u8>, u32, u32)> {
     use windows::core::PCWSTR;
     use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-        WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
-        WICDecodeMetadataCacheOnLoad,
+        GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
     };
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
     if path.is_empty() || !std::path::Path::new(path).exists() {
         return None;
     }
     let wide = to_wide(path);
     unsafe {
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wic = cached_wic_factory()?;
         let dec = wic
             .CreateDecoderFromFilename(
                 PCWSTR(wide.as_ptr()),
@@ -4589,19 +4705,16 @@ pub fn load_wallpaper_preview_triple(
 ) -> Option<(ID2D1Bitmap, ID2D1Bitmap, ID2D1Bitmap)> {
     use windows::core::PCWSTR;
     use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource,
-        IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
-        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+        GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, WICBitmapDitherTypeNone,
+        WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
     };
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
     if path.is_empty() || !std::path::Path::new(path).exists() {
         return None;
     }
     let wide = to_wide(path);
     unsafe {
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wic = cached_wic_factory()?;
         let dec = wic
             .CreateDecoderFromFilename(
                 PCWSTR(wide.as_ptr()),
@@ -5739,14 +5852,11 @@ pub fn draw_spinner_ring(
         unsafe { engine.d2d_factory.CreatePathGeometry() },
         brush(dc, color),
     ) {
-        let style_props = D2D1_STROKE_STYLE_PROPERTIES {
-            startCap: D2D1_CAP_STYLE_ROUND,
-            endCap: D2D1_CAP_STYLE_ROUND,
-            ..Default::default()
-        };
-        let stroke_style = unsafe {
-            ID2D1Factory::CreateStrokeStyle(&engine.d2d_factory, &style_props, None).ok()
-        };
+        let stroke_style = engine
+            .d2d_factory
+            .cast::<ID2D1Factory>()
+            .ok()
+            .and_then(|f| cached_round_cap_stroke_style(&f));
         unsafe {
             if let Ok(sink) = geo.Open() {
                 sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
@@ -5890,6 +6000,19 @@ pub fn compute_glass_blur_sigma(material: BackdropMaterial, glass_blur: f32) -> 
     }
 }
 
+/// Computes DPI-aware Gaussian blur sigma (in physical pixels) for the taskbar / floating dock backdrop.
+pub fn compute_bar_glass_blur_sigma(
+    material: BackdropMaterial,
+    glass_blur: f32,
+    dpi_scale: f32,
+) -> f32 {
+    let base = compute_glass_blur_sigma(material, glass_blur);
+    if base <= 0.0 {
+        return 0.0;
+    }
+    (base * dpi_scale.clamp(1.0, 2.5)).clamp(0.0, 56.0)
+}
+
 /// Computes DPI-aware blur radius (in physical pixels) for multi-line flyouts and popups.
 /// Stronger baseline diffusion prevents background text from bleeding through large surfaces.
 pub fn compute_popup_glass_blur_sigma(
@@ -5982,6 +6105,7 @@ pub struct RoundedBackdropHost {
     host_brush: windows::UI::Composition::CompositionBrush,
     w_px: f32,
     h_px: f32,
+    radius_px: f32,
     sigma: f32,
     saturation: f32,
     opacity: f32,
@@ -6137,26 +6261,95 @@ impl windows::Win32::System::WinRT::Graphics::Direct2D::IGraphicsEffectD2D1Inter
     }
 }
 
+struct SharedWinrtComposition {
+    compositor: windows::UI::Composition::Compositor,
+    host_brush: windows::UI::Composition::CompositionBrush,
+}
+
+thread_local! {
+    static DQ_GUARD: std::cell::RefCell<Option<windows::System::DispatcherQueueController>> =
+        const { std::cell::RefCell::new(None) };
+    static SHARED_WINRT_COMP: std::cell::RefCell<Option<SharedWinrtComposition>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn ensure_thread_dispatcher_queue() {
-    use std::cell::RefCell;
-    use windows::System::DispatcherQueueController;
     use windows::Win32::System::WinRT::{
         CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE,
         DQTYPE_THREAD_CURRENT,
     };
-    thread_local! {
-        static DQ_GUARD: RefCell<Option<DispatcherQueueController>> = const { RefCell::new(None) };
+    DQ_GUARD.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            if g.is_none() {
+                let opts = DispatcherQueueOptions {
+                    dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+                    threadType: DQTYPE_THREAD_CURRENT,
+                    apartmentType: DQTAT_COM_NONE,
+                };
+                if let Ok(ctrl) = unsafe { CreateDispatcherQueueController(opts) } {
+                    *g = Some(ctrl);
+                }
+            }
+        }
+    });
+}
+
+fn acquire_shared_winrt_composition() -> Result<
+    (
+        windows::UI::Composition::Compositor,
+        windows::UI::Composition::CompositionBrush,
+        bool,
+    ),
+    String,
+> {
+    use windows::UI::Composition::{CompositionBrush, Compositor};
+    ensure_thread_dispatcher_queue();
+    if let Some(pair) = SHARED_WINRT_COMP.with(|cell| {
+        cell.try_borrow().ok().and_then(|g| {
+            g.as_ref()
+                .map(|s| (s.compositor.clone(), s.host_brush.clone()))
+        })
+    }) {
+        return Ok((pair.0, pair.1, true));
+    }
+    let compositor = Compositor::new().map_err(|e| format!("Compositor::new: {e}"))?;
+    let host_brush: CompositionBrush = compositor
+        .CreateHostBackdropBrush()
+        .map_err(|e| format!("CreateHostBackdropBrush: {e}"))?
+        .cast()
+        .map_err(|e| format!("cast HostBackdropBrush: {e}"))?;
+    SHARED_WINRT_COMP.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = Some(SharedWinrtComposition {
+                compositor: compositor.clone(),
+                host_brush: host_brush.clone(),
+            });
+        }
+    });
+    Ok((compositor, host_brush, false))
+}
+
+/// Clears the cached thread-local WinRT `Compositor` session so newly created backdrop hosts
+/// build a fresh compositor after DWM restarts or DXGI device resets, without closing sibling
+/// hosts that may still be finishing teardown.
+pub fn reset_shared_winrt_compositor() {
+    SHARED_WINRT_COMP.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = None;
+        }
+    });
+}
+
+fn shutdown_shared_winrt_compositor() {
+    if let Some(s) = SHARED_WINRT_COMP.with(|cell| {
+        cell.try_borrow_mut().ok().and_then(|mut g| g.take())
+    }) {
+        let _ = s.host_brush.Close();
+        let _ = s.compositor.Close();
     }
     DQ_GUARD.with(|cell| {
-        if cell.borrow().is_none() {
-            let opts = DispatcherQueueOptions {
-                dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
-                threadType: DQTYPE_THREAD_CURRENT,
-                apartmentType: DQTAT_COM_NONE,
-            };
-            if let Ok(ctrl) = unsafe { CreateDispatcherQueueController(opts) } {
-                *cell.borrow_mut() = Some(ctrl);
-            }
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = None;
         }
     });
 }
@@ -6340,6 +6533,112 @@ impl RoundedBackdropHost {
         Self::new_checked_with_options(hwnd, w_px, h_px, radius_px, sigma, saturation, 1.0)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_on_shared_compositor(
+        hwnd: HWND,
+        w_px: f32,
+        h_px: f32,
+        radius_px: f32,
+        sigma: f32,
+        saturation: f32,
+        opacity: f32,
+        use_round_clip: bool,
+    ) -> Result<Self, String> {
+        use windows::Foundation::Numerics::Vector2;
+        use windows::UI::Composition::{CompositionBrush, CompositionClip, Compositor};
+        use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+
+        let try_attach = |compositor: &Compositor, host_brush: &CompositionBrush| -> Result<Self, String> {
+            let interop: ICompositorDesktopInterop = compositor
+                .cast()
+                .map_err(|e| format!("cast ICompositorDesktopInterop: {e}"))?;
+            let target = unsafe {
+                interop
+                    .CreateDesktopWindowTarget(hwnd, false)
+                    .map_err(|e| format!("CreateDesktopWindowTarget: {e}"))?
+            };
+            let (comp_brush, active_sat) = build_backdrop_brush(compositor, host_brush, sigma, saturation)?;
+
+            let visual = compositor
+                .CreateSpriteVisual()
+                .map_err(|e| format!("CreateSpriteVisual: {e}"))?;
+            let sz = Vector2 {
+                X: w_px.max(1.0),
+                Y: h_px.max(1.0),
+            };
+            let eff_op = opacity.clamp(0.0, 1.0);
+            visual
+                .SetBrush(&comp_brush)
+                .map_err(|e| format!("SetBrush: {e}"))?;
+            visual
+                .SetOpacity(eff_op)
+                .map_err(|e| format!("SetOpacity: {e}"))?;
+            visual.SetSize(sz).map_err(|e| format!("SetSize: {e}"))?;
+
+            let round_geom = if use_round_clip {
+                let geom = compositor
+                    .CreateRoundedRectangleGeometry()
+                    .map_err(|e| format!("CreateRoundedRectangleGeometry: {e}"))?;
+                geom.SetSize(sz)
+                    .map_err(|e| format!("round_geom SetSize: {e}"))?;
+                let rr = radius_px.max(0.0).min(sz.X * 0.5).min(sz.Y * 0.5);
+                geom.SetCornerRadius(Vector2 { X: rr, Y: rr })
+                    .map_err(|e| format!("SetCornerRadius: {e}"))?;
+                let clip_obj = compositor
+                    .CreateGeometricClipWithGeometry(&geom)
+                    .map_err(|e| format!("CreateGeometricClipWithGeometry: {e}"))?;
+                let clip_iface: CompositionClip = clip_obj
+                    .cast()
+                    .map_err(|e| format!("cast CompositionClip: {e}"))?;
+                visual.SetClip(&clip_iface).map_err(|e| format!("SetClip: {e}"))?;
+                Some(geom)
+            } else {
+                None
+            };
+
+            let root_visual: windows::UI::Composition::Visual = visual
+                .cast()
+                .map_err(|e| format!("cast Visual: {e}"))?;
+            target
+                .SetRoot(&root_visual)
+                .map_err(|e| format!("target.SetRoot: {e}"))?;
+
+            let rr = if round_geom.is_some() {
+                radius_px.max(0.0).min(sz.X * 0.5).min(sz.Y * 0.5)
+            } else {
+                0.0
+            };
+            let host = Self {
+                hwnd,
+                compositor: compositor.clone(),
+                _target: target,
+                visual,
+                round_geom,
+                host_brush: host_brush.clone(),
+                w_px: sz.X,
+                h_px: sz.Y,
+                radius_px: rr,
+                sigma,
+                saturation: active_sat,
+                opacity: eff_op,
+            };
+            host.commit_sync();
+            Ok(host)
+        };
+
+        let (compositor, host_brush, reused) = acquire_shared_winrt_composition()?;
+        match try_attach(&compositor, &host_brush) {
+            Ok(host) => Ok(host),
+            Err(first_err) if reused => {
+                reset_shared_winrt_compositor();
+                let (fresh_comp, fresh_brush, _) = acquire_shared_winrt_composition()
+                    .map_err(|_| first_err.clone())?;
+                try_attach(&fresh_comp, &fresh_brush)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn new_checked_with_options(
         hwnd: HWND,
         w_px: f32,
@@ -6349,21 +6648,17 @@ impl RoundedBackdropHost {
         saturation: f32,
         opacity: f32,
     ) -> Result<Self, String> {
-        use windows::Foundation::Numerics::Vector2;
-        use windows::UI::Composition::{CompositionBrush, CompositionClip, Compositor};
         use windows::Win32::Foundation::BOOL;
         use windows::Win32::Graphics::Dwm::{
             DwmSetWindowAttribute, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
             DWMWA_USE_HOSTBACKDROPBRUSH, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
         };
         use windows::Win32::Graphics::Gdi::SetWindowRgn;
-        use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 
         let caps = crate::native::os_capabilities();
         if !caps.supports_winrt_host_backdrop {
             return Err("HostBackdropBrush unsupported on this Windows build".into());
         }
-        ensure_thread_dispatcher_queue();
         unsafe {
             if caps.supports_dwm_system_backdrop {
                 let none_sb = DWMSBT_NONE;
@@ -6400,80 +6695,20 @@ impl RoundedBackdropHost {
             let _ = SetWindowRgn(hwnd, None, true);
         }
 
-        let compositor = Compositor::new().map_err(|e| format!("Compositor::new: {e}"))?;
-        let interop: ICompositorDesktopInterop = compositor
-            .cast()
-            .map_err(|e| format!("cast ICompositorDesktopInterop: {e}"))?;
-        let target = unsafe {
-            interop
-                .CreateDesktopWindowTarget(hwnd, false)
-                .map_err(|e| format!("CreateDesktopWindowTarget: {e}"))?
-        };
-        let host_brush: CompositionBrush = compositor
-            .CreateHostBackdropBrush()
-            .map_err(|e| format!("CreateHostBackdropBrush: {e}"))?
-            .cast()
-            .map_err(|e| format!("cast HostBackdropBrush: {e}"))?;
-        let (comp_brush, active_sat) = build_backdrop_brush(&compositor, &host_brush, sigma, saturation)?;
-
-        let visual = compositor
-            .CreateSpriteVisual()
-            .map_err(|e| format!("CreateSpriteVisual: {e}"))?;
-        let sz = Vector2 {
-            X: w_px.max(1.0),
-            Y: h_px.max(1.0),
-        };
-        let eff_op = opacity.clamp(0.0, 1.0);
-        visual
-            .SetBrush(&comp_brush)
-            .map_err(|e| format!("SetBrush: {e}"))?;
-        visual
-            .SetOpacity(eff_op)
-            .map_err(|e| format!("SetOpacity: {e}"))?;
-        visual.SetSize(sz).map_err(|e| format!("SetSize: {e}"))?;
-
-        let round_geom = compositor
-            .CreateRoundedRectangleGeometry()
-            .map_err(|e| format!("CreateRoundedRectangleGeometry: {e}"))?;
-        round_geom
-            .SetSize(sz)
-            .map_err(|e| format!("round_geom SetSize: {e}"))?;
-        let rr = radius_px.max(0.0).min(sz.X * 0.5).min(sz.Y * 0.5);
-        round_geom
-            .SetCornerRadius(Vector2 { X: rr, Y: rr })
-            .map_err(|e| format!("SetCornerRadius: {e}"))?;
-        let clip_obj = compositor
-            .CreateGeometricClipWithGeometry(&round_geom)
-            .map_err(|e| format!("CreateGeometricClipWithGeometry: {e}"))?;
-        let clip_iface: CompositionClip = clip_obj
-            .cast()
-            .map_err(|e| format!("cast CompositionClip: {e}"))?;
-        visual.SetClip(&clip_iface).map_err(|e| format!("SetClip: {e}"))?;
-
-        let root_visual: windows::UI::Composition::Visual = visual
-            .cast()
-            .map_err(|e| format!("cast Visual: {e}"))?;
-        target
-            .SetRoot(&root_visual)
-            .map_err(|e| format!("target.SetRoot: {e}"))?;
-
-        Ok(Self {
+        Self::build_on_shared_compositor(
             hwnd,
-            compositor,
-            _target: target,
-            visual,
-            round_geom: Some(round_geom),
-            host_brush,
-            w_px: sz.X,
-            h_px: sz.Y,
+            w_px,
+            h_px,
+            radius_px,
             sigma,
-            saturation: active_sat,
-            opacity: eff_op,
-        })
+            saturation,
+            opacity,
+            true,
+        )
     }
 
     /// Creates a WinRT `HostBackdropBrush` host on a DWM-rounded popup HWND (`DWMWCP_ROUND` + `DWMSBT_NONE`),
-    /// sharing the same non-topmost target layer while `DCompSurface::new_popup` owns the topmost UI layer.
+    /// sharing the thread-wide WinRT `Compositor` while `DCompSurface::new_popup` owns the UI layer.
     #[allow(clippy::too_many_arguments)]
     pub fn new_for_popup(
         hwnd: HWND,
@@ -6485,8 +6720,6 @@ impl RoundedBackdropHost {
         saturation: f32,
         opacity: f32,
     ) -> Result<Self, String> {
-        use windows::Foundation::Numerics::Vector2;
-        use windows::UI::Composition::{CompositionBrush, CompositionClip, Compositor};
         use windows::Win32::Foundation::BOOL;
         use windows::Win32::Graphics::Dwm::{
             DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE,
@@ -6494,7 +6727,6 @@ impl RoundedBackdropHost {
             DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
         };
         use windows::Win32::Graphics::Gdi::SetWindowRgn;
-        use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
         use windows::Win32::UI::Controls::MARGINS;
         use windows::Win32::UI::WindowsAndMessaging::{
             SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
@@ -6504,7 +6736,6 @@ impl RoundedBackdropHost {
         if !caps.supports_winrt_host_backdrop || !crate::native::is_dwm_composition_enabled() {
             return Err("HostBackdropBrush unsupported or DWM composition disabled".into());
         }
-        ensure_thread_dispatcher_queue();
         unsafe {
             let margins = MARGINS {
                 cxLeftWidth: -1,
@@ -6573,98 +6804,52 @@ impl RoundedBackdropHost {
             );
         }
 
-        let compositor = Compositor::new().map_err(|e| format!("Compositor::new: {e}"))?;
-        let interop: ICompositorDesktopInterop = compositor
-            .cast()
-            .map_err(|e| format!("cast ICompositorDesktopInterop: {e}"))?;
-        let target = unsafe {
-            interop
-                .CreateDesktopWindowTarget(hwnd, false)
-                .map_err(|e| format!("CreateDesktopWindowTarget: {e}"))?
-        };
-        let host_brush: CompositionBrush = compositor
-            .CreateHostBackdropBrush()
-            .map_err(|e| format!("CreateHostBackdropBrush: {e}"))?
-            .cast()
-            .map_err(|e| format!("cast HostBackdropBrush: {e}"))?;
-        let (comp_brush, active_sat) = build_backdrop_brush(&compositor, &host_brush, sigma, saturation)?;
-
-        let visual = compositor
-            .CreateSpriteVisual()
-            .map_err(|e| format!("CreateSpriteVisual: {e}"))?;
-        let sz = Vector2 {
-            X: w_px.max(1.0),
-            Y: h_px.max(1.0),
-        };
-        let eff_op = opacity.clamp(0.0, 1.0);
-        visual
-            .SetBrush(&comp_brush)
-            .map_err(|e| format!("SetBrush: {e}"))?;
-        visual
-            .SetOpacity(eff_op)
-            .map_err(|e| format!("SetOpacity: {e}"))?;
-        visual.SetSize(sz).map_err(|e| format!("SetSize: {e}"))?;
-
-        let round_geom = if caps.supports_dwm_round_corners && radius_px > 0.5 {
-            let geom = compositor
-                .CreateRoundedRectangleGeometry()
-                .map_err(|e| format!("CreateRoundedRectangleGeometry: {e}"))?;
-            geom.SetSize(sz)
-                .map_err(|e| format!("round_geom SetSize: {e}"))?;
-            let rr = radius_px.max(0.0).min(sz.X * 0.5).min(sz.Y * 0.5);
-            geom.SetCornerRadius(Vector2 { X: rr, Y: rr })
-                .map_err(|e| format!("SetCornerRadius: {e}"))?;
-            let clip_obj = compositor
-                .CreateGeometricClipWithGeometry(&geom)
-                .map_err(|e| format!("CreateGeometricClipWithGeometry: {e}"))?;
-            let clip_iface: CompositionClip = clip_obj
-                .cast()
-                .map_err(|e| format!("cast CompositionClip: {e}"))?;
-            visual.SetClip(&clip_iface).map_err(|e| format!("SetClip: {e}"))?;
-            Some(geom)
-        } else {
-            None
-        };
-
-        let root_visual: windows::UI::Composition::Visual = visual
-            .cast()
-            .map_err(|e| format!("cast Visual: {e}"))?;
-        target
-            .SetRoot(&root_visual)
-            .map_err(|e| format!("target.SetRoot: {e}"))?;
-
-        let host = Self {
+        let use_round_clip = caps.supports_dwm_round_corners && radius_px > 0.5;
+        Self::build_on_shared_compositor(
             hwnd,
-            compositor,
-            _target: target,
-            visual,
-            round_geom,
-            host_brush,
-            w_px: sz.X,
-            h_px: sz.Y,
+            w_px,
+            h_px,
+            radius_px,
             sigma,
-            saturation: active_sat,
-            opacity: eff_op,
-        };
-        host.commit_sync();
-        Ok(host)
+            saturation,
+            opacity,
+            use_round_clip,
+        )
     }
 
-    pub fn update(&mut self, w_px: f32, h_px: f32, radius_px: f32) -> windows::core::Result<()> {
+    fn apply_geometry_changes(&mut self, w_px: f32, h_px: f32, radius_px: f32) -> windows::core::Result<bool> {
         use windows::Foundation::Numerics::Vector2;
         let sz = Vector2 {
             X: w_px.max(1.0),
             Y: h_px.max(1.0),
         };
-        self.w_px = sz.X;
-        self.h_px = sz.Y;
-        self.visual.SetSize(sz)?;
-        if let Some(ref round_geom) = self.round_geom {
-            let rr = radius_px.max(0.0).min(sz.X * 0.5).min(sz.Y * 0.5);
-            round_geom.SetSize(sz)?;
-            round_geom.SetCornerRadius(Vector2 { X: rr, Y: rr })?;
+        let rr = radius_px.max(0.0).min(sz.X * 0.5).min(sz.Y * 0.5);
+        let size_changed = (self.w_px - sz.X).abs() > 0.25 || (self.h_px - sz.Y).abs() > 0.25;
+        let radius_changed = (self.radius_px - rr).abs() > 0.25;
+        if !size_changed && !radius_changed {
+            return Ok(false);
         }
-        self.commit_sync();
+        if size_changed {
+            self.w_px = sz.X;
+            self.h_px = sz.Y;
+            self.visual.SetSize(sz)?;
+        }
+        if let Some(ref round_geom) = self.round_geom {
+            if size_changed {
+                round_geom.SetSize(sz)?;
+            }
+            if radius_changed {
+                round_geom.SetCornerRadius(Vector2 { X: rr, Y: rr })?;
+                self.radius_px = rr;
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn update(&mut self, w_px: f32, h_px: f32, radius_px: f32) -> windows::core::Result<()> {
+        if self.apply_geometry_changes(w_px, h_px, radius_px)? {
+            self.commit_sync();
+        }
         Ok(())
     }
 
@@ -6702,7 +6887,8 @@ impl RoundedBackdropHost {
         saturation: f32,
         opacity: f32,
     ) -> Result<(), String> {
-        self.update(w_px, h_px, radius_px)
+        let mut dirty = self
+            .apply_geometry_changes(w_px, h_px, radius_px)
             .map_err(|e| format!("RoundedBackdropHost::update: {e}"))?;
         let eff_op = opacity.clamp(0.0, 1.0);
         if (self.opacity - eff_op).abs() >= 0.005 {
@@ -6710,6 +6896,7 @@ impl RoundedBackdropHost {
                 .SetOpacity(eff_op)
                 .map_err(|e| format!("RoundedBackdropHost::SetOpacity: {e}"))?;
             self.opacity = eff_op;
+            dirty = true;
         }
         let eff_sat = saturation.clamp(0.5, 1.5);
         if (self.sigma - sigma).abs() >= 0.25
@@ -6723,8 +6910,11 @@ impl RoundedBackdropHost {
                 .map_err(|e| format!("RoundedBackdropHost::SetBrush: {e}"))?;
             self.sigma = sigma;
             self.saturation = active_sat;
+            dirty = true;
         }
-        self.commit_sync();
+        if dirty {
+            self.commit_sync();
+        }
         Ok(())
     }
 
@@ -6749,22 +6939,40 @@ impl RoundedBackdropHost {
     pub fn saturation(&self) -> f32 {
         self.saturation
     }
+
+    #[cfg(test)]
+    fn compositor_ptr(&self) -> usize {
+        windows::core::Interface::as_raw(&self.compositor) as usize
+    }
+
+    #[cfg(test)]
+    fn host_brush_ptr(&self) -> usize {
+        windows::core::Interface::as_raw(&self.host_brush) as usize
+    }
 }
 
 impl Drop for RoundedBackdropHost {
     fn drop(&mut self) {
         use windows::Win32::Foundation::BOOL;
         use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
         let _ = self._target.SetRoot(None);
         let _ = self._target.Close();
+        let _ = self.visual.Close();
+        if let Some(ref g) = self.round_geom {
+            let _ = g.Close();
+        }
+        self.commit_sync();
         unsafe {
-            let off = BOOL::from(false);
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_USE_HOSTBACKDROPBRUSH,
-                &off as *const _ as *const _,
-                std::mem::size_of_val(&off) as u32,
-            );
+            if IsWindow(self.hwnd).as_bool() {
+                let off = BOOL::from(false);
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_USE_HOSTBACKDROPBRUSH,
+                    &off as *const _ as *const _,
+                    std::mem::size_of_val(&off) as u32,
+                );
+            }
         }
     }
 }
@@ -6795,6 +7003,12 @@ pub struct PopupBackdrop {
 impl PopupBackdrop {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn invalidate(&mut self) {
+        self.host = None;
+        self.last_sig = None;
+        self.needs_sync_flush = false;
     }
 
     pub fn sync(
@@ -7442,6 +7656,112 @@ mod tests {
         assert!(
             compute_popup_glass_blur_sigma(BackdropMaterial::Mica, 0.6934, 2.0) == 0.0
         );
+    }
+
+    #[test]
+    fn bar_glass_blur_sigma_scales_with_dpi() {
+        let base_liq = compute_glass_blur_sigma(BackdropMaterial::LiquidGlass, 0.5);
+        let liq_1x = compute_bar_glass_blur_sigma(BackdropMaterial::LiquidGlass, 0.5, 1.0);
+        let liq_15x = compute_bar_glass_blur_sigma(BackdropMaterial::LiquidGlass, 0.5, 1.5);
+        let liq_2x = compute_bar_glass_blur_sigma(BackdropMaterial::LiquidGlass, 0.5, 2.0);
+        assert!((liq_1x - base_liq).abs() < 1e-5);
+        assert!(liq_15x > liq_1x && liq_2x > liq_15x);
+
+        let acr_1x = compute_bar_glass_blur_sigma(BackdropMaterial::Acrylic, 0.6, 1.0);
+        let acr_15x = compute_bar_glass_blur_sigma(BackdropMaterial::Acrylic, 0.6, 1.5);
+        let acr_2x = compute_bar_glass_blur_sigma(BackdropMaterial::Acrylic, 0.6, 2.0);
+        assert!(acr_15x > acr_1x && acr_2x > acr_15x);
+
+        assert_eq!(compute_bar_glass_blur_sigma(BackdropMaterial::Solid, 0.8, 2.0), 0.0);
+        assert_eq!(compute_bar_glass_blur_sigma(BackdropMaterial::Mica, 0.8, 2.0), 0.0);
+        assert_eq!(compute_bar_glass_blur_sigma(BackdropMaterial::LiquidGlass, 0.0, 2.0), 0.0);
+    }
+
+    #[test]
+    fn shared_winrt_compositor_reuses_session_and_survives_peer_drop() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW,
+            WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        if !crate::native::os_capabilities().supports_winrt_host_backdrop
+            || !crate::native::is_dwm_composition_enabled()
+        {
+            return;
+        }
+        let _engine = RenderEngine::new().expect("RenderEngine");
+
+        unsafe extern "system" fn dummy_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: windows::Win32::Foundation::WPARAM,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        let cls = crate::native::to_wide("BattenSharedCompTest");
+        let hinst = unsafe { GetModuleHandleW(windows_core::PCWSTR::null()).unwrap_or_default() };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(dummy_proc),
+            hInstance: hinst.into(),
+            lpszClassName: windows_core::PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&wc);
+        }
+        let make_hwnd = || unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                windows_core::PCWSTR(cls.as_ptr()),
+                windows_core::PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                240,
+                48,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+        struct DestroyGuard(HWND);
+        impl Drop for DestroyGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        let _g1 = DestroyGuard(make_hwnd());
+        let _g2 = DestroyGuard(make_hwnd());
+
+        let host1 = RoundedBackdropHost::new_checked(_g1.0, 240.0, 48.0, 12.0, 14.0)
+            .expect("host1");
+        let host2 = RoundedBackdropHost::new_checked(_g2.0, 240.0, 48.0, 12.0, 14.0)
+            .expect("host2");
+        assert_eq!(host1.compositor_ptr(), host2.compositor_ptr());
+        assert_eq!(host1.host_brush_ptr(), host2.host_brush_ptr());
+
+        let mut host2 = host2;
+        drop(host1);
+        assert!(
+            host2.update_effect(260.0, 52.0, 14.0, 16.0, 1.15, 0.95).is_ok(),
+            "dropping peer host must not tear down shared compositor"
+        );
+        host2.commit_sync();
+        drop(host2);
+
+        clear_render_thread_caches();
+        let host3 = RoundedBackdropHost::new_checked(_g1.0, 240.0, 48.0, 12.0, 14.0)
+            .expect("host3 after cache reset");
+        host3.commit_sync();
+        drop(host3);
+        clear_render_thread_caches();
     }
 
     #[test]

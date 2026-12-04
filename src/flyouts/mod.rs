@@ -260,7 +260,7 @@ pub struct PopupHost {
     pub anchor_rel_x: f32,
     last_tick: Instant,
     vsync_driven: bool,
-    pop_timer_armed: bool,
+    pub(crate) pop_timer_armed: std::cell::Cell<bool>,
     backdrop: PopupBackdrop,
     last_placed_rect: Option<(i32, i32, i32, i32)>,
     recover_retries: u8,
@@ -381,7 +381,7 @@ impl PopupHost {
                 anchor_rel_x: 0.5,
                 last_tick: Instant::now(),
                 vsync_driven: false,
-                pop_timer_armed: false,
+                pop_timer_armed: std::cell::Cell::new(false),
                 backdrop: PopupBackdrop::new(),
                 last_placed_rect: None,
                 recover_retries: 0,
@@ -728,7 +728,7 @@ impl PopupHost {
             self.last_tick = Instant::now();
         } else if activate || !self.visible {
             self.pop_spring.snap(1.0);
-            if self.pop_timer_armed || !self.visible {
+            if self.pop_timer_armed.get() || !self.visible {
                 self.cancel_anim_timer();
             }
         }
@@ -737,6 +737,8 @@ impl PopupHost {
                 self.apply_pop_transform();
             } else {
                 self.surface.set_visual_transform(1.0, 0.0, 0.0, 1.0);
+                self.backdrop
+                    .set_visual_transform_anchored(1.0, 0.5, 0.5, 0.0, 0.0);
             }
         }
 
@@ -816,7 +818,8 @@ impl PopupHost {
             }
             if animate_open && !self.vsync_driven {
                 let interval = crate::native::frame_interval_ms(self.refresh_hz);
-                self.pop_timer_armed = SetTimer(self.hwnd, POP_ANIM_TIMER, interval, None) != 0;
+                self.pop_timer_armed
+                    .set(SetTimer(self.hwnd, POP_ANIM_TIMER, interval, None) != 0);
             }
             if activate {
                 crate::native::force_activate_window(self.hwnd);
@@ -899,16 +902,20 @@ impl PopupHost {
     }
 
     pub fn ensure_anim_timer(&self) {
+        if self.pop_timer_armed.get() {
+            return;
+        }
         let interval = crate::native::frame_interval_ms(self.refresh_hz);
         unsafe {
-            SetTimer(self.hwnd, POP_ANIM_TIMER, interval, None);
+            let armed = SetTimer(self.hwnd, POP_ANIM_TIMER, interval, None) != 0;
+            self.pop_timer_armed.set(armed);
         }
     }
 
     #[allow(dead_code, reason = "entry point for the application VSync driver")]
     pub fn set_vsync_driven(&mut self, enabled: bool) {
         self.vsync_driven = enabled;
-        if enabled && self.pop_timer_armed {
+        if enabled && self.pop_timer_armed.get() {
             self.cancel_anim_timer();
         }
     }
@@ -921,7 +928,7 @@ impl PopupHost {
         unsafe {
             let _ = KillTimer(self.hwnd, POP_ANIM_TIMER);
         }
-        self.pop_timer_armed = false;
+        self.pop_timer_armed.set(false);
     }
 
     pub fn is_animating(&self) -> bool {
@@ -932,9 +939,13 @@ impl PopupHost {
         if !self.is_animating() {
             return false;
         }
-        if self.pop_timer_armed {
+        if self.pop_timer_armed.get() {
             self.cancel_anim_timer();
         }
+        self.step_pop_anim()
+    }
+
+    pub fn tick_anim_keep_timer(&mut self) -> bool {
         self.step_pop_anim()
     }
 
@@ -961,6 +972,7 @@ impl PopupHost {
         } else {
             self.apply_pop_transform();
             let _ = self.surface.commit_transform();
+            self.backdrop.commit_sync();
         }
         moving
     }
@@ -1180,6 +1192,10 @@ impl PopupHost {
         self.backdrop
             .set_visual_transform_anchored(1.0, 0.5, 0.5, 0.0, 0.0);
         self.surface.shrink_for_hide();
+    }
+
+    pub fn invalidate_backdrop(&mut self) {
+        self.backdrop.invalidate();
     }
 }
 

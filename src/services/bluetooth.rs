@@ -18,10 +18,11 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::Media::KernelStreaming::IKsControl;
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
-use crate::native::to_wide;
 use crate::services::{AudioEndpointInfo, BluetoothDeviceInfo, SystemState};
 
 // Bluetooth audio service GUIDs
@@ -105,10 +106,18 @@ struct BtApi {
 fn bt_api() -> Option<&'static BtApi> {
     static API: OnceLock<Option<BtApi>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let name = to_wide("bthprops.cpl");
-        let kname = to_wide("kernel32.dll");
-        let hmod: HMODULE = LoadLibraryW(PCWSTR(name.as_ptr())).ok()?;
-        let hk: Option<HMODULE> = LoadLibraryW(PCWSTR(kname.as_ptr())).ok();
+        let hmod: HMODULE = LoadLibraryExW(
+            windows::core::w!("bthprops.cpl"),
+            None,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .ok()?;
+        let hk: Option<HMODULE> = LoadLibraryExW(
+            windows::core::w!("kernel32.dll"),
+            None,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .ok();
         macro_rules! load {
             ($mod:expr, $sym:expr, $ty:ty) => {{
                 let p = GetProcAddress($mod, windows::core::PCSTR(concat!($sym, "\0").as_ptr()));
@@ -147,8 +156,12 @@ struct CfgMgrApi {
 fn cfgmgr_api() -> Option<&'static CfgMgrApi> {
     static API: OnceLock<Option<CfgMgrApi>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let name = to_wide("cfgmgr32.dll");
-        let hmod = LoadLibraryW(PCWSTR(name.as_ptr())).ok()?;
+        let hmod = LoadLibraryExW(
+            windows::core::w!("cfgmgr32.dll"),
+            None,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .ok()?;
         macro_rules! load {
             ($sym:expr, $ty:ty) => {{
                 let p = GetProcAddress(hmod, windows::core::PCSTR(concat!($sym, "\0").as_ptr()));
@@ -171,8 +184,14 @@ fn query_radio_state_winrt() -> Option<bool> {
     if !WINRT_RADIO_OK.load(Ordering::Relaxed) {
         return None;
     }
-    let op = Radio::GetRadiosAsync().ok()?;
-    let radios = op.get().ok()?;
+    let Ok(op) = Radio::GetRadiosAsync() else {
+        WINRT_RADIO_OK.store(false, Ordering::Relaxed);
+        return None;
+    };
+    let Ok(radios) = op.get() else {
+        WINRT_RADIO_OK.store(false, Ordering::Relaxed);
+        return None;
+    };
     for r in radios {
         if r.Kind().ok() == Some(RadioKind::Bluetooth) {
             return Some(r.State().ok() == Some(RadioState::On));
@@ -413,8 +432,10 @@ fn refresh_internal(state: &Arc<Mutex<SystemState>>, issue_inquiry: bool) {
     let mut bt_avail = false;
     let mut bt_on = false;
     let mut devices = Vec::new();
+    let mut winrt_queried = false;
 
     if let Some(winrt_on) = query_radio_state_winrt() {
+        winrt_queried = true;
         bt_avail = true;
         bt_on = winrt_on;
     }
@@ -428,14 +449,14 @@ fn refresh_internal(state: &Arc<Mutex<SystemState>>, issue_inquiry: bool) {
             let hfind = (api.find_first_radio)(&radio_params, &mut hradio);
             if !hfind.is_invalid() && !hfind.0.is_null() {
                 bt_avail = true;
-                if !bt_on && !WINRT_RADIO_OK.load(Ordering::Relaxed) {
+                if !winrt_queried {
                     bt_on = true;
                 }
                 let _ = CloseHandle(hradio);
                 let _ = (api.find_radio_close)(hfind);
             }
 
-            let meta_map = read_devnode_meta();
+            let meta_map = if bt_on { read_devnode_meta() } else { HashMap::new() };
 
             let search = BLUETOOTH_DEVICE_SEARCH_PARAMS {
                 dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
@@ -766,6 +787,7 @@ const _KEEP_MAX_PATH: u32 = MAX_PATH;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::to_wide;
 
     #[test]
     fn filters_bluetooth_devnode_enumerators() {

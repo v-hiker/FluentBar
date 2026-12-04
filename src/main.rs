@@ -296,6 +296,42 @@ impl AppRuntime {
         }
     }
 
+    fn sync_engine_after_taskbar_rebuild(&mut self) {
+        let fresh = self.taskbar.engine_arc();
+        if Arc::ptr_eq(&self.engine, &fresh) {
+            return;
+        }
+        self.engine = fresh;
+        self.qs.host.invalidate_backdrop();
+        self.start_menu.host.invalidate_backdrop();
+        self.context_menu.host.invalidate_backdrop();
+        self.context_menu.sub_host.invalidate_backdrop();
+        self.ime_switcher.host.invalidate_backdrop();
+        if self.calendar.as_ref().is_some_and(|p| !p.host.visible) {
+            self.calendar = None;
+        } else if let Some(p) = &mut self.calendar {
+            p.host.invalidate_backdrop();
+        }
+        if self.notifications.as_ref().is_some_and(|p| !p.host.visible) {
+            self.notifications = None;
+        } else if let Some(p) = &mut self.notifications {
+            p.host.invalidate_backdrop();
+        }
+        if self.launcher.as_ref().is_some_and(|p| !p.host.visible) {
+            self.launcher = None;
+        } else if let Some(p) = &mut self.launcher {
+            p.host.invalidate_backdrop();
+        }
+        if self.monitor_panel.as_ref().is_some_and(|p| !p.host.visible) {
+            self.monitor_panel = None;
+        } else if let Some(p) = &mut self.monitor_panel {
+            p.host.invalidate_backdrop();
+        }
+        if self.task_view.as_ref().is_some_and(|p| !p.visible) {
+            self.task_view = None;
+        }
+    }
+
     fn settings_tab(&self) -> SettingsTab {
         self.settings_win.as_ref().map_or(SettingsTab::Material, SettingsWindow::active_tab)
     }
@@ -907,6 +943,8 @@ const MAX_DEFERRED_EVENTS: usize = 256;
 enum PendingModalAction {
     TsfRightClick(TsfRightClickRequest),
     PickLocalUpdate { owner_hwnd: HWND, zh: bool },
+    EndAppTask(taskbar::EndTaskTarget),
+    PickStartShortcut { owner_hwnd: HWND },
 }
 
 enum DeferredUiEvent {
@@ -935,8 +973,8 @@ fn deferred_event_group(ev: &DeferredUiEvent) -> Option<DeferredEventGroup> {
             Some(DeferredEventGroup::Popup(*tag, std::mem::discriminant(p)))
         }
         DeferredUiEvent::Settings(s @ (SettingsEv::Move(..) | SettingsEv::Moved(..)
-            | SettingsEv::Resized(..) | SettingsEv::AnimTick | SettingsEv::Paint
-            | SettingsEv::UpdateStatusReady | SettingsEv::WallpaperRetry)) => {
+            | SettingsEv::Minimized(..) | SettingsEv::Resized(..) | SettingsEv::AnimTick
+            | SettingsEv::Paint | SettingsEv::UpdateStatusReady | SettingsEv::WallpaperRetry)) => {
             Some(DeferredEventGroup::Settings(std::mem::discriminant(s)))
         }
         _ => None,
@@ -1059,24 +1097,61 @@ unsafe fn drain_pending_modal_actions() {
                 };
                 modal_guard.active = false;
                 RUNTIME.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        match prepared {
-                            TsfPreparedRightClick::ModernMenu { items, button } => {
-                                app.taskbar.end_native_modal_control(true);
-                                app.show_tsf_ime_menu(req.anchor_pt, !req.is_top, items, button);
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(app) = guard.as_mut() {
+                            match prepared {
+                                TsfPreparedRightClick::ModernMenu { items, button } => {
+                                    app.taskbar.end_native_modal_control(true);
+                                    app.show_tsf_ime_menu(req.anchor_pt, !req.is_top, items, button);
+                                }
+                                TsfPreparedRightClick::HandledNative => {
+                                    app.taskbar.end_native_modal_control(false);
+                                    app.taskbar.on_tsf_native_menu_handled();
+                                }
+                                TsfPreparedRightClick::NotHandled => {
+                                    app.taskbar.end_native_modal_control(true);
+                                    app.show_ime_fallback(&req);
+                                }
+                                TsfPreparedRightClick::NativePopup(_) => unreachable!(),
                             }
-                            TsfPreparedRightClick::HandledNative => {
-                                app.taskbar.end_native_modal_control(false);
-                                app.taskbar.on_tsf_native_menu_handled();
-                            }
-                            TsfPreparedRightClick::NotHandled => {
-                                app.taskbar.end_native_modal_control(true);
-                                app.show_ime_fallback(&req);
-                            }
-                            TsfPreparedRightClick::NativePopup(_) => unreachable!(),
                         }
                     }
                 });
+            }
+            PendingModalAction::EndAppTask(target) => {
+                taskbar::terminate_entry_processes(&target);
+                if handle_pending_handoff_quit() {
+                    break;
+                }
+                RUNTIME.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(app) = guard.as_mut() {
+                            app.taskbar.refresh_entries();
+                            app.taskbar.render_all();
+                        }
+                    }
+                });
+            }
+            PendingModalAction::PickStartShortcut { owner_hwnd } => {
+                let picked = StartMenuFlyout::pick_custom_shortcut(owner_hwnd);
+                if handle_pending_handoff_quit() {
+                    break;
+                }
+                if let Some(sc_item) = picked {
+                    RUNTIME.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(app) = guard.as_mut() {
+                                let idx = app.index.lock().map(|g| g.clone()).unwrap_or_default();
+                                let mut list = app.start_menu.effective_pinned(&app.persisted_cfg, &idx);
+                                let key = flyouts::start_menu::pin_path_key(&sc_item.path);
+                                if !list.iter().any(|item| flyouts::start_menu::pin_path_key(&item.path) == key) {
+                                    list.push(sc_item);
+                                    app.persist_and_refresh_start_pinned(list, &idx);
+                                }
+                            }
+                        }
+                    });
+                }
             }
         }
         if handle_pending_handoff_quit() {
@@ -1273,6 +1348,12 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
                     let _ = app.commit_persisted_field(|c| c.start_all_apps_grid = target);
                     app.start_menu.render(&app.engine, &app.cfg, &idx, &app.taskbar.pinned);
                     app.start_menu.present_after_render(&app.engine, &app.cfg, &idx, &app.taskbar.pinned, false, false);
+                }
+                StartSideEffect::PickCustomShortcut => {
+                    let owner_hwnd = app.start_menu.host.hwnd;
+                    PENDING_MODAL_ACTIONS.with(|q| {
+                        q.borrow_mut().push_back(PendingModalAction::PickStartShortcut { owner_hwnd });
+                    });
                 }
                 StartSideEffect::PinnedItemsChanged(items) => {
                     app.persist_and_refresh_start_pinned(items, &idx);
@@ -1998,7 +2079,7 @@ impl AppRuntime {
             tv.hide();
         }
         if keep_tag != TAG_QS {
-            self.qs.host.hide();
+            self.qs.hide();
         }
         if keep_tag != TAG_CAL {
             if let Some(calendar) = &mut self.calendar {
@@ -2038,7 +2119,7 @@ impl AppRuntime {
         if let Some(tv) = &mut self.task_view {
             tv.hide();
         }
-        self.qs.host.hide();
+        self.qs.hide();
         if let Some(calendar) = &mut self.calendar {
             calendar.host.hide();
         }
@@ -2167,9 +2248,9 @@ impl AppRuntime {
                 self.taskbar.render_all();
             }
             ContextMenuAction::EndAppTask(target) => {
-                taskbar::terminate_entry_processes(&target);
-                self.taskbar.refresh_entries();
-                self.taskbar.render_all();
+                PENDING_MODAL_ACTIONS.with(|q| {
+                    q.borrow_mut().push_back(PendingModalAction::EndAppTask(target));
+                });
             }
             ContextMenuAction::OpenUri(uri) => {
                 self.hide_all_flyouts_except(0);
@@ -2760,7 +2841,7 @@ impl AppRuntime {
         let debounce = Duration::from_millis(350);
         if self.qs.host.visible {
             self.handoff_focus_to_summoned_bar_if_needed(self.qs.host.hwnd, Some(anchor));
-            self.qs.host.hide();
+            self.qs.hide();
             self.sync_open_flyouts_to_taskbar();
             return;
         }
@@ -4322,10 +4403,12 @@ fn main() {
                 drain_deferred_events();
             }
             native::WM_APP_FOCUS_TASKBAR if msg.hwnd == main_hwnd => {
-                RUNTIME.with_borrow_mut(|slot| {
-                    if let Some(app) = slot.as_mut().filter(|app| app.taskbar.is_native_taken_over()) {
-                        let mon = app.hotkey_target_monitor();
-                        app.taskbar.focus_keyboard_on_monitor(&mon, msg.wParam.0 != 0);
+                RUNTIME.with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        if let Some(app) = slot.as_mut().filter(|app| app.taskbar.is_native_taken_over()) {
+                            let mon = app.hotkey_target_monitor();
+                            app.taskbar.focus_keyboard_on_monitor(&mon, msg.wParam.0 != 0);
+                        }
                     }
                 });
                 drain_deferred_events();
@@ -4494,13 +4577,23 @@ fn main() {
                 handle_pending_handoff_quit();
             }
             WM_APP_DEFERRED_REBUILD => {
+                let mut repost = false;
                 RUNTIME.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        app.taskbar.run_deferred_rebuild();
-                        app.process_bar_commands();
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(app) = guard.as_mut() {
+                            app.taskbar.run_deferred_rebuild();
+                            app.sync_engine_after_taskbar_rebuild();
+                            app.process_bar_commands();
+                        }
+                    } else {
+                        repost = true;
                     }
                 });
-                drain_deferred_events();
+                if repost {
+                    let _ = PostMessageW(main_hwnd, WM_APP_DEFERRED_REBUILD, WPARAM(0), LPARAM(0));
+                } else {
+                    drain_deferred_events();
+                }
             }
             WM_APP_UNHOOK_NATIVE => {
                 uninstall_native_taskbar_watcher();
@@ -4730,6 +4823,8 @@ fn main() {
     } else if !clean_handoff_restart {
         restore_native_taskbar_if_taken_over();
     }
+    crate::native::clear_virtual_desktop_manager_cache();
+    crate::render::clear_render_thread_caches();
     unsafe { CoUninitialize() };
     if exit_code != 0 {
         std::process::exit(exit_code);

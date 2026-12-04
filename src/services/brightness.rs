@@ -9,7 +9,9 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoSetProxyBlanket, CLSCTX_INPROC_SERVER, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
     RPC_C_IMP_LEVEL_IMPERSONATE,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
@@ -36,8 +38,12 @@ struct Dxva2Api {
 fn dxva2_api() -> Option<&'static Dxva2Api> {
     static API: OnceLock<Option<Dxva2Api>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let name = to_wide("dxva2.dll");
-        let hmod: HMODULE = LoadLibraryW(PCWSTR(name.as_ptr())).ok()?;
+        let hmod: HMODULE = LoadLibraryExW(
+            windows::core::w!("dxva2.dll"),
+            None,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .ok()?;
         macro_rules! load {
             ($sym:expr, $ty:ty) => {{
                 let p = GetProcAddress(hmod, windows::core::PCSTR(concat!($sym, "\0").as_ptr()));
@@ -226,7 +232,7 @@ pub fn refresh(state: &Arc<Mutex<SystemState>>) {
                                 .as_bool()
                                 && max_b > min_b
                             {
-                                let pct = ((cur_b - min_b) * 100 / (max_b - min_b)).min(100);
+                                let pct = (cur_b.saturating_sub(min_b).saturating_mul(100) / (max_b - min_b)).min(100);
                                 displays.push(MonitorBrightnessInfo {
                                     id: format!("ddc:{}:{}", m.handle, pidx),
                                     label: model_name.clone(),

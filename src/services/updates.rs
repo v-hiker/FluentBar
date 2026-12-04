@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, WPARAM};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -200,20 +202,20 @@ pub fn current_version_changelog(lang: Lang) -> (&'static str, &'static [&'stati
         (
             concat!("Batten v", env!("CARGO_PKG_VERSION"), " · 稳定版"),
             &[
-                "• 任务栏、通知中心、快捷设置、任务视图与设置窗口的展开收起及原生控件升级为平滑物理弹簧动画。",
-                "• 开始菜单新增原生中文输入法搜索框、Windows 原生固定项同步、字母索引轨道与异步图标缓存，并修复首次打开闪烁。",
-                "• 新增弹窗独立材质与模糊配置、首次启动同步原生任务栏偏好、任务栏/托盘提醒动效及可配置的通知历史条数上限。",
-                "• 优化窗口最小化/还原过渡、异步跳转列表加载、系统托盘接管重试、TSF 输入法右键菜单及 Wi-Fi/蓝牙状态同步。",
+                "• 统一所有任务栏与浮窗共用线程级 WinRT Composition 合成会话与 HostBackdropBrush，并将设置界面与任务栏主控按职责拆分为清晰子模块。",
+                "• 全面加固系统稳定性：修复 Win32 内存缓冲区对齐、SEH/COM/Wlan 句柄生命周期、窗口重入锁、模态框借用冲突、命令注入防护及配置/更新原子落盘。",
+                "• 优化热路径与渲染性能：引入全屏/托盘增量过滤、系统监控与通知文本/图标缓存、虚拟桌面接口复用，并在提醒动画静止间隙自动休眠 VSync 降耗。",
+                "• 打磨高分屏与动效细节：补齐悬浮任务栏与窗口最小化/还原形变的 HiDPI 缩放、溢出浮窗双层缩放轴心对齐、任务视图多屏同步无闪烁显现及快捷设置标题滑入裁剪。",
             ],
         )
     } else {
         (
             concat!("Batten v", env!("CARGO_PKG_VERSION"), " · Stable"),
             &[
-                "• Upgraded expand/collapse and native controls across the Taskbar, Notification Center, Quick Settings, Task View, and Settings with smooth spring animations.",
-                "• Enhanced Start Menu with an IME-ready native search box, Windows native pin sync, letter jump rail, async icon caching, and flicker-free opening.",
-                "• Added independent flyout backdrop material settings, first-run native taskbar preference sync, taskbar/tray attention effects, and configurable notification history limits.",
-                "• Improved window minimize/restore transitions, async Jump List loading, tray icon harvesting, TSF IME context menus, and Wi-Fi/Bluetooth service reliability.",
+                "• Unified per-window WinRT Composition sessions and HostBackdropBrush per UI thread, and modularized Settings UI and Taskbar Window subsystems.",
+                "• Hardened stability across Win32 buffer alignment, SEH/COM/WLAN RAII cleanup, re-entrancy/modal locking, toast launch sanitization, and atomic persistence.",
+                "• Optimized hot paths and idle power draw with fullscreen/tray pre-filtering, telemetry/notification/VDM caches, and VSync sleep during attention bounce rests.",
+                "• Refined HiDPI blur & warp geometry scaling, aligned overflow popup dual-layer pivots, synchronized multi-monitor Task View cloaked reveal, and Quick Settings header clipping.",
             ],
         )
     }
@@ -960,8 +962,9 @@ struct WinHttpApi {
 fn winhttp() -> Option<&'static WinHttpApi> {
     static API: OnceLock<Option<WinHttpApi>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let dll = to_wide("winhttp.dll");
-        let hmod = LoadLibraryW(PCWSTR(dll.as_ptr())).ok()?;
+        let hmod =
+            LoadLibraryExW(windows::core::w!("winhttp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                .ok()?;
         macro_rules! load {
             ($sym:expr, $ty:ty) => {{
                 let p = GetProcAddress(hmod, PCSTR(concat!($sym, "\0").as_ptr()));
@@ -2049,7 +2052,11 @@ pub fn start_in_app_update_download(
                     info: stored_info.clone(),
                 };
                 if let Ok(toml_txt) = toml::to_string_pretty(&meta) {
-                    let _ = std::fs::write(dir.join(PENDING_META_FILE), toml_txt);
+                    let _ = crate::config::Config::write_toml_atomically(
+                        &dir.join(PENDING_META_FILE),
+                        &toml_txt,
+                        None,
+                    );
                 }
                 if let Ok(mut g) = shared.lock() {
                     *g = UpdateStatus::Ready {

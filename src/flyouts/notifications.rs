@@ -71,7 +71,10 @@ enum NotifHitAct {
 pub struct NotificationFlyout {
     pub host: PopupHost,
     icons: IconCache,
-    notif_images: HashMap<String, Option<(ID2D1Bitmap, f32, f32)>>,
+    notif_images: HashMap<String, (u64, Option<(ID2D1Bitmap, f32, f32)>)>,
+    notif_image_tick: u64,
+    icon_path_cache: HashMap<(String, String), Option<String>>,
+    icon_path_cache_gen: u64,
     body_height_cache: HashMap<(u64, u32), f32>,
     surface_gen: u64,
     expanded_apps: HashSet<String>,
@@ -105,6 +108,9 @@ impl NotificationFlyout {
             host,
             icons: IconCache::new(),
             notif_images: HashMap::new(),
+            notif_image_tick: 0,
+            icon_path_cache: HashMap::new(),
+            icon_path_cache_gen: u64::MAX,
             body_height_cache: HashMap::new(),
             surface_gen: 0,
             expanded_apps: HashSet::new(),
@@ -358,6 +364,12 @@ impl NotificationFlyout {
         );
         let dc = &self.host.surface.dc;
         let notif_images_cache = &mut self.notif_images;
+        let notif_image_tick = &mut self.notif_image_tick;
+        if self.icon_path_cache_gen != index.generation {
+            self.icon_path_cache.clear();
+            self.icon_path_cache_gen = index.generation;
+        }
+        let icon_path_cache = &mut self.icon_path_cache;
         let body_height_cache = &mut self.body_height_cache;
 
         // Row 1: Title + Top-right Pills (y=12..42)
@@ -610,7 +622,7 @@ impl NotificationFlyout {
             text_w: f32,
             card_h: f32,
         }
-        let get_notif_img = |cache: &mut HashMap<String, Option<(ID2D1Bitmap, f32, f32)>>,
+        let mut get_notif_img = |cache: &mut HashMap<String, (u64, Option<(ID2D1Bitmap, f32, f32)>)>,
                              path: &str,
                              max_w: u32,
                              max_h: u32|
@@ -619,23 +631,41 @@ impl NotificationFlyout {
                 return None;
             }
             let key = format!("{path}|{max_w}x{max_h}");
-            if let Some(hit) = cache.get(&key) {
-                return hit.clone();
+            *notif_image_tick = notif_image_tick.wrapping_add(1);
+            let tick = *notif_image_tick;
+            if let Some(entry) = cache.get_mut(&key) {
+                entry.0 = tick;
+                return entry.1.clone();
             }
-            if cache.values().filter(|v| v.is_some()).count() >= 64 {
-                cache.retain(|_, v| v.is_none());
-            }
-            if cache.len() >= 2048 {
-                cache.clear();
+            if cache.len() >= 256 {
+                if let Some(oldest_k) = cache
+                    .iter()
+                    .min_by_key(|(_, (st, _))| *st)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_k);
+                }
             }
             let loaded = load_wallpaper_d2d_bitmap(dc, path, max_w, max_h).map(|bmp| {
                 let sz = unsafe { bmp.GetSize() };
                 (bmp, sz.width.max(1.0), sz.height.max(1.0))
             });
-            cache.insert(key, loaded.clone());
+            if loaded.is_some()
+                && cache.values().filter(|(_, v)| v.is_some()).count() >= 64
+            {
+                if let Some(oldest_k) = cache
+                    .iter()
+                    .filter(|(_, (_, v))| v.is_some())
+                    .min_by_key(|(_, (st, _))| *st)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_k);
+                }
+            }
+            cache.insert(key, (tick, loaded.clone()));
             loaded
         };
-        let mut measure_card = |cache: &mut HashMap<String, Option<(ID2D1Bitmap, f32, f32)>>,
+        let mut measure_card = |cache: &mut HashMap<String, (u64, Option<(ID2D1Bitmap, f32, f32)>)>,
                                 item: &NotificationItem|
          -> CardMetrics {
             let hero = if cfg.notif_show_images {
@@ -913,7 +943,7 @@ impl NotificationFlyout {
                     if let Some(rcard) = clip_hit_y(card) {
                         self.card_rects.push((rcard, item.clone(), false));
                     }
-                    if let Some(p) = resolve_notif_icon_path(item, index) {
+                    if let Some(p) = resolve_notif_icon_path_cached(icon_path_cache, item, index) {
                         let cache_k = format!("notif:{p}");
                         if let Some(bmp) = self.icons.get_or_extract(dc, &cache_k, &p, 0) {
                             draw_bitmap(
@@ -1038,7 +1068,7 @@ impl NotificationFlyout {
                         hover_tooltip = Some((r_hdr.x + r_hdr.w * 0.5, r_hdr.y + r_hdr.h, tip.to_string()));
                     }
 
-                    let icon_path = resolve_notif_icon_path(first, index);
+                    let icon_path = resolve_notif_icon_path_cached(icon_path_cache, first, index);
                     if let Some(p) = icon_path {
                         let cache_k = format!("notif:{p}");
                         if let Some(bmp) = self.icons.get_or_extract(dc, &cache_k, &p, 0) {
@@ -1238,7 +1268,7 @@ impl NotificationFlyout {
                         self.card_rects.push((rcard, item.clone(), true));
                     }
 
-                    if let Some(p) = resolve_notif_icon_path(item, index) {
+                    if let Some(p) = resolve_notif_icon_path_cached(icon_path_cache, item, index) {
                         let cache_k = format!("notif:{p}");
                         if let Some(bmp) = self.icons.get_or_extract(dc, &cache_k, &p, 0) {
                             draw_bitmap(
@@ -1437,8 +1467,12 @@ impl NotificationFlyout {
     ) -> NotifAction {
         match ev {
             PopupEvent::AnimTick => {
-                let _ = self.host.tick_anim();
-                if !self.host.is_vsync_driven() && self.step_internal_anim(engine, cfg, sys, index) {
+                let host_moving = self.host.tick_anim_keep_timer();
+                let internal_moving = !self.host.is_vsync_driven()
+                    && self.step_internal_anim(engine, cfg, sys, index);
+                if !(host_moving || internal_moving) || self.host.is_vsync_driven() {
+                    self.host.cancel_anim_timer();
+                } else {
                     self.host.ensure_anim_timer();
                 }
             }
@@ -1455,7 +1489,20 @@ impl NotificationFlyout {
                     let _ = self.host.present_and_show(act, anim);
                 }
             }
+            PopupEvent::RefreshTick => {
+                if let Some((_, ts)) = self.copied_feedback {
+                    if ts.elapsed() >= Duration::from_millis(1400) {
+                        self.copied_feedback = None;
+                        self.host.set_refresh_timer_interval(None);
+                        self.redraw_if_visible(engine, cfg, sys, index);
+                    }
+                } else {
+                    self.host.set_refresh_timer_interval(None);
+                }
+            }
             PopupEvent::Deactivate => {
+                self.copied_feedback = None;
+                self.host.set_refresh_timer_interval(None);
                 self.search_focused = false;
                 self.caret_on = false;
                 self.host.stop_caret_blink();
@@ -1467,6 +1514,8 @@ impl NotificationFlyout {
                     self.scroll_y = 0.0;
                     self.redraw_if_visible(engine, cfg, sys, index);
                 } else {
+                    self.copied_feedback = None;
+                    self.host.set_refresh_timer_interval(None);
                     self.search_focused = false;
                     self.caret_on = false;
                     self.host.stop_caret_blink();
@@ -1600,6 +1649,7 @@ impl NotificationFlyout {
                         NotifHitAct::CopyItem(id, txt) => {
                             if copy_text_to_clipboard(self.host.hwnd, &txt) {
                                 self.copied_feedback = Some((id, Instant::now()));
+                                self.host.set_refresh_timer_interval(Some(250));
                                 self.redraw_if_visible(engine, cfg, sys, index);
                             }
                         }
@@ -1708,6 +1758,36 @@ fn draw_wrapped_text_clipped_ellipsis(
     }
 
     let draw_clipped = || draw_text_clipped(dc, text, fmt, x, y, w, max_h, color);
+    thread_local! {
+        static ELLIPSIS_CACHE: std::cell::RefCell<Vec<((u64, u32, u32, usize), Option<(String, f32)>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    let cache_key = (
+        hasher.finish(),
+        (w * 2.0).round() as u32,
+        (max_h * 2.0).round() as u32,
+        windows::core::Interface::as_raw(fmt) as usize,
+    );
+    if let Some(cached) = ELLIPSIS_CACHE.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|(k, _)| *k == cache_key)
+            .map(|(_, v)| v.clone())
+    }) {
+        match cached {
+            None => {
+                draw_clipped();
+                return;
+            }
+            Some((candidate, visible_h)) => {
+                draw_text_clipped(dc, &candidate, fmt, x, y, w, visible_h, color);
+                return;
+            }
+        }
+    }
+
     let wide: Vec<u16> = text.encode_utf16().collect();
     let Ok(layout) = (unsafe { dw.CreateTextLayout(&wide, fmt, w, max_h) }) else {
         return draw_clipped();
@@ -1716,7 +1796,17 @@ fn draw_wrapped_text_clipped_ellipsis(
     if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
         return draw_clipped();
     }
+    let store_cache = |val: Option<(String, f32)>| {
+        ELLIPSIS_CACHE.with(|c| {
+            let mut g = c.borrow_mut();
+            if g.len() >= 128 {
+                g.remove(0);
+            }
+            g.push((cache_key, val));
+        });
+    };
     if metrics.height <= max_h + 0.5 {
+        store_cache(None);
         unsafe {
             dc.PushAxisAlignedClip(
                 &D2D_RECT_F {
@@ -1759,24 +1849,33 @@ fn draw_wrapped_text_clipped_ellipsis(
     }
 
     let visible_h = used_h.min(max_h);
-    let mut trimmed = String::from_utf16_lossy(&wide[..utf16_end.min(wide.len())]);
-    let mut candidate = String::new();
-    for attempt in 0..=24 {
-        trimmed.truncate(trimmed.trim_end().len());
-        candidate.clear();
-        candidate.push_str(&trimmed);
-        candidate.push('\u{2026}');
-        if measure_wrapped_height(dw, &candidate, fmt, w, max_h * 2.0) <= visible_h + 0.5 {
-            break;
+    let trimmed = String::from_utf16_lossy(&wide[..utf16_end.min(wide.len())]);
+    let mut bounds: Vec<usize> = trimmed.char_indices().map(|(b, _)| b).collect();
+    bounds.push(trimmed.len());
+    let mut lo = 0usize;
+    let mut hi = bounds.len().saturating_sub(1);
+    let mut best: Option<String> = None;
+    let mut cand = String::new();
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        cand.clear();
+        cand.push_str(trimmed[..bounds[mid]].trim_end());
+        cand.push('\u{2026}');
+        if measure_wrapped_height(dw, &cand, fmt, w, max_h * 2.0) <= visible_h + 0.5 {
+            best = Some(cand.clone());
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
         }
-        if attempt == 24 {
-            // Reserve the last line for the ellipsis if trimming cannot make room.
-            let prefix = String::from_utf16_lossy(&wide[..last_line_start.min(wide.len())]);
-            candidate = format!("{}\u{2026}", prefix.trim_end());
-            break;
-        }
-        let _ = trimmed.pop();
     }
+    let candidate = best.unwrap_or_else(|| {
+        let prefix = String::from_utf16_lossy(&wide[..last_line_start.min(wide.len())]);
+        format!("{}\u{2026}", prefix.trim_end())
+    });
+    store_cache(Some((candidate.clone(), visible_h)));
     draw_text_clipped(dc, &candidate, fmt, x, y, w, visible_h, color);
 }
 
@@ -1800,6 +1899,23 @@ fn measure_wrapped_height(
         }
     }
     18.0
+}
+
+fn resolve_notif_icon_path_cached(
+    cache: &mut HashMap<(String, String), Option<String>>,
+    item: &NotificationItem,
+    index: &IndexStore,
+) -> Option<String> {
+    let key = (item.raw_app_id.clone(), item.app_name.clone());
+    if let Some(hit) = cache.get(&key) {
+        return hit.clone();
+    }
+    if cache.len() >= 256 {
+        cache.clear();
+    }
+    let resolved = resolve_notif_icon_path(item, index);
+    cache.insert(key, resolved.clone());
+    resolved
 }
 
 fn resolve_notif_icon_path(item: &NotificationItem, index: &IndexStore) -> Option<String> {

@@ -250,7 +250,8 @@ impl AppOverflowPopup {
             BarEdge::Bottom => 1.0,
         };
         let dy = prog * 5.0 * self.scale * dir;
-        self.surface.set_visual_transform(s, 0.0, dy, 1.0);
+        self.surface
+            .set_visual_transform_anchored(s, 0.5, py, 0.0, dy);
         self.backdrop
             .set_visual_transform_anchored(s, 0.5, py, 0.0, dy);
     }
@@ -288,6 +289,7 @@ impl AppOverflowPopup {
             }
             self.apply_pop_transform();
             let _ = self.surface.commit_transform();
+            self.backdrop.commit_sync();
         }
         if !moving {
             self.stop_anim_timer();
@@ -380,7 +382,6 @@ impl AppOverflowPopup {
 
         self.pop_spring.snap(if cfg.animations_enabled { 0.975 } else { 1.0 });
         self.pop_spring.set_target(1.0);
-        self.apply_pop_transform();
         if !self.redraw(true, true) && !self.visible {
             return;
         }
@@ -677,6 +678,9 @@ impl AppOverflowPopup {
         }
 
         if reposition {
+            self.apply_pop_transform();
+            let _ = self.surface.commit_transform();
+            self.backdrop.commit_sync();
             let mon_bounds = self.last_mon.as_ref().map(|m| m.work_area()).unwrap_or(RECT {
                 left: 0,
                 top: 0,

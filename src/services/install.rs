@@ -624,6 +624,7 @@ fn is_batten_owned_entry(name: &str) -> bool {
         low.strip_prefix(prefix).is_some_and(|rest| {
             rest == "exe" || rest == "old.exe"
                 || (rest.starts_with("old.") && rest.ends_with(".exe"))
+                || (rest.starts_with("downloaded-backup.") && rest.ends_with(".exe"))
                 || rest.ends_with(".tmp")
         })
     })

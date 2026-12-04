@@ -1,104 +1,122 @@
-# Changelog
+# 更新日志
 
-All notable changes to **Batten** are documented in this file following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits 1.0.0](https://www.conventionalcommits.org/).
+本文件记录 **Batten** 的重要版本变更，遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 与 [Conventional Commits 1.0.0](https://www.conventionalcommits.org/) 规范。
 
-> Publishing workflow: when pushing a `v0.0.x` tag, GitHub Actions extracts the matching `## [v0.0.x]` section from this file as the Release notes; if no manual entry exists yet, commits since the previous tag are automatically parsed and grouped (`⚠️ Breaking Changes` / `✨ Features` / `🐛 Bug Fixes` / `⚡ Performance` / `♻️ Refactor` / `📝 Documentation` / `🔧 Build & CI` / `📦 Other Changes`).
+> 发布工作流说明：推送 `v0.0.x` 标签时，GitHub Actions 会自动从本文件提取对应的 `## [v0.0.x]` 章节作为发布说明；若尚未手动编写，则会按自上一个标签以来的提交记录自动归类生成。
+
+## [v0.0.10]
+
+### 🏗️ 架构与重构
+- **全局共享 WinRT Composition 会话**：统一任务栏与各浮窗复用线程级 `Compositor` 与 `HostBackdropBrush` 会话（并在首次失效或设备丢失时自动重建重试），消除跨窗体重复创建合成器与销毁误关闭风险。
+- **核心巨石模块拆分**：将 `settings_ui` 与 `taskbar/window` 按职责拆分为独立子模块（布局几何、外观渲染、输入交互、生命周期、浮窗管理、定时器、消息过程与页签页面等），保持公共接口不变的同时大幅提升可维护性。
+
+### 🐛 稳定性与问题修复
+- **内存安全与句柄生命周期**：修复 Win32 令牌/显示器/PDH 缓冲对齐与注册表 UTF-16 非对齐读取，为系统 DLL 加载统一启用 `LOAD_LIBRARY_SEARCH_SYSTEM32`，完善 COM、WLAN、窗口句柄、GPU 设备丢失重建与无锁 SEH 任务栏恢复路径，并加固通知参数转义与配置/更新元数据原子写入。
+- **重入与交互修复**：将开始菜单等模态操作迁出全局运行时借用，修复多处 `RefCell` 重入冲突与窗口最小化/最大化状态同步；修复跳转列表环境变量工作目录与 AUMID 激活回退、蓝牙 WinRT 失败后的 Win32 无线电回退、DDC 亮度下溢、托盘弹跳底板色、电源确认遮罩穿透、右键子菜单焦点与滚轮滚动等问题。
+
+### ⚡ 性能优化
+- **热路径减负与空闲休眠**：前置过滤全屏与托盘激活窗口扫描、对注册表降级轮询限频至 60 秒、线程内缓存 `IVirtualDesktopManager`、消除 Dock 宽度重复重排与空闲 `slow_tick()` 开销，并在提醒动效静止间隔休眠 VSync 改为精准唤醒。
+- **渲染、服务与界面缓存**：采样步长优化背景亮度探测，为系统监控、通知图标/文本省略测量、即将日程与设置搜索引入缓存；设置窗口最小化时暂停动画定时器与遥测采样，并用私有 GUID 过滤自发音量回调避免冗余蓝牙同步。
+
+### ✨ 动效与 HiDPI 细节
+- **双层合成对齐与防抖**：对齐应用/托盘溢出弹窗 DComp 内容层与 WinRT 背景层的边缘缩放轴心，并在宿主与内部弹簧动画完全静止后再注销动画定时器。
+- **HiDPI 与视觉打磨**：为悬浮任务栏与窗口最小化/还原形变接入 DPI 比例缩放；为任务视图多屏显现加入 DWM 隐身与同步刷新消除异步闪现；裁剪快捷设置子页滑入标题区防重叠；按增量比例平滑滚动设置页面并在光标离开预览区后启动回弹动画。
 
 ## [v0.0.9]
 
-### ✨ Features
-- **animations**: upgrade expand/collapse chevrons and native-style controls across the Taskbar, Notification Center, Quick Settings, Task View, and Settings to smooth spring-driven Direct2D vector animations (honoring the reduced-motion / animations toggle).
-- **start-menu**: add an embedded native Win32 IME-ready search box (`SearchEdit`), Windows Start native pin synchronization (`Export-StartLayout`) with local pin preservation, unified A–Z letter jump rail with drag bubble, and shared async app icon caching.
-- **flyouts & taskbar**: add independent flyout backdrop material/opacity/blur settings using WinRT `HostBackdropBrush`, PerMonitorV2 + Common Controls v6 application manifest (`assets/batten.manifest`), first-run native Windows taskbar preference import, configurable taskbar/tray attention effects, and configurable notification history limits.
+### ✨ 新增功能
+- **动效升级**：将任务栏、通知中心、快捷设置、任务视图与设置窗口的展开收起箭头及原生控件升级为平滑的物理弹簧 Direct2D 矢量动效（遵循动画开关设定）。
+- **开始菜单增强**：内嵌支持原生中文输入法候选框跟随的 Win32 搜索框（`SearchEdit`），支持同步 Windows 原生开始菜单固定项（保留本地固定配置）、统一 A–Z 字母快速定位轨道与共享异步应用图标缓存。
+- **浮窗与任务栏体验**：新增基于 WinRT `HostBackdropBrush` 的浮窗独立材质/透明度/模糊度设置，内置 PerMonitorV2 与 Common Controls v6 清单（`assets/batten.manifest`），支持首次运行导入原生任务栏偏好、任务栏与托盘提醒动效以及可配置的通知历史条数上限。
 
-### 🐛 Bug Fixes
-- **start-menu**: eliminate first-open and intermittent flicker via synchronous WinRT `Compositor` commits, startup backdrop warmup, RAII DWM cloaking + `GdiFlush`/`DwmFlush` atomic first-frame reveal, unchanged background index refresh deduplication, selective icon cache eviction, and pinned-icon prefetching.
-- **render**: fix `DrawCtx::draw_rotating_text` transform matrix translation error causing rotated icons to drift off-center on HiDPI displays.
-- **taskbar & services**: improve window minimize/restore warp transitions (with native fallback for Remote Desktop), move Jump List loading onto an async worker with hash caching, harden TSF IME right-click menus, tray icon harvesting/retry, WPN notification DB caching, and re-entry-safe Wi-Fi/Bluetooth actions.
+### 🐛 问题修复
+- **开始菜单防闪烁**：通过 WinRT `Compositor` 同步提交、启动阶段背景预热、DWM 隐身掩码搭配 `GdiFlush`/`DwmFlush` 首帧原子显现、后台索引变更去重及固定应用图标预加载，消除首次打开与偶发闪烁。
+- **渲染修正**：修复 `DrawCtx::draw_rotating_text` 变换矩阵平移错误导致的 HiDPI 屏幕旋转图标偏心问题。
+- **任务栏与后台服务**：完善窗口最小化/还原形变过渡（远程桌面窗口自动回退原生过渡），将跳转列表加载迁移至异步工作线程并按哈希缓存，加固 TSF 输入法右键菜单、托盘图标抓取重试、WPN 通知数据库缓存及 Wi-Fi/蓝牙防重入控制。
 
-### 🔧 Build & Packaging
-- **installer**: replace PowerShell 7-only 3-argument `[IO.File]::Move` in `scripts/build-installer.ps1` with `Move-Item -Force` for Windows PowerShell 5.1 compatibility.
+### 🔧 构建与打包
+- **安装脚本兼容**：将 `scripts/build-installer.ps1` 中仅限 PowerShell 7 的三参数 `[IO.File]::Move` 替换为 `Move-Item -Force`，兼容 Windows PowerShell 5.1。
 
 ## [v0.0.8]
 
-This is the first public release under the Batten name. If you are upgrading from FluentBar v0.0.5 or earlier, choose `Batten-x64-setup.exe` for an installed copy or `Batten.exe` for a portable copy.
+这是以 **Batten** 为应用名的首个正式发布版本。若从 FluentBar v0.0.5 或更早版本升级，安装版请下载 `Batten-x64-setup.exe`，便携版请下载 `Batten.exe`。
 
-- Layout presets and third-party components now open inside Settings, using its navigation, light and dark themes, and display scaling.
-- Save or import a first layout directly from the presets page. Overwrite and delete actions ask for confirmation in the same view.
-- The component page shows a compact empty state or a list with per-component display, hosting status and management controls.
-- Use the parent breadcrumb or Escape to return to the previous settings page.
+- 布局预设与第三方组件管理页面已整合进「Batten 设置」窗口，直接沿用其侧栏导航、明暗主题与显示缩放。
+- 支持直接在预设页面保存或导入首套布局，覆盖与删除操作均在同一视图内提供确认提示。
+- 组件管理页面可展示空状态提示或各第三方组件的所在显示器、托管状态及接管开关。
+- 点击页面顶部面包屑返回上级或按 `Esc` 即可回到前一设置页。
 
 ## [v0.0.7]
 
-- Save, apply, import and export named taskbar layouts, and assign layouts to local display arrangements.
-- Inspect the host, display and status of compatible third-party components and enable or disable management per component.
-- Navigate the replacement taskbar with Win+T and expose the taskbar, Quick Settings and Settings controls to Windows accessibility clients.
-- Split the Updates and About settings pages into separate modules. Taskbar pointer actions and keyboard navigation use the rendered control bounds.
+- 支持保存、应用、导入与导出命名任务栏布局，并将布局预设绑定到当前多屏显示器组合。
+- 支持查看兼容第三方任务栏组件的宿主、显示器与运行状态，并逐项启用或禁用 Batten 托管。
+- 接管任务栏时可通过 `Win+T` 键盘导航，同时向 Windows 辅助技术开放任务栏、快捷设置与设置窗口控件语义。
+- 将设置中的「更新」与「关于」页面拆分为独立模块；任务栏指针命中与键盘焦点框严格对齐实际渲染边界。
 
 ## [v0.0.6]
 
-- Rename FluentBar to Batten. Existing profiles and running-instance handoffs remain compatible across the rename.
-- Share immutable search index snapshots across windows and invalidate search results when file indexing completes.
-- Respect the configured telemetry interval during other hardware refreshes and preserve the order of device changes while dragging audio sliders.
-- Apply clock seconds and custom Start/Search settings immediately and respect the saved standard-user startup preference.
-- Reduce wallpaper preview blur cost, avoid redundant glass redraws and align Task View layout with the per-monitor visibility setting.
-- Support supplementary Unicode characters in search and settings, show empty search results and keep file actions separate from app actions.
-- Isolate concurrent notification database reads and release temporary database copies when the query finishes.
+- 将项目名由 FluentBar 更名为 Batten，同时保持现有布局预设与多实例升级切换无缝兼容。
+- 跨窗口共享不可变搜索索引快照，并在文件索引刷新完成后自动失效旧搜索结果。
+- 在硬件状态刷新期间遵循用户设定的遥测采样间隔，拖动音量滑块时保持设备列表顺序稳定。
+- 调整时钟秒数与自定义开始/搜索按钮显隐后即时生效，并严格尊重标准用户的开机自启偏好。
+- 降低壁纸预览模糊开销、避免玻璃材质冗余重绘，并使任务视图严格匹配逐显示器可见性策略。
+- 支持搜索与设置中的辅助平面 Unicode 字符、无匹配结果提示，并将文件动作与应用动作隔离。
+- 隔离并发通知数据库读取，查询完成后及时清理临时数据库副本。
 
 ## [v0.0.5] - 2026-12-01
 
-### ✨ Features
-- **start-menu**: add comprehensive Start Menu customization settings (highlight newly installed apps with configurable 3/7/14/30-day window, default view Pinned vs All apps, All apps Grid/List toggle, recent files toggle, top search bar toggle, footer user profile toggle) and highlight newly installed apps with accent badges across Recommended, All apps ("Recently added" section), and Pinned tiles
-- **uninstall**: add direct app uninstallation from Start Menu and Taskbar context menus (`src/services/uninstall.rs`) supporting Win32/MSI/NSIS/Inno/Electron Uninstall registry matching (with `MsiExec /I` -> `/X` normalization and `ShellExecuteExW` UAC elevation) and confirmed UWP/MSIX `Remove-AppxPackage` removal, with clean fallback to Windows Settings
-- **ux**: add thumbnail and tray overflow vertical aim corridors, ellipsis thumbnail titles, thumbnail card right-click menu, Start Menu drag edge auto-scroll, and bolder/higher-contrast taskbar system monitor figures (`12.5pt SemiBold` digits with deeper ink and column headroom)
+### ✨ 新增功能
+- **开始菜单**：新增丰富的自定义设置（支持新安装应用 3/7/14/30 天高亮提醒、默认固定视图/全部应用切换、全部应用网格/列表视图、推荐项目/搜索栏/底部账户栏显隐），并在“推荐”“全部应用（最近添加）”及固定磁贴显示新安装标识。
+- **直接卸载**：开始菜单与任务栏右键菜单新增应用卸载能力（`src/services/uninstall.rs`），支持 Win32/MSI/NSIS/Inno/Electron 注册表匹配卸载（含 `MsiExec /I` 转 `/X` 与 UAC 提权）以及确认后的 UWP/MSIX `Remove-AppxPackage` 卸载，未命中时平滑回退至系统设置。
+- **交互细节**：为窗口缩略图与折叠托盘增加垂直防误触瞄准走廊、过长缩略图标题省略号、缩略图卡片右键菜单、开始菜单拖拽边缘自动滚动，并增强任务栏性能监控数字对比度（`12.5pt SemiBold`）。
 
-### 🐛 Bug Fixes
-- **tray**: track `owner_pid` and deduplicate same-process sibling-window tray icon re-registrations (fixing duplicate Wallpaper Engine icons in tray overflow) while preserving multi-instance apps, multi-sensor icons, clickable callbacks, and `NIM_DELETE` semantics
-- **start-menu**: add zero-polling `Start Menu` filesystem and `AppModel\Repository\Packages` registry change watcher, non-dropping refresh queue, icon cache invalidation on index updates, and stale `appsfolder:` / `.lnk` pinned shortcut rebinding when switching from WindowsApp to desktop installer versions
-- **taskbar**: decouple Dock magnification from thumbnail previews and tighten vertical aim corridor leave grace so hover magnification stays smooth after previews appear; add `AppOverflowPopup` `WM_MOUSELEAVE` handling and magnified auto-hide hover margins
+### 🐛 问题修复
+- **系统托盘**：追踪 `owner_pid` 并对同进程多窗口重复注册的托盘图标去重（修复 Wallpaper Engine 等应用在折叠托盘出现重复图标的问题），同时保留多实例应用、多传感器图标、点击回调及 `NIM_DELETE` 移除语义。
+- **开始菜单**：新增零轮询文件系统与 `AppModel\Repository\Packages` 注册表变更监听、非丢弃刷新队列、索引更新图标缓存失效，以及从商店版切换至桌面安装包后旧固定快捷方式的自动重绑定。
+- **任务栏**：解耦 Dock 缩放放大与缩略图预览并收紧瞄准走廊离开宽限时间，为 `AppOverflowPopup` 补齐 `WM_MOUSELEAVE` 处理与放大状态下的自动隐藏感应边距。
 
 ## [v0.0.4] - 2026-12-01
 
-### ✨ Features
-- **packaging**: add signed-ready NSIS x64 installer (`FluentBar-x64-setup.exe`) with ACL-hardened Program Files install, Start Menu shortcut, Apps & Features uninstaller (restoring the native taskbar), in-app installer updates, and privilege-safe portable autostart guards
-- **start-menu**: redesign Start Menu with configurable compact/standard/spacious Windows 11 proportions, real Windows account avatar, ad-free two-column Recent items, `FOLDERID_AppsFolder` UWP/MSIX indexing, and drag-to-reorder pinned tiles
-- **context-menu**: complete bidirectional Taskbar and Start Menu app context menus with floating hover side submenus (`More`), menu width clamping, and magnified taskbar icon zoom lock on right-click with overlap-free menu anchoring
-- **settings**: add layout, badge style, notification width/grouping/preview, and clock/calendar size & single-line customization options
-- **taskbar**: upgrade window minimize/restore warp/trapezoid animations and TSF language bar button discovery
+### ✨ 新增功能
+- **安装包发布**：新增支持 Program Files 权限加固的 NSIS x64 安装包（`FluentBar-x64-setup.exe`），包含开始菜单快捷方式、系统“应用和功能”卸载恢复原生任务栏、应用内安装器更新以及便携版自启权限保护。
+- **开始菜单重构**：支持紧凑/标准/宽松三种 Windows 11 布局比例、真实 Windows 账户头像、无广告双列最近项目、`FOLDERID_AppsFolder` UWP/MSIX 应用索引以及固定磁贴拖拽排序。
+- **完整右键菜单**：补齐任务栏与开始菜单双向应用右键菜单，支持右侧悬浮子菜单（“更多”）、菜单宽度限制，以及右击放大状态下的图标缩放锁定与无遮挡菜单定位。
+- **个性化设置**：新增布局、角标样式、通知宽度/分组/预览与时钟/日历字号及单行显示自定义。
+- **任务栏动效**：升级窗口最小化/还原形变梯形动画与 TSF 语言栏按钮识别。
 
-### 🐛 Bug Fixes
-- **notifications**: persist `ClearWatermark` across `LIMIT` windows and honor read history so cleared notifications never reappear when new toasts arrive
-- **context-menu**: keep the floating side submenu open across outer menu margins, diagonal pointer sweeps, and sibling pane clicks/focus transitions
-- **taskbar**: suppress continuous hover bounce during context-menu zoom locks and clear stale hover slots cleanly when pointers leave the bar
+### 🐛 问题修复
+- **通知中心**：持久化清空水位线（`ClearWatermark`）并遵循已读历史，避免新通知到达后已清空项重新出现。
+- **右键菜单**：在跨外边界移动、斜向扫过及同级面板点击/焦点切换时保持悬浮子菜单稳定打开。
+- **任务栏**：在右键缩放锁定期间抑制持续弹跳动画，并在指针离开任务栏时及时清理残留悬停状态。
 
-### 🔧 Build & CI
-- **ci**: build, smoke-test, checksum (`SHA256SUMS.txt`), and publish both `FluentBar-x64-setup.exe` and `FluentBar.exe` on `v0.0.x` releases
+### 🔧 构建与持续集成
+- **CI/CD**：在 `v0.0.x` 标签发布时自动执行构建、安装冒烟测试、生成 `SHA256SUMS.txt` 并上传安装包与便携版资产。
 
 ## [v0.0.3] - 2026-12-01
 
-### ✨ Features
-- **monitor**: add built-in zero-driver taskbar performance monitor (`pdh.dll`, `nvml.dll`, system telemetry) with CPU/GPU/Memory/Disk/Network/Battery/Uptime metrics, 4 layout styles (`Labels`, `Curves`, `Capsules`, `Figures`), stay-open right-click quick panel, and grouped drag-to-reorder settings
-- **glass**: add real-time Glass/Acrylic backdrop luminance sampling with overlay inversion and per-segment hysteresis contrast adaptation on dark wallpapers and dark windows
-- **quick-settings**: support inline Wi-Fi password input box (WPA3-SAE / WPA2-PSK / WPA-PSK / WEP, reveal toggle, auto-connect, clipboard paste, Enter submit) and move status capsule items (`WLAN`, `Bluetooth`, `Volume`, `Battery`) to Quick Settings tab
-- **taskbar**: add dedicated persistent `scroll_volume_enabled` toggle under Quick Settings
+### ✨ 新增功能
+- **内置性能监控**：免外部驱动即可读取 CPU、GPU、内存、磁盘、网络、电池与运行时间（基于 `pdh.dll`、`nvml.dll` 与系统遥测），提供 4 种展示样式（标签、曲线、胶囊、纯数值）、右键常驻快捷面板及设置内分组拖拽排序。
+- **玻璃质感适配**：实时采样玻璃/亚克力背景区域亮度，并按分区滞回阈值自动切换前景深浅反色，提升深色壁纸与深色窗口上的可读性。
+- **快捷设置**：Wi-Fi 列表支持内联密码输入框（兼容 WPA3-SAE / WPA2-PSK / WPA-PSK / WEP、密码明文切换、自动连接、剪贴板粘贴与回车提交），状态胶囊集成 WLAN、蓝牙、音量与电池。
+- **滚动调音**：新增持久化配置项 `scroll_volume_enabled`，控制是否在任务栏音量胶囊区响应鼠标滚轮调音。
 
-### 🐛 Bug Fixes
-- **wifi**: stop jumping to `ms-settings:network-wifi` on unsaved encrypted Wi-Fi clicks; add native `WlanSetProfile` / `WlanDeleteProfile` flow, multi-entry SSID merging, WPA3-to-WPA2 XML fallback, and inline error feedback
-- **monitor-panel**: fix muddy dark chips and heavy borders in Light theme caused by alpha overwrites, apply uniform scale-to-fit preview rendering, and replace solid dots with hollow radio rings
+### 🐛 问题修复
+- **Wi-Fi 连接**：点击未保存密码的加密网络时不再直接跳转系统设置，改为调用原生 `WlanSetProfile` / `WlanDeleteProfile` 流程并支持同名 SSID 合并、WPA3 到 WPA2 XML 回退与内联错误提示。
+- **监控面板**：修复浅色模式下因透明度覆盖导致的深色灰底与过重边框问题，预览采用统一等比缩放并改用空心单选圆环替代实心圆点。
 
-### ⚡ Performance
-- **telemetry**: register PDH counters on demand by active metrics (skip `\GPU Engine(*)` when NVML is present), reuse scratch buffer for zero-alloc reads, skip history ring updates outside `Curves` mode, and use zero-clone slices plus cached text widths in taskbar rendering
+### ⚡ 性能优化
+- **遥测采集**：按启用指标按需注册 PDH 计数器（存在 NVML 时跳过 `\GPU Engine(*)`），复用临时采样缓冲区实现零分配读取，仅在曲线模式更新历史环形缓冲，并在任务栏渲染阶段复用切片与文本宽度缓存。
 
 ## [v0.0.2] - 2026-12-01
 
-### ✨ Features
-- **updater**: compare downloaded EXE version against a running instance on double-click and replace the older instance cleanly
-- **start-menu**: complete the Start context menu with system management, Terminal, Search, Run, and a grouped Shut down / sign out submenu (with sleep and hibernate detection)
+### ✨ 新增功能
+- **便携版自更新**：双击新版本可执行文件时自动比对当前运行实例版本，无缝替换旧进程并重启。
+- **开始菜单电源区**：补齐系统管理入口、终端、搜索、运行以及分组式关机/注销子菜单（支持自动识别睡眠与休眠能力）。
 
-### 🐛 Bug Fixes
-- **start-menu**: fix unresponsive Restart / Shut down confirmations and surface Windows error messages when power actions fail
+### 🐛 问题修复
+- **开始菜单**：修复重启/关机确认无响应问题，并在电源操作失败时展示系统返回错误信息。
 
 ## [v0.0.1] - 2026-11-30
 
-### ✨ Features
-- **core**: initial stable release — native Windows 11 taskbar and Quick Settings built with Rust, DirectComposition, and Direct2D, supporting Liquid Glass / Acrylic / Mica backdrops, dock hover magnification, native system tray takeover, IME switcher, and tray drag reordering
+### ✨ 新增功能
+- **首次发布**：基于 Rust、DirectComposition 与 Direct2D 打造的原生 Windows 11 任务栏与快捷设置工具，支持 Liquid Glass / Acrylic / Mica 材质、Dock 悬停放大、原生系统托盘接管、输入法切换器与托盘拖拽重排。

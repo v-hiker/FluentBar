@@ -6,7 +6,7 @@ fn blur_line(
     stride: usize,
     length: usize,
     radius: usize,
-    window: f32,
+    inv_window: f32,
 ) {
     let last = length - 1;
     let mut sum = [0u32; 4];
@@ -25,7 +25,7 @@ fn blur_line(
         let outgoing = start + pos.saturating_sub(radius) * stride;
         let incoming = start + pos.saturating_add(radius + 1).min(last) * stride;
         for c in 0..4 {
-            dst[offset + c] = (sum[c] as f32 / window).round() as u8;
+            dst[offset + c] = (sum[c] as f32 * inv_window).round() as u8;
             sum[c] = sum[c] - src[outgoing + c] as u32 + src[incoming + c] as u32;
         }
     }
@@ -51,7 +51,7 @@ pub fn blur_bgra_box(
         if radius > ((u32::MAX / 255 - 1) / 2) as usize {
             return;
         }
-        let window = (radius * 2 + 1) as f32;
+        let inv_window = 1.0 / (radius * 2 + 1) as f32;
         let row_bytes = width * 4;
         let mut scratch = vec![0; byte_len];
         for _ in 0..passes {
@@ -63,11 +63,11 @@ pub fn blur_bgra_box(
                     4,
                     width,
                     radius,
-                    window,
+                    inv_window,
                 );
             }
             for x in 0..width {
-                blur_line(&scratch, pixels, x * 4, row_bytes, height, radius, window);
+                blur_line(&scratch, pixels, x * 4, row_bytes, height, radius, inv_window);
             }
         }
     }
@@ -95,7 +95,7 @@ mod tests {
             for (start, stride, length) in [(0, 4, 1), (4, 4, 5), (8, 12, 5)] {
                 let mut dst = vec![0; src.len()];
                 let window = (radius * 2 + 1) as f32;
-                blur_line(&src, &mut dst, start, stride, length, radius, window);
+                blur_line(&src, &mut dst, start, stride, length, radius, 1.0 / window);
                 for pos in 0..length {
                     for channel in 0..4 {
                         let expected: u32 = (0..radius * 2 + 1)

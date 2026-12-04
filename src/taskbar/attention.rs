@@ -12,6 +12,22 @@ use super::tray::TrayIconEntry;
 use super::{collect_app_match_tokens, pick_notification_tray_match, TaskbarEntry};
 
 const PULSE_DURATION_SECS: f32 = 1.80;
+const CYCLE_SECS: f32 = 1.50;
+const SETTLE_END: f32 = 0.95;
+
+fn bounce_rest_remaining_ms(started: Instant, now: Instant) -> Option<u32> {
+    let elapsed = now.saturating_duration_since(started).as_secs_f32();
+    if elapsed < PULSE_DURATION_SECS {
+        return None;
+    }
+    let phase = elapsed % CYCLE_SECS;
+    if phase >= SETTLE_END {
+        let rem_secs = (CYCLE_SECS - phase).max(0.0);
+        Some(((rem_secs * 1000.0).ceil() as u32).clamp(16, 600))
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct AttentionEntry {
@@ -179,8 +195,26 @@ impl AttentionPulses {
                         now.saturating_duration_since(s).as_secs_f32() < PULSE_DURATION_SECS + 0.05
                     })
             }
-            NotificationIconEffect::Bounce => animations_enabled && self.contains(key),
+            NotificationIconEffect::Bounce => {
+                animations_enabled
+                    && self
+                        .started(key)
+                        .is_some_and(|s| bounce_rest_remaining_ms(s, now).is_none())
+            }
         }
+    }
+
+    pub fn next_wake_delay_ms_for_taskbar(
+        &self,
+        key: &str,
+        effect: NotificationIconEffect,
+        animations_enabled: bool,
+        now: Instant,
+    ) -> Option<u32> {
+        if !animations_enabled || effect != NotificationIconEffect::Bounce {
+            return None;
+        }
+        bounce_rest_remaining_ms(self.started(key)?, now)
     }
 
     pub fn is_animating_for_tray(
@@ -216,8 +250,26 @@ impl AttentionPulses {
                         now.saturating_duration_since(s).as_secs_f32() < PULSE_DURATION_SECS + 0.05
                     })
             }
-            TrayNotificationEffect::Bounce => animations_enabled && self.contains(key),
+            TrayNotificationEffect::Bounce => {
+                animations_enabled
+                    && self
+                        .started(key)
+                        .is_some_and(|s| bounce_rest_remaining_ms(s, now).is_none())
+            }
         }
+    }
+
+    pub fn next_wake_delay_ms_for_tray(
+        &self,
+        key: &str,
+        effect: TrayNotificationEffect,
+        animations_enabled: bool,
+        now: Instant,
+    ) -> Option<u32> {
+        if !animations_enabled || effect != TrayNotificationEffect::Bounce {
+            return None;
+        }
+        bounce_rest_remaining_ms(self.started(key)?, now)
     }
 
     pub fn strongest_motion<'a>(&self, keys: impl Iterator<Item = &'a str>, now: Instant) -> AttentionMotion {
@@ -380,7 +432,7 @@ impl AttentionFrame {
                 scale_x: if animations_enabled { 1.0 + 0.075 * motion.squash } else { 1.0 },
                 scale_y: if animations_enabled { 1.0 - 0.085 * motion.squash } else { 1.0 },
                 opacity: 1.0,
-                plate_fill: Rgba::new(plate_fill.r as u8, plate_fill.g as u8, plate_fill.b as u8, 0.18 + 0.12 * p),
+                plate_fill: Rgba { a: 0.18 + 0.12 * p, ..plate_fill },
                 plate_border: Rgba::new(0, 0, 0, 0.0),
                 pill_color: None,
             },
@@ -393,12 +445,10 @@ pub(super) fn attention_motion(started: Option<Instant>, now: Instant) -> Attent
     let Some(started) = started else {
         return AttentionMotion::default();
     };
-    const CYCLE_SECS: f32 = 1.50;
     const PREP_END: f32 = 0.07;
     const HOP1_END: f32 = 0.45;
     const SQUASH1_END: f32 = 0.53;
     const HOP2_END: f32 = 0.81;
-    const SETTLE_END: f32 = 0.95;
 
     let elapsed = now.saturating_duration_since(started).as_secs_f32();
     let pulse = if elapsed < PULSE_DURATION_SECS {
@@ -673,10 +723,18 @@ mod tests {
         let hop2_peak = pulses.motion("app", start + Duration::from_millis(670));
         assert!((hop2_peak.lift - 0.48).abs() < 1e-3);
 
-        // Bounce continues looping past 72s
+        // Bounce continues looping past 72s, pausing VSync during the static rest window [0.95..1.50).
         let loop_72s = start + Duration::from_millis(48 * 1500 + 260);
         assert!((pulses.wave("app", loop_72s) - 1.0).abs() < 1e-4);
-        assert!(pulses.needs_vsync_for_taskbar("app", NotificationIconEffect::Bounce, true, start + Duration::from_millis(1200)));
+        assert!(pulses.needs_vsync_for_taskbar("app", NotificationIconEffect::Bounce, true, loop_72s));
+        let first_cycle_rest_during_pulse = start + Duration::from_millis(1200);
+        assert!(pulses.needs_vsync_for_taskbar("app", NotificationIconEffect::Bounce, true, first_cycle_rest_during_pulse));
+        let loop_72s_rest = start + Duration::from_millis(48 * 1500 + 1200);
+        assert!(!pulses.needs_vsync_for_taskbar("app", NotificationIconEffect::Bounce, true, loop_72s_rest));
+        let wake_ms = pulses
+            .next_wake_delay_ms_for_taskbar("app", NotificationIconEffect::Bounce, true, loop_72s_rest)
+            .expect("rest window schedules wake timer");
+        assert!((250..=350).contains(&wake_ms));
 
         assert!(pulses.remove("app"));
         assert!(pulses.is_empty());
@@ -720,5 +778,15 @@ mod tests {
             .map(|item| item.arrival_time)
             .collect();
         assert_eq!(arrivals, vec![now - 10, now + 5 * 10_000_000]);
+    }
+
+    #[test]
+    fn tray_bounce_preserves_plate_color_in_dark_and_light_modes() {
+        let now = Instant::now();
+        let motion = attention_motion(Some(now - Duration::from_millis(120)), now);
+        let dark = AttentionFrame::for_tray(TrayNotificationEffect::Bounce, motion, true, true);
+        let light = AttentionFrame::for_tray(TrayNotificationEffect::Bounce, motion, false, true);
+        assert!(dark.plate_fill.r > 0.5);
+        assert!(light.plate_fill.r > 0.5);
     }
 }
