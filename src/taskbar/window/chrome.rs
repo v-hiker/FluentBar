@@ -1,7 +1,8 @@
 use super::*;
 
-pub(super) const BAR_INK_DARK_SURFACE_BELOW: f32 = 0.44;
-pub(super) const BAR_INK_LIGHT_SURFACE_ABOVE: f32 = 0.54;
+pub(super) const BAR_INK_DARK_SURFACE_BELOW: f32 = 0.50;
+pub(super) const BAR_INK_LIGHT_SURFACE_ABOVE: f32 = 0.58;
+const BAR_INK_COHERENCE_MAX_DELTA: f32 = 0.08;
 
 pub(super) fn backdrop_strip_changed(previous: &[f32], next: &[f32], tint_luma: f32, tint_alpha: f32) -> bool {
     let surface = |luma: f32| luma * (1.0 - tint_alpha) + tint_luma * tint_alpha;
@@ -9,8 +10,8 @@ pub(super) fn backdrop_strip_changed(previous: &[f32], next: &[f32], tint_luma: 
         let old_surface = surface(old);
         let new_surface = surface(new);
         (old - new).abs() > 0.04
-            || (old_surface >= BAR_INK_DARK_SURFACE_BELOW && new_surface < BAR_INK_DARK_SURFACE_BELOW)
-            || (old_surface <= BAR_INK_LIGHT_SURFACE_ABOVE && new_surface > BAR_INK_LIGHT_SURFACE_ABOVE)
+            || (old_surface < BAR_INK_DARK_SURFACE_BELOW) != (new_surface < BAR_INK_DARK_SURFACE_BELOW)
+            || (old_surface > BAR_INK_LIGHT_SURFACE_ABOVE) != (new_surface > BAR_INK_LIGHT_SURFACE_ABOVE)
     })
 }
 
@@ -47,14 +48,8 @@ pub(crate) fn resolve_bar_dark_backdrop(
     }
 }
 
-pub(crate) fn compute_bar_ink_palette(
-    material: BackdropMaterial,
-    theme_dark: bool,
-    surface_luma: Option<f32>,
-    prev_dark_backdrop: bool,
-) -> BarInkPalette {
-    let dark_backdrop =
-        resolve_bar_dark_backdrop(material, theme_dark, surface_luma, prev_dark_backdrop);
+#[inline]
+pub(crate) fn bar_ink_palette_for_backdrop(dark_backdrop: bool) -> BarInkPalette {
     if dark_backdrop {
         BarInkPalette {
             dark_backdrop: true,
@@ -68,12 +63,214 @@ pub(crate) fn compute_bar_ink_palette(
         BarInkPalette {
             dark_backdrop: false,
             text_primary: Rgba::new(22, 24, 29, 0.96),
-            text_secondary: Rgba::new(66, 76, 92, 0.88),
+            text_secondary: Rgba::new(46, 54, 68, 0.90),
             accent: Rgba::new(0, 109, 210, 1.0),
             accent_text: Rgba::new(255, 255, 255, 0.98),
             border: Rgba::new(0, 0, 0, 0.14),
         }
     }
+}
+
+pub(crate) fn compute_bar_ink_palette(
+    material: BackdropMaterial,
+    theme_dark: bool,
+    surface_luma: Option<f32>,
+    prev_dark_backdrop: bool,
+) -> BarInkPalette {
+    bar_ink_palette_for_backdrop(resolve_bar_dark_backdrop(
+        material,
+        theme_dark,
+        surface_luma,
+        prev_dark_backdrop,
+    ))
+}
+
+/// Resolves per-column dark-backdrop polarity coherently across the bar strip so adjacent
+/// controls on visually similar glass do not flip to opposite ink due to local deadband noise.
+pub(crate) fn resolve_bar_segment_dark_strip(
+    material: BackdropMaterial,
+    theme_dark: bool,
+    surface_strip: Option<&[f32]>,
+    prev_dark: &[bool; crate::render::LIVE_BAR_LUMA_COLS],
+) -> [bool; crate::render::LIVE_BAR_LUMA_COLS] {
+    const N: usize = crate::render::LIVE_BAR_LUMA_COLS;
+    if material == BackdropMaterial::Solid {
+        return [theme_dark; N];
+    }
+    let Some(strip) = surface_strip else {
+        return [theme_dark; N];
+    };
+    if strip.len() != N {
+        return [theme_dark; N];
+    }
+
+    let mut smooth = [0.0f32; N];
+    for i in 0..N {
+        let s_m2 = strip[i.saturating_sub(2)];
+        let s_m1 = strip[i.saturating_sub(1)];
+        let s_0 = strip[i];
+        let s_p1 = strip[(i + 1).min(N - 1)];
+        let s_p2 = strip[(i + 2).min(N - 1)];
+        smooth[i] = (0.10 * s_m2 + 0.20 * s_m1 + 0.40 * s_0 + 0.20 * s_p1 + 0.10 * s_p2)
+            .clamp(0.0, 1.0);
+    }
+
+    let mut decided = [false; N];
+    let mut resolved = *prev_dark;
+    for i in 0..N {
+        if smooth[i] < BAR_INK_DARK_SURFACE_BELOW {
+            decided[i] = true;
+            resolved[i] = true;
+        } else if smooth[i] > BAR_INK_LIGHT_SURFACE_ABOVE {
+            decided[i] = true;
+            resolved[i] = false;
+        }
+    }
+
+    let midpoint = (BAR_INK_DARK_SURFACE_BELOW + BAR_INK_LIGHT_SURFACE_ABOVE) * 0.5;
+    for _ in 0..N {
+        let mut next_decided = decided;
+        let mut next_resolved = resolved;
+        let mut changed = false;
+        for i in 0..N {
+            if decided[i] {
+                continue;
+            }
+            let left = i
+                .checked_sub(1)
+                .filter(|&li| decided[li] && (smooth[i] - smooth[li]).abs() <= BAR_INK_COHERENCE_MAX_DELTA);
+            let right = (i + 1 < N)
+                .then_some(i + 1)
+                .filter(|&ri| decided[ri] && (smooth[i] - smooth[ri]).abs() <= BAR_INK_COHERENCE_MAX_DELTA);
+            let picked = match (left, right) {
+                (Some(li), Some(ri)) => {
+                    if resolved[li] == resolved[ri] {
+                        Some(resolved[li])
+                    } else {
+                        let dl = (smooth[i] - smooth[li]).abs();
+                        let dr = (smooth[i] - smooth[ri]).abs();
+                        if (dl - dr).abs() < 1e-4 {
+                            Some(smooth[i] < midpoint)
+                        } else if dl < dr {
+                            Some(resolved[li])
+                        } else {
+                            Some(resolved[ri])
+                        }
+                    }
+                }
+                (Some(li), None) => Some(resolved[li]),
+                (None, Some(ri)) => Some(resolved[ri]),
+                (None, None) => None,
+            };
+            if let Some(pol) = picked {
+                next_decided[i] = true;
+                next_resolved[i] = pol;
+                changed = true;
+            }
+        }
+        decided = next_decided;
+        resolved = next_resolved;
+        if !changed {
+            break;
+        }
+    }
+
+    // Unify any remaining undecided uniform runs so stale split prev_dark history cannot persist.
+    let mut i = 0;
+    while i < N {
+        if decided[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i;
+        while end + 1 < N
+            && !decided[end + 1]
+            && (smooth[end + 1] - smooth[end]).abs() <= 0.06
+        {
+            end += 1;
+        }
+        let mut dark_votes = 0usize;
+        let mut light_votes = 0usize;
+        let mut luma_sum = 0.0f32;
+        for k in start..=end {
+            if resolved[k] {
+                dark_votes += 1;
+            } else {
+                light_votes += 1;
+            }
+            luma_sum += smooth[k];
+        }
+        let avg_luma = luma_sum / (end - start + 1) as f32;
+        let run_pol = if dark_votes != light_votes {
+            dark_votes > light_votes
+        } else {
+            avg_luma < midpoint
+        };
+        for k in start..=end {
+            resolved[k] = run_pol;
+        }
+        i = end + 1;
+    }
+
+    // Suppress isolated 1-column polarity islands and smooth-edge outliers.
+    let snapshot = resolved;
+    for k in 1..(N - 1) {
+        if snapshot[k - 1] == snapshot[k + 1] && snapshot[k] != snapshot[k - 1] {
+            resolved[k] = snapshot[k - 1];
+        }
+    }
+    if N >= 2 {
+        if resolved[0] != resolved[1] && (smooth[0] - smooth[1]).abs() <= BAR_INK_COHERENCE_MAX_DELTA {
+            resolved[0] = resolved[1];
+        }
+        if resolved[N - 1] != resolved[N - 2]
+            && (smooth[N - 1] - smooth[N - 2]).abs() <= BAR_INK_COHERENCE_MAX_DELTA
+        {
+            resolved[N - 1] = resolved[N - 2];
+        }
+    }
+
+    resolved
+}
+
+/// Samples majority dark-backdrop polarity across normalized horizontal range `[u0, u1]`.
+pub(crate) fn sample_segment_dark_backdrop(
+    resolved_dark: &[bool; crate::render::LIVE_BAR_LUMA_COLS],
+    surface_strip: Option<&[f32]>,
+    material: BackdropMaterial,
+    theme_dark: bool,
+    u0: f32,
+    u1: f32,
+) -> bool {
+    const N: usize = crate::render::LIVE_BAR_LUMA_COLS;
+    if material == BackdropMaterial::Solid {
+        return theme_dark;
+    }
+    let a = u0.clamp(0.0, 1.0);
+    let b = u1.clamp(0.0, 1.0);
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let c0 = ((lo * N as f32).floor() as usize).min(N - 1);
+    let c1 = ((hi * N as f32).ceil() as usize).saturating_sub(1).clamp(c0, N - 1);
+    let mut dark_votes = 0usize;
+    let mut light_votes = 0usize;
+    for &pol in &resolved_dark[c0..=c1] {
+        if pol {
+            dark_votes += 1;
+        } else {
+            light_votes += 1;
+        }
+    }
+    if dark_votes != light_votes {
+        return dark_votes > light_votes;
+    }
+    let avg = surface_strip
+        .filter(|s| s.len() == N)
+        .map(|s| {
+            let sum: f32 = s[c0..=c1].iter().sum();
+            sum / (c1 - c0 + 1) as f32
+        });
+    resolve_bar_dark_backdrop(material, theme_dark, avg, resolved_dark[(c0 + c1) / 2])
 }
 
 pub(crate) fn compute_live_bar_sample_rect(

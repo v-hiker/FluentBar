@@ -1496,7 +1496,7 @@ use crate::config::SysMonitorLayout;
 
     #[test]
     fn bar_ink_palette_adapts_to_dark_glass_and_respects_hysteresis() {
-        // Light theme + LiquidGlass over black backdrop -> light ink (dark_backdrop=true)
+        // Light theme + LiquidGlass over black or mid-dark gray backdrop -> light ink (dark_backdrop=true)
         let dark_bg_ink = compute_bar_ink_palette(
             BackdropMaterial::LiquidGlass,
             false,
@@ -1506,6 +1506,15 @@ use crate::config::SysMonitorLayout;
         assert!(dark_bg_ink.dark_backdrop);
         assert!(dark_bg_ink.text_primary.r > 0.9);
         assert!(dark_bg_ink.border.r > 0.9);
+
+        let gray_bg_ink = compute_bar_ink_palette(
+            BackdropMaterial::LiquidGlass,
+            false,
+            Some(0.45),
+            false,
+        );
+        assert!(gray_bg_ink.dark_backdrop);
+        assert!(gray_bg_ink.text_primary.r > 0.9);
 
         // Light theme + LiquidGlass over bright backdrop -> dark ink (dark_backdrop=false)
         let light_bg_ink = compute_bar_ink_palette(
@@ -1517,9 +1526,9 @@ use crate::config::SysMonitorLayout;
         assert!(!light_bg_ink.dark_backdrop);
         assert!(light_bg_ink.text_primary.r < 0.2);
 
-        // Deadband hysteresis (0.44..=0.54) preserves previous polarity
-        assert!(resolve_bar_dark_backdrop(BackdropMaterial::LiquidGlass, false, Some(0.49), true));
-        assert!(!resolve_bar_dark_backdrop(BackdropMaterial::LiquidGlass, false, Some(0.49), false));
+        // Deadband hysteresis (0.50..=0.58) preserves previous polarity
+        assert!(resolve_bar_dark_backdrop(BackdropMaterial::LiquidGlass, false, Some(0.54), true));
+        assert!(!resolve_bar_dark_backdrop(BackdropMaterial::LiquidGlass, false, Some(0.54), false));
 
         // Solid material strictly follows theme_dark regardless of sampled luminance
         assert!(!resolve_bar_dark_backdrop(BackdropMaterial::Solid, false, Some(0.05), true));
@@ -1529,11 +1538,89 @@ use crate::config::SysMonitorLayout;
     #[test]
     fn backdrop_strip_redraws_on_visible_drift_or_contrast_threshold_crossings() {
         assert!(!backdrop_strip_changed(&[0.10, 0.90], &[0.10, 0.90], 0.0, 0.0));
-        assert!(!backdrop_strip_changed(&[0.48], &[0.50], 0.0, 0.0));
-        assert!(backdrop_strip_changed(&[0.48], &[0.53], 0.0, 0.0));
-        assert!(backdrop_strip_changed(&[0.45], &[0.43], 0.0, 0.0));
-        assert!(backdrop_strip_changed(&[0.53], &[0.55], 0.0, 0.0));
-        assert!(!backdrop_strip_changed(&[0.53], &[0.55], 0.0, 0.5));
+        assert!(!backdrop_strip_changed(&[0.52], &[0.54], 0.0, 0.0));
+        assert!(backdrop_strip_changed(&[0.52], &[0.57], 0.0, 0.0));
+        assert!(backdrop_strip_changed(&[0.51], &[0.49], 0.0, 0.0));
+        assert!(backdrop_strip_changed(&[0.57], &[0.59], 0.0, 0.0));
+        assert!(!backdrop_strip_changed(&[0.57], &[0.59], 0.0, 0.5));
+    }
+
+    #[test]
+    fn bar_segment_dark_strip_keeps_mid_dark_glass_coherent_and_preserves_true_splits() {
+        const N: usize = crate::render::LIVE_BAR_LUMA_COLS;
+
+        // 1. Screenshot reproduction: Light theme (prev=false) over mid-dark gray glass [0.42..0.48]
+        // must keep all right-side controls (monitor, chevron, IME, QS, clock, bell) white.
+        let mut gray_strip = [0.43f32; N];
+        for (i, v) in gray_strip.iter_mut().enumerate().skip(20) {
+            *v = match i {
+                25 => 0.46,
+                26 => 0.48,
+                27 => 0.45,
+                30 | 31 => 0.44,
+                _ => 0.43,
+            };
+        }
+        let prev_light = [false; N];
+        let resolved_gray = resolve_bar_segment_dark_strip(
+            BackdropMaterial::LiquidGlass,
+            false,
+            Some(&gray_strip),
+            &prev_light,
+        );
+        assert!(resolved_gray.iter().all(|&d| d), "expected all columns dark_backdrop=true: {resolved_gray:?}");
+
+        // 2. Boundary propagation: dark-leaning glass (0.48) next to deadband (0.51..0.52)
+        // must propagate white ink across adjacent controls instead of splitting white + black.
+        let mut boundary_strip = [0.48f32; N];
+        for v in boundary_strip.iter_mut().skip(25) {
+            *v = 0.52;
+        }
+        let resolved_boundary = resolve_bar_segment_dark_strip(
+            BackdropMaterial::LiquidGlass,
+            false,
+            Some(&boundary_strip),
+            &prev_light,
+        );
+        assert!(resolved_boundary[20..].iter().all(|&d| d), "expected coherent propagation across deadband: {resolved_boundary:?}");
+
+        // 3. Stale split prev_dark history over a uniform deadband strip (0.53) must unify.
+        let uniform_mid = [0.53f32; N];
+        let mut stale_split = [false; N];
+        stale_split[..20].fill(true);
+        let resolved_unified = resolve_bar_segment_dark_strip(
+            BackdropMaterial::LiquidGlass,
+            false,
+            Some(&uniform_mid),
+            &stale_split,
+        );
+        assert!(
+            resolved_unified.iter().all(|&d| d == resolved_unified[0]),
+            "expected uniform mid-gray strip to unify polarity: {resolved_unified:?}"
+        );
+
+        // 4. Genuine split (dark left half 0.08, bright right half 0.90) must stay split.
+        let mut split_strip = [0.08f32; N];
+        split_strip[16..].fill(0.90);
+        let resolved_split = resolve_bar_segment_dark_strip(
+            BackdropMaterial::LiquidGlass,
+            false,
+            Some(&split_strip),
+            &prev_light,
+        );
+        assert!(sample_segment_dark_backdrop(&resolved_split, Some(&split_strip), BackdropMaterial::LiquidGlass, false, 0.05, 0.35));
+        assert!(!sample_segment_dark_backdrop(&resolved_split, Some(&split_strip), BackdropMaterial::LiquidGlass, false, 0.65, 0.95));
+
+        // 5. Isolated 1-column spike inside a uniform dark-gray strip must not flip that column.
+        let mut spike_strip = [0.45f32; N];
+        spike_strip[26] = 0.85;
+        let resolved_spike = resolve_bar_segment_dark_strip(
+            BackdropMaterial::LiquidGlass,
+            false,
+            Some(&spike_strip),
+            &prev_light,
+        );
+        assert!(resolved_spike[26], "expected isolated 1-column spike to be smoothed out: {resolved_spike:?}");
     }
 
     #[test]

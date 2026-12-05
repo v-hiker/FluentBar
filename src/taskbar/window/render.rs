@@ -219,7 +219,36 @@ impl TaskbarManager {
             )
         };
         let bar_style_now = cfg.bar_style;
-        let seg_dark_cell = std::cell::RefCell::new(seg_dark);
+        let surface_strip: Option<[f32; crate::render::LIVE_BAR_LUMA_COLS]> =
+            if eff_mat_for_plate == BackdropMaterial::Solid {
+                None
+            } else if let Some(strip) = live_strip.as_ref().filter(|s| s.len() == crate::render::LIVE_BAR_LUMA_COLS) {
+                let mut out = [0.5f32; crate::render::LIVE_BAR_LUMA_COLS];
+                for (dst, &bg) in out.iter_mut().zip(strip.iter()) {
+                    *dst = (bg * (1.0 - tint_a) + tint_luma * tint_a).clamp(0.0, 1.0);
+                }
+                Some(out)
+            } else {
+                luma_grid.as_ref().map(|grid| {
+                    let mut out = [0.5f32; crate::render::LIVE_BAR_LUMA_COLS];
+                    let n = crate::render::LIVE_BAR_LUMA_COLS as f32;
+                    for (i, dst) in out.iter_mut().enumerate() {
+                        let sx0 = bar_x_px as f32 + (i as f32 / n) * bar_w_px;
+                        let sx1 = bar_x_px as f32 + ((i + 1) as f32 / n) * bar_w_px;
+                        let u0 = ((sx0 - mon_left as f32) / mon_w_px).clamp(0.0, 1.0);
+                        let u1 = ((sx1 - mon_left as f32) / mon_w_px).clamp(0.0, 1.0);
+                        let wall_luma = grid.sample_norm_rect(u0, u1, bar_v0, bar_v1);
+                        *dst = (wall_luma * (1.0 - tint_a) + tint_luma * tint_a).clamp(0.0, 1.0);
+                    }
+                    out
+                })
+            };
+        let resolved_dark_strip = resolve_bar_segment_dark_strip(
+            eff_mat_for_plate,
+            dark_mode,
+            surface_strip.as_ref().map(|s| s.as_slice()),
+            &seg_dark,
+        );
         let surface_luma_for = |rect_x: f32, rect_w: f32| -> Option<f32> {
             if eff_mat_for_plate == BackdropMaterial::Solid {
                 return None;
@@ -250,16 +279,19 @@ impl TaskbarManager {
             )
         };
         let ink_for = |rect_x: f32, rect_w: f32| -> BarInkPalette {
-            let surf = surface_luma_for(rect_x, rect_w);
-            let sx_mid = ov_x_px as f32 + (rect_x + rect_w * 0.5) * plate_sc;
-            let u_mid = ((sx_mid - bar_x_px as f32) / bar_w_px).clamp(0.0, 1.0);
-            let bucket = ((u_mid * crate::render::LIVE_BAR_LUMA_COLS as f32).floor() as usize)
-                .min(crate::render::LIVE_BAR_LUMA_COLS - 1);
-            let mut arr = seg_dark_cell.borrow_mut();
-            let prev = arr[bucket];
-            let ink = compute_bar_ink_palette(eff_mat_for_plate, dark_mode, surf, prev);
-            arr[bucket] = ink.dark_backdrop;
-            ink
+            let sx0 = ov_x_px as f32 + rect_x * plate_sc;
+            let sx1 = sx0 + rect_w.max(1.0) * plate_sc;
+            let u0 = ((sx0 - bar_x_px as f32) / bar_w_px).clamp(0.0, 1.0);
+            let u1 = ((sx1 - bar_x_px as f32) / bar_w_px).clamp(0.0, 1.0);
+            let dark_backdrop = sample_segment_dark_backdrop(
+                &resolved_dark_strip,
+                surface_strip.as_ref().map(|s| s.as_slice()),
+                eff_mat_for_plate,
+                dark_mode,
+                u0,
+                u1,
+            );
+            bar_ink_palette_for_backdrop(dark_backdrop)
         };
         let pal_with_ink = |ink: BarInkPalette| -> ThemePalette {
             let mut p = pal.clone();
@@ -1093,7 +1125,7 @@ impl TaskbarManager {
                 let chev_col = if any_over_tray_attention {
                     Rgba::new(251, 146, 60, 1.0)
                 } else {
-                    Rgba::lerp(chev_ink.text_secondary, chev_ink.accent, open_t)
+                    Rgba::lerp(chev_ink.text_primary, chev_ink.accent, open_t)
                 };
                 let press_nudge = if bar.pressed_control == Some(BarControlKind::TrayOverflow) {
                     if expand_downward { 1.0 } else { -1.0 }
@@ -2155,7 +2187,7 @@ impl TaskbarManager {
             }
         }
 
-        bar.segment_dark_backdrop = seg_dark_cell.into_inner();
+        bar.segment_dark_backdrop = resolved_dark_strip;
         bar.draw_keyboard_focus(ctrl_y, ctrl_h, ctrl_r, &pal, &self.tray_promoted);
         let present_ok = bar.surface.present_clean();
         device_recovered |= bar.sync_surface_generation();
