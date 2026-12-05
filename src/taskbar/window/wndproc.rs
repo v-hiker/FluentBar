@@ -1247,6 +1247,13 @@ impl TaskbarManager {
                 self.pending_cmds.push(BarCommand::ThemeChanged);
                 Some(LRESULT(0))
             }
+            WM_DWMCOMPOSITIONCHANGED_MSG => {
+                if hwnd != self.main_hwnd {
+                    return Some(LRESULT(0));
+                }
+                self.recover_after_dwm_composition_changed();
+                Some(LRESULT(0))
+            }
             _ => None,
         }
     }

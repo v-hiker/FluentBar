@@ -1407,6 +1407,19 @@ impl Drop for DCompSurface {
     fn drop(&mut self) {
         clear_active_dc_brush(&self.dc);
         clear_dc_render_caches(&self.dc);
+        unsafe {
+            if self.in_draw.replace(false) {
+                let _ = self.dc.EndDraw(None, None);
+            }
+            self.dc.SetTarget(None);
+            self.target_bmp = None;
+            if let Some(old_tgt) = self.dcomp_target.take() {
+                let _ = old_tgt.SetRoot(None);
+                drop(old_tgt);
+            }
+            let _ = self.visual.SetContent(None);
+            let _ = self.dcomp_device.Commit();
+        }
     }
 }
 
@@ -6101,14 +6114,24 @@ pub struct RoundedBackdropHost {
     compositor: windows::UI::Composition::Compositor,
     _target: windows::UI::Composition::Desktop::DesktopWindowTarget,
     visual: windows::UI::Composition::SpriteVisual,
+    round_clip: Option<windows::UI::Composition::CompositionGeometricClip>,
     round_geom: Option<windows::UI::Composition::CompositionRoundedRectangleGeometry>,
     host_brush: windows::UI::Composition::CompositionBrush,
+    owned_brush: Option<windows::UI::Composition::CompositionBrush>,
+    owned_factory: Option<windows::UI::Composition::CompositionEffectFactory>,
     w_px: f32,
     h_px: f32,
     radius_px: f32,
     sigma: f32,
     saturation: f32,
     opacity: f32,
+}
+
+struct BuiltBackdropBrush {
+    brush: windows::UI::Composition::CompositionBrush,
+    owned_brush: Option<windows::UI::Composition::CompositionBrush>,
+    owned_factory: Option<windows::UI::Composition::CompositionEffectFactory>,
+    active_sat: f32,
 }
 
 #[windows::core::implement(
@@ -6369,14 +6392,16 @@ fn build_backdrop_brush(
     host_brush: &windows::UI::Composition::CompositionBrush,
     sigma: f32,
     saturation: f32,
-) -> Result<(windows::UI::Composition::CompositionBrush, f32), String> {
+) -> Result<BuiltBackdropBrush, String> {
     use windows::Graphics::Effects::{IGraphicsEffect, IGraphicsEffectSource};
-    use windows::UI::Composition::{CompositionBrush, CompositionEffectSourceParameter};
+    use windows::UI::Composition::{
+        CompositionBrush, CompositionEffectFactory, CompositionEffectSourceParameter,
+    };
 
     let eff_sat = saturation.clamp(0.5, 1.5);
     if sigma < 0.05 {
         if (eff_sat - 1.0).abs() > 0.01 {
-            let sat_only = (|| -> Result<CompositionBrush, String> {
+            let sat_only = (|| -> Result<(CompositionBrush, CompositionEffectFactory), String> {
                 let src_param = CompositionEffectSourceParameter::Create(&windows_core::HSTRING::from("Source"))
                     .map_err(|e| format!("CompositionEffectSourceParameter::Create: {e}"))?;
                 let src_iface: IGraphicsEffectSource = src_param
@@ -6392,27 +6417,55 @@ fn build_backdrop_brush(
                     .CreateEffectFactory(&sat_iface)
                     .map_err(|e| format!("CreateEffectFactory(VibrancyOnly): {e}"))?;
                 if !effect_factory_load_ok(&sat_factory) {
+                    let _ = sat_factory.Close();
                     return Err("CreateEffectFactory(VibrancyOnly) load status failed".into());
                 }
-                let effect_brush = sat_factory
-                    .CreateBrush()
-                    .map_err(|e| format!("CreateBrush(VibrancyOnly): {e}"))?;
-                effect_brush
-                    .SetSourceParameter(&windows_core::HSTRING::from("Source"), host_brush)
-                    .map_err(|e| format!("SetSourceParameter(VibrancyOnly): {e}"))?;
-                effect_brush
-                    .cast::<CompositionBrush>()
-                    .map_err(|e| format!("cast effect CompositionBrush: {e}"))
+                let effect_brush = match sat_factory.CreateBrush() {
+                    Ok(eb) => eb,
+                    Err(e) => {
+                        let _ = sat_factory.Close();
+                        return Err(format!("CreateBrush(VibrancyOnly): {e}"));
+                    }
+                };
+                if let Err(e) = effect_brush.SetSourceParameter(&windows_core::HSTRING::from("Source"), host_brush) {
+                    let _ = effect_brush.Close();
+                    let _ = sat_factory.Close();
+                    return Err(format!("SetSourceParameter(VibrancyOnly): {e}"));
+                }
+                let brush = match effect_brush.cast::<CompositionBrush>() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = effect_brush.Close();
+                        let _ = sat_factory.Close();
+                        return Err(format!("cast effect CompositionBrush: {e}"));
+                    }
+                };
+                Ok((brush, sat_factory))
             })();
             return match sat_only {
-                Ok(b) => Ok((b, eff_sat)),
-                Err(_) => Ok((host_brush.clone(), 1.0)),
+                Ok((b, f)) => Ok(BuiltBackdropBrush {
+                    brush: b.clone(),
+                    owned_brush: Some(b),
+                    owned_factory: Some(f),
+                    active_sat: eff_sat,
+                }),
+                Err(_) => Ok(BuiltBackdropBrush {
+                    brush: host_brush.clone(),
+                    owned_brush: None,
+                    owned_factory: None,
+                    active_sat: 1.0,
+                }),
             };
         }
-        return Ok((host_brush.clone(), 1.0));
+        return Ok(BuiltBackdropBrush {
+            brush: host_brush.clone(),
+            owned_brush: None,
+            owned_factory: None,
+            active_sat: 1.0,
+        });
     }
 
-    let build_blur_only_factory = || -> Result<windows::UI::Composition::CompositionEffectFactory, String> {
+    let build_blur_only_factory = || -> Result<CompositionEffectFactory, String> {
         let src_param = CompositionEffectSourceParameter::Create(&windows_core::HSTRING::from("Source"))
             .map_err(|e| format!("CompositionEffectSourceParameter::Create: {e}"))?;
         let src_iface: IGraphicsEffectSource = src_param
@@ -6428,12 +6481,13 @@ fn build_backdrop_brush(
             .CreateEffectFactory(&effect_iface)
             .map_err(|e| format!("CreateEffectFactory: {e}"))?;
         if !effect_factory_load_ok(&factory) {
+            let _ = factory.Close();
             return Err("CreateEffectFactory(Blur) load status failed".into());
         }
         Ok(factory)
     };
     let (factory, act_s) = if (eff_sat - 1.0).abs() > 0.01 {
-        let chained = (|| -> Result<windows::UI::Composition::CompositionEffectFactory, String> {
+        let chained = (|| -> Result<CompositionEffectFactory, String> {
             let src_param = CompositionEffectSourceParameter::Create(&windows_core::HSTRING::from("Source"))
                 .map_err(|e| format!("CompositionEffectSourceParameter::Create: {e}"))?;
             let src_iface: IGraphicsEffectSource = src_param
@@ -6455,6 +6509,7 @@ fn build_backdrop_brush(
                 .CreateEffectFactory(&sat_iface)
                 .map_err(|e| format!("CreateEffectFactory(Vibrancy): {e}"))?;
             if !effect_factory_load_ok(&f) {
+                let _ = f.Close();
                 return Err("CreateEffectFactory(Vibrancy) load status failed".into());
             }
             Ok(f)
@@ -6466,16 +6521,32 @@ fn build_backdrop_brush(
     } else {
         (build_blur_only_factory()?, 1.0)
     };
-    let effect_brush = factory
-        .CreateBrush()
-        .map_err(|e| format!("CreateBrush: {e}"))?;
-    effect_brush
-        .SetSourceParameter(&windows_core::HSTRING::from("Source"), host_brush)
-        .map_err(|e| format!("SetSourceParameter: {e}"))?;
-    let b: CompositionBrush = effect_brush
-        .cast()
-        .map_err(|e| format!("cast effect CompositionBrush: {e}"))?;
-    Ok((b, act_s))
+    let effect_brush = match factory.CreateBrush() {
+        Ok(eb) => eb,
+        Err(e) => {
+            let _ = factory.Close();
+            return Err(format!("CreateBrush: {e}"));
+        }
+    };
+    if let Err(e) = effect_brush.SetSourceParameter(&windows_core::HSTRING::from("Source"), host_brush) {
+        let _ = effect_brush.Close();
+        let _ = factory.Close();
+        return Err(format!("SetSourceParameter: {e}"));
+    }
+    let b: CompositionBrush = match effect_brush.cast() {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = effect_brush.Close();
+            let _ = factory.Close();
+            return Err(format!("cast effect CompositionBrush: {e}"));
+        }
+    };
+    Ok(BuiltBackdropBrush {
+        brush: b.clone(),
+        owned_brush: Some(b),
+        owned_factory: Some(factory),
+        active_sat: act_s,
+    })
 }
 
 impl RoundedBackdropHost {
@@ -6557,7 +6628,7 @@ impl RoundedBackdropHost {
                     .CreateDesktopWindowTarget(hwnd, false)
                     .map_err(|e| format!("CreateDesktopWindowTarget: {e}"))?
             };
-            let (comp_brush, active_sat) = build_backdrop_brush(compositor, host_brush, sigma, saturation)?;
+            let built = build_backdrop_brush(compositor, host_brush, sigma, saturation)?;
 
             let visual = compositor
                 .CreateSpriteVisual()
@@ -6568,14 +6639,14 @@ impl RoundedBackdropHost {
             };
             let eff_op = opacity.clamp(0.0, 1.0);
             visual
-                .SetBrush(&comp_brush)
+                .SetBrush(&built.brush)
                 .map_err(|e| format!("SetBrush: {e}"))?;
             visual
                 .SetOpacity(eff_op)
                 .map_err(|e| format!("SetOpacity: {e}"))?;
             visual.SetSize(sz).map_err(|e| format!("SetSize: {e}"))?;
 
-            let round_geom = if use_round_clip {
+            let (round_clip, round_geom) = if use_round_clip {
                 let geom = compositor
                     .CreateRoundedRectangleGeometry()
                     .map_err(|e| format!("CreateRoundedRectangleGeometry: {e}"))?;
@@ -6591,9 +6662,9 @@ impl RoundedBackdropHost {
                     .cast()
                     .map_err(|e| format!("cast CompositionClip: {e}"))?;
                 visual.SetClip(&clip_iface).map_err(|e| format!("SetClip: {e}"))?;
-                Some(geom)
+                (Some(clip_obj), Some(geom))
             } else {
-                None
+                (None, None)
             };
 
             let root_visual: windows::UI::Composition::Visual = visual
@@ -6613,13 +6684,16 @@ impl RoundedBackdropHost {
                 compositor: compositor.clone(),
                 _target: target,
                 visual,
+                round_clip,
                 round_geom,
                 host_brush: host_brush.clone(),
+                owned_brush: built.owned_brush,
+                owned_factory: built.owned_factory,
                 w_px: sz.X,
                 h_px: sz.Y,
                 radius_px: rr,
                 sigma,
-                saturation: active_sat,
+                saturation: built.active_sat,
                 opacity: eff_op,
             };
             host.commit_sync();
@@ -6903,13 +6977,22 @@ impl RoundedBackdropHost {
             || ((self.sigma >= 0.05) != (sigma >= 0.05))
             || (self.saturation - eff_sat).abs() >= 0.02
         {
-            let (new_brush, active_sat) =
-                build_backdrop_brush(&self.compositor, &self.host_brush, sigma, eff_sat)?;
+            let built = build_backdrop_brush(&self.compositor, &self.host_brush, sigma, eff_sat)?;
             self.visual
-                .SetBrush(&new_brush)
+                .SetBrush(&built.brush)
                 .map_err(|e| format!("RoundedBackdropHost::SetBrush: {e}"))?;
+            let prev_brush = self.owned_brush.take();
+            let prev_factory = self.owned_factory.take();
+            if let Some(b) = prev_brush {
+                let _ = b.Close();
+            }
+            if let Some(f) = prev_factory {
+                let _ = f.Close();
+            }
+            self.owned_brush = built.owned_brush;
+            self.owned_factory = built.owned_factory;
             self.sigma = sigma;
-            self.saturation = active_sat;
+            self.saturation = built.active_sat;
             dirty = true;
         }
         if dirty {
@@ -6957,10 +7040,21 @@ impl Drop for RoundedBackdropHost {
         use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
         use windows::Win32::UI::WindowsAndMessaging::IsWindow;
         let _ = self._target.SetRoot(None);
+        let _ = self.visual.SetClip(None);
+        let _ = self.visual.SetBrush(None);
         let _ = self._target.Close();
         let _ = self.visual.Close();
+        if let Some(ref clip) = self.round_clip {
+            let _ = clip.Close();
+        }
         if let Some(ref g) = self.round_geom {
             let _ = g.Close();
+        }
+        if let Some(ref b) = self.owned_brush {
+            let _ = b.Close();
+        }
+        if let Some(ref f) = self.owned_factory {
+            let _ = f.Close();
         }
         self.commit_sync();
         unsafe {
@@ -7761,6 +7855,119 @@ mod tests {
             .expect("host3 after cache reset");
         host3.commit_sync();
         drop(host3);
+        clear_render_thread_caches();
+    }
+
+    #[test]
+    fn rounded_backdrop_closes_replaced_brushes_and_recovers_after_compositor_reset() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW,
+            WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        if !crate::native::os_capabilities().supports_winrt_host_backdrop
+            || !crate::native::is_dwm_composition_enabled()
+        {
+            return;
+        }
+        let engine = RenderEngine::new().expect("RenderEngine");
+
+        unsafe extern "system" fn dummy_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: windows::Win32::Foundation::WPARAM,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        let cls = crate::native::to_wide("BattenBackdropCleanupTest");
+        let hinst = unsafe { GetModuleHandleW(windows_core::PCWSTR::null()).unwrap_or_default() };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(dummy_proc),
+            hInstance: hinst.into(),
+            lpszClassName: windows_core::PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&wc);
+        }
+        let make_hwnd = || unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                windows_core::PCWSTR(cls.as_ptr()),
+                windows_core::PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                240,
+                48,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+        struct DestroyGuard(HWND);
+        impl Drop for DestroyGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        let _g1 = DestroyGuard(make_hwnd());
+        let _g2 = DestroyGuard(make_hwnd());
+
+        let mut host1 = RoundedBackdropHost::new_checked_with_options(
+            _g1.0, 240.0, 48.0, 12.0, 16.0, 1.15, 0.9,
+        )
+        .expect("host1");
+        let mut host2 = RoundedBackdropHost::new_checked_with_options(
+            _g2.0, 240.0, 48.0, 12.0, 16.0, 1.0, 0.9,
+        )
+        .expect("host2");
+        let prev_compositor_ptr = host1.compositor_ptr();
+        assert_eq!(prev_compositor_ptr, host2.compositor_ptr());
+
+        // Exercise transitions across blur+vibrancy -> vibrancy-only -> shared host_brush -> blur-only -> blur+vibrancy
+        assert!(host1.update_effect(240.0, 48.0, 12.0, 0.0, 1.15, 0.9).is_ok());
+        assert!(host1.update_effect(240.0, 48.0, 12.0, 0.0, 1.0, 0.9).is_ok());
+        assert!(host1.update_effect(240.0, 48.0, 12.0, 12.0, 1.0, 0.9).is_ok());
+        assert!(host1.update_effect(240.0, 48.0, 12.0, 18.0, 1.20, 0.95).is_ok());
+
+        drop(host1);
+        assert!(
+            host2.update_effect(260.0, 52.0, 14.0, 14.0, 1.10, 0.92).is_ok(),
+            "closing owned effect brushes must keep shared host_brush alive for sibling hosts"
+        );
+        drop(host2);
+
+        // Simulate DWM restart recovery via shared compositor reset
+        reset_shared_winrt_compositor();
+        let mut host_recovered = RoundedBackdropHost::new_checked_with_options(
+            _g1.0, 240.0, 48.0, 12.0, 14.0, 1.05, 0.9,
+        )
+        .expect("host_recovered after compositor reset");
+        let _ = host_recovered.compositor_ptr();
+        assert!(host_recovered.update_effect(256.0, 50.0, 12.0, 15.0, 1.1, 0.95).is_ok());
+        drop(host_recovered);
+
+        // Verify DCompSurface::drop cleanly detaches visual/target so the same HWND can immediately host a new surface
+        let mut s1 = DCompSurface::new_popup(&engine, _g1.0, 240, 48).expect("s1");
+        s1.begin_draw(1.0);
+        s1.fast_fill_rect(0.0, 0.0, 100.0, 20.0, Rgba::new(20, 30, 40, 0.8));
+        s1.end_and_present().expect("s1 present");
+        drop(s1);
+
+        let mut s2 = DCompSurface::new_popup(&engine, _g1.0, 240, 48).expect("s2 after s1 drop");
+        s2.begin_draw(1.0);
+        s2.fast_fill_rect(0.0, 0.0, 100.0, 20.0, Rgba::new(40, 50, 60, 0.8));
+        s2.end_and_present().expect("s2 present");
+        drop(s2);
+
         clear_render_thread_caches();
     }
 

@@ -4,6 +4,12 @@
 
 > 发布工作流说明：推送 `v0.0.x` 标签时，GitHub Actions 会自动从本文件提取对应的 `## [v0.0.x]` 章节作为发布说明；若尚未手动编写，则会按自上一个标签以来的提交记录自动归类生成。
 
+## [v0.0.12]
+
+### 🐛 问题修复
+- **DWM 重启后自动恢复背景材质**：监听 `WM_DWMCOMPOSITIONCHANGED` 消息并在 DWM 重启或合成状态切换后自动重置共享 WinRT `Compositor` 会话，联动重建任务栏、托盘/应用溢出、缩略图预览与各浮窗的 `RoundedBackdropHost` / `PopupBackdrop` 模糊背景。
+- **DirectComposition / WinRT 显式资源清理**：补全 `DCompSurface::drop` 的目标解绑与即时 `Commit()`，并在 `RoundedBackdropHost` 替换效果刷子与销毁时显式关闭归属自身的 `CompositionGeometricClip`、`CompositionEffectBrush` 与 `CompositionEffectFactory`（保持共享 `HostBackdropBrush` 不受影响）。
+
 ## [v0.0.11]
 
 ### 🐛 问题修复

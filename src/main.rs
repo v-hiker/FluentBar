@@ -296,12 +296,7 @@ impl AppRuntime {
         }
     }
 
-    fn sync_engine_after_taskbar_rebuild(&mut self) {
-        let fresh = self.taskbar.engine_arc();
-        if Arc::ptr_eq(&self.engine, &fresh) {
-            return;
-        }
-        self.engine = fresh;
+    fn invalidate_flyout_backdrops(&mut self) {
         self.qs.host.invalidate_backdrop();
         self.start_menu.host.invalidate_backdrop();
         self.context_menu.host.invalidate_backdrop();
@@ -330,6 +325,15 @@ impl AppRuntime {
         if self.task_view.as_ref().is_some_and(|p| !p.visible) {
             self.task_view = None;
         }
+    }
+
+    fn sync_engine_after_taskbar_rebuild(&mut self) {
+        let fresh = self.taskbar.engine_arc();
+        if Arc::ptr_eq(&self.engine, &fresh) {
+            return;
+        }
+        self.engine = fresh;
+        self.invalidate_flyout_backdrops();
     }
 
     fn settings_tab(&self) -> SettingsTab {
@@ -3010,6 +3014,53 @@ impl AppRuntime {
         self.sync_open_flyouts_to_taskbar();
     }
 
+    fn redraw_visible_flyouts_and_settings(&mut self) {
+        self.context_menu.refresh_theme_if_visible(&self.engine, &self.cfg);
+        let sys = self.hub.snapshot_arc();
+        if self.qs.host.visible {
+            self.qs.host.sync_material(&self.cfg);
+        }
+        self.qs.redraw_if_visible(&self.engine, &self.cfg, &sys);
+        if let Some(calendar) = &mut self.calendar {
+            calendar.tick_clock(&self.engine, &self.cfg);
+            if calendar.host.visible {
+                calendar.host.sync_material(&self.cfg);
+                calendar.render(&self.engine, &self.cfg);
+                let _ = calendar.host.try_present_and_show(false, false);
+            }
+        }
+        if self.start_menu.host.visible {
+            self.start_menu.host.sync_material(&self.cfg);
+            let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+            self.start_menu.render(&self.engine, &self.cfg, &idx, &self.taskbar.pinned);
+            self.start_menu.present_after_render(&self.engine, &self.cfg, &idx, &self.taskbar.pinned, false, false);
+        }
+        if let Some(launcher) = self.launcher.as_mut().filter(|p| p.host.visible) {
+            launcher.host.sync_material(&self.cfg);
+            let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+            launcher.render(&self.engine, &self.cfg, &idx);
+            launcher.present_after_render(&self.engine, &self.cfg, &idx, false, false);
+        }
+        if let Some(notifications) = self.notifications.as_mut().filter(|p| p.host.visible) {
+            notifications.host.sync_material(&self.cfg);
+            let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+            notifications.redraw_if_visible(&self.engine, &self.cfg, &sys, &idx);
+        }
+        if let Some(monitor_panel) = self.monitor_panel.as_mut().filter(|p| p.host.visible) {
+            monitor_panel.host.sync_material(&self.cfg);
+            monitor_panel.redraw_if_visible(&self.engine, &self.cfg, &sys);
+        }
+        if self.ime_switcher.host.visible {
+            self.ime_switcher.host.sync_material(&self.cfg);
+            self.ime_switcher.render(&self.engine, &self.cfg);
+            let _ = self.ime_switcher.host.try_present_and_show(false, false);
+        }
+        if let Some(settings) = self.settings_win.as_mut().filter(|p| p.visible && !p.is_minimized()) {
+            settings.sync_theme(&self.cfg);
+            settings.render_and_present(&self.engine, &self.cfg);
+        }
+    }
+
     fn process_bar_commands(&mut self) {
         for cmd in self.taskbar.drain_commands() {
             match cmd {
@@ -3189,50 +3240,12 @@ impl AppRuntime {
                     self.taskbar.invalidate_wallpaper_cache();
                     self.update_taskbar_config();
                     self.taskbar.refresh_popups_theme();
-                    self.context_menu.refresh_theme_if_visible(&self.engine, &self.cfg);
-                    let sys = self.hub.snapshot_arc();
-                    if self.qs.host.visible {
-                        self.qs.host.sync_material(&self.cfg);
-                    }
-                    self.qs.redraw_if_visible(&self.engine, &self.cfg, &sys);
-                    if let Some(calendar) = &mut self.calendar {
-                        calendar.tick_clock(&self.engine, &self.cfg);
-                        if calendar.host.visible {
-                            calendar.host.sync_material(&self.cfg);
-                            calendar.render(&self.engine, &self.cfg);
-                            let _ = calendar.host.try_present_and_show(false, false);
-                        }
-                    }
-                    if self.start_menu.host.visible {
-                        self.start_menu.host.sync_material(&self.cfg);
-                        let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
-                        self.start_menu.render(&self.engine, &self.cfg, &idx, &self.taskbar.pinned);
-                        self.start_menu.present_after_render(&self.engine, &self.cfg, &idx, &self.taskbar.pinned, false, false);
-                    }
-                    if let Some(launcher) = self.launcher.as_mut().filter(|p| p.host.visible) {
-                        launcher.host.sync_material(&self.cfg);
-                        let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
-                        launcher.render(&self.engine, &self.cfg, &idx);
-                        launcher.present_after_render(&self.engine, &self.cfg, &idx, false, false);
-                    }
-                    if let Some(notifications) = self.notifications.as_mut().filter(|p| p.host.visible) {
-                        notifications.host.sync_material(&self.cfg);
-                        let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
-                        notifications.redraw_if_visible(&self.engine, &self.cfg, &sys, &idx);
-                    }
-                    if let Some(monitor_panel) = self.monitor_panel.as_mut().filter(|p| p.host.visible) {
-                        monitor_panel.host.sync_material(&self.cfg);
-                        monitor_panel.redraw_if_visible(&self.engine, &self.cfg, &sys);
-                    }
-                    if self.ime_switcher.host.visible {
-                        self.ime_switcher.host.sync_material(&self.cfg);
-                        self.ime_switcher.render(&self.engine, &self.cfg);
-                        let _ = self.ime_switcher.host.try_present_and_show(false, false);
-                    }
-                    if let Some(settings) = self.settings_win.as_mut().filter(|p| p.visible && !p.is_minimized()) {
-                        settings.sync_theme(&self.cfg);
-                        settings.render_and_present(&self.engine, &self.cfg);
-                    }
+                    self.redraw_visible_flyouts_and_settings();
+                }
+                BarCommand::DwmCompositionChanged => {
+                    self.invalidate_flyout_backdrops();
+                    self.taskbar.refresh_popups_theme();
+                    self.redraw_visible_flyouts_and_settings();
                 }
                 BarCommand::SyncSelfTray => {
                     self.re_register_self_tray();

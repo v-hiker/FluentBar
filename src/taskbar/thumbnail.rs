@@ -789,6 +789,11 @@ impl ThumbnailPopup {
         presented_ok
     }
 
+    pub fn invalidate_backdrop(&mut self) {
+        let _lock = enter_wndproc_lock(&THUMB_LOCK);
+        self.backdrop.invalidate();
+    }
+
     pub fn refresh_theme_if_visible(&mut self, cfg: &crate::config::Config) {
         self.last_dark = cfg.is_dark();
         self.last_opacity = cfg.effective_flyout_glass_opacity();

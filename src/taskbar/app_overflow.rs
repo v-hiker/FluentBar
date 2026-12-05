@@ -319,6 +319,11 @@ impl AppOverflowPopup {
         (w, h, cols, rows, view_h)
     }
 
+    pub fn invalidate_backdrop(&mut self) {
+        let _lock = enter_wndproc_lock(&APP_OVERFLOW_LOCK);
+        self.backdrop.invalidate();
+    }
+
     pub fn refresh_theme_if_visible(&mut self, cfg: &Config) {
         self.dark = cfg.is_dark();
         self.opacity = cfg.effective_flyout_glass_opacity();

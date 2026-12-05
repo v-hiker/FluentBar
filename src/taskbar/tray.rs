@@ -4419,6 +4419,11 @@ impl TrayOverflowPopup {
         )
     }
 
+    pub fn invalidate_backdrop(&mut self) {
+        let _guard = enter_wndproc_lock(&OVERFLOW_LOCK);
+        self.backdrop.invalidate();
+    }
+
     pub fn refresh_theme_if_visible(&mut self, cfg: &Config) {
         let layout_changed = self.layout_mode != cfg.tray_overflow_layout
             || self.fixed_count != cfg.tray_overflow_fixed_count.clamp(2, 10)

@@ -2138,4 +2138,13 @@ mod control_plate_tests {
         assert!(instant.is_settled_at(&targets));
         assert!((instant.tray_chevron_open.value - 1.0).abs() < 1e-5);
     }
+
+    #[test]
+    fn overlay_wndproc_forwards_dwm_composition_changed() {
+        assert!(should_forward_overlay_wndproc_message(
+            WM_DWMCOMPOSITIONCHANGED_MSG,
+            0,
+            0,
+        ));
+    }
 }

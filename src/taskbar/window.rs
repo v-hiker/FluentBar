@@ -164,6 +164,7 @@ const WM_POWERBROADCAST_MSG: u32 = 0x0218;
 const PBT_APMRESUMESUSPEND_CODE: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC_CODE: usize = 0x0012;
 const WM_DPICHANGED_MSG: u32 = 0x02E0;
+const WM_DWMCOMPOSITIONCHANGED_MSG: u32 = 0x031E;
 const WM_WTSSESSION_CHANGE_MSG: u32 = 0x02B1;
 const WTS_CONSOLE_CONNECT_CODE: usize = 0x1;
 const WTS_REMOTE_CONNECT_CODE: usize = 0x3;
@@ -276,6 +277,7 @@ pub enum BarCommand {
     ClockSecondTick,
     ShowContextMenu(ContextMenuRequest),
     ThemeChanged,
+    DwmCompositionChanged,
     SyncSelfTray,
     ExplorerRestarted,
     SystemResumed,

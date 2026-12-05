@@ -1809,6 +1809,53 @@ impl TaskbarManager {
         })
     }
 
+    pub(super) fn invalidate_popup_backdrops(&mut self) {
+        if let Some(ov) = &mut self.app_overflow {
+            ov.invalidate_backdrop();
+        }
+        if let Some(to) = &mut self.tray_overflow {
+            to.invalidate_backdrop();
+        }
+        if let Some(th) = &mut self.thumbnails {
+            th.invalidate_backdrop();
+        }
+    }
+
+    pub(super) fn recover_after_dwm_composition_changed(&mut self) {
+        for bar in &mut self.bars {
+            bar.rounded_backdrop = None;
+            bar.dock_surface_cache.invalidate();
+            bar.needs_render = true;
+        }
+        self.invalidate_popup_backdrops();
+        crate::render::reset_shared_winrt_compositor();
+
+        let cfg = self.cfg.clone();
+        if self.engine.is_device_lost() || self.monitors_layout_changed(&cfg) {
+            self.reset_window_transition_geometry();
+            self.queue_deferred_rebuild(true);
+        } else {
+            for bar in &mut self.bars {
+                let geom = BarGeom {
+                    layout_bounds: bar.layout_bounds,
+                    bar_x: bar.bar_x,
+                    bar_y: bar.bar_y,
+                    bar_w: bar.bar_w,
+                    bar_h: bar.bar_h,
+                    ov_x: bar.ov_x,
+                    ov_y: bar.ov_y,
+                    ov_w: bar.ov_w,
+                    ov_h: bar.ov_h,
+                    scale: bar.scale,
+                };
+                sync_bar_backdrop(bar, &geom, &cfg);
+            }
+            self.refresh_in_place_after_system_event();
+            self.refresh_popups_theme();
+        }
+        self.pending_cmds.push(BarCommand::DwmCompositionChanged);
+    }
+
     pub(super) fn refresh_in_place_after_system_event(&mut self) {
         self.invalidate_wallpaper_cache();
         if self.is_native_taken_over() {
