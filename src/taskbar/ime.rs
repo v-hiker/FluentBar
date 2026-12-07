@@ -1,17 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     BOOL, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, E_NOINTERFACE, E_POINTER, FreeLibrary,
     HANDLE, HWND, LPARAM, POINT, RECT, S_OK, WAIT_EVENT, WAIT_OBJECT_0, WPARAM,
 };
+use windows::Win32::Globalization::LocaleNameToLCID;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1DeviceContext};
 use windows::Win32::Graphics::Gdi::HBITMAP;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -45,13 +47,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu,
     DispatchMessageW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetTopWindow,
     GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow,
-    IsWindow, IsWindowVisible, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
+    IsWindow, IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
     SendMessageTimeoutW, SetForegroundWindow, SetMenuItemBitmaps, TrackPopupMenu, TranslateMessage,
     ASFW_ANY, GUITHREADINFO, GWL_EXSTYLE, GW_HWNDNEXT, HICON, HMENU, HWND_BROADCAST, MF_BYCOMMAND,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, QS_ALLINPUT,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TPM_TOPALIGN, TPM_VERTICAL, WM_INPUTLANGCHANGEREQUEST, WM_NULL, WM_SETTINGCHANGE,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
+    QS_ALLINPUT, SMTO_ABORTIFHUNG, SMTO_BLOCK, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TPM_VERTICAL, WM_INPUTLANGCHANGEREQUEST,
+    WM_NULL, WM_SETTINGCHANGE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::native::to_wide;
@@ -507,16 +509,14 @@ fn read_tip_registry_info(lang_id: u16, clsid: &GUID, profile: &GUID) -> Option<
     val
 }
 
-fn read_tip_registry_info_uncached(lang_id: u16, clsid: &GUID, profile: &GUID) -> Option<(String, String, i32)> {
-    let clsid_s = guid_to_braced_str(clsid);
-    let prof_s = guid_to_braced_str(profile);
-    let sub = format!(
-        "SOFTWARE\\Microsoft\\CTF\\TIP\\{clsid_s}\\LanguageProfile\\0x{lang_id:08X}\\{prof_s}"
-    );
-    let sub_w = to_wide(&sub);
+fn read_tip_registry_info_from_root(
+    root: windows::Win32::System::Registry::HKEY,
+    sub: &str,
+) -> Option<(String, String, i32)> {
+    let sub_w = to_wide(sub);
     unsafe {
         let mut hkey = Default::default();
-        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+        if RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
             return None;
         }
         let read_sz = |name: &str| -> String {
@@ -551,20 +551,948 @@ fn read_tip_registry_info_uncached(lang_id: u16, clsid: &GUID, profile: &GUID) -
         let mut icon_idx: u32 = 0;
         let mut isz = std::mem::size_of::<u32>() as u32;
         let mut ity = REG_DWORD;
-        let _ = RegQueryValueExW(
+        let has_idx = RegQueryValueExW(
             hkey,
             PCWSTR(k_idx.as_ptr()),
             None,
             Some(&mut ity),
             Some(&mut icon_idx as *mut u32 as *mut u8),
             Some(&mut isz),
-        );
+        )
+        .is_ok();
         let _ = RegCloseKey(hkey);
-        if desc.is_empty() && icon_file.is_empty() {
+        if desc.is_empty() && icon_file.is_empty() && !has_idx {
             None
         } else {
             Some((desc, icon_file, icon_idx as i32))
         }
+    }
+}
+
+fn read_tip_registry_info_uncached(lang_id: u16, clsid: &GUID, profile: &GUID) -> Option<(String, String, i32)> {
+    let clsid_s = guid_to_braced_str(clsid);
+    let prof_s = guid_to_braced_str(profile);
+    let sub_hklm = format!(
+        "SOFTWARE\\Microsoft\\CTF\\TIP\\{clsid_s}\\LanguageProfile\\0x{lang_id:08X}\\{prof_s}"
+    );
+    let sub_hkcu = format!(
+        "Software\\Microsoft\\CTF\\TIP\\{clsid_s}\\LanguageProfile\\0x{lang_id:08X}\\{prof_s}"
+    );
+    let hkcu = read_tip_registry_info_from_root(HKEY_CURRENT_USER, &sub_hkcu);
+    let hklm = read_tip_registry_info_from_root(HKEY_LOCAL_MACHINE, &sub_hklm);
+    match (hkcu, hklm) {
+        (Some((d1, f1, i1)), Some((d2, f2, i2))) => {
+            let desc = if !d1.is_empty() { d1 } else { d2 };
+            let (icon_file, icon_index) = if !f1.is_empty() { (f1, i1) } else { (f2, i2) };
+            if desc.is_empty() && icon_file.is_empty() {
+                None
+            } else {
+                Some((desc, icon_file, icon_index))
+            }
+        }
+        (Some((d, f, i)), None) | (None, Some((d, f, i))) => {
+            if d.is_empty() && f.is_empty() {
+                None
+            } else {
+                Some((d, f, i))
+            }
+        }
+        (None, None) => None,
+    }
+}
+
+const CLSID_INPUT_SWITCH_CONTROL: GUID =
+    GUID::from_u128(0xB9BC2A50_43C3_41AA_A086_5DB14E184BAE);
+const IID_IINPUT_SWITCH_CONTROL: GUID =
+    GUID::from_u128(0xB9BC2A50_43C3_41AA_A082_5DB14E184BAE);
+const IID_IINPUT_SWITCH_CALLBACK: GUID =
+    GUID::from_u128(0xB9BC2A50_43C3_41AA_A083_5DB14E184BAE);
+
+const ISCT_IDL_DESKTOP: i32 = 0;
+const ISCT_IDL_DESKTOP_XAML: i32 = 7;
+
+pub(crate) const fn input_switch_uses_sv2_abi(major: u32, build: u32) -> bool {
+    major > 10 || (major == 10 && build >= 22621)
+}
+
+#[repr(C)]
+struct IInputSwitchControlVtblLegacy {
+    base: IUnknown_Vtbl,
+    init: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+    set_callback: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+    show_input_switch: unsafe extern "system" fn(*mut c_void, *const RECT) -> HRESULT,
+    get_profile_count: unsafe extern "system" fn(*mut c_void, *mut u32, *mut BOOL) -> HRESULT,
+    get_current_profile: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+    register_hotkeys: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    click_ime_mode_item: unsafe extern "system" fn(*mut c_void, i32, POINT, *const RECT) -> HRESULT,
+    force_hide: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    show_touch_keyboard_input_switch:
+        unsafe extern "system" fn(*mut c_void, *const RECT, i32, i32, u32, i32) -> HRESULT,
+    get_context_flags: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    set_context_override_mode: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+    get_current_ime_mode_item: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+    activate_input_profile: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+    set_user_sid: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+}
+
+#[repr(C)]
+struct IInputSwitchControlVtblSv2 {
+    base: IUnknown_Vtbl,
+    init: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+    set_callback: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+    show_input_switch: unsafe extern "system" fn(*mut c_void, *const RECT) -> HRESULT,
+    get_profile_count: unsafe extern "system" fn(*mut c_void, *mut u32, *mut BOOL) -> HRESULT,
+    get_current_profile: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+    register_hotkeys: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    click_ime_mode_item: unsafe extern "system" fn(*mut c_void, i32, POINT, *const RECT) -> HRESULT,
+    click_ime_mode_item_with_anchor:
+        unsafe extern "system" fn(*mut c_void, i32, *mut c_void) -> HRESULT,
+    force_hide: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    show_touch_keyboard_input_switch:
+        unsafe extern "system" fn(*mut c_void, *const RECT, i32, i32, u32, i32) -> HRESULT,
+    get_context_flags: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    set_context_override_mode: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+    get_current_ime_mode_item: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+    activate_input_profile: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+    set_user_sid: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct InputSwitchProfileDataSv2 {
+    hkl: u32,
+    short_language_name: PWSTR,
+    language_name: PWSTR,
+    short_layout_name: PWSTR,
+    layout_name: PWSTR,
+    short_layout_is_diff: BOOL,
+    is_ime: BOOL,
+    desktop_incompat_ime: BOOL,
+    immersive_incompat_ime: BOOL,
+    _gap_ni: [u8; 8],
+    bcp47: PWSTR,
+    font_face_name: PWSTR,
+    font_size_adjustment: i32,
+    font_baseline_adjustment: i32,
+    font_vertical: BOOL,
+    ime_icon_file_name: PWSTR,
+    ime_icon_index: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct InputSwitchProfileDataLegacy {
+    hkl: u32,
+    short_language_name: PWSTR,
+    language_name: PWSTR,
+    short_layout_name: PWSTR,
+    layout_name: PWSTR,
+    short_layout_is_diff: BOOL,
+    is_ime: BOOL,
+    desktop_incompat_ime: BOOL,
+    immersive_incompat_ime: BOOL,
+    bcp47: PWSTR,
+    font_face_name: PWSTR,
+    font_size_adjustment: i32,
+    font_baseline_adjustment: i32,
+    font_vertical: BOOL,
+    ime_icon_file_name: PWSTR,
+    ime_icon_index: i32,
+}
+
+#[repr(C)]
+union InputSwitchProfileBuffer {
+    sv2: InputSwitchProfileDataSv2,
+    legacy: InputSwitchProfileDataLegacy,
+    _guard: [u8; 256],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct InputSwitchImeModeData {
+    tooltip: PWSTR,
+    hicon: HICON,
+    disabled: BOOL,
+    hidden: BOOL,
+    icon_glyph: PWSTR,
+    reserved: *mut c_void,
+}
+
+#[repr(C)]
+union InputSwitchImeModeBuffer {
+    data: InputSwitchImeModeData,
+    _guard: [u8; 128],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InputSwitchSnapshot {
+    pub hkl: u32,
+    pub lang_id: u16,
+    pub short_lang: String,
+    pub layout_name: String,
+    pub is_ime: bool,
+    pub bcp47: String,
+    pub icon_file: String,
+    pub icon_index: i32,
+}
+
+impl InputSwitchSnapshot {
+    pub(crate) fn is_meaningful(&self) -> bool {
+        let has_identity = !self.layout_name.is_empty()
+            || !self.bcp47.is_empty()
+            || !self.icon_file.is_empty()
+            || !self.short_lang.is_empty();
+        if !has_identity {
+            return false;
+        }
+        self.is_ime || self.hkl != 0 || self.lang_id != 0
+    }
+}
+
+pub(crate) fn bcp47_to_lang_id(tag: &str) -> u16 {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let wide = to_wide(trimmed);
+    let lcid = unsafe { LocaleNameToLCID(PCWSTR(wide.as_ptr()), 0) };
+    if lcid != 0 && lcid != 0x1000 {
+        return (lcid & 0xFFFF) as u16;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("zh-hans") || lower.starts_with("zh-cn") || lower.starts_with("zh-sg") {
+        0x0804
+    } else if lower.starts_with("zh-hant") || lower.starts_with("zh-tw") {
+        0x0404
+    } else if lower.starts_with("zh-hk") {
+        0x0C04
+    } else if lower.starts_with("zh-mo") {
+        0x1404
+    } else if lower.starts_with("zh") {
+        0x0804
+    } else if lower.starts_with("en-us") {
+        0x0409
+    } else if lower.starts_with("en-gb") {
+        0x0809
+    } else if lower.starts_with("en") {
+        0x0409
+    } else if lower.starts_with("ja") {
+        0x0411
+    } else if lower.starts_with("ko") {
+        0x0412
+    } else if lower.starts_with("de") {
+        0x0407
+    } else if lower.starts_with("fr") {
+        0x040C
+    } else if lower.starts_with("es") {
+        0x040A
+    } else if lower.starts_with("ru") {
+        0x0419
+    } else if lower.starts_with("it") {
+        0x0410
+    } else if lower.starts_with("pt") {
+        0x0416
+    } else {
+        0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InputSwitchModeSnapshot {
+    pub tooltip: String,
+    pub disabled: bool,
+    pub hidden: bool,
+    pub glyph: String,
+    pub has_icon: bool,
+}
+
+static IME_LAST_SWITCH_SNAPSHOT: Mutex<Option<InputSwitchSnapshot>> = Mutex::new(None);
+static IME_INPUT_SWITCH_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn store_last_input_switch_snapshot(snap: Option<InputSwitchSnapshot>) {
+    if let Ok(mut guard) = IME_LAST_SWITCH_SNAPSHOT.lock() {
+        *guard = snap;
+    }
+}
+
+fn load_last_input_switch_snapshot() -> Option<InputSwitchSnapshot> {
+    IME_LAST_SWITCH_SNAPSHOT
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+unsafe fn take_co_task_pwstr(ptr: PWSTR) -> String {
+    if ptr.0.is_null() {
+        return String::new();
+    }
+    let slice = std::slice::from_raw_parts(ptr.0, 1024);
+    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let out = String::from_utf16_lossy(&slice[..len]).trim().to_string();
+    CoTaskMemFree(Some(ptr.0 as *const c_void));
+    out
+}
+
+#[repr(C)]
+struct IInputSwitchCallbackVtbl {
+    base: IUnknown_Vtbl,
+    on_update_profile: unsafe extern "system" fn(*mut c_void, *const c_void) -> HRESULT,
+    on_update_tsf_floating_flags: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+    on_profile_count_change: unsafe extern "system" fn(*mut c_void, u32, BOOL) -> HRESULT,
+    on_show_hide: unsafe extern "system" fn(*mut c_void, BOOL, BOOL, BOOL) -> HRESULT,
+    on_ime_mode_item_update: unsafe extern "system" fn(*mut c_void, *const c_void) -> HRESULT,
+    on_modality_selected: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+    on_context_flags_change: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+    on_touch_keyboard_manual_invoke: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    _extra: [unsafe extern "system" fn(*mut c_void, usize, usize, usize) -> HRESULT; 16],
+}
+
+#[repr(C)]
+struct InputSwitchCallbackObj {
+    vtbl: *const IInputSwitchCallbackVtbl,
+    refs: AtomicU32,
+}
+
+static INPUT_SWITCH_CALLBACK_VTBL: IInputSwitchCallbackVtbl = IInputSwitchCallbackVtbl {
+    base: IUnknown_Vtbl {
+        QueryInterface: input_switch_cb_qi,
+        AddRef: input_switch_cb_addref,
+        Release: input_switch_cb_release,
+    },
+    on_update_profile: input_switch_cb_on_update_profile,
+    on_update_tsf_floating_flags: input_switch_cb_on_u32_wake,
+    on_profile_count_change: input_switch_cb_on_profile_count_change,
+    on_show_hide: input_switch_cb_on_show_hide,
+    on_ime_mode_item_update: input_switch_cb_on_ime_mode_item_update,
+    on_modality_selected: input_switch_cb_on_i32,
+    on_context_flags_change: input_switch_cb_on_u32_wake,
+    on_touch_keyboard_manual_invoke: input_switch_cb_on_void,
+    _extra: [input_switch_cb_on_extra; 16],
+};
+
+unsafe extern "system" fn input_switch_cb_qi(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = std::ptr::null_mut();
+    if riid.is_null() {
+        return E_NOINTERFACE;
+    }
+    let iid = *riid;
+    if iid == IUnknown::IID || iid == IID_IINPUT_SWITCH_CALLBACK {
+        *ppv = this;
+        input_switch_cb_addref(this);
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn input_switch_cb_addref(this: *mut c_void) -> u32 {
+    let obj = &*(this as *const InputSwitchCallbackObj);
+    obj.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn input_switch_cb_release(this: *mut c_void) -> u32 {
+    let obj = &*(this as *const InputSwitchCallbackObj);
+    let prev = obj.refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(this as *mut InputSwitchCallbackObj));
+    }
+    prev.saturating_sub(1)
+}
+
+unsafe extern "system" fn input_switch_cb_on_update_profile(
+    _this: *mut c_void,
+    _data: *const c_void,
+) -> HRESULT {
+    IME_INPUT_SWITCH_EVENT_SEQ.fetch_add(1, Ordering::Release);
+    signal_ime_wake_event();
+    S_OK
+}
+
+unsafe extern "system" fn input_switch_cb_on_profile_count_change(
+    _this: *mut c_void,
+    _count: u32,
+    _ime_visible: BOOL,
+) -> HRESULT {
+    IME_INPUT_SWITCH_EVENT_SEQ.fetch_add(1, Ordering::Release);
+    signal_ime_wake_event();
+    S_OK
+}
+
+unsafe extern "system" fn input_switch_cb_on_ime_mode_item_update(
+    _this: *mut c_void,
+    _data: *const c_void,
+) -> HRESULT {
+    IME_INPUT_SWITCH_EVENT_SEQ.fetch_add(1, Ordering::Release);
+    signal_ime_wake_event();
+    S_OK
+}
+
+unsafe extern "system" fn input_switch_cb_on_u32_wake(_this: *mut c_void, _: u32) -> HRESULT {
+    IME_INPUT_SWITCH_EVENT_SEQ.fetch_add(1, Ordering::Release);
+    signal_ime_wake_event();
+    S_OK
+}
+
+unsafe extern "system" fn input_switch_cb_on_extra(
+    _this: *mut c_void,
+    _: usize,
+    _: usize,
+    _: usize,
+) -> HRESULT {
+    IME_INPUT_SWITCH_EVENT_SEQ.fetch_add(1, Ordering::Release);
+    signal_ime_wake_event();
+    S_OK
+}
+
+unsafe extern "system" fn input_switch_cb_on_show_hide(
+    _this: *mut c_void,
+    _: BOOL,
+    _: BOOL,
+    _: BOOL,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn input_switch_cb_on_i32(_this: *mut c_void, _: i32) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn input_switch_cb_on_void(_this: *mut c_void) -> HRESULT {
+    S_OK
+}
+
+struct InputSwitchClient {
+    raw: NonNull<c_void>,
+    is_sv2: bool,
+    callback: *mut InputSwitchCallbackObj,
+}
+
+impl InputSwitchClient {
+    fn new(with_callback: bool) -> Option<Self> {
+        let ver = crate::native::compat::os_capabilities().version;
+        let is_sv2 = input_switch_uses_sv2_abi(ver.major, ver.build);
+        unsafe {
+            let unk = CoCreateInstance::<_, IUnknown>(
+                &CLSID_INPUT_SWITCH_CONTROL,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+            .ok()?;
+            let mut iface_raw: *mut c_void = std::ptr::null_mut();
+            let qi_hr = (Interface::vtable(&unk).QueryInterface)(
+                Interface::as_raw(&unk),
+                &IID_IINPUT_SWITCH_CONTROL,
+                &mut iface_raw,
+            );
+            drop(unk);
+            let raw = if qi_hr.is_ok() {
+                NonNull::new(iface_raw)?
+            } else {
+                return None;
+            };
+
+            let init_fn = if is_sv2 {
+                (*(raw.as_ptr() as *const *const IInputSwitchControlVtblSv2))
+                    .as_ref()?
+                    .init
+            } else {
+                (*(raw.as_ptr() as *const *const IInputSwitchControlVtblLegacy))
+                    .as_ref()?
+                    .init
+            };
+
+            let init_hr = if is_sv2 {
+                let hr = init_fn(raw.as_ptr(), ISCT_IDL_DESKTOP_XAML);
+                if hr.is_ok() {
+                    hr
+                } else {
+                    init_fn(raw.as_ptr(), ISCT_IDL_DESKTOP)
+                }
+            } else {
+                init_fn(raw.as_ptr(), ISCT_IDL_DESKTOP)
+            };
+            if init_hr.is_err() {
+                let release_fn = (*(raw.as_ptr() as *const *const IUnknown_Vtbl))
+                    .as_ref()
+                    .map(|v| v.Release);
+                if let Some(rel) = release_fn {
+                    rel(raw.as_ptr());
+                }
+                return None;
+            }
+
+            let mut callback = std::ptr::null_mut();
+            if with_callback {
+                let cb_ptr = Box::into_raw(Box::new(InputSwitchCallbackObj {
+                    vtbl: &INPUT_SWITCH_CALLBACK_VTBL,
+                    refs: AtomicU32::new(1),
+                }));
+                let set_cb_fn = if is_sv2 {
+                    (*(raw.as_ptr() as *const *const IInputSwitchControlVtblSv2))
+                        .as_ref()?
+                        .set_callback
+                } else {
+                    (*(raw.as_ptr() as *const *const IInputSwitchControlVtblLegacy))
+                        .as_ref()?
+                        .set_callback
+                };
+                if set_cb_fn(raw.as_ptr(), cb_ptr as *mut c_void).is_ok() {
+                    callback = cb_ptr;
+                } else {
+                    input_switch_cb_release(cb_ptr as *mut c_void);
+                }
+            }
+
+            Some(Self {
+                raw,
+                is_sv2,
+                callback,
+            })
+        }
+    }
+
+    fn get_current_profile(&self) -> Option<InputSwitchSnapshot> {
+        unsafe {
+            let mut buf: InputSwitchProfileBuffer = std::mem::zeroed();
+            let hr = if self.is_sv2 {
+                let vtbl = &*(*(self.raw.as_ptr() as *const *const IInputSwitchControlVtblSv2));
+                (vtbl.get_current_profile)(self.raw.as_ptr(), &mut buf as *mut _ as *mut c_void)
+            } else {
+                let vtbl = &*(*(self.raw.as_ptr() as *const *const IInputSwitchControlVtblLegacy));
+                (vtbl.get_current_profile)(self.raw.as_ptr(), &mut buf as *mut _ as *mut c_void)
+            };
+            if hr.is_err() {
+                return None;
+            }
+            if self.is_sv2 {
+                let d = buf.sv2;
+                let short_lang = take_co_task_pwstr(d.short_language_name);
+                let _lang_name = take_co_task_pwstr(d.language_name);
+                let _short_layout = take_co_task_pwstr(d.short_layout_name);
+                let layout_name = take_co_task_pwstr(d.layout_name);
+                let bcp47 = take_co_task_pwstr(d.bcp47);
+                let _font_face = take_co_task_pwstr(d.font_face_name);
+                let icon_file = take_co_task_pwstr(d.ime_icon_file_name);
+                let icon_index = if icon_file.is_empty() { 0 } else { d.ime_icon_index };
+                let raw_lang_id = (d.hkl & 0xFFFF) as u16;
+                let lang_id = if raw_lang_id != 0 {
+                    raw_lang_id
+                } else {
+                    bcp47_to_lang_id(&bcp47)
+                };
+                let is_ime = d.is_ime.as_bool()
+                    || (d.hkl == 0 && (!layout_name.is_empty() || !icon_file.is_empty()));
+                Some(InputSwitchSnapshot {
+                    hkl: d.hkl,
+                    lang_id,
+                    short_lang,
+                    layout_name,
+                    is_ime,
+                    bcp47,
+                    icon_file,
+                    icon_index,
+                })
+            } else {
+                let d = buf.legacy;
+                let short_lang = take_co_task_pwstr(d.short_language_name);
+                let _lang_name = take_co_task_pwstr(d.language_name);
+                let _short_layout = take_co_task_pwstr(d.short_layout_name);
+                let layout_name = take_co_task_pwstr(d.layout_name);
+                let bcp47 = take_co_task_pwstr(d.bcp47);
+                let _font_face = take_co_task_pwstr(d.font_face_name);
+                let icon_file = take_co_task_pwstr(d.ime_icon_file_name);
+                let icon_index = if icon_file.is_empty() { 0 } else { d.ime_icon_index };
+                let raw_lang_id = (d.hkl & 0xFFFF) as u16;
+                let lang_id = if raw_lang_id != 0 {
+                    raw_lang_id
+                } else {
+                    bcp47_to_lang_id(&bcp47)
+                };
+                let is_ime = d.is_ime.as_bool()
+                    || (d.hkl == 0 && (!layout_name.is_empty() || !icon_file.is_empty()));
+                Some(InputSwitchSnapshot {
+                    hkl: d.hkl,
+                    lang_id,
+                    short_lang,
+                    layout_name,
+                    is_ime,
+                    bcp47,
+                    icon_file,
+                    icon_index,
+                })
+            }
+        }
+    }
+
+    fn get_current_ime_mode_item(&self) -> Option<InputSwitchModeSnapshot> {
+        unsafe {
+            let mut buf: InputSwitchImeModeBuffer = std::mem::zeroed();
+            let hr = if self.is_sv2 {
+                let vtbl = &*(*(self.raw.as_ptr() as *const *const IInputSwitchControlVtblSv2));
+                (vtbl.get_current_ime_mode_item)(
+                    self.raw.as_ptr(),
+                    &mut buf as *mut _ as *mut c_void,
+                )
+            } else {
+                let vtbl = &*(*(self.raw.as_ptr() as *const *const IInputSwitchControlVtblLegacy));
+                (vtbl.get_current_ime_mode_item)(
+                    self.raw.as_ptr(),
+                    &mut buf as *mut _ as *mut c_void,
+                )
+            };
+            if hr.is_err() {
+                return None;
+            }
+            let d = buf.data;
+            let tooltip = take_co_task_pwstr(d.tooltip);
+            let glyph = take_co_task_pwstr(d.icon_glyph);
+            let has_icon = !d.hicon.0.is_null();
+            if has_icon {
+                let _ = DestroyIcon(d.hicon);
+            }
+            Some(InputSwitchModeSnapshot {
+                tooltip,
+                disabled: d.disabled.as_bool(),
+                hidden: d.hidden.as_bool(),
+                glyph,
+                has_icon,
+            })
+        }
+    }
+
+    fn activate_input_profile(&self, tip_str: &str) -> bool {
+        let wide = to_wide(tip_str);
+        unsafe {
+            let hr = if self.is_sv2 {
+                let vtbl = &*(*(self.raw.as_ptr() as *const *const IInputSwitchControlVtblSv2));
+                (vtbl.activate_input_profile)(self.raw.as_ptr(), PCWSTR(wide.as_ptr()))
+            } else {
+                let vtbl = &*(*(self.raw.as_ptr() as *const *const IInputSwitchControlVtblLegacy));
+                (vtbl.activate_input_profile)(self.raw.as_ptr(), PCWSTR(wide.as_ptr()))
+            };
+            hr.is_ok()
+        }
+    }
+}
+
+impl Drop for InputSwitchClient {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.callback.is_null() {
+                if self.is_sv2 {
+                    let vtbl = &*(*(self.raw.as_ptr() as *const *const IInputSwitchControlVtblSv2));
+                    let _ = (vtbl.set_callback)(self.raw.as_ptr(), std::ptr::null_mut());
+                } else {
+                    let vtbl =
+                        &*(*(self.raw.as_ptr() as *const *const IInputSwitchControlVtblLegacy));
+                    let _ = (vtbl.set_callback)(self.raw.as_ptr(), std::ptr::null_mut());
+                }
+                input_switch_cb_release(self.callback as *mut c_void);
+                self.callback = std::ptr::null_mut();
+            }
+            let unk_vtbl = &*(*(self.raw.as_ptr() as *const *const IUnknown_Vtbl));
+            (unk_vtbl.Release)(self.raw.as_ptr());
+        }
+    }
+}
+
+pub(crate) fn expand_env_vars_in_path(path: &str) -> String {
+    let trimmed = path.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut rest = trimmed;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('%') {
+            let var_name = &after_start[..end];
+            if !var_name.is_empty() {
+                if let Ok(val) = std::env::var(var_name) {
+                    out.push_str(&val);
+                    rest = &after_start[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+            rest = &after_start[end + 1..];
+        } else {
+            out.push('%');
+            out.push_str(after_start);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn normalize_ime_icon_path(path: &str) -> String {
+    let expanded = expand_env_vars_in_path(path);
+    if expanded.is_empty() {
+        return String::new();
+    }
+    expanded.replace('/', "\\").to_ascii_lowercase()
+}
+
+fn lookup_tip_registry_by_snapshot(
+    lang_id: u16,
+    snap: &InputSwitchSnapshot,
+) -> Option<(String, String, i32)> {
+    if lang_id == 0 {
+        return None;
+    }
+    let target_name = snap.layout_name.trim();
+    let target_icon = normalize_ime_icon_path(&snap.icon_file);
+    let mut seen: HashSet<(u128, u128)> = HashSet::new();
+    let mut candidates: Vec<(String, String, i32)> = Vec::new();
+
+    for (root, base) in [
+        (HKEY_CURRENT_USER, "Software\\Microsoft\\CTF\\TIP"),
+        (HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\CTF\\TIP"),
+    ] {
+        for clsid_str in enum_reg_subkeys(root, base) {
+            let Some(svc) = parse_braced_guid(&clsid_str) else {
+                continue;
+            };
+            let lp_path = format!("{base}\\{clsid_str}\\LanguageProfile\\0x{lang_id:08X}");
+            for prof_str in enum_reg_subkeys(root, &lp_path) {
+                let Some(gp) = parse_braced_guid(&prof_str) else {
+                    continue;
+                };
+                if !seen.insert((svc.to_u128(), gp.to_u128())) {
+                    continue;
+                }
+                if let Some(info) = read_tip_registry_info(lang_id, &svc, &gp) {
+                    if !target_name.is_empty() && info.0.trim().eq_ignore_ascii_case(target_name) {
+                        return Some(info);
+                    }
+                    candidates.push(info);
+                }
+            }
+        }
+    }
+
+    if !target_icon.is_empty() {
+        let path_matches: Vec<(String, String, i32)> = candidates
+            .iter()
+            .filter(|(_, ifile, _)| normalize_ime_icon_path(ifile) == target_icon)
+            .cloned()
+            .collect();
+        if let Some(exact) = path_matches
+            .iter()
+            .find(|(_, _, iidx)| *iidx == snap.icon_index)
+            .cloned()
+        {
+            return Some(exact);
+        }
+        if path_matches.len() == 1 {
+            return path_matches.into_iter().next();
+        }
+    }
+
+    if !target_name.is_empty() {
+        let target_lower = target_name.to_ascii_lowercase();
+        let fuzzy: Vec<(String, String, i32)> = candidates
+            .into_iter()
+            .filter(|(desc, _, _)| {
+                let d = desc.trim().to_ascii_lowercase();
+                !d.is_empty() && (d.contains(&target_lower) || target_lower.contains(&d))
+            })
+            .collect();
+        if fuzzy.len() == 1 {
+            return fuzzy.into_iter().next();
+        }
+    }
+
+    None
+}
+
+pub(crate) fn match_input_switch_snapshot_to_profile(
+    snap: &InputSwitchSnapshot,
+    profiles: &[ImeProfileInfo],
+) -> Option<usize> {
+    if !snap.is_meaningful() {
+        return None;
+    }
+    if snap.is_ime {
+        let name_norm = snap.layout_name.trim();
+        let icon_norm = normalize_ime_icon_path(&snap.icon_file);
+        let tip_indices: Vec<usize> = profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.dw_profile_type == TF_PROFILETYPE_INPUTPROCESSOR
+                    && (snap.lang_id == 0 || p.lang_id == snap.lang_id)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        if !icon_norm.is_empty() && !name_norm.is_empty() {
+            if let Some(&idx) = tip_indices.iter().find(|&&i| {
+                let p = &profiles[i];
+                normalize_ime_icon_path(&p.icon_file) == icon_norm
+                    && p.icon_index == snap.icon_index
+                    && p.description.trim().eq_ignore_ascii_case(name_norm)
+            }) {
+                return Some(idx);
+            }
+        }
+        if !name_norm.is_empty() {
+            let exact_name: Vec<usize> = tip_indices
+                .iter()
+                .copied()
+                .filter(|&i| profiles[i].description.trim().eq_ignore_ascii_case(name_norm))
+                .collect();
+            if let Some(&idx) = exact_name.iter().find(|&&i| profiles[i].enabled) {
+                return Some(idx);
+            }
+            if let Some(&idx) = exact_name.first() {
+                return Some(idx);
+            }
+        }
+        if !icon_norm.is_empty() {
+            let icon_matches: Vec<usize> = tip_indices
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    normalize_ime_icon_path(&profiles[i].icon_file) == icon_norm
+                        && profiles[i].icon_index == snap.icon_index
+                })
+                .collect();
+            if icon_matches.len() == 1 {
+                return Some(icon_matches[0]);
+            }
+            let enabled_icon: Vec<usize> = icon_matches
+                .iter()
+                .copied()
+                .filter(|&i| profiles[i].enabled)
+                .collect();
+            if enabled_icon.len() == 1 {
+                return Some(enabled_icon[0]);
+            }
+            if icon_matches.is_empty() {
+                let path_only: Vec<usize> = tip_indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| normalize_ime_icon_path(&profiles[i].icon_file) == icon_norm)
+                    .collect();
+                if path_only.len() == 1 {
+                    return Some(path_only[0]);
+                }
+                let enabled_path_only: Vec<usize> = path_only
+                    .iter()
+                    .copied()
+                    .filter(|&i| profiles[i].enabled)
+                    .collect();
+                if enabled_path_only.len() == 1 {
+                    return Some(enabled_path_only[0]);
+                }
+            }
+        }
+        if !name_norm.is_empty() {
+            let name_lower = name_norm.to_ascii_lowercase();
+            let fuzzy_enabled: Vec<usize> = tip_indices
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    if !profiles[i].enabled {
+                        return false;
+                    }
+                    let d = profiles[i].description.trim().to_ascii_lowercase();
+                    !d.is_empty() && (d.contains(&name_lower) || name_lower.contains(&d))
+                })
+                .collect();
+            if fuzzy_enabled.len() == 1 {
+                return Some(fuzzy_enabled[0]);
+            }
+        }
+        None
+    } else {
+        let kbd_indices: Vec<usize> = profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.dw_profile_type == TF_PROFILETYPE_KEYBOARDLAYOUT)
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(&idx) = kbd_indices
+            .iter()
+            .find(|&&i| ((profiles[i].hkl as usize) & 0xFFFF_FFFF) as u32 == snap.hkl)
+        {
+            return Some(idx);
+        }
+        let target_klid = hkl_to_klid(snap.hkl as isize, snap.lang_id);
+        if let Some(&idx) = kbd_indices.iter().find(|&&i| {
+            profiles[i].lang_id == snap.lang_id
+                && hkl_to_klid(profiles[i].hkl, profiles[i].lang_id) == target_klid
+        }) {
+            return Some(idx);
+        }
+        let same_lang: Vec<usize> = kbd_indices
+            .iter()
+            .copied()
+            .filter(|&i| profiles[i].lang_id == snap.lang_id)
+            .collect();
+        if same_lang.len() == 1 {
+            return Some(same_lang[0]);
+        }
+        None
+    }
+}
+
+pub(crate) fn apply_input_switch_active_profile(
+    profiles: &mut [ImeProfileInfo],
+    snap: &InputSwitchSnapshot,
+) -> bool {
+    let Some(idx) = match_input_switch_snapshot_to_profile(snap, profiles) else {
+        return false;
+    };
+    for (i, p) in profiles.iter_mut().enumerate() {
+        p.is_active = i == idx;
+    }
+    true
+}
+
+pub(crate) fn infer_native_mode_from_input_switch_mode(
+    mode: &InputSwitchModeSnapshot,
+) -> Option<bool> {
+    if let Some(ch) = mode.glyph.chars().next() {
+        match ch {
+            '\u{E97E}' => return Some(false),
+            '\u{E986}' | '\u{E987}' | '\u{E988}' | '\u{E989}' | '\u{E98A}' => return Some(true),
+            _ => {}
+        }
+    }
+    let tip = mode.tooltip.trim().to_ascii_lowercase();
+    if tip.is_empty() {
+        return None;
+    }
+    if tip.contains("中/英") || tip.contains("中英") || tip.contains("chinese/english") {
+        return None;
+    }
+    let has_en = tip.contains("english")
+        || tip.contains("英文")
+        || tip.contains("alphanumeric")
+        || tip.contains("半角英数");
+    let has_native = tip.contains("中文")
+        || tip.contains("chinese")
+        || tip.contains("hiragana")
+        || tip.contains("平仮名");
+    match (has_native, has_en) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
     }
 }
 
@@ -854,14 +1782,80 @@ fn foreground_is_chinese_mode(focus_hwnd: HWND, top_hwnd: HWND) -> Option<bool> 
     }
 }
 
+unsafe fn is_usable_tsf_langbar_item(item: &ITfLangBarItem) -> Option<TF_LANGBARITEMINFO> {
+    let status = item.GetStatus().unwrap_or(0);
+    if (status & (TF_LBI_STATUS_HIDDEN | TF_LBI_STATUS_DISABLED)) != 0 {
+        return None;
+    }
+    let mut info = TF_LANGBARITEMINFO::default();
+    if item.GetInfo(&mut info).is_ok()
+        && info.clsidService != GUID::zeroed()
+        && info.clsidService != GUID_MS_SYSTEM_LANGBAR
+        && info.clsidService != GUID_MS_LANGBAR_HELP
+    {
+        Some(info)
+    } else {
+        None
+    }
+}
+
+unsafe fn probe_tsf_service_clsid(
+    target_hwnd: HWND,
+    target_tid: u32,
+    cached_lbm: Option<&ITfLangBarMgr>,
+) -> Option<GUID> {
+    if target_tid == 0 || (!target_hwnd.0.is_null() && IsHungAppWindow(target_hwnd).as_bool()) {
+        return None;
+    }
+    let owned_lbm;
+    let lbm = if let Some(l) = cached_lbm {
+        l
+    } else {
+        owned_lbm =
+            CoCreateInstance::<_, ITfLangBarMgr>(&CLSID_TF_LangBarMgr, None, CLSCTX_INPROC_SERVER)
+                .ok()?;
+        &owned_lbm
+    };
+    let mut imgr_opt: Option<ITfLangBarItemMgr> = None;
+    let mut out_tid = 0u32;
+    lbm.GetThreadLangBarItemMgr(target_tid, &mut imgr_opt, &mut out_tid)
+        .ok()?;
+    let imgr = imgr_opt?;
+    if let Ok(item) = imgr.GetItem(&GUID_LBI_INPUTMODE) {
+        if let Some(info) = is_usable_tsf_langbar_item(&item) {
+            return Some(info.clsidService);
+        }
+    }
+    let enumerator = imgr.EnumItems().ok()?;
+    let mut buf: [Option<ITfLangBarItem>; 16] = Default::default();
+    let mut fetched = 0u32;
+    let mut fallback_clsid: Option<GUID> = None;
+    while enumerator.Next(&mut buf, &mut fetched).is_ok() && fetched > 0 {
+        for item in buf.iter_mut().take(fetched as usize).filter_map(|x| x.take()) {
+            if let Some(info) = is_usable_tsf_langbar_item(&item) {
+                if info.guidItem == GUID_LBI_INPUTMODE {
+                    return Some(info.clsidService);
+                }
+                if fallback_clsid.is_none() {
+                    fallback_clsid = Some(info.clsidService);
+                }
+            }
+        }
+        fetched = 0;
+    }
+    fallback_clsid
+}
+
 pub fn query_ime_status_for(fallback_fg_hwnd: Option<HWND>) -> ImeStatus {
-    query_ime_status_inner(fallback_fg_hwnd, None, None, None)
+    query_ime_status_inner(fallback_fg_hwnd, None, None, None, false, None)
 }
 
 fn query_ime_status_inner(
     fallback_fg_hwnd: Option<HWND>,
     cached_prof_mgr: Option<&ITfInputProcessorProfileMgr>,
-    _cached_lbm: Option<&ITfLangBarMgr>,
+    cached_lbm: Option<&ITfLangBarMgr>,
+    cached_input_switch: Option<&InputSwitchClient>,
+    allow_update_cache: bool,
     prev_status: Option<&ImeStatus>,
 ) -> ImeStatus {
     unsafe {
@@ -922,63 +1916,92 @@ fn query_ime_status_inner(
         let mut icon_file = String::new();
         let mut icon_index = 0i32;
 
-        let owned_prof;
-        let prof_mgr = if let Some(m) = cached_prof_mgr {
-            Some(m)
-        } else if let Ok(created) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
-            &CLSID_TF_InputProcessorProfiles,
-            None,
-            CLSCTX_INPROC_SERVER,
-        ) {
-            owned_prof = created;
-            Some(&owned_prof)
+        let switch_snap = if let Some(sw) = cached_input_switch {
+            let s = sw
+                .get_current_profile()
+                .filter(InputSwitchSnapshot::is_meaningful);
+            if let Some(ref snap) = s {
+                if allow_update_cache {
+                    store_last_input_switch_snapshot(Some(snap.clone()));
+                }
+            }
+            s
+        } else if IME_WATCHER_NOTIFY_HWND.load(Ordering::Acquire) == 0 {
+            InputSwitchClient::new(false)
+                .and_then(|sw| sw.get_current_profile())
+                .filter(InputSwitchSnapshot::is_meaningful)
         } else {
-            None
+            load_last_input_switch_snapshot().filter(InputSwitchSnapshot::is_meaningful)
         };
-        if let Some(mgr) = prof_mgr {
-            let mut active = TF_INPUTPROCESSORPROFILE::default();
-            if mgr.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active).is_ok()
-                && (hkl_lang_id == 0 || active.langid == hkl_lang_id)
-            {
-                if active.langid != 0 {
-                    lang_id = active.langid;
-                }
-                is_tip_profile = active.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR
-                    && active.clsid != GUID::zeroed();
-                if is_tip_profile {
-                    if let Some((desc, ifile, iidx)) =
-                        read_tip_registry_info(lang_id, &active.clsid, &active.guidProfile)
-                    {
-                        if !desc.is_empty() {
-                            profile_name = desc;
-                        }
-                        icon_file = ifile;
-                        icon_index = iidx;
-                    }
-                }
+
+        let (mut tsf_probe, mut mode_icon, mut mode_text, mut mode_tooltip) =
+            (TsfModeProbe::Unavailable, None::<ImeModeIcon>, String::new(), String::new());
+        let mut mode_hint_is_native: Option<bool> = None;
+
+        if let Some(ref snap) = switch_snap {
+            if snap.lang_id != 0 {
+                lang_id = snap.lang_id;
             }
-        }
+            is_tip_profile = snap.is_ime;
+            if snap.is_ime {
+                let reg_match = lookup_tip_registry_by_snapshot(lang_id, snap);
+                if let Some((reg_desc, reg_icon, reg_idx)) = reg_match {
+                    let has_reg_icon = !reg_icon.is_empty();
+                    profile_name = if !snap.layout_name.is_empty() {
+                        snap.layout_name.clone()
+                    } else {
+                        reg_desc
+                    };
+                    icon_file = if has_reg_icon {
+                        reg_icon
+                    } else {
+                        snap.icon_file.clone()
+                    };
+                    icon_index = if has_reg_icon {
+                        reg_idx
+                    } else if icon_file.is_empty() {
+                        0
+                    } else {
+                        snap.icon_index
+                    };
+                } else {
+                    profile_name = snap.layout_name.clone();
+                    icon_file = snap.icon_file.clone();
+                    icon_index = if icon_file.is_empty() {
+                        0
+                    } else {
+                        snap.icon_index
+                    };
+                }
+            } else {
+                profile_name = if !snap.layout_name.is_empty() {
+                    snap.layout_name.clone()
+                } else {
+                    fallback_ime_desc(lang_id, false)
+                };
+                icon_file.clear();
+                icon_index = 0;
+            }
 
-        let (tsf_probe, mut mode_icon, mut mode_text, mut mode_tooltip, tsf_clsid): (
-            TsfModeProbe,
-            Option<ImeModeIcon>,
-            String,
-            String,
-            Option<GUID>,
-        ) = (
-            TsfModeProbe::Unavailable,
-            None,
-            String::new(),
-            String::new(),
-            None,
-        );
-
-        if let Some(svc) = tsf_clsid {
-            if !is_tip_profile {
+            if let Some(ms) = cached_input_switch.and_then(|sw| sw.get_current_ime_mode_item()) {
+                tsf_probe = if ms.hidden {
+                    TsfModeProbe::Absent
+                } else if !ms.disabled
+                    && (ms.has_icon || !ms.glyph.is_empty() || !ms.tooltip.is_empty())
+                {
+                    TsfModeProbe::Present
+                } else {
+                    TsfModeProbe::Unavailable
+                };
+                if !ms.tooltip.is_empty() {
+                    mode_tooltip = ms.tooltip.clone();
+                }
+                mode_hint_is_native = infer_native_mode_from_input_switch_mode(&ms);
+            }
+        } else {
+            let tsf_clsid = probe_tsf_service_clsid(focus_hwnd, focus_tid, cached_lbm);
+            if let Some(svc) = tsf_clsid {
                 is_tip_profile = true;
-            }
-            if profile_name.is_empty() || icon_file.is_empty() {
-                // If GetActiveProfile disagreed or was uninitialized, resolve TIP metadata if unique.
                 for prof_str in enum_reg_subkeys(
                     HKEY_LOCAL_MACHINE,
                     &format!(
@@ -988,15 +2011,59 @@ fn query_ime_status_inner(
                     ),
                 ) {
                     if let Some(gp) = parse_braced_guid(&prof_str) {
-                        if let Some((desc, ifile, iidx)) = read_tip_registry_info(lang_id, &svc, &gp) {
-                            if profile_name.is_empty() && !desc.is_empty() {
+                        if let Some((desc, ifile, iidx)) = read_tip_registry_info(lang_id, &svc, &gp)
+                        {
+                            if !desc.is_empty() {
                                 profile_name = desc;
                             }
-                            if icon_file.is_empty() && !ifile.is_empty() {
+                            if !ifile.is_empty() {
                                 icon_file = ifile;
                                 icon_index = iidx;
                             }
                             break;
+                        }
+                    }
+                }
+            }
+
+            if profile_name.is_empty() {
+                let owned_prof;
+                let prof_mgr = if let Some(m) = cached_prof_mgr {
+                    Some(m)
+                } else if let Ok(created) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
+                    &CLSID_TF_InputProcessorProfiles,
+                    None,
+                    CLSCTX_INPROC_SERVER,
+                ) {
+                    owned_prof = created;
+                    Some(&owned_prof)
+                } else {
+                    None
+                };
+                if let Some(mgr) = prof_mgr {
+                    let mut active = TF_INPUTPROCESSORPROFILE::default();
+                    if mgr.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active).is_ok()
+                        && (hkl_lang_id == 0 || active.langid == hkl_lang_id)
+                    {
+                        if active.langid != 0 {
+                            lang_id = active.langid;
+                        }
+                        if !is_tip_profile {
+                            is_tip_profile = active.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR
+                                && active.clsid != GUID::zeroed();
+                        }
+                        if is_tip_profile {
+                            if let Some((desc, ifile, iidx)) =
+                                read_tip_registry_info(lang_id, &active.clsid, &active.guidProfile)
+                            {
+                                if profile_name.is_empty() && !desc.is_empty() {
+                                    profile_name = desc;
+                                }
+                                if icon_file.is_empty() && !ifile.is_empty() {
+                                    icon_file = ifile;
+                                    icon_index = iidx;
+                                }
+                            }
                         }
                     }
                 }
@@ -1008,12 +2075,14 @@ fn query_ime_status_inner(
 
         let lang_short = ime_lang_short_code(lang_id);
         let is_chinese_mode = if has_mode_button {
-            foreground_is_chinese_mode(focus_hwnd, top_hwnd).unwrap_or_else(|| {
-                prev_status
-                    .filter(|prev| prev.has_mode_button && prev.lang_short == lang_short)
-                    .map(|prev| prev.is_chinese_mode)
-                    .unwrap_or_else(|| is_cjk_lang_id(lang_id))
-            })
+            foreground_is_chinese_mode(focus_hwnd, top_hwnd)
+                .or(mode_hint_is_native)
+                .unwrap_or_else(|| {
+                    prev_status
+                        .filter(|prev| prev.has_mode_button && prev.lang_short == lang_short)
+                        .map(|prev| prev.is_chinese_mode)
+                        .unwrap_or_else(|| is_cjk_lang_id(lang_id))
+                })
         } else {
             false
         };
@@ -1696,6 +2765,20 @@ pub fn enumerate_all_installed_ime_profiles() -> Vec<ImeProfileInfo> {
     }
 
     let mut sorted = sort_and_dedup_ime_profiles(collected);
+    let snap_opt = load_last_input_switch_snapshot()
+        .filter(InputSwitchSnapshot::is_meaningful)
+        .or_else(|| {
+            if IME_WATCHER_NOTIFY_HWND.load(Ordering::Acquire) == 0 {
+                InputSwitchClient::new(false)
+                    .and_then(|sw| sw.get_current_profile())
+                    .filter(InputSwitchSnapshot::is_meaningful)
+            } else {
+                None
+            }
+        });
+    if let Some(snap) = snap_opt {
+        apply_input_switch_active_profile(&mut sorted, &snap);
+    }
     if let Some(default_tip) = get_default_ime_override() {
         for p in &mut sorted {
             p.is_default = tip_profile_matches_override(p, &default_tip);
@@ -1845,28 +2928,144 @@ pub fn set_ime_profile_enabled(prof: &ImeProfileInfo, enable: bool) -> bool {
     ok
 }
 
-pub fn activate_ime_profile(prof: &ImeProfileInfo) -> bool {
+pub fn restore_external_foreground_for_ime_switch(target_fg: Option<HWND>) -> bool {
+    let Some(target) = target_fg else {
+        return false;
+    };
+    if target.0.is_null() {
+        return false;
+    }
     unsafe {
-        if let Ok(mgr) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
+        if !IsWindow(target).as_bool() || !IsWindowVisible(target).as_bool() {
+            return false;
+        }
+        let self_pid = GetCurrentProcessId();
+        let mut target_pid = 0u32;
+        let _ = GetWindowThreadProcessId(target, Some(&mut target_pid));
+        if target_pid == self_pid {
+            return false;
+        }
+        let cur = GetForegroundWindow();
+        let allow_restore = if cur.0.is_null() {
+            true
+        } else {
+            let mut cur_pid = 0u32;
+            let _ = GetWindowThreadProcessId(cur, Some(&mut cur_pid));
+            if cur_pid != self_pid {
+                false
+            } else {
+                let mut cls = [0u16; 96];
+                let clen = GetClassNameW(cur, &mut cls).max(0) as usize;
+                let cname = String::from_utf16_lossy(&cls[..clen]);
+                !matches!(
+                    cname.as_str(),
+                    "BattenSearchEditHost"
+                        | "BattenStartMenu"
+                        | "BattenLauncher"
+                        | "FluentBarSettingsV3"
+                )
+            }
+        };
+        if !allow_restore {
+            return false;
+        }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = SetForegroundWindow(target);
+        true
+    }
+}
+
+fn drain_sta_messages(is_stopped: &impl Fn() -> bool) {
+    unsafe {
+        let mut msg = MSG::default();
+        while !is_stopped()
+            && PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool()
+        {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn pump_sta_messages_for(duration: Duration, is_stopped: impl Fn() -> bool) {
+    let deadline = Instant::now() + duration;
+    unsafe {
+        loop {
+            drain_sta_messages(&is_stopped);
+            if is_stopped() {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(20) as u32;
+            let _ = MsgWaitForMultipleObjectsEx(
+                None,
+                wait_ms.max(1),
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+        }
+    }
+}
+
+fn activate_ime_profile_via_tsf(
+    cached_prof_mgr: Option<&ITfInputProcessorProfileMgr>,
+    prof: &ImeProfileInfo,
+) -> bool {
+    unsafe {
+        let owned_prof;
+        let mgr = if let Some(m) = cached_prof_mgr {
+            Some(m)
+        } else if let Ok(created) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
             &CLSID_TF_InputProcessorProfiles,
             None,
             CLSCTX_INPROC_SERVER,
         ) {
-            let mut flags = TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE;
-            if !prof.enabled {
-                flags |= TF_IPPMF_ENABLEPROFILE;
+            owned_prof = created;
+            Some(&owned_prof)
+        } else {
+            None
+        };
+        if let Some(mgr) = mgr {
+            if prof.lang_id != 0 {
+                if let Ok(profiles) = mgr.cast::<ITfInputProcessorProfiles>() {
+                    if profiles.GetCurrentLanguage().ok() != Some(prof.lang_id) {
+                        let _ = profiles.ChangeCurrentLanguage(prof.lang_id);
+                    }
+                }
             }
-            if mgr
+            let base_flags = TF_IPPMF_FORSESSION
+                | if !prof.enabled {
+                    TF_IPPMF_ENABLEPROFILE
+                } else {
+                    0
+                };
+            let ok = mgr
                 .ActivateProfile(
                     prof.dw_profile_type,
                     prof.lang_id,
                     &prof.clsid,
                     &prof.guid_profile,
                     HKL(prof.hkl as *mut _),
-                    flags,
+                    base_flags,
                 )
                 .is_ok()
-            {
+                || mgr
+                    .ActivateProfile(
+                        prof.dw_profile_type,
+                        prof.lang_id,
+                        &prof.clsid,
+                        &prof.guid_profile,
+                        HKL(prof.hkl as *mut _),
+                        base_flags | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
+                    )
+                    .is_ok();
+            if ok {
                 if prof.dw_profile_type == TF_PROFILETYPE_KEYBOARDLAYOUT && prof.hkl != 0 {
                     let fg = GetForegroundWindow();
                     if !fg.0.is_null() {
@@ -1882,8 +3081,100 @@ pub fn activate_ime_profile(prof: &ImeProfileInfo) -> bool {
             }
         }
     }
-    cycle_input_method_win_space();
     false
+}
+
+fn activate_ime_profile_with_client(
+    input_switch: Option<&InputSwitchClient>,
+    prof_mgr: Option<&ITfInputProcessorProfileMgr>,
+    prof: &ImeProfileInfo,
+) -> bool {
+    if let (Some(sw), Some(tip)) = (input_switch, format_tip_profile_string(prof)) {
+        if sw.activate_input_profile(&tip) {
+            return true;
+        }
+    }
+    activate_ime_profile_via_tsf(prof_mgr, prof)
+}
+
+pub fn request_ime_activate_async(prof: ImeProfileInfo, restore_fg: Option<HWND>) {
+    if IME_WATCHER_NOTIFY_HWND.load(Ordering::Acquire) == 0 {
+        let _ = activate_ime_profile_by_ref(&prof);
+        return;
+    }
+    if let Ok(mut guard) = IME_PENDING_ACTIVATE.lock() {
+        if let Some(prev) = guard.take() {
+            if let Some(done) = prev.done {
+                let (mtx, cv) = &*done;
+                if let Ok(mut res) = mtx.lock() {
+                    *res = Some(false);
+                    cv.notify_all();
+                }
+            }
+        }
+        *guard = Some(PendingImeActivate {
+            prof,
+            restore_fg: restore_fg.map(|h| h.0 as isize).unwrap_or(0),
+            done: None,
+        });
+    }
+    signal_ime_wake_event();
+}
+
+pub fn activate_ime_profile(prof: &ImeProfileInfo) -> bool {
+    let watcher_active = IME_WATCHER_NOTIFY_HWND.load(Ordering::Acquire) != 0;
+    let on_watcher = unsafe { GetCurrentThreadId() } == IME_WATCHER_TID.load(Ordering::Acquire);
+    if watcher_active && !on_watcher {
+        let pair = Arc::new((Mutex::new(None::<bool>), Condvar::new()));
+        if let Ok(mut guard) = IME_PENDING_ACTIVATE.lock() {
+            if let Some(prev) = guard.take() {
+                if let Some(done) = prev.done {
+                    let (mtx, cv) = &*done;
+                    if let Ok(mut res) = mtx.lock() {
+                        *res = Some(false);
+                        cv.notify_all();
+                    }
+                }
+            }
+            *guard = Some(PendingImeActivate {
+                prof: prof.clone(),
+                restore_fg: 0,
+                done: Some(Arc::clone(&pair)),
+            });
+        }
+        signal_ime_wake_event();
+        let (mtx, cv) = &*pair;
+        if let Ok(guard) = mtx.lock() {
+            if let Ok((res, _)) =
+                cv.wait_timeout_while(guard, Duration::from_millis(400), |r| r.is_none())
+            {
+                if let Some(ok) = *res {
+                    if !ok {
+                        cycle_input_method_win_space();
+                    }
+                    return ok;
+                }
+            }
+        }
+        return false;
+    }
+
+    let sw = InputSwitchClient::new(false);
+    let ok = activate_ime_profile_with_client(sw.as_ref(), None, prof);
+    if sw.is_some() {
+        pump_sta_messages_for(Duration::from_millis(20), || false);
+        if let Some(snap) = sw
+            .as_ref()
+            .and_then(|c| c.get_current_profile())
+            .filter(InputSwitchSnapshot::is_meaningful)
+        {
+            store_last_input_switch_snapshot(Some(snap));
+        }
+    }
+    if !ok {
+        cycle_input_method_win_space();
+    }
+    ok
 }
 
 #[allow(dead_code)]
@@ -2213,7 +3504,11 @@ pub fn load_ime_icon_bitmap(dc: &ID2D1DeviceContext, icon_file: &str, icon_index
     if icon_file.is_empty() {
         return None;
     }
-    let wide = to_wide(icon_file);
+    let expanded = expand_env_vars_in_path(icon_file);
+    if expanded.is_empty() {
+        return None;
+    }
+    let wide = to_wide(&expanded);
     unsafe {
         let mut h_large = HICON::default();
         let mut h_small = HICON::default();
@@ -2238,7 +3533,7 @@ pub fn load_ime_icon_bitmap(dc: &ID2D1DeviceContext, icon_file: &str, icon_index
             }
         }
     }
-    extract_d2d_icon(dc, icon_file, 0)
+    extract_d2d_icon(dc, &expanded, 0)
 }
 
 #[derive(Debug, Clone)]
@@ -2636,18 +3931,28 @@ unsafe fn collect_candidate_langbar_tids(extra_tid: u32) -> Vec<(u32, u32)> {
 unsafe fn collect_candidate_langbar_buttons(
     extra_tid: u32,
 ) -> Vec<(TF_LANGBARITEMINFO, TsfLangBarButton, u32, u32)> {
-    let active_clsid = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
-        &CLSID_TF_InputProcessorProfiles,
-        None,
-        CLSCTX_INPROC_SERVER,
-    )
-    .ok()
-    .and_then(|m| {
-        let mut active = TF_INPUTPROCESSORPROFILE::default();
-        m.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active)
+    let active_clsid = load_last_input_switch_snapshot()
+        .filter(InputSwitchSnapshot::is_meaningful)
+        .and_then(|snap| {
+            let profiles = enumerate_enabled_ime_profiles();
+            match_input_switch_snapshot_to_profile(&snap, &profiles)
+                .map(|idx| profiles[idx].clsid)
+                .filter(|c| *c != GUID::zeroed())
+        })
+        .or_else(|| {
+            CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
+                &CLSID_TF_InputProcessorProfiles,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
             .ok()
-            .map(|_| active.clsid)
-    });
+            .and_then(|m| {
+                let mut active = TF_INPUTPROCESSORPROFILE::default();
+                m.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active)
+                    .ok()
+                    .map(|_| active.clsid)
+            })
+        });
 
     let Ok(lbm) =
         CoCreateInstance::<_, ITfLangBarMgr>(&CLSID_TF_LangBarMgr, None, CLSCTX_INPROC_SERVER)
@@ -3040,6 +4345,12 @@ struct PendingImeToggle {
     extra_tid: u32,
 }
 
+struct PendingImeActivate {
+    prof: ImeProfileInfo,
+    restore_fg: isize,
+    done: Option<Arc<(Mutex<Option<bool>>, Condvar)>>,
+}
+
 const IME_WATCHER_STOP_TIMEOUT: Duration = Duration::from_millis(250);
 
 struct ImeWatcherRunState {
@@ -3102,7 +4413,9 @@ static IME_WATCHER_NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
 static IME_WATCHER_FALLBACK_FG: AtomicIsize = AtomicIsize::new(0);
 static IME_WATCHER_ENABLED: AtomicBool = AtomicBool::new(false);
 static IME_WATCHER_HAS_KB_HOOK: AtomicBool = AtomicBool::new(false);
+static IME_WATCHER_TID: AtomicU32 = AtomicU32::new(0);
 static IME_PENDING_TOGGLE: Mutex<Option<PendingImeToggle>> = Mutex::new(None);
+static IME_PENDING_ACTIVATE: Mutex<Option<PendingImeActivate>> = Mutex::new(None);
 static IME_LATEST_STATUS: Mutex<Option<ImeStatus>> = Mutex::new(None);
 static IME_WATCHER_HANDLE: Mutex<Option<ImeWatcherHandle>> = Mutex::new(None);
 
@@ -3300,31 +4613,72 @@ fn publish_ime_status_if_changed(
     true
 }
 
+fn drain_pending_ime_activate_cancelled() {
+    if let Ok(mut pending) = IME_PENDING_ACTIVATE.lock() {
+        if let Some(act) = pending.take() {
+            if let Some(done) = act.done {
+                let (mtx, cv) = &*done;
+                if let Ok(mut res) = mtx.lock() {
+                    *res = Some(false);
+                    cv.notify_all();
+                }
+            }
+        }
+    }
+}
+
 fn run_ime_watcher_loop(state: Arc<ImeWatcherRunState>, ev_raw: isize) {
     let _done = WatcherDoneGuard(Arc::clone(&state));
     if state.is_stopped() {
         return;
     }
+    IME_WATCHER_TID.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
     let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let prof_mgr = (!state.is_stopped()).then(|| unsafe {
-        CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
-            &CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER,
-        ).ok()
-    }).flatten();
-    let lbm = (!state.is_stopped()).then(|| unsafe {
-        CoCreateInstance::<_, ITfLangBarMgr>(&CLSID_TF_LangBarMgr, None, CLSCTX_INPROC_SERVER).ok()
-    }).flatten();
+    let prof_mgr = (!state.is_stopped())
+        .then(|| unsafe {
+            CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
+                &CLSID_TF_InputProcessorProfiles,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+            .ok()
+        })
+        .flatten();
+    let lbm = (!state.is_stopped())
+        .then(|| unsafe {
+            CoCreateInstance::<_, ITfLangBarMgr>(&CLSID_TF_LangBarMgr, None, CLSCTX_INPROC_SERVER)
+                .ok()
+        })
+        .flatten();
+    let input_switch = (!state.is_stopped())
+        .then(|| InputSwitchClient::new(true))
+        .flatten();
+    if !state.is_stopped() {
+        drain_sta_messages(&|| state.is_stopped());
+    }
 
     let mut last_published: Option<ImeStatus> = None;
     let mut last_switch_seq = IME_SWITCH_KEY_SEQ.load(Ordering::Acquire);
+    let mut last_input_switch_seq = IME_INPUT_SWITCH_EVENT_SEQ.load(Ordering::Acquire);
     let mut followup_stage: u8 = 0;
 
     let handles = [HANDLE(ev_raw as *mut _)];
     while !state.is_stopped() {
+        drain_sta_messages(&|| state.is_stopped());
+        if state.is_stopped() {
+            break;
+        }
         let enabled = IME_WATCHER_ENABLED.load(Ordering::Acquire);
         let kb_hook = IME_WATCHER_HAS_KB_HOOK.load(Ordering::Acquire);
         let wait_ms = compute_ime_watcher_wait_ms(enabled, followup_stage, kb_hook);
-        let wr = unsafe { MsgWaitForMultipleObjects(Some(&handles), false, wait_ms, QS_ALLINPUT) };
+        let wr = unsafe {
+            MsgWaitForMultipleObjectsEx(
+                Some(&handles),
+                wait_ms,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            )
+        };
         if state.is_stopped() {
             // An exiting waiter can consume the auto-reset event for its successor.
             if wr == WAIT_OBJECT_0 {
@@ -3333,17 +4687,84 @@ fn run_ime_watcher_loop(state: Arc<ImeWatcherRunState>, ev_raw: isize) {
             break;
         }
         if wr == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
-            unsafe {
-                let mut msg = MSG::default();
-                while !state.is_stopped()
-                    && PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool()
-                {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
+            drain_sta_messages(&|| state.is_stopped());
             continue;
         }
+
+        let pending_activate = IME_PENDING_ACTIVATE.lock().ok().and_then(|mut pending| {
+            if state.is_stopped() {
+                None
+            } else {
+                pending.take()
+            }
+        });
+        if state.is_stopped() {
+            break;
+        }
+        if let Some(act) = pending_activate {
+            if !act.prof.enabled {
+                let _ = set_ime_profile_enabled(&act.prof, true);
+            }
+            if act.restore_fg != 0
+                && restore_external_foreground_for_ime_switch(Some(HWND(act.restore_fg as *mut _)))
+            {
+                pump_sta_messages_for(Duration::from_millis(15), || state.is_stopped());
+            }
+            if state.is_stopped() {
+                if let Some(done) = act.done {
+                    let (mtx, cv) = &*done;
+                    if let Ok(mut res) = mtx.lock() {
+                        *res = Some(false);
+                        cv.notify_all();
+                    }
+                }
+                break;
+            }
+            let ok = activate_ime_profile_with_client(
+                input_switch.as_ref(),
+                prof_mgr.as_ref(),
+                &act.prof,
+            );
+            pump_sta_messages_for(Duration::from_millis(25), || state.is_stopped());
+            if let Some(snap) = input_switch
+                .as_ref()
+                .and_then(|sw| sw.get_current_profile())
+                .filter(InputSwitchSnapshot::is_meaningful)
+            {
+                store_last_input_switch_snapshot(Some(snap));
+            }
+            if let Some(done) = act.done {
+                let (mtx, cv) = &*done;
+                if let Ok(mut res) = mtx.lock() {
+                    *res = Some(ok);
+                    cv.notify_all();
+                }
+            }
+            if state.is_stopped() {
+                break;
+            }
+            if IME_WATCHER_ENABLED.load(Ordering::Acquire) {
+                let fb_raw = IME_WATCHER_FALLBACK_FG.load(Ordering::Acquire);
+                let fb_hwnd = (fb_raw != 0).then(|| HWND(fb_raw as *mut _));
+                let st = query_ime_status_inner(
+                    fb_hwnd,
+                    prof_mgr.as_ref(),
+                    lbm.as_ref(),
+                    input_switch.as_ref(),
+                    true,
+                    last_published.as_ref(),
+                );
+                if publish_ime_status_if_changed(&state, &mut last_published, st) {
+                    followup_stage = 0;
+                } else {
+                    followup_stage = 1;
+                }
+            }
+            last_switch_seq = IME_SWITCH_KEY_SEQ.load(Ordering::Acquire);
+            last_input_switch_seq = IME_INPUT_SWITCH_EVENT_SEQ.load(Ordering::Acquire);
+            continue;
+        }
+
         if !IME_WATCHER_ENABLED.load(Ordering::Acquire) {
             followup_stage = 0;
             continue;
@@ -3381,7 +4802,7 @@ fn run_ime_watcher_loop(state: Arc<ImeWatcherRunState>, ev_raw: isize) {
                         send_shift_tap_fallback();
                     }
                 }
-                std::thread::sleep(Duration::from_millis(12));
+                pump_sta_messages_for(Duration::from_millis(12), || state.is_stopped());
                 if state.is_stopped() {
                     break;
                 }
@@ -3390,6 +4811,8 @@ fn run_ime_watcher_loop(state: Arc<ImeWatcherRunState>, ev_raw: isize) {
                 fb_hwnd,
                 prof_mgr.as_ref(),
                 lbm.as_ref(),
+                input_switch.as_ref(),
+                true,
                 last_published.as_ref(),
             );
             if publish_ime_status_if_changed(&state, &mut last_published, st) {
@@ -3398,6 +4821,7 @@ fn run_ime_watcher_loop(state: Arc<ImeWatcherRunState>, ev_raw: isize) {
                 followup_stage = 1;
             }
             last_switch_seq = IME_SWITCH_KEY_SEQ.load(Ordering::Acquire);
+            last_input_switch_seq = IME_INPUT_SWITCH_EVENT_SEQ.load(Ordering::Acquire);
             continue;
         }
 
@@ -3408,18 +4832,35 @@ fn run_ime_watcher_loop(state: Arc<ImeWatcherRunState>, ev_raw: isize) {
             let cur_seq = IME_SWITCH_KEY_SEQ.load(Ordering::Acquire);
             let is_switch = cur_seq != last_switch_seq;
             last_switch_seq = cur_seq;
-            if !is_switch && last_published.is_some() && foreground_should_freeze_ime_watcher() {
+            let cur_is_seq = IME_INPUT_SWITCH_EVENT_SEQ.load(Ordering::Acquire);
+            let is_input_switch_event = cur_is_seq != last_input_switch_seq;
+            last_input_switch_seq = cur_is_seq;
+            if !is_switch
+                && !is_input_switch_event
+                && last_published.is_some()
+                && foreground_should_freeze_ime_watcher()
+            {
                 continue;
             }
-            let delay_ms = if is_switch { 12 } else { 20 };
-            std::thread::sleep(Duration::from_millis(delay_ms));
-            if state.is_stopped() {
-                break;
+            let delay_ms = if is_input_switch_event && !is_switch {
+                0
+            } else if is_switch {
+                12
+            } else {
+                20
+            };
+            if delay_ms > 0 {
+                pump_sta_messages_for(Duration::from_millis(delay_ms), || state.is_stopped());
+                if state.is_stopped() {
+                    break;
+                }
             }
             let st = query_ime_status_inner(
                 fb_hwnd,
                 prof_mgr.as_ref(),
                 lbm.as_ref(),
+                input_switch.as_ref(),
+                true,
                 last_published.as_ref(),
             );
             if publish_ime_status_if_changed(&state, &mut last_published, st) {
@@ -3428,14 +4869,18 @@ fn run_ime_watcher_loop(state: Arc<ImeWatcherRunState>, ev_raw: isize) {
                 followup_stage = 1;
             }
         } else {
-            if last_published.is_some() && foreground_should_freeze_ime_watcher() {
-                followup_stage = 0;
+            if followup_stage == 0
+                && last_published.is_some()
+                && foreground_should_freeze_ime_watcher()
+            {
                 continue;
             }
             let st = query_ime_status_inner(
                 fb_hwnd,
                 prof_mgr.as_ref(),
                 lbm.as_ref(),
+                input_switch.as_ref(),
+                true,
                 last_published.as_ref(),
             );
             if publish_ime_status_if_changed(&state, &mut last_published, st) {
@@ -3449,6 +4894,10 @@ fn run_ime_watcher_loop(state: Arc<ImeWatcherRunState>, ev_raw: isize) {
         }
     }
 
+    IME_WATCHER_TID.store(0, Ordering::Release);
+    drain_pending_ime_activate_cancelled();
+    store_last_input_switch_snapshot(None);
+    drop(input_switch);
     drop(lbm);
     drop(prof_mgr);
     if com_hr.is_ok() {
@@ -3502,6 +4951,8 @@ fn stop_ime_watcher_run(handle: Option<ImeWatcherHandle>) {
             drop(handle.join);
         }
     }
+    drain_pending_ime_activate_cancelled();
+    store_last_input_switch_snapshot(None);
     if let Ok(mut p) = IME_PENDING_TOGGLE.lock() {
         *p = None;
     }
@@ -3986,5 +5437,253 @@ mod tests {
             WS_EX_APPWINDOW.0,
             "Chrome_WidgetWin_1"
         ));
+    }
+
+    #[test]
+    fn input_switch_abi_layout_matches_windows_contracts() {
+        assert!(!input_switch_uses_sv2_abi(10, 19045));
+        assert!(!input_switch_uses_sv2_abi(10, 22000));
+        assert!(input_switch_uses_sv2_abi(10, 22621));
+        assert!(input_switch_uses_sv2_abi(10, 26200));
+
+        assert_eq!(std::mem::size_of::<InputSwitchProfileDataSv2>(), 0x70);
+        assert_eq!(std::mem::size_of::<InputSwitchProfileDataLegacy>(), 0x68);
+        assert_eq!(std::mem::size_of::<InputSwitchImeModeData>(), 0x28);
+
+        assert_eq!(std::mem::offset_of!(InputSwitchProfileDataSv2, layout_name), 0x20);
+        assert_eq!(std::mem::offset_of!(InputSwitchProfileDataSv2, is_ime), 0x2C);
+        assert_eq!(
+            std::mem::offset_of!(InputSwitchProfileDataSv2, font_size_adjustment),
+            0x50
+        );
+        assert_eq!(
+            std::mem::offset_of!(InputSwitchProfileDataSv2, ime_icon_file_name),
+            0x60
+        );
+        assert_eq!(
+            std::mem::offset_of!(InputSwitchProfileDataSv2, ime_icon_index),
+            0x68
+        );
+    }
+
+    #[test]
+    fn input_switch_snapshot_matches_same_language_tips_accurately() {
+        let mut profiles = vec![
+            ImeProfileInfo {
+                description: "青简".to_string(),
+                icon_file: r"C:\ProgramData\Qingjian\qingjian.ico".to_string(),
+                icon_index: 0,
+                dw_profile_type: TF_PROFILETYPE_INPUTPROCESSOR,
+                lang_id: 0x0804,
+                clsid: GUID::from_u128(0x4FDCA82D_E923_49BF_9E75_BB906B93B8BB),
+                guid_profile: GUID::from_u128(0x8119F8E0_CF81_423B_9189_C0D7374324B3),
+                hkl: 0,
+                is_active: true,
+                enabled: true,
+                is_default: true,
+            },
+            ImeProfileInfo {
+                description: "豆包输入法".to_string(),
+                icon_file: r"C:\Windows\System32\tsf-oime.dll".to_string(),
+                icon_index: 0,
+                dw_profile_type: TF_PROFILETYPE_INPUTPROCESSOR,
+                lang_id: 0x0804,
+                clsid: GUID::from_u128(0x9D2B2E2B_3C93_4D2F_9D35_6EEB85F0D2B0),
+                guid_profile: GUID::from_u128(0x2B4D4B3A_4D4F_4C0A_8E66_7F771A2B9C10),
+                hkl: 0,
+                is_active: false,
+                enabled: true,
+                is_default: false,
+            },
+            ImeProfileInfo {
+                description: "微软拼音".to_string(),
+                icon_file: r"%SystemRoot%\System32\ime\imesc\imsc.ico".to_string(),
+                icon_index: 0,
+                dw_profile_type: TF_PROFILETYPE_INPUTPROCESSOR,
+                lang_id: 0x0804,
+                clsid: GUID::from_u128(0x81D4E9C9_1D3B_41BC_9E6C_4B40BF79E35E),
+                guid_profile: GUID::from_u128(0xFA550B04_5AD7_411F_A5AC_CA038EC515D7),
+                hkl: 0,
+                is_active: false,
+                enabled: true,
+                is_default: false,
+            },
+            ImeProfileInfo {
+                description: "English (US Keyboard)".to_string(),
+                icon_file: String::new(),
+                icon_index: 0,
+                dw_profile_type: TF_PROFILETYPE_KEYBOARDLAYOUT,
+                lang_id: 0x0409,
+                clsid: GUID::zeroed(),
+                guid_profile: GUID::zeroed(),
+                hkl: 0x0409_0409,
+                is_active: false,
+                enabled: true,
+                is_default: false,
+            },
+        ];
+
+        let doubao_snap = InputSwitchSnapshot {
+            hkl: 0,
+            lang_id: bcp47_to_lang_id("zh-Hans-CN"),
+            short_lang: "中文".to_string(),
+            layout_name: "豆包输入法".to_string(),
+            is_ime: true,
+            bcp47: "zh-Hans-CN".to_string(),
+            icon_file: r"C:\Windows\System32\tsf-oime.dll".to_string(),
+            icon_index: 99,
+        };
+        assert!(doubao_snap.is_meaningful());
+        assert!(apply_input_switch_active_profile(&mut profiles, &doubao_snap));
+        assert!(!profiles[0].is_active);
+        assert!(profiles[1].is_active);
+        assert!(!profiles[2].is_active);
+        assert!(!profiles[3].is_active);
+
+        let qingjian_snap = InputSwitchSnapshot {
+            hkl: 0,
+            lang_id: bcp47_to_lang_id("zh-Hans-CN"),
+            short_lang: "中文".to_string(),
+            layout_name: "青简".to_string(),
+            is_ime: true,
+            bcp47: "zh-Hans-CN".to_string(),
+            icon_file: String::new(),
+            icon_index: 0,
+        };
+        assert!(qingjian_snap.is_meaningful());
+        assert!(apply_input_switch_active_profile(&mut profiles, &qingjian_snap));
+        assert!(profiles[0].is_active);
+        assert!(!profiles[1].is_active);
+
+        let mspy_localized_snap = InputSwitchSnapshot {
+            hkl: 0,
+            lang_id: bcp47_to_lang_id("zh-CN"),
+            short_lang: "中文".to_string(),
+            layout_name: "Microsoft Pinyin".to_string(),
+            is_ime: true,
+            bcp47: "zh-CN".to_string(),
+            icon_file: format!(
+                r"{}\System32\ime\imesc\imsc.ico",
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())
+            ),
+            icon_index: 0,
+        };
+        assert!(apply_input_switch_active_profile(
+            &mut profiles,
+            &mspy_localized_snap
+        ));
+        assert!(profiles[2].is_active);
+
+        let en_snap = InputSwitchSnapshot {
+            hkl: 0x0409_0409,
+            lang_id: 0x0409,
+            short_lang: "ENG".to_string(),
+            layout_name: "US".to_string(),
+            is_ime: false,
+            bcp47: "en-US".to_string(),
+            icon_file: String::new(),
+            icon_index: 0,
+        };
+        assert!(apply_input_switch_active_profile(&mut profiles, &en_snap));
+        assert!(profiles[3].is_active);
+    }
+
+    #[test]
+    fn input_switch_snapshot_ignores_empty_uninitialized_data() {
+        let empty = InputSwitchSnapshot {
+            hkl: 0x0409_0409,
+            lang_id: 0x0409,
+            short_lang: String::new(),
+            layout_name: String::new(),
+            is_ime: false,
+            bcp47: String::new(),
+            icon_file: String::new(),
+            icon_index: 0,
+        };
+        assert!(!empty.is_meaningful());
+
+        let zero_empty = InputSwitchSnapshot {
+            hkl: 0,
+            lang_id: 0,
+            short_lang: String::new(),
+            layout_name: String::new(),
+            is_ime: false,
+            bcp47: String::new(),
+            icon_file: String::new(),
+            icon_index: 0,
+        };
+        assert!(!zero_empty.is_meaningful());
+
+        let tsf_zero_hkl = InputSwitchSnapshot {
+            hkl: 0,
+            lang_id: 0x0804,
+            short_lang: "中文".to_string(),
+            layout_name: "青简".to_string(),
+            is_ime: true,
+            bcp47: "zh-Hans-CN".to_string(),
+            icon_file: String::new(),
+            icon_index: 0,
+        };
+        assert!(tsf_zero_hkl.is_meaningful());
+    }
+
+    #[test]
+    fn bcp47_to_lang_id_and_env_path_expansion_work() {
+        assert_eq!(bcp47_to_lang_id("zh-Hans-CN"), 0x0804);
+        assert_eq!(bcp47_to_lang_id("en-US"), 0x0409);
+        assert_eq!(bcp47_to_lang_id("ja-JP"), 0x0411);
+        assert_eq!(bcp47_to_lang_id(""), 0);
+
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        assert_eq!(
+            expand_env_vars_in_path(r"%SystemRoot%\System32\imsc.ico"),
+            format!(r"{sysroot}\System32\imsc.ico")
+        );
+        assert_eq!(
+            expand_env_vars_in_path(r"C:\ProgramData\Qingjian\qingjian.ico"),
+            r"C:\ProgramData\Qingjian\qingjian.ico"
+        );
+    }
+
+    #[test]
+    fn input_switch_mode_glyph_and_tooltip_fallback_infers_native_mode() {
+        let en_glyph = InputSwitchModeSnapshot {
+            tooltip: String::new(),
+            disabled: false,
+            hidden: false,
+            glyph: "\u{E97E}".to_string(),
+            has_icon: false,
+        };
+        assert_eq!(infer_native_mode_from_input_switch_mode(&en_glyph), Some(false));
+
+        let ja_glyph = InputSwitchModeSnapshot {
+            tooltip: String::new(),
+            disabled: false,
+            hidden: false,
+            glyph: "\u{E986}".to_string(),
+            has_icon: false,
+        };
+        assert_eq!(infer_native_mode_from_input_switch_mode(&ja_glyph), Some(true));
+
+        let zh_tooltip = InputSwitchModeSnapshot {
+            tooltip: "中文模式".to_string(),
+            disabled: false,
+            hidden: false,
+            glyph: String::new(),
+            has_icon: true,
+        };
+        assert_eq!(infer_native_mode_from_input_switch_mode(&zh_tooltip), Some(true));
+
+        let ambiguous_tooltip = InputSwitchModeSnapshot {
+            tooltip: "中/英文切换".to_string(),
+            disabled: false,
+            hidden: false,
+            glyph: String::new(),
+            has_icon: true,
+        };
+        assert_eq!(
+            infer_native_mode_from_input_switch_mode(&ambiguous_tooltip),
+            None
+        );
     }
 }

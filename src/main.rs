@@ -69,8 +69,9 @@ use services::indexer::{scan_start_menu_apps, IndexStore};
 use services::{ServiceCmd, ServiceHub, SystemState};
 use settings_ui::{SettingsEv, SettingsSideEffect, SettingsTab, SettingsWindow};
 use taskbar::ime::{
-    activate_ime_profile_by_ref, query_ime_status, request_ime_toggle_async,
-    set_ime_profile_enabled, TsfLangBarButton, TsfMenuItem, TsfPreparedRightClick, TsfRightClickRequest,
+    query_ime_status, request_ime_activate_async, request_ime_toggle_async,
+    restore_external_foreground_for_ime_switch, set_ime_profile_enabled, TsfLangBarButton,
+    TsfMenuItem, TsfPreparedRightClick, TsfRightClickRequest,
 };
 use taskbar::tray::{load_native_promoted_exes, NativeTrayWriteResult};
 use taskbar::window::{take_pending_handoff_quit, BarCommand, OpenFlyoutFlags, TaskbarManager, WM_APP_DEFERRED_REBUILD};
@@ -1449,8 +1450,9 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
         }
         TAG_IME_SWITCHER => {
             if let Some(prof) = app.ime_switcher.handle_event(ev, &app.engine, &app.cfg) {
-                activate_ime_profile_by_ref(&prof);
-                app.taskbar.refresh_ime_status();
+                let prev_fg = app.taskbar.last_external_fg_hwnd();
+                restore_external_foreground_for_ime_switch(prev_fg);
+                request_ime_activate_async(prof, prev_fg);
             }
         }
         TAG_MON_PANEL => {
@@ -2380,8 +2382,9 @@ impl AppRuntime {
             }
             ContextMenuAction::Noop => {}
             ContextMenuAction::ActivateImeProfile(prof) => {
-                activate_ime_profile_by_ref(&prof);
-                self.taskbar.refresh_ime_status();
+                let prev_fg = self.taskbar.last_external_fg_hwnd();
+                restore_external_foreground_for_ime_switch(prev_fg);
+                request_ime_activate_async(prof, prev_fg);
                 self.update_taskbar_config();
             }
             ContextMenuAction::ToggleImeProfile {
@@ -4481,8 +4484,9 @@ fn main() {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(app) = guard.as_mut() {
                             if let Some(prof) = app.ime_switcher.commit_and_hide() {
-                                activate_ime_profile_by_ref(&prof);
-                                app.taskbar.refresh_ime_status();
+                                let prev_fg = app.taskbar.last_external_fg_hwnd();
+                                restore_external_foreground_for_ime_switch(prev_fg);
+                                request_ime_activate_async(prof, prev_fg);
                             }
                             app.sync_open_flyouts_to_taskbar();
                         }

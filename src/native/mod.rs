@@ -5170,6 +5170,8 @@ static SHIFT_DOWN_TRACKED: AtomicBool = AtomicBool::new(false);
 static SHIFT_CLEAN_TAP: AtomicBool = AtomicBool::new(false);
 static CTRL_DOWN_TRACKED: AtomicBool = AtomicBool::new(false);
 static CTRL_SHIFT_SWITCH: AtomicBool = AtomicBool::new(false);
+static ALT_DOWN_TRACKED: AtomicBool = AtomicBool::new(false);
+static ALT_SHIFT_SWITCH: AtomicBool = AtomicBool::new(false);
 
 pub fn clear_win_space_session() {
     WIN_SPACE_SESSION.store(false, Ordering::SeqCst);
@@ -5190,6 +5192,8 @@ fn reset_win_tap_state() {
     SHIFT_CLEAN_TAP.store(false, Ordering::SeqCst);
     CTRL_DOWN_TRACKED.store(false, Ordering::SeqCst);
     CTRL_SHIFT_SWITCH.store(false, Ordering::SeqCst);
+    ALT_DOWN_TRACKED.store(false, Ordering::SeqCst);
+    ALT_SHIFT_SWITCH.store(false, Ordering::SeqCst);
 }
 
 const BATTEN_INJECT_EXTRA: usize = 0x4642_494E;
@@ -5310,6 +5314,13 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                             CTRL_DOWN_TRACKED.store(false, Ordering::Relaxed);
                         }
                     }
+                    if ALT_DOWN_TRACKED.load(Ordering::Relaxed) {
+                        if is_vk_down(VK_MENU) {
+                            ALT_SHIFT_SWITCH.store(true, Ordering::Relaxed);
+                        } else {
+                            ALT_DOWN_TRACKED.store(false, Ordering::Relaxed);
+                        }
+                    }
                 }
                 WIN_L_CLEAN.store(false, Ordering::Relaxed);
                 WIN_R_CLEAN.store(false, Ordering::Relaxed);
@@ -5322,7 +5333,13 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     CTRL_SHIFT_SWITCH.store(false, Ordering::Relaxed);
                     ctrl_held = false;
                 }
-                if clean || ctrl_held {
+                let mut alt_held = ALT_DOWN_TRACKED.load(Ordering::Relaxed);
+                if alt_held && !is_vk_down(VK_MENU) {
+                    ALT_DOWN_TRACKED.store(false, Ordering::Relaxed);
+                    ALT_SHIFT_SWITCH.store(false, Ordering::Relaxed);
+                    alt_held = false;
+                }
+                if clean || ctrl_held || alt_held {
                     crate::taskbar::ime::notify_ime_switch_key();
                 }
             }
@@ -5344,10 +5361,27 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             return CallNextHookEx(None, code, wparam, lparam);
         }
 
+        if vk == VK_MENU.0 || vk == VK_LMENU.0 || vk == VK_RMENU.0 {
+            if is_down {
+                ALT_DOWN_TRACKED.store(true, Ordering::Relaxed);
+                SHIFT_CLEAN_TAP.store(false, Ordering::Relaxed);
+                CTRL_SHIFT_SWITCH.store(false, Ordering::Relaxed);
+                WIN_L_CLEAN.store(false, Ordering::Relaxed);
+                WIN_R_CLEAN.store(false, Ordering::Relaxed);
+            } else if is_up {
+                ALT_DOWN_TRACKED.store(false, Ordering::Relaxed);
+                if ALT_SHIFT_SWITCH.swap(false, Ordering::Relaxed) {
+                    crate::taskbar::ime::notify_ime_switch_key();
+                }
+            }
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
+
         if vk == VK_CAPITAL.0 || vk == VK_KANA.0 || vk == VK_KANJI.0 {
             if is_down {
                 SHIFT_CLEAN_TAP.store(false, Ordering::Relaxed);
                 CTRL_SHIFT_SWITCH.store(false, Ordering::Relaxed);
+                ALT_SHIFT_SWITCH.store(false, Ordering::Relaxed);
                 WIN_L_CLEAN.store(false, Ordering::Relaxed);
                 WIN_R_CLEAN.store(false, Ordering::Relaxed);
                 crate::taskbar::ime::notify_ime_switch_key();
@@ -5361,6 +5395,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 if is_down {
                     SHIFT_CLEAN_TAP.store(false, Ordering::Relaxed);
                     CTRL_SHIFT_SWITCH.store(false, Ordering::Relaxed);
+                    ALT_SHIFT_SWITCH.store(false, Ordering::Relaxed);
                     WIN_L_CLEAN.store(false, Ordering::Relaxed);
                     WIN_R_CLEAN.store(false, Ordering::Relaxed);
                 }
@@ -5370,6 +5405,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 if is_down {
                     SHIFT_CLEAN_TAP.store(false, Ordering::Relaxed);
                     CTRL_SHIFT_SWITCH.store(false, Ordering::Relaxed);
+                    ALT_SHIFT_SWITCH.store(false, Ordering::Relaxed);
                     WIN_L_CLEAN.store(false, Ordering::Relaxed);
                     WIN_R_CLEAN.store(false, Ordering::Relaxed);
                     if CTRL_DOWN_TRACKED.load(Ordering::Relaxed) {
@@ -5397,6 +5433,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 } else if is_down {
                     SHIFT_CLEAN_TAP.store(false, Ordering::Relaxed);
                     CTRL_SHIFT_SWITCH.store(false, Ordering::Relaxed);
+                    ALT_SHIFT_SWITCH.store(false, Ordering::Relaxed);
                     WIN_L_CLEAN.store(false, Ordering::Relaxed);
                     WIN_R_CLEAN.store(false, Ordering::Relaxed);
                 }
@@ -5410,6 +5447,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 if is_down {
                     SHIFT_CLEAN_TAP.store(false, Ordering::Relaxed);
                     CTRL_SHIFT_SWITCH.store(false, Ordering::Relaxed);
+                    ALT_SHIFT_SWITCH.store(false, Ordering::Relaxed);
                     WIN_L_CLEAN.store(false, Ordering::Relaxed);
                     WIN_R_CLEAN.store(false, Ordering::Relaxed);
                 }
@@ -5420,6 +5458,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         if is_down {
             SHIFT_CLEAN_TAP.store(false, Ordering::Relaxed);
             CTRL_SHIFT_SWITCH.store(false, Ordering::Relaxed);
+            ALT_SHIFT_SWITCH.store(false, Ordering::Relaxed);
         }
 
         let ctrl_down = CTRL_DOWN_TRACKED.load(Ordering::Relaxed) || is_vk_down(VK_CONTROL);
