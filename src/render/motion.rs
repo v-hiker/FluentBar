@@ -122,6 +122,40 @@ pub fn ease_out_back(t: f32, s: f32) -> f32 {
     1.0 + (s + 1.0) * u * u * u + s * u * u
 }
 
+/// Quantizes jittery VSync frame intervals (`DwmFlush`) to nominal display steps
+/// while preserving accumulated phase drift so animations neither wobble nor slow down.
+pub fn pace_vsync_dt(raw_dt: f32, refresh_hz: u32, carry_sec: &mut f32) -> f32 {
+    let nominal = 1.0 / (refresh_hz.clamp(30, 500) as f32);
+    if !raw_dt.is_finite() || raw_dt <= 0.0 {
+        *carry_sec = 0.0;
+        return nominal.clamp(0.002, 0.033);
+    }
+    if !carry_sec.is_finite() {
+        *carry_sec = 0.0;
+    }
+    let clamped_raw = raw_dt.clamp(0.0005, 0.050);
+    let total = (*carry_sec + clamped_raw).clamp(0.0, 0.050);
+
+    if clamped_raw >= 0.35 * nominal
+        && clamped_raw <= 1.65 * nominal
+        && total >= 0.50 * nominal
+        && total <= 1.65 * nominal
+    {
+        *carry_sec = (total - nominal).clamp(-0.5 * nominal, 0.5 * nominal);
+        return nominal.clamp(0.002, 0.033);
+    }
+
+    if total > 1.65 * nominal {
+        let mult = (total / nominal).round().max(1.0);
+        let step = (mult * nominal).clamp(0.002, 0.033);
+        *carry_sec = (total - step).clamp(-0.5 * nominal, 0.5 * nominal);
+        return step;
+    }
+
+    *carry_sec = 0.0;
+    clamped_raw.clamp(0.002, 0.033)
+}
+
 /// Samples a normalized `0.0 -> 1.0` spring response curve over `duration` seconds
 /// for the interactive Motion Lab chart in Settings.
 pub fn sample_spring_curve(response: f32, bounce: f32, samples: usize, duration: f32) -> Vec<(f32, f32)> {
@@ -245,5 +279,39 @@ mod tests {
         let smooth_peak = smooth.iter().map(|p| p.1).fold(0.0f32, f32::max);
         assert!(smooth_peak <= 1.005, "critically damped should not overshoot, peak={smooth_peak}");
         assert!(peak > smooth_peak);
+    }
+
+    #[test]
+    fn pace_vsync_dt_absorbs_sawtooth_jitter_without_drift() {
+        let sawtooth_ms = [5.10, 11.30, 5.00, 12.35, 5.06, 10.49, 5.74, 11.83, 4.34, 11.60];
+        let nominal = 1.0 / 120.0;
+        let mut carry = 0.0;
+        let mut sum_paced = 0.0;
+        let sum_raw: f32 = sawtooth_ms.iter().map(|ms| ms * 0.001).sum();
+        for ms in sawtooth_ms {
+            let step = pace_vsync_dt(ms * 0.001, 120, &mut carry);
+            assert!((step - nominal).abs() < 1e-6, "expected nominal 120Hz step, got {step}");
+            sum_paced += step;
+        }
+        assert!((sum_paced - sum_raw).abs() < 0.002, "drift={}", (sum_paced - sum_raw).abs());
+    }
+
+    #[test]
+    fn pace_vsync_dt_preserves_60hz_pacing_and_handles_invalid_inputs() {
+        let mut carry = 0.0;
+        for _ in 0..5 {
+            let step = pace_vsync_dt(1.0 / 60.0, 120, &mut carry);
+            assert!((step - 1.0 / 60.0).abs() < 1e-5, "step={step}");
+        }
+        let fast = pace_vsync_dt(0.001, 120, &mut carry);
+        assert!((fast - 0.002).abs() < 1e-6);
+        assert_eq!(carry, 0.0);
+
+        for invalid in [0.0, -0.5, f32::NAN, f32::INFINITY] {
+            carry = 0.003;
+            let step = pace_vsync_dt(invalid, 120, &mut carry);
+            assert!((step - 1.0 / 120.0).abs() < 1e-6);
+            assert_eq!(carry, 0.0);
+        }
     }
 }

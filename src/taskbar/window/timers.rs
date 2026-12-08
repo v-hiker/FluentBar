@@ -201,8 +201,23 @@ impl TaskbarManager {
             bar.tooltip_protrusions.clear();
         }
         let clip_dirty = if let Some(bar) = self.bars.get(idx) {
-            let desired_rgn = compute_overlay_clip_rects_for_bar(bar, &self.cfg);
-            bar.overlay_rgn_rects.as_ref() != Some(&desired_rgn)
+            let hover_active = bar.cursor_local.is_some()
+                || bar.drag_active
+                || bar.tray_drag_active
+                || bar.ctx_locked_cursor_x.is_some();
+            plan_overlay_clip_region(
+                bar.overlay_rgn_rects.as_ref(),
+                bar.overlay_rgn_hover_envelope,
+                compute_overlay_base_clip_rect(bar, &self.cfg),
+                &bar.icon_protrusions,
+                &bar.tooltip_protrusions,
+                bar.apps_lane_clip_px,
+                self.cfg.bar_edge,
+                bar.ov_w,
+                bar.ov_h,
+                hover_active,
+            )
+            .is_some()
         } else {
             false
         };
@@ -239,6 +254,7 @@ impl TaskbarManager {
                 && !bar.tray_drag_active
             {
                 self.bars[idx].last_frame = now;
+                self.bars[idx].dt_carry_sec = 0.0;
                 return attention_active;
             }
             let rx = if bar.right_reserve_x > 80.0 {
@@ -289,7 +305,8 @@ impl TaskbarManager {
         let proxy_host_idx = self.tray_host_bar_idx().unwrap_or(0);
         let (need_draw, keep_vsync, force_commit_transform) = {
             let bar = &mut self.bars[idx];
-            let dt = (now - bar.last_frame).as_secs_f32().clamp(0.002, 0.033);
+            let raw_dt = (now - bar.last_frame).as_secs_f32();
+            let dt = crate::render::motion::pace_vsync_dt(raw_dt, bar.mon.refresh_hz, &mut bar.dt_carry_sec);
             bar.last_frame = now;
             let modal_lock_here = self
                 .native_modal_control
@@ -899,10 +916,15 @@ impl TaskbarManager {
             b.fullscreen_detected_since.is_some() || b.pre_hidden_for_fullscreen_until.is_some()
         });
         let fs_period = Duration::from_millis(if pending_fs_confirm { 50 } else { 1000 });
-        if self.cfg.fullscreen_avoidance && now.duration_since(self.last_fs_check_at) >= fs_period {
+        if self.cfg.fullscreen_avoidance
+            && (pending_fs_confirm || !self.is_animating)
+            && now.duration_since(self.last_fs_check_at) >= fs_period
+        {
             self.last_fs_check_at = now;
             let _ = self.sync_fullscreen_visibility();
-        } else if self.cfg.auto_hide && !self.cfg.fullscreen_avoidance
+        } else if self.cfg.auto_hide
+            && !self.cfg.fullscreen_avoidance
+            && !self.is_animating
             && now.duration_since(self.last_fs_check_at) >= Duration::from_secs(1)
         {
             self.last_fs_check_at = now;
@@ -1648,6 +1670,9 @@ impl TaskbarManager {
 
     pub(super) fn slow_tick(&mut self) {
         crate::native::poll_hotkey_resync();
+        if self.is_animating {
+            return;
+        }
         if !self.cfg.hide_native_taskbar && crate::native::has_active_native_takeover_state() {
             let _ = crate::native::restore_native_taskbar_if_taken_over();
         }

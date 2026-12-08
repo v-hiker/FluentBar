@@ -359,18 +359,21 @@ impl TaskbarManager {
                     bar.surface.acrylic_noise_brush.as_ref(),
                 );
             } else {
-                bar.surface.draw_bar_material_ex(
+                bar.dock_surface_cache.draw_docked(
+                    dc,
+                    sc,
+                    bar.surface.device_generation,
                     cap_x,
                     bar_top,
                     cap_w,
                     bar_h,
-                    0.0,
                     eff_tint,
                     &pal,
                     eff_material,
                     bar.mica_wallpaper.as_ref(),
                     mica_crop,
-                    Some(cfg.bar_edge),
+                    bar.surface.acrylic_noise_brush.as_ref(),
+                    cfg.bar_edge,
                 );
             }
 
@@ -1529,12 +1532,17 @@ impl TaskbarManager {
         } else {
             right_reserve_for_apps
         };
+        let apps_lane_right = app_clip_right.max(cap_x + 10.0);
+        bar.apps_lane_clip_px = Some((
+            (cap_x * bar.scale).floor() as i32,
+            (apps_lane_right * bar.scale).ceil() as i32,
+        ));
         unsafe {
             dc.PushAxisAlignedClip(
                 &D2D_RECT_F {
                     left: cap_x,
                     top: 0.0,
-                    right: app_clip_right.max(cap_x + 10.0),
+                    right: apps_lane_right,
                     bottom: log_h,
                 },
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,

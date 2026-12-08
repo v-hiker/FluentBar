@@ -1962,6 +1962,136 @@ use crate::config::SysMonitorLayout;
     }
 
     #[test]
+    fn plan_overlay_clip_region_avoids_churn_during_hover_and_tightens_on_leave() {
+        let base_rc = RECT {
+            left: 0,
+            top: 128,
+            right: 3840,
+            bottom: 224,
+        };
+        let lane_px = Some((600, 2600));
+        let mag1 = RECT {
+            left: 900,
+            top: 48,
+            right: 1020,
+            bottom: 132,
+        };
+        let mag2 = RECT {
+            left: 1120,
+            top: 32,
+            right: 1260,
+            bottom: 132,
+        };
+
+        // 1. Entering hover with a protruding icon expands once to the app-lane headroom envelope.
+        let (applied, was_env) = plan_overlay_clip_region(
+            Some(&Some(vec![base_rc])),
+            false,
+            Some(base_rc),
+            &[mag1],
+            &[],
+            lane_px,
+            BarEdge::Bottom,
+            3840,
+            224,
+            true,
+        )
+        .expect("hover entry should expand once");
+        assert!(was_env);
+        let applied_opt = Some(applied);
+
+        // 2. Subsequent hover frames with growing/moving icons inside the app lane require zero SetWindowRgn calls.
+        assert!(
+            plan_overlay_clip_region(
+                applied_opt.as_ref(),
+                was_env,
+                Some(base_rc),
+                &[mag2],
+                &[],
+                lane_px,
+                BarEdge::Bottom,
+                3840,
+                224,
+                true,
+            )
+            .is_none()
+        );
+
+        // 3. Leaving hover while icons are still shrinking back tightens immediately to leave unrelated headroom click-through.
+        let (tightened, tight_env) = plan_overlay_clip_region(
+            applied_opt.as_ref(),
+            was_env,
+            Some(base_rc),
+            &[mag2],
+            &[],
+            lane_px,
+            BarEdge::Bottom,
+            3840,
+            224,
+            false,
+        )
+        .expect("mouse leave should tighten immediately");
+        assert!(!tight_env);
+        let tight_rects = tightened.as_ref().unwrap();
+        assert!(!tight_rects.iter().any(|r| 700 >= r.left && 700 < r.right && 40 >= r.top && 40 < r.bottom));
+
+        // 4. Shrinking inside the tightened padded rect requires zero further SetWindowRgn calls.
+        let smaller = RECT {
+            left: 1130,
+            top: 72,
+            right: 1250,
+            bottom: 132,
+        };
+        assert!(
+            plan_overlay_clip_region(
+                Some(&tightened),
+                tight_env,
+                Some(base_rc),
+                &[smaller],
+                &[],
+                lane_px,
+                BarEdge::Bottom,
+                3840,
+                224,
+                false,
+            )
+            .is_none()
+        );
+
+        // 5. Settled idle tightens to [base_rc] once and then stays quiet.
+        let (idle, idle_env) = plan_overlay_clip_region(
+            Some(&tightened),
+            tight_env,
+            Some(base_rc),
+            &[],
+            &[],
+            lane_px,
+            BarEdge::Bottom,
+            3840,
+            224,
+            false,
+        )
+        .expect("settle should restore base clip rect");
+        assert!(!idle_env);
+        assert_eq!(idle.as_deref(), Some(&[base_rc][..]));
+        assert!(
+            plan_overlay_clip_region(
+                Some(&idle),
+                idle_env,
+                Some(base_rc),
+                &[],
+                &[],
+                lane_px,
+                BarEdge::Bottom,
+                3840,
+                224,
+                false,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn cursor_outside_bar_interactive_area_releases_above_bar_headroom_immediately() {
         let slots = vec![IconSlotLayout {
             center_x: 200.0,

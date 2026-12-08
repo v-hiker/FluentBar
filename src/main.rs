@@ -47,7 +47,7 @@ use flyouts::ime_switcher::ImeSwitcherFlyout;
 use flyouts::launcher::LauncherFlyout;
 use flyouts::monitor_panel::{MonitorPanelFlyout, MonitorPanelSideEffect};
 use flyouts::notifications::{NotifAction, NotificationFlyout};
-use flyouts::quick_settings::{QsSideEffect, QsTileOp, QuickSettingsFlyout};
+use flyouts::quick_settings::{QsPage, QsSideEffect, QsTileOp, QuickSettingsFlyout};
 use flyouts::start_menu::{StartMenuFlyout, StartSideEffect};
 use flyouts::task_view::{TaskViewContextRequest, TaskViewFlyout, WM_APP_TASK_VIEW_SYNC};
 use flyouts::PopupEvent;
@@ -220,6 +220,7 @@ impl AppRuntime {
                 .map_err(|err| eprintln!("[Batten] Could not create settings window: {err}"))
                 .ok()?;
             settings.set_session(self.session == TaskbarSession::Replacement);
+            settings.set_vsync_driven(true);
             settings.sync_external_saved(&self.persisted_cfg);
             settings.set_live_system_state(Arc::clone(&self.last_sys));
             self.settings_win = Some(settings);
@@ -249,6 +250,7 @@ impl AppRuntime {
             || self.context_menu.is_animating()
             || self.ime_switcher.is_animating()
             || self.task_view.as_ref().is_some_and(|p| p.is_animating())
+            || self.settings_win.as_ref().is_some_and(SettingsWindow::is_animating)
     }
 
     fn tick_all_vsync(&mut self) -> bool {
@@ -278,6 +280,22 @@ impl AppRuntime {
         any |= self.ime_switcher.tick_vsync(&self.engine, &self.cfg);
         if let Some(p) = &mut self.task_view {
             any |= p.tick_vsync();
+        }
+        let settings_effect = if let Some(settings) = &mut self.settings_win {
+            if settings.is_animating() {
+                let (moving, effect) = settings.tick_vsync(&self.engine, &self.cfg);
+                any |= moving;
+                effect
+            } else {
+                SettingsSideEffect::None
+            }
+        } else {
+            SettingsSideEffect::None
+        };
+        if !matches!(settings_effect, SettingsSideEffect::None) {
+            unsafe {
+                apply_settings_side_effect(self, settings_effect);
+            }
         }
         any
     }
@@ -1248,6 +1266,42 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
                         app.taskbar.sync_dnd_enabled(app.cfg.dnd_enabled);
                         app.qs.redraw_if_visible(&app.engine, &app.cfg, &sys);
                     }
+                }
+                QsSideEffect::ActivateMediaSource {
+                    aumid,
+                    app_name,
+                    title,
+                    artist,
+                } => {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                            windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                        );
+                    }
+                    app.sync_open_flyouts_to_taskbar();
+                    let tray_icons = app.taskbar.tray_snapshot();
+                    let idx = app.index.lock().map(|g| g.clone()).unwrap_or_default();
+                    let _ = std::thread::Builder::new()
+                        .name("batten-media-jump".into())
+                        .spawn(move || unsafe {
+                            use windows::Win32::System::Com::{
+                                CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+                            };
+                            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                            let hints = [artist];
+                            let _ = taskbar::activate_notification_app(
+                                &aumid,
+                                &app_name,
+                                &title,
+                                "",
+                                &hints,
+                                &tray_icons,
+                                &idx,
+                            );
+                            if hr.is_ok() {
+                                CoUninitialize();
+                            }
+                        });
                 }
                 QsSideEffect::TileOp(op) => {
                     let apply_tile_op = |tiles: &mut Vec<config::QuickTileKind>| match &op {
@@ -2845,14 +2899,18 @@ impl AppRuntime {
     }
 
     fn toggle_qs(&mut self, anchor: POINT) {
+        self.open_qs_page(anchor, QsPage::Main, true);
+    }
+
+    fn open_qs_page(&mut self, anchor: POINT, page: QsPage, toggle_if_open: bool) {
         let debounce = Duration::from_millis(350);
-        if self.qs.host.visible {
+        if toggle_if_open && self.qs.host.visible {
             self.handoff_focus_to_summoned_bar_if_needed(self.qs.host.hwnd, Some(anchor));
             self.qs.hide();
             self.sync_open_flyouts_to_taskbar();
             return;
         }
-        if self.qs.host.was_just_deactivated(debounce) {
+        if toggle_if_open && self.qs.host.was_just_deactivated(debounce) {
             self.qs.host.clear_deactivated();
             self.sync_open_flyouts_to_taskbar();
             return;
@@ -2863,15 +2921,19 @@ impl AppRuntime {
             y: if self.cfg.bar_edge == BarEdge::Top { anchor.y + 10 } else { anchor.y - 10 },
         });
         let sys = self.hub.snapshot_arc();
-        self.qs.show(&self.engine, &self.cfg, &sys, anchor, &mon);
+        self.qs.show_page(page, &self.engine, &self.cfg, &sys, anchor, &mon);
         self.sync_open_flyouts_to_taskbar();
-        self.hub.send(ServiceCmd::RefreshAll);
+        self.hub.send(match page {
+            QsPage::Audio => ServiceCmd::RefreshAudio,
+            _ => ServiceCmd::RefreshAll,
+        });
     }
 
     fn open_fluent_panel(&mut self, panel: FluentPanel, anchor: POINT) {
         match panel {
             FluentPanel::Search => self.toggle_launcher(Some(anchor)),
             FluentPanel::QuickSettings => self.toggle_qs(anchor),
+            FluentPanel::QuickSettingsAudio => self.open_qs_page(anchor, QsPage::Audio, false),
             FluentPanel::Calendar => self.toggle_cal(anchor),
             FluentPanel::Start => self.toggle_start(anchor),
             FluentPanel::Notifications => self.toggle_notif(anchor),
@@ -3195,8 +3257,15 @@ impl AppRuntime {
                     self.hide_all_flyouts_except(0);
                     self.sync_open_flyouts_to_taskbar();
                 }
-                BarCommand::ActivateTaskbarEntry { entry, icon_screen_rect, shift, previous } => {
-                    self.taskbar.activate_taskbar_entry(&entry, icon_screen_rect, shift, previous);
+                BarCommand::ActivateTaskbarEntry {
+                    entry,
+                    icon_screen_rect,
+                    shift,
+                    run_as_admin,
+                    previous,
+                } => {
+                    self.taskbar
+                        .activate_taskbar_entry(&entry, icon_screen_rect, shift, run_as_admin, previous);
                 }
                 BarCommand::RefitMaximizedWorkarea => {
                     if self.effective_hide_native() && self.taskbar.is_native_taken_over() {
@@ -4736,7 +4805,13 @@ fn main() {
                     let hz = RUNTIME.with(|cell| {
                         cell.try_borrow()
                             .ok()
-                            .and_then(|g| g.as_ref().map(|a| a.taskbar.max_refresh_hz()))
+                            .and_then(|g| {
+                                g.as_ref().map(|a| {
+                                    a.taskbar.max_refresh_hz().max(
+                                        a.settings_win.as_ref().map_or(60, SettingsWindow::display_hz),
+                                    )
+                                })
+                            })
                             .unwrap_or(60)
                     });
                     let vsync_fallback_ms = crate::native::frame_interval_ms(hz).min(8) as u64;

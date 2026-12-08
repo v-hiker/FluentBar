@@ -6,7 +6,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_SHIFT,
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
@@ -52,6 +52,7 @@ pub enum AppOverflowAction {
         entry: TaskbarEntry,
         icon_screen_rect: RECT,
         shift: bool,
+        run_as_admin: bool,
     },
     LaunchNewInstance(TaskbarEntry),
     RequestContextMenu {
@@ -900,6 +901,8 @@ unsafe extern "system" fn app_overflow_wndproc(
                         bottom: wr.top + ((r.y + r.h) * sc).round() as i32,
                     };
                     let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                    let run_as_admin = shift && ctrl;
                     if let Some(target_win) = entry
                         .windows
                         .iter()
@@ -922,6 +925,7 @@ unsafe extern "system" fn app_overflow_wndproc(
                         entry,
                         icon_screen_rect,
                         shift,
+                        run_as_admin,
                     });
                     return LRESULT(0);
                 }

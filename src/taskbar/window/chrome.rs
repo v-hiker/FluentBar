@@ -1160,6 +1160,7 @@ pub(super) fn reset_bar_hover_and_anim_to_rest(bar: &mut BarViewState) {
     }
     bar.icon_protrusions.clear();
     bar.tooltip_protrusions.clear();
+    bar.dt_carry_sec = 0.0;
     bar.needs_render = true;
 }
 

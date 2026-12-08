@@ -64,6 +64,23 @@ pub struct BluetoothDeviceInfo {
     pub busy_connecting: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WifiConnectivity {
+    #[default]
+    Unknown,
+    Internet,
+    NoInternet,
+    CaptivePortal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WifiHiddenSecurity {
+    #[default]
+    Wpa2Psk,
+    Wpa3Sae,
+    Open,
+}
+
 #[derive(Debug, Clone)]
 pub struct WifiNetworkInfo {
     pub ssid: String,
@@ -71,15 +88,16 @@ pub struct WifiNetworkInfo {
     pub secured: bool,
     pub connected: bool,
     pub is_saved: bool,
+    pub auto_connect: bool,
     pub profile_name: String,
     pub auth_algo: u32,
     pub cipher_algo: u32,
 }
 
 impl WifiNetworkInfo {
-    /// 802.1X enterprise auth algorithms: WPA=3, WPA2=6, WPA3=8, WPA3-192=11.
+    /// 802.1X enterprise auth algorithms: WPA=3, WPA2=6, WPA3-192(legacy)=8, WPA3-192=11, WPA3-Enterprise=12.
     pub fn is_enterprise(&self) -> bool {
-        matches!(self.auth_algo, 3 | 6 | 8 | 11)
+        matches!(self.auth_algo, 3 | 6 | 8 | 11 | 12)
     }
 
     /// True when the network needs a passphrase/key prompt before calling `WlanConnect`.
@@ -92,6 +110,8 @@ impl WifiNetworkInfo {
 pub enum WifiConnectError {
     PasswordRequired,
     InvalidPasswordLength,
+    InvalidSsid,
+    CredentialsRequired,
     BadPasswordOrTimeout,
     EnterpriseRequired,
     SystemError(u32),
@@ -102,6 +122,7 @@ pub struct WifiSavedProfile {
     pub name: String,
     pub in_range: bool,
     pub connected: bool,
+    pub auto_connect: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -125,11 +146,15 @@ pub struct MediaInfo {
     pub artist: String,
     pub album: String,
     pub source_name: String,
+    pub source_aumid: String,
+    pub session_index: usize,
+    pub session_count: usize,
     pub timeline: Option<MediaTimeline>,
     pub artwork: Option<Arc<MediaArtwork>>,
     pub can_play_pause: bool,
     pub can_previous: bool,
     pub can_next: bool,
+    pub can_seek: bool,
 }
 
 #[derive(Debug)]
@@ -236,6 +261,9 @@ pub struct SystemState {
     pub audio_available: bool,
     pub audio_outputs: Vec<AudioEndpointInfo>,
     pub audio_inputs: Vec<AudioEndpointInfo>,
+    pub input_volume: f32,
+    pub input_muted: bool,
+    pub input_available: bool,
     pub app_sessions: Vec<AppAudioSession>,
 
     pub bt_available: bool,
@@ -248,6 +276,7 @@ pub struct SystemState {
     pub wifi_enabled: bool,
     pub wifi_ssid: String,
     pub wifi_signal: u32,
+    pub wifi_connectivity: WifiConnectivity,
     pub wifi_networks: Vec<WifiNetworkInfo>,
     pub wifi_saved_profiles: Vec<WifiSavedProfile>,
     pub wifi_scanning: bool,
@@ -345,6 +374,8 @@ pub enum ServiceCmd {
     SetQuickSettingsOpen(bool),
     SetMasterVolume(f32),
     ToggleMute,
+    SetInputVolume(f32),
+    ToggleInputMute,
     SetDefaultAudio(String, bool),
     SetAppVolume(String, f32),
     ToggleAppMute(String),
@@ -353,17 +384,41 @@ pub enum ServiceCmd {
     ScanWifi,
     ToggleWifiRadio(bool),
     ConnectWifi(String),
+    ConnectWifiWithOptions {
+        ssid: String,
+        auto_connect: bool,
+    },
     ConnectWifiWithPassword {
         ssid: String,
         password: String,
         auto_connect: bool,
     },
+    ConnectWifiEnterprise {
+        ssid: String,
+        auth_algo: u32,
+        username: String,
+        password: String,
+        auto_connect: bool,
+    },
+    ConnectHiddenWifi {
+        ssid: String,
+        security: WifiHiddenSecurity,
+        password: Option<String>,
+        auto_connect: bool,
+    },
+    SetWifiAutoConnect {
+        profile_name: String,
+        auto_connect: bool,
+    },
+    ForgetWifi(String),
     DisconnectWifi,
     SetBrightness(String, u32),
     CyclePowerMode,
     MediaPlayPause,
     MediaNext,
     MediaPrev,
+    MediaSeek(u64),
+    MediaCycleSession(i32),
     DismissNotification(i64),
     DismissAppNotifications(String),
     DisableAppNotifications(String),
@@ -541,12 +596,19 @@ fn coalesce_slider_commands(
     pending: &mut Option<ServiceCmd>,
 ) -> ServiceCmd {
     let mut cur = cmd;
-    if !matches!(cur, ServiceCmd::SetMasterVolume(_) | ServiceCmd::SetAppVolume(_, _) | ServiceCmd::SetBrightness(_, _)) {
+    if !matches!(
+        cur,
+        ServiceCmd::SetMasterVolume(_)
+            | ServiceCmd::SetInputVolume(_)
+            | ServiceCmd::SetAppVolume(_, _)
+            | ServiceCmd::SetBrightness(_, _)
+    ) {
         return cur;
     }
     for next in rx.try_iter().take(64) {
         match (&cur, &next) {
-            (ServiceCmd::SetMasterVolume(_), ServiceCmd::SetMasterVolume(_)) => {
+            (ServiceCmd::SetMasterVolume(_), ServiceCmd::SetMasterVolume(_))
+            | (ServiceCmd::SetInputVolume(_), ServiceCmd::SetInputVolume(_)) => {
                 cur = next;
             }
             (ServiceCmd::SetAppVolume(id1, _), ServiceCmd::SetAppVolume(id2, _))
@@ -875,6 +937,14 @@ impl ServiceHub {
                                 audio::toggle_mute(&state_bg);
                                 post_update();
                             }
+                            ServiceCmd::SetInputVolume(v) => {
+                                audio::set_input_volume(&state_bg, v);
+                                post_update();
+                            }
+                            ServiceCmd::ToggleInputMute => {
+                                audio::toggle_input_mute(&state_bg);
+                                post_update();
+                            }
                             ServiceCmd::SetDefaultAudio(id, is_input) => {
                                 audio::set_default_device(&id, is_input);
                                 audio::refresh(&state_bg);
@@ -1043,6 +1113,18 @@ impl ServiceHub {
                                     Arc::clone(&publish_seq_bg),
                                 );
                             }
+                            ServiceCmd::ConnectWifiWithOptions { ssid, auto_connect } => {
+                                spawn_wifi_connect(
+                                    ssid,
+                                    None,
+                                    auto_connect,
+                                    Arc::clone(&state_bg),
+                                    Arc::clone(&notify_bg),
+                                    Arc::clone(&shutdown_bg),
+                                    Arc::clone(&published_bg),
+                                    Arc::clone(&publish_seq_bg),
+                                );
+                            }
                             ServiceCmd::ConnectWifiWithPassword {
                                 ssid,
                                 password,
@@ -1058,6 +1140,122 @@ impl ServiceHub {
                                     Arc::clone(&published_bg),
                                     Arc::clone(&publish_seq_bg),
                                 );
+                            }
+                            ServiceCmd::ConnectWifiEnterprise {
+                                ssid,
+                                auth_algo,
+                                username,
+                                password,
+                                auto_connect,
+                            } => {
+                                let target = ssid.clone();
+                                spawn_wifi_connect_job(
+                                    target.clone(),
+                                    Arc::clone(&state_bg),
+                                    Arc::clone(&notify_bg),
+                                    Arc::clone(&shutdown_bg),
+                                    Arc::clone(&published_bg),
+                                    Arc::clone(&publish_seq_bg),
+                                    move || {
+                                        wifi::connect_enterprise_peap(
+                                            &target,
+                                            auth_algo,
+                                            &username,
+                                            &password,
+                                            auto_connect,
+                                        )
+                                    },
+                                );
+                            }
+                            ServiceCmd::ConnectHiddenWifi {
+                                ssid,
+                                security,
+                                password,
+                                auto_connect,
+                            } => {
+                                let target = ssid.clone();
+                                spawn_wifi_connect_job(
+                                    target.clone(),
+                                    Arc::clone(&state_bg),
+                                    Arc::clone(&notify_bg),
+                                    Arc::clone(&shutdown_bg),
+                                    Arc::clone(&published_bg),
+                                    Arc::clone(&publish_seq_bg),
+                                    move || {
+                                        wifi::connect_hidden_network(
+                                            &target,
+                                            security,
+                                            password.as_deref(),
+                                            auto_connect,
+                                        )
+                                    },
+                                );
+                            }
+                            ServiceCmd::SetWifiAutoConnect {
+                                profile_name,
+                                auto_connect,
+                            } => {
+                                if let Ok(mut g) = state_bg.lock() {
+                                    for n in &mut g.wifi_networks {
+                                        if n.profile_name == profile_name || n.ssid == profile_name {
+                                            n.auto_connect = auto_connect;
+                                        }
+                                    }
+                                    for p in &mut g.wifi_saved_profiles {
+                                        if p.name == profile_name {
+                                            p.auto_connect = auto_connect;
+                                        }
+                                    }
+                                }
+                                post_update();
+                                let st_w = Arc::clone(&state_bg);
+                                let notify_w = Arc::clone(&notify_bg);
+                                let shutdown_w = Arc::clone(&shutdown_bg);
+                                let published_w = Arc::clone(&published_bg);
+                                let publish_seq_w = Arc::clone(&publish_seq_bg);
+                                let _ = std::thread::Builder::new()
+                                    .name("batten-wifi-autoconn".into())
+                                    .spawn(move || {
+                                        let _com = WifiWorkerCom::initialize();
+                                        let _ = wifi::set_profile_auto_connect(
+                                            &profile_name,
+                                            auto_connect,
+                                        );
+                                        if !shutdown_w.load(Ordering::Acquire) {
+                                            wifi::refresh(&st_w);
+                                            publish_and_post(
+                                                &st_w,
+                                                &published_w,
+                                                &publish_seq_w,
+                                                notify_w.load(Ordering::Acquire),
+                                            );
+                                        }
+                                    });
+                            }
+                            ServiceCmd::ForgetWifi(profile_name) => {
+                                if let Ok(mut g) = state_bg.lock() {
+                                    g.wifi_error = None;
+                                }
+                                let st_w = Arc::clone(&state_bg);
+                                let notify_w = Arc::clone(&notify_bg);
+                                let shutdown_w = Arc::clone(&shutdown_bg);
+                                let published_w = Arc::clone(&published_bg);
+                                let publish_seq_w = Arc::clone(&publish_seq_bg);
+                                let _ = std::thread::Builder::new()
+                                    .name("batten-wifi-forget".into())
+                                    .spawn(move || {
+                                        let _com = WifiWorkerCom::initialize();
+                                        let _ = wifi::forget_profile(&profile_name);
+                                        if !shutdown_w.load(Ordering::Acquire) {
+                                            wifi::refresh(&st_w);
+                                            publish_and_post(
+                                                &st_w,
+                                                &published_w,
+                                                &publish_seq_w,
+                                                notify_w.load(Ordering::Acquire),
+                                            );
+                                        }
+                                    });
                             }
                             ServiceCmd::DisconnectWifi => {
                                 spawn_wifi_disconnect(
@@ -1093,6 +1291,12 @@ impl ServiceHub {
                             }
                             ServiceCmd::MediaPrev => {
                                 media.command(media::MediaCommand::Previous);
+                            }
+                            ServiceCmd::MediaSeek(offset_ms) => {
+                                media.command(media::MediaCommand::Seek(offset_ms));
+                            }
+                            ServiceCmd::MediaCycleSession(delta) => {
+                                media.command(media::MediaCommand::CycleSession(delta));
                             }
                             ServiceCmd::DismissNotification(id) => {
                                 notifications::dismiss(&state_bg, id);
@@ -1361,6 +1565,29 @@ fn spawn_wifi_connect(
     published_bg: Arc<Mutex<PublishedState>>,
     publish_seq_bg: Arc<AtomicU64>,
 ) {
+    let target = ssid.clone();
+    spawn_wifi_connect_job(
+        ssid,
+        state_bg,
+        notify_bg,
+        shutdown_bg,
+        published_bg,
+        publish_seq_bg,
+        move || wifi::connect_ssid_with_password(&target, password.as_deref(), auto_connect),
+    );
+}
+
+fn spawn_wifi_connect_job<F>(
+    ssid: String,
+    state_bg: Arc<Mutex<SystemState>>,
+    notify_bg: Arc<AtomicIsize>,
+    shutdown_bg: Arc<AtomicBool>,
+    published_bg: Arc<Mutex<PublishedState>>,
+    publish_seq_bg: Arc<AtomicU64>,
+    connect_op: F,
+) where
+    F: FnOnce() -> wifi::WifiConnectOutcome + Send + 'static,
+{
     if shutdown_bg.load(Ordering::Acquire) {
         return;
     }
@@ -1388,7 +1615,7 @@ fn spawn_wifi_connect(
             let mut open_enterprise_settings = false;
             let mut error = None;
             if !shutdown_w.load(Ordering::Acquire) {
-                match wifi::connect_ssid_with_password(&ssid, password.as_deref(), auto_connect) {
+                match connect_op() {
                     wifi::WifiConnectOutcome::Initiated { created_profile } => {
                         let mut joined = false;
                         for _ in 0..16 {

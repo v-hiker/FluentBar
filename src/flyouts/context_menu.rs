@@ -88,6 +88,7 @@ pub enum MenuIcon {
 pub enum FluentPanel {
     Search,
     QuickSettings,
+    QuickSettingsAudio,
     Calendar,
     Start,
     Notifications,

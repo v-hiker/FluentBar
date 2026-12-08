@@ -1075,6 +1075,8 @@ impl TaskbarManager {
                     last_backdrop_sample_at: None,
                     backdrop_resample_requested: true,
                     overlay_rgn_rects: None,
+                    overlay_rgn_hover_envelope: false,
+                    apps_lane_clip_px: None,
                     icon_protrusions: Vec::new(),
                     tooltip_protrusions: Vec::new(),
                     overlay_hwnd,
@@ -1122,6 +1124,7 @@ impl TaskbarManager {
                     suppress_lbutton_up_until: None,
                     suppress_mbutton_up_until: None,
                     last_frame: Instant::now(),
+                    dt_carry_sec: 0.0,
                     needs_render: true,
                     attention_animating: false,
                     first_frame_presented: false,
@@ -1305,6 +1308,8 @@ impl TaskbarManager {
                 bar.scale = geom.scale;
                 let _ = bar.surface.resize(geom.ov_w, geom.ov_h);
                 bar.overlay_rgn_rects = None;
+                bar.overlay_rgn_hover_envelope = false;
+                bar.apps_lane_clip_px = None;
                 bar.icon_protrusions.clear();
                 bar.tooltip_protrusions.clear();
                 bar.first_frame_presented = false;

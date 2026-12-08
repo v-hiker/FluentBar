@@ -492,144 +492,7 @@ impl SettingsWindow {
                 }
                 SettingsSideEffect::None
             }
-            SettingsEv::AnimTick => {
-                if !self.visible || self.is_minimized() {
-                    self.stop_anim_timer();
-                    return SettingsSideEffect::None;
-                }
-                let now = Instant::now();
-                let dt = (now - self.last_anim_tick).as_secs_f32().clamp(0.002, 0.033);
-                self.last_anim_tick = now;
-
-                let mut moving = false;
-                let count = self.preview_icon_count.min(self.preview_springs.len());
-                let targets = compute_target_scales(
-                    count,
-                    self.preview_pitch,
-                    self.preview_origin_x,
-                    self.preview_cursor_x,
-                    cfg.magnification_enabled,
-                    cfg.max_zoom_scale,
-                    cfg.zoom_radius,
-                    cfg.dock_anim_preset,
-                );
-                let resp = cfg.spring_response.max(0.06);
-                let bounce = cfg.spring_bounce.clamp(-0.5, 0.8);
-
-                let hovered_idx_in_bar = self.preview_cursor_x.and_then(|cx| {
-                    if self.preview_pitch > 1.0 {
-                        let raw = ((cx - self.preview_origin_x) / self.preview_pitch).floor() as isize;
-                        if raw >= 0 && (raw as usize) < count {
-                            Some(raw as usize)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                });
-                if hovered_idx_in_bar != self.preview_hover_slot {
-                    self.preview_hover_slot = hovered_idx_in_bar;
-                    self.preview_hover_dwell_sec = 0.0;
-                    self.preview_hover_phase_sec = 0.0;
-                }
-                let delay_s = cfg.hover_bounce_delay_ms as f32 / 1000.0;
-                if cfg.hover_bounce_enabled && hovered_idx_in_bar.is_some() {
-                    self.preview_hover_dwell_sec += dt;
-                    if self.preview_hover_dwell_sec >= delay_s {
-                        self.preview_hover_phase_sec += dt;
-                    }
-                    moving = true;
-                }
-
-                let fade_step = (dt / 0.16).clamp(0.0, 1.0);
-                for i in 0..count {
-                    self.preview_springs[i].response = resp;
-                    self.preview_springs[i].bounce = bounce;
-                    self.preview_springs[i].set_target(targets[i]);
-                    if self.preview_springs[i].step(dt) {
-                        moving = true;
-                    }
-                    self.preview_scales[i] = self.preview_springs[i].value.clamp(0.90, 2.40);
-
-                    let hb_t = if cfg.hover_bounce_enabled
-                        && hovered_idx_in_bar == Some(i)
-                        && self.preview_hover_dwell_sec >= delay_s
-                    {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    if (self.preview_hover_intensity[i] - hb_t).abs() <= fade_step {
-                        self.preview_hover_intensity[i] = hb_t;
-                    } else if self.preview_hover_intensity[i] < hb_t {
-                        self.preview_hover_intensity[i] =
-                            (self.preview_hover_intensity[i] + fade_step).min(1.0);
-                    } else {
-                        self.preview_hover_intensity[i] =
-                            (self.preview_hover_intensity[i] - fade_step).max(0.0);
-                    }
-                    if self.preview_hover_intensity[i] > 0.002 {
-                        moving = true;
-                    }
-
-                    if self.preview_bounce_phase[i] > 0.0 {
-                        self.preview_bounce_phase[i] =
-                            (self.preview_bounce_phase[i] - dt * 2.1).max(0.0);
-                        let t = 1.0 - self.preview_bounce_phase[i];
-                        let s = (std::f32::consts::PI * t).sin();
-                        self.preview_bounces[i] = s * s * 10.0;
-                        moving = true;
-                    } else {
-                        self.preview_bounces[i] = 0.0;
-                    }
-                }
-
-                if let Some(t) = self.curve_play_t {
-                    let next_t = t + dt / 0.85;
-                    if next_t >= 1.0 {
-                        self.curve_play_t = None;
-                    } else {
-                        self.curve_play_t = Some(next_t);
-                        moving = true;
-                    }
-                }
-                if self.popup_demo_active {
-                    let sp_moving = self.popup_demo_spring.step(dt);
-                    if sp_moving {
-                        moving = true;
-                    }
-                    if self.popup_demo_spring.target > 0.5 {
-                        self.popup_demo_hold += dt;
-                        moving = true;
-                        if self.popup_demo_hold >= 1.6 {
-                            self.popup_demo_spring.set_target(0.0);
-                        }
-                    } else if !sp_moving && self.popup_demo_spring.value <= 0.01 {
-                        self.popup_demo_active = false;
-                    }
-                }
-
-                if self.ui_anim.step(dt, cfg.animations_enabled) {
-                    moving = true;
-                }
-
-                if !moving {
-                    self.stop_anim_timer();
-                }
-                if self.pending_slider_preview {
-                    self.pending_slider_preview = false;
-                    self.last_slider_preview_at = Some(Instant::now());
-                    if self.visible {
-                        self.render_and_present(engine, cfg);
-                    }
-                    return SettingsSideEffect::ConfigPreview;
-                }
-                if self.visible {
-                    self.render_and_present(engine, cfg);
-                }
-                SettingsSideEffect::None
-            }
+            SettingsEv::AnimTick => self.step_anim_frame(engine, cfg).1,
             SettingsEv::KeyDown(vk) => {
                 if let Some(target) = self.recording {
                     if vk == VK_ESCAPE.0 {
@@ -2440,5 +2303,144 @@ impl SettingsWindow {
             }
             _ => {}
         }
+    }
+
+    pub(super) fn step_anim_frame(&mut self, engine: &RenderEngine, cfg: &Config) -> (bool, SettingsSideEffect) {
+        if !self.visible || self.is_minimized() {
+            self.stop_anim_timer();
+            return (false, SettingsSideEffect::None);
+        }
+        let now = Instant::now();
+        let raw_dt = (now - self.last_anim_tick).as_secs_f32();
+        let dt = crate::render::motion::pace_vsync_dt(raw_dt, self.display_hz, &mut self.dt_carry_sec);
+        self.last_anim_tick = now;
+
+        let mut moving = false;
+        let count = self.preview_icon_count.min(self.preview_springs.len());
+        let targets = compute_target_scales(
+            count,
+            self.preview_pitch,
+            self.preview_origin_x,
+            self.preview_cursor_x,
+            cfg.magnification_enabled,
+            cfg.max_zoom_scale,
+            cfg.zoom_radius,
+            cfg.dock_anim_preset,
+        );
+        let resp = cfg.spring_response.max(0.06);
+        let bounce = cfg.spring_bounce.clamp(-0.5, 0.8);
+
+        let hovered_idx_in_bar = self.preview_cursor_x.and_then(|cx| {
+            if self.preview_pitch > 1.0 {
+                let raw = ((cx - self.preview_origin_x) / self.preview_pitch).floor() as isize;
+                if raw >= 0 && (raw as usize) < count {
+                    Some(raw as usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        });
+        if hovered_idx_in_bar != self.preview_hover_slot {
+            self.preview_hover_slot = hovered_idx_in_bar;
+            self.preview_hover_dwell_sec = 0.0;
+            self.preview_hover_phase_sec = 0.0;
+        }
+        let delay_s = cfg.hover_bounce_delay_ms as f32 / 1000.0;
+        if cfg.hover_bounce_enabled && hovered_idx_in_bar.is_some() {
+            self.preview_hover_dwell_sec += dt;
+            if self.preview_hover_dwell_sec >= delay_s {
+                self.preview_hover_phase_sec += dt;
+            }
+            moving = true;
+        }
+
+        let fade_step = (dt / 0.16).clamp(0.0, 1.0);
+        for i in 0..count {
+            self.preview_springs[i].response = resp;
+            self.preview_springs[i].bounce = bounce;
+            self.preview_springs[i].set_target(targets[i]);
+            if self.preview_springs[i].step(dt) {
+                moving = true;
+            }
+            self.preview_scales[i] = self.preview_springs[i].value.clamp(0.90, 2.40);
+
+            let hb_t = if cfg.hover_bounce_enabled
+                && hovered_idx_in_bar == Some(i)
+                && self.preview_hover_dwell_sec >= delay_s
+            {
+                1.0
+            } else {
+                0.0
+            };
+            if (self.preview_hover_intensity[i] - hb_t).abs() <= fade_step {
+                self.preview_hover_intensity[i] = hb_t;
+            } else if self.preview_hover_intensity[i] < hb_t {
+                self.preview_hover_intensity[i] =
+                    (self.preview_hover_intensity[i] + fade_step).min(1.0);
+            } else {
+                self.preview_hover_intensity[i] =
+                    (self.preview_hover_intensity[i] - fade_step).max(0.0);
+            }
+            if self.preview_hover_intensity[i] > 0.002 {
+                moving = true;
+            }
+
+            if self.preview_bounce_phase[i] > 0.0 {
+                self.preview_bounce_phase[i] =
+                    (self.preview_bounce_phase[i] - dt * 2.1).max(0.0);
+                let t = 1.0 - self.preview_bounce_phase[i];
+                let s = (std::f32::consts::PI * t).sin();
+                self.preview_bounces[i] = s * s * 10.0;
+                moving = true;
+            } else {
+                self.preview_bounces[i] = 0.0;
+            }
+        }
+
+        if let Some(t) = self.curve_play_t {
+            let next_t = t + dt / 0.85;
+            if next_t >= 1.0 {
+                self.curve_play_t = None;
+            } else {
+                self.curve_play_t = Some(next_t);
+                moving = true;
+            }
+        }
+        if self.popup_demo_active {
+            let sp_moving = self.popup_demo_spring.step(dt);
+            if sp_moving {
+                moving = true;
+            }
+            if self.popup_demo_spring.target > 0.5 {
+                self.popup_demo_hold += dt;
+                moving = true;
+                if self.popup_demo_hold >= 1.6 {
+                    self.popup_demo_spring.set_target(0.0);
+                }
+            } else if !sp_moving && self.popup_demo_spring.value <= 0.01 {
+                self.popup_demo_active = false;
+            }
+        }
+
+        if self.ui_anim.step(dt, cfg.animations_enabled) {
+            moving = true;
+        }
+
+        if !moving {
+            self.stop_anim_timer();
+        }
+        let effect = if self.pending_slider_preview {
+            self.pending_slider_preview = false;
+            self.last_slider_preview_at = Some(Instant::now());
+            SettingsSideEffect::ConfigPreview
+        } else {
+            SettingsSideEffect::None
+        };
+        if self.visible {
+            self.render_and_present(engine, cfg);
+        }
+        (moving, effect)
     }
 }

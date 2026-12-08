@@ -157,6 +157,7 @@ fn quick_settings_demo() -> SystemState {
             can_play_pause: true,
             can_previous: true,
             can_next: true,
+            ..MediaInfo::default()
         },
         ..SystemState::default()
     }

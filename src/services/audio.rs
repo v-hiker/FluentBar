@@ -372,6 +372,17 @@ pub fn refresh(state: &Arc<Mutex<SystemState>>) {
             })
             .unwrap_or((0.5, false, false));
 
+        let (input_vol, input_muted, input_ok) = enumerator
+            .GetDefaultAudioEndpoint(eCapture, eConsole)
+            .ok()
+            .and_then(|dev| dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok())
+            .map(|ep| {
+                let v = ep.GetMasterVolumeLevelScalar().unwrap_or(0.5);
+                let m = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                (v, m, true)
+            })
+            .unwrap_or((0.5, false, false));
+
         let outputs = enumerate_endpoints(&enumerator, eRender, &default_render_id, false);
         let inputs = enumerate_endpoints(&enumerator, eCapture, &default_capture_id, true);
         let sessions = enumerate_sessions(&enumerator);
@@ -380,6 +391,9 @@ pub fn refresh(state: &Arc<Mutex<SystemState>>) {
             g.master_volume = master_vol;
             g.master_muted = master_muted;
             g.audio_available = audio_ok;
+            g.input_volume = input_vol;
+            g.input_muted = input_muted;
+            g.input_available = input_ok;
             g.audio_outputs = outputs;
             g.audio_inputs = inputs;
             g.app_sessions = sessions;
@@ -913,6 +927,46 @@ pub fn toggle_mute(state: &Arc<Mutex<SystemState>>) {
                                 s.device_muted = target;
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn set_input_volume(state: &Arc<Mutex<SystemState>>, level: f32) {
+    let clamped = level.clamp(0.0, 1.0);
+    let unmute = clamped > 0.01;
+    unsafe {
+        if let Ok(enumerator) = cached_device_enumerator() {
+            if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) {
+                if let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                    let _ = ep.SetMasterVolumeLevelScalar(clamped, &BATTEN_AUDIO_CTX_GUID);
+                    if unmute {
+                        let _ = ep.SetMute(false, &BATTEN_AUDIO_CTX_GUID);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut g) = state.lock() {
+        g.input_volume = clamped;
+        if unmute {
+            g.input_muted = false;
+        }
+    }
+}
+
+pub fn toggle_input_mute(state: &Arc<Mutex<SystemState>>) {
+    unsafe {
+        if let Ok(enumerator) = cached_device_enumerator() {
+            if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) {
+                if let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                    let cur = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    let target = !cur;
+                    let _ = ep.SetMute(target, &BATTEN_AUDIO_CTX_GUID);
+                    if let Ok(mut g) = state.lock() {
+                        g.input_muted = target;
                     }
                 }
             }

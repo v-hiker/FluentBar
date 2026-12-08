@@ -20,6 +20,27 @@ impl QuickSettingsFlyout {
                     tr("播放", "Play")
                 }
                 .into(),
+                MediaActivateSource => {
+                    let src = sys.media.source_name.trim();
+                    if src.is_empty() {
+                        tr("跳转到播放应用", "Open media source").into()
+                    } else {
+                        format!("{} {src}", tr("切换到", "Switch to"))
+                    }
+                }
+                MediaPrevSession => tr("上一个媒体源", "Previous media session").into(),
+                MediaNextSession => tr("下一个媒体源", "Next media session").into(),
+                MediaSeekSlider => {
+                    let fallback = sys
+                        .media
+                        .timeline
+                        .as_ref()
+                        .filter(|t| t.duration_ms > 0)
+                        .map(|t| t.position_ms(Instant::now()) as f32 / t.duration_ms as f32)
+                        .unwrap_or(0.0);
+                    role = self.percent_role(hit, fallback);
+                    tr("播放进度", "Playback position").into()
+                }
                 TileMain(k) | TileChevron(k) | TileRemove(k) | AddCatalogTile(k) => {
                     let (_, label, active, _, _) = Self::tile_meta(*k, s, cfg, sys);
                     let base = match k {
@@ -100,7 +121,7 @@ impl QuickSettingsFlyout {
                     };
                     format!("{} · {label}", a.name)
                 }
-                AudioOutput(id) => {
+                AudioOutput(id) | AudioInput(id) => {
                     let Some(d) = sys
                         .audio_outputs
                         .iter()
@@ -111,6 +132,16 @@ impl QuickSettingsFlyout {
                     };
                     role = Role::Toggle(d.is_default);
                     d.name.clone()
+                }
+                InputMute => {
+                    enabled &= sys.input_available;
+                    role = Role::Toggle(sys.input_muted);
+                    tr("麦克风静音", "Mute microphone").into()
+                }
+                InputVolSlider => {
+                    enabled &= sys.input_available;
+                    role = self.percent_role(hit, sys.input_volume);
+                    tr("麦克风音量", "Microphone volume").into()
                 }
                 BtRadioToggle => {
                     role = Role::Toggle(sys.bt_enabled);
@@ -150,19 +181,79 @@ impl QuickSettingsFlyout {
                         sys.wifi_ssid
                     )
                 }
-                WifiNetworkRow(ssid)
-                | WifiConnect(ssid)
-                | WifiSavedRow(ssid)
-                | WifiSavedConnect(ssid) => {
+                WifiPortalLogin => tr("打开浏览器登录网络", "Open browser to sign in").into(),
+                WifiConnectedAutoConnect => {
+                    let auto = sys
+                        .wifi_networks
+                        .iter()
+                        .find(|n| n.connected)
+                        .map(|n| n.auto_connect)
+                        .unwrap_or(true);
+                    role = Role::Toggle(auto);
+                    tr("自动连接", "Connect automatically").into()
+                }
+                WifiConnectedForget => format!("{} {}", tr("忘记", "Forget"), sys.wifi_ssid),
+                WifiNetworkRow(ssid) | WifiSavedRow(ssid) => {
+                    if !enabled {
+                        continue;
+                    }
+                    format!("{} {ssid}", tr("展开选项", "Options for"))
+                }
+                WifiConnect(ssid) | WifiSavedConnect(ssid) => {
                     if !enabled {
                         continue;
                     }
                     format!("{} {ssid}", s.connect)
                 }
-                WifiPwInput => {
+                WifiNetAutoConnect(ssid) | WifiSavedAutoConnect(ssid) => {
+                    let auto = sys
+                        .wifi_networks
+                        .iter()
+                        .find(|n| &n.ssid == ssid)
+                        .map(|n| n.auto_connect)
+                        .or_else(|| {
+                            sys.wifi_saved_profiles
+                                .iter()
+                                .find(|p| &p.name == ssid)
+                                .map(|p| p.auto_connect)
+                        })
+                        .unwrap_or(true);
+                    role = Role::Toggle(auto);
+                    format!("{} · {ssid}", tr("自动连接", "Connect automatically"))
+                }
+                WifiNetForget(ssid) | WifiSavedForget(ssid) => {
+                    format!("{} {ssid}", tr("忘记", "Forget"))
+                }
+                WifiPwInput | WifiHiddenPassInput => {
                     enabled = true;
                     role = Role::Password;
                     tr("网络密码", "Network password").into()
+                }
+                WifiEntUserInput => {
+                    enabled = true;
+                    role = Role::Text(self.wifi_user_text.clone());
+                    tr("用户名", "Username").into()
+                }
+                WifiEntSettings => tr("网络设置", "Network settings").into(),
+                WifiHiddenRow => tr("隐藏的网络", "Hidden network").into(),
+                WifiHiddenSsidInput => {
+                    enabled = true;
+                    role = Role::Text(self.wifi_hidden_ssid.clone());
+                    tr("网络名称 SSID", "Network name SSID").into()
+                }
+                WifiHiddenSec(i) => {
+                    let sec = match i {
+                        0 => WifiHiddenSecurity::Wpa2Psk,
+                        1 => WifiHiddenSecurity::Wpa3Sae,
+                        _ => WifiHiddenSecurity::Open,
+                    };
+                    role = Role::Toggle(self.wifi_hidden_sec == sec);
+                    match i {
+                        0 => "WPA2/WPA3",
+                        1 => "WPA3",
+                        _ => tr("开放", "Open"),
+                    }
+                    .into()
                 }
                 WifiPwReveal => {
                     role = Role::Toggle(self.wifi_pw_reveal);
@@ -172,8 +263,8 @@ impl QuickSettingsFlyout {
                     role = Role::Toggle(self.wifi_pw_auto_connect);
                     tr("自动连接", "Connect automatically").into()
                 }
-                WifiPwSubmit => s.connect.into(),
-                WifiPwCancel => s.cancel_btn.into(),
+                WifiPwSubmit | WifiHiddenSubmit => s.connect.into(),
+                WifiPwCancel | WifiHiddenCancel => s.cancel_btn.into(),
                 AudioSubChevron => s.audio_outputs_title.into(),
                 AddTileBtn => s.qs_add_tile.into(),
                 FooterFluentSettings => s.open_fluent_settings.into(),

@@ -51,7 +51,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetClientRect, GetWindowLongPtrW,
     GetWindowPlacement, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, KillTimer,
-    LoadCursorW, RegisterClassW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
+    LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HICON, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HWND_NOTOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZEWE, MINMAXINFO,
@@ -59,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SET_WINDOW_POS_FLAGS, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WM_CLOSE,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NULL, WM_PAINT,
     WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WPF_RESTORETOMAXIMIZED,
     WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
     WS_SYSMENU, WS_THICKFRAME,
@@ -775,7 +775,9 @@ pub struct SettingsWindow {
     popup_demo_hold: f32,
     active_dim_hint: Option<&'static str>,
     anim_timer_active: bool,
+    vsync_driven: bool,
     last_anim_tick: Instant,
+    dt_carry_sec: f32,
     saved_baseline: Option<Config>,
     saved_flash_until: Option<Instant>,
     save_error_msg: Option<String>,
@@ -911,7 +913,7 @@ impl SettingsWindow {
             if !icon_small.0.is_null() {
                 let _ = SendMessageW(hwnd, WM_SETICON_MSG, WPARAM(0), LPARAM(icon_small.0 as isize));
             }
-            let surface = DCompSurface::new_popup(engine, hwnd, 1, 1)?;
+            let surface = DCompSurface::new_popup_buffered(engine, hwnd, 1, 1, 3)?;
             guard.0 = HWND::default();
             guard.1 = HICON::default();
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -980,7 +982,9 @@ impl SettingsWindow {
                 popup_demo_hold: 0.0,
                 active_dim_hint: None,
                 anim_timer_active: false,
+                vsync_driven: false,
                 last_anim_tick: Instant::now(),
+                dt_carry_sec: 0.0,
                 last_slider_preview_at: None,
                 pending_slider_preview: false,
                 saved_baseline: None,
@@ -1914,21 +1918,63 @@ impl SettingsWindow {
             .clamp(0.0, (self.inspector_content_h - i_vh).max(0.0));
     }
 
+    pub fn set_vsync_driven(&mut self, enabled: bool) {
+        self.vsync_driven = enabled;
+        if enabled && self.anim_timer_active && !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_ANIM);
+            }
+        }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.visible && !self.is_minimized() && self.anim_timer_active
+    }
+
+    pub fn display_hz(&self) -> u32 {
+        self.display_hz
+    }
+
+    pub fn tick_vsync(&mut self, engine: &RenderEngine, cfg: &Config) -> (bool, SettingsSideEffect) {
+        if !self.is_animating() {
+            self.stop_anim_timer();
+            return (false, SettingsSideEffect::None);
+        }
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_ANIM);
+            }
+        }
+        self.step_anim_frame(engine, cfg)
+    }
+
     fn ensure_anim_timer(&mut self) {
         if !self.anim_timer_active && self.visible {
-            let interval = frame_interval_ms(self.display_hz);
-            unsafe {
-                let _ = SetTimer(self.hwnd, TIMER_ANIM, interval, None);
-            }
             self.anim_timer_active = true;
             self.last_anim_tick = Instant::now();
+            self.dt_carry_sec = 0.0;
+            if self.vsync_driven {
+                if !self.hwnd.0.is_null() {
+                    unsafe {
+                        let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                    }
+                }
+            } else {
+                let interval = frame_interval_ms(self.display_hz);
+                unsafe {
+                    let _ = SetTimer(self.hwnd, TIMER_ANIM, interval, None);
+                }
+            }
         }
     }
 
     fn stop_anim_timer(&mut self) {
+        self.dt_carry_sec = 0.0;
         if self.anim_timer_active {
-            unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_ANIM);
+            if !self.hwnd.0.is_null() {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_ANIM);
+                }
             }
             self.anim_timer_active = false;
         }

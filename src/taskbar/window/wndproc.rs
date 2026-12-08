@@ -907,12 +907,14 @@ impl TaskbarManager {
                         self.vol_osd_until = None;
                     }
                     self.schedule_next_clock_timer();
-                    let _ = self.sync_clock_if_changed(true);
+                    let _ = self.sync_clock_if_changed(false);
                     if volume_osd_expired {
                         for bar in &mut self.bars {
                             bar.needs_render = true;
                         }
-                        self.render_dirty_bars();
+                        if !self.is_animating {
+                            self.render_dirty_bars();
+                        }
                     }
                 } else if wparam.0 == INTERACT_TIMER_ID {
                     self.interact_tick();

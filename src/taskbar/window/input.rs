@@ -421,7 +421,14 @@ impl TaskbarManager {
         } else {
             None
         };
-        if slot_changed || ctrl_changed || bar.cursor_local.is_some() {
+        if slot_changed
+            || ctrl_changed
+            || bar.drag_active
+            || bar.tray_drag_active
+            || (!self.cfg.animations_enabled
+                && self.cfg.effective_magnification_enabled(bar.mon.is_primary)
+                && bar.cursor_local.is_some())
+        {
             bar.needs_render = true;
         }
         if ctrl_changed {
@@ -1328,14 +1335,23 @@ impl TaskbarManager {
                 self.wake_vsync();
             }
             let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+            let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+            let run_as_admin = shift && ctrl;
             if !self.open_flyouts.any_open() {
-                self.activate_taskbar_entry(&entry, icon_screen_rect, shift, click_prev_fg);
+                self.activate_taskbar_entry(
+                    &entry,
+                    icon_screen_rect,
+                    shift,
+                    run_as_admin,
+                    click_prev_fg,
+                );
             } else {
                 // The controller closes its flyouts before the activation samples foreground.
                 self.pending_cmds.push(BarCommand::ActivateTaskbarEntry {
                     entry: Box::new(entry),
                     icon_screen_rect,
                     shift,
+                    run_as_admin,
                     previous: click_prev_fg,
                 });
             }
@@ -1577,6 +1593,8 @@ impl TaskbarManager {
                 None
             } else if bar.start_rect.contains(lx, ly) {
                 Some(BarControlKind::Start)
+            } else if bar.qs_capsule_rect.w > 0.0 && bar.qs_capsule_rect.contains(lx, ly) {
+                Some(BarControlKind::QuickSettings)
             } else if bar.clock_rect.contains(lx, ly) {
                 Some(BarControlKind::Clock)
             } else if bar.notif_rect.w > 0.0 && bar.notif_rect.contains(lx, ly) {
@@ -1879,6 +1897,67 @@ impl TaskbarManager {
                         action: ContextMenuAction::OpenUri("ms-settings:notifications"),
                     },
                 ],
+            }));
+            return;
+        }
+
+        // 4.5 Quick Settings Capsule Menu (Network / Sound / Power)
+        let qs_r = self.bars[idx].qs_capsule_rect;
+        if qs_r.w > 0.0 && qs_r.contains(lx, ly) {
+            let bar = &self.bars[idx];
+            let qs_anchor_x = bar.ov_x + ((qs_r.x + qs_r.w * 0.5) * bar.scale) as i32;
+            let anchor_x = (bar.ov_x + (qs_r.x * bar.scale) as i32).min(bar.mon.bounds.right - 220);
+            let zh = lang == Lang::ZhCn;
+            let mut items = vec![
+                ContextMenuEntry::Item {
+                    label: if zh { "网络和 Internet 设置" } else { "Network and Internet settings" }.to_string(),
+                    icon: MenuIcon::Glyph("\u{E774}"),
+                    danger: false,
+                    checked: false,
+                    action: ContextMenuAction::OpenUri("ms-settings:network-status"),
+                },
+                ContextMenuEntry::Item {
+                    label: if zh { "声音设置" } else { "Sound settings" }.to_string(),
+                    icon: MenuIcon::Glyph("\u{E767}"),
+                    danger: false,
+                    checked: false,
+                    action: ContextMenuAction::OpenUri("ms-settings:sound"),
+                },
+                ContextMenuEntry::Item {
+                    label: if zh { "打开音量合成器" } else { "Open volume mixer" }.to_string(),
+                    icon: MenuIcon::Glyph("\u{E9E9}"),
+                    danger: false,
+                    checked: false,
+                    action: ContextMenuAction::OpenFluentPanel(
+                        FluentPanel::QuickSettingsAudio,
+                        POINT { x: qs_anchor_x, y: menu_y },
+                    ),
+                },
+            ];
+            if self.last_sys_state.battery.present {
+                items.push(ContextMenuEntry::Item {
+                    label: if zh { "电源和电池设置" } else { "Power and battery settings" }.to_string(),
+                    icon: MenuIcon::Glyph("\u{E83F}"),
+                    danger: false,
+                    checked: false,
+                    action: ContextMenuAction::OpenUri("ms-settings:powersleep"),
+                });
+            }
+            items.push(ContextMenuEntry::Separator);
+            items.push(ContextMenuEntry::Item {
+                label: s.quick_settings_title.to_string(),
+                icon: MenuIcon::Glyph("\u{E713}"),
+                danger: false,
+                checked: false,
+                action: ContextMenuAction::OpenFluentPanel(
+                    FluentPanel::QuickSettings,
+                    POINT { x: qs_anchor_x, y: menu_y },
+                ),
+            });
+            self.pending_cmds.push(BarCommand::ShowContextMenu(ContextMenuRequest {
+                anchor: POINT { x: anchor_x, y: menu_y },
+                align_bottom: !is_top,
+                items,
             }));
             return;
         }

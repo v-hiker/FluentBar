@@ -259,6 +259,7 @@ pub struct PopupHost {
     pub slide_dir: f32, // +1 from bottom, -1 from top
     pub anchor_rel_x: f32,
     last_tick: Instant,
+    dt_carry_sec: f32,
     vsync_driven: bool,
     pub(crate) pop_timer_armed: std::cell::Cell<bool>,
     backdrop: PopupBackdrop,
@@ -380,6 +381,7 @@ impl PopupHost {
                 slide_dir: 1.0,
                 anchor_rel_x: 0.5,
                 last_tick: Instant::now(),
+                dt_carry_sec: 0.0,
                 vsync_driven: false,
                 pop_timer_armed: std::cell::Cell::new(false),
                 backdrop: PopupBackdrop::new(),
@@ -726,6 +728,7 @@ impl PopupHost {
             self.pop_spring.snap(if has_search { 0.90 } else { 0.975 });
             self.pop_spring.set_target(1.0);
             self.last_tick = Instant::now();
+            self.dt_carry_sec = 0.0;
         } else if activate || !self.visible {
             self.pop_spring.snap(1.0);
             if self.pop_timer_armed.get() || !self.visible {
@@ -929,6 +932,7 @@ impl PopupHost {
             let _ = KillTimer(self.hwnd, POP_ANIM_TIMER);
         }
         self.pop_timer_armed.set(false);
+        self.dt_carry_sec = 0.0;
     }
 
     pub fn is_animating(&self) -> bool {
@@ -964,7 +968,8 @@ impl PopupHost {
 
     fn step_pop_anim(&mut self) -> bool {
         let now = Instant::now();
-        let dt = (now - self.last_tick).as_secs_f32().clamp(0.001, 0.033);
+        let raw_dt = (now - self.last_tick).as_secs_f32();
+        let dt = crate::render::motion::pace_vsync_dt(raw_dt, self.refresh_hz, &mut self.dt_carry_sec);
         self.last_tick = now;
         let moving = self.pop_spring.step(dt);
         if self.search_edit().is_some() {

@@ -1,5 +1,7 @@
 use std::{sync::Arc, time::Instant};
 mod accessibility;
+mod wifi;
+use wifi::{WifiExpandedTarget, WifiInputField};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE};
@@ -9,7 +11,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, VK_BACK, VK_ESCAPE, VK_RETURN,
+    ReleaseCapture, SetCapture, VK_BACK, VK_ESCAPE, VK_RETURN, VK_TAB,
 };
 
 use crate::config::{Config, QuickTileKind};
@@ -27,7 +29,7 @@ use crate::render::{
 };
 use crate::services::{
     wifi::validate_wifi_passphrase, MediaArtwork, MediaInfo, PowerMode, ServiceCmd, ServiceHub,
-    SystemState, WifiConnectError,
+    SystemState, WifiConnectError, WifiHiddenSecurity,
 };
 use crate::taskbar::IconCache;
 
@@ -48,9 +50,13 @@ pub enum QsPage {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QsControlId {
+    MediaActivateSource,
     MediaPrev,
     MediaPlayPause,
     MediaNext,
+    MediaPrevSession,
+    MediaNextSession,
+    MediaSeekSlider,
     TileMain(QuickTileKind),
     TileChevron(QuickTileKind),
     TileRemove(QuickTileKind),
@@ -74,8 +80,11 @@ enum QsControlId {
     BtMoreSettings,
     BtRefresh,
     AudioOutput(String),
+    AudioInput(String),
     AudioSubMasterMute,
     AudioSubMasterVolSlider,
+    InputMute,
+    InputVolSlider,
     AppMute(String),
     AppVolSlider(String),
     AudioMoreSettings,
@@ -83,16 +92,31 @@ enum QsControlId {
     WifiRadioToggle,
     WifiConnectedCard,
     WifiInfo,
+    WifiPortalLogin,
+    WifiConnectedAutoConnect,
+    WifiConnectedForget,
     WifiDisconnect,
     WifiNetworkRow(String),
     WifiConnect(String),
+    WifiNetAutoConnect(String),
+    WifiNetForget(String),
+    WifiEntUserInput,
+    WifiEntSettings,
     WifiPwInput,
     WifiPwReveal,
     WifiPwAutoConnect,
     WifiPwSubmit,
     WifiPwCancel,
+    WifiHiddenRow,
+    WifiHiddenSsidInput,
+    WifiHiddenSec(u8),
+    WifiHiddenPassInput,
+    WifiHiddenSubmit,
+    WifiHiddenCancel,
     WifiSavedRow(String),
     WifiSavedConnect(String),
+    WifiSavedAutoConnect(String),
+    WifiSavedForget(String),
     WifiMoreSettings,
     WifiScan,
     ProjOption(u8),
@@ -115,11 +139,22 @@ enum QsAction {
     OpenWinBtSettings,
     ToggleWifiRadio,
     ScanWifi,
+    ToggleWifiExpand(WifiExpandedTarget),
+    OpenWifiPortal,
     ConnectWifi(String),
-    OpenWifiPassword(String),
+    ConnectWifiWithAuto(String),
+    SetWifiAutoConnect {
+        profile_name: String,
+        auto_connect: bool,
+    },
+    ForgetWifi(String),
+    FocusWifiInput(WifiInputField),
     ToggleWifiPwReveal,
     ToggleWifiPwAutoConnect,
     SubmitWifiPassword,
+    SubmitWifiEnterprise,
+    SetWifiHiddenSec(WifiHiddenSecurity),
+    SubmitWifiHidden,
     CancelWifiPassword,
     DisconnectWifi,
     CyclePowerMode,
@@ -129,13 +164,18 @@ enum QsAction {
     LockScreen,
     ToggleMute,
     SetMasterVol,
+    ToggleInputMute,
+    SetInputVol,
     SetDefaultAudio(String, bool),
     SetAppVol(String),
     ToggleAppMute(String),
     SetBrightness(String),
+    MediaActivateSource,
     MediaPrev,
     MediaPlayPause,
     MediaNext,
+    MediaSeek(u64),
+    MediaCycleSession(i32),
     ToggleEditMode,
     ToggleAddPicker,
     RemoveTile(QuickTileKind),
@@ -207,6 +247,12 @@ pub enum QsSideEffect {
     OpenFluentSettings,
     ToggleDnd,
     TileOp(QsTileOp),
+    ActivateMediaSource {
+        aumid: String,
+        app_name: String,
+        title: String,
+        artist: String,
+    },
 }
 
 #[derive(Clone)]
@@ -503,8 +549,12 @@ pub struct QuickSettingsFlyout {
     last_mon: Option<MonitorDesc>,
     tile_drag: Option<QsTileDragState>,
     tile_grid_meta: Option<(f32, f32, f32, f32, f32, f32, usize)>,
-    wifi_pw_ssid: Option<String>,
+    wifi_expanded: Option<WifiExpandedTarget>,
+    wifi_input_focus: WifiInputField,
+    wifi_user_text: String,
     wifi_pw_text: String,
+    wifi_hidden_ssid: String,
+    wifi_hidden_sec: WifiHiddenSecurity,
     wifi_pw_reveal: bool,
     wifi_pw_auto_connect: bool,
     wifi_pw_local_err: Option<String>,
@@ -520,8 +570,14 @@ fn wifi_error_text(err: &WifiConnectError, lang: Lang) -> String {
         WifiConnectError::InvalidPasswordLength => {
             if zh { "密码长度不符合要求（需 8–63 位或 WEP 密钥）".into() } else { "Key length is invalid (8–63 chars for WPA)".into() }
         }
+        WifiConnectError::InvalidSsid => {
+            if zh { "请输入有效的网络名称 (1–32 字节)".into() } else { "Enter a valid network name (1–32 bytes)".into() }
+        }
+        WifiConnectError::CredentialsRequired => {
+            if zh { "请输入用户名和密码".into() } else { "Enter username and password".into() }
+        }
         WifiConnectError::BadPasswordOrTimeout => {
-            if zh { "无法连接到此网络，请检查密码或信号".into() } else { "Can't connect to this network; check key or signal".into() }
+            if zh { "无法连接到此网络，请检查凭据或信号".into() } else { "Can't connect to this network; check credentials or signal".into() }
         }
         WifiConnectError::EnterpriseRequired => {
             if zh { "企业级 802.1X 网络请在系统设置完成认证".into() } else { "Complete 802.1X authentication in Windows Settings".into() }
@@ -534,7 +590,9 @@ fn wifi_error_text(err: &WifiConnectError, lang: Lang) -> String {
 
 impl QuickSettingsFlyout {
     fn close_wifi_pw_prompt(&mut self) {
-        self.wifi_pw_ssid = None;
+        self.wifi_expanded = None;
+        self.wifi_input_focus = WifiInputField::Password;
+        self.wifi_user_text.clear();
         self.wifi_pw_text.clear();
         self.wifi_pw_reveal = false;
         self.wifi_pw_local_err = None;
@@ -585,8 +643,12 @@ impl QuickSettingsFlyout {
             last_mon: None,
             tile_drag: None,
             tile_grid_meta: None,
-            wifi_pw_ssid: None,
+            wifi_expanded: None,
+            wifi_input_focus: WifiInputField::Password,
+            wifi_user_text: String::new(),
             wifi_pw_text: String::new(),
+            wifi_hidden_ssid: String::new(),
+            wifi_hidden_sec: WifiHiddenSecurity::Wpa2Psk,
             wifi_pw_reveal: false,
             wifi_pw_auto_connect: true,
             wifi_pw_local_err: None,
@@ -639,8 +701,20 @@ impl QuickSettingsFlyout {
         anchor: POINT,
         mon: &MonitorDesc,
     ) {
+        self.show_page(QsPage::Main, engine, cfg, sys, anchor, mon);
+    }
+
+    pub fn show_page(
+        &mut self,
+        page: QsPage,
+        engine: &RenderEngine,
+        cfg: &Config,
+        sys: &SystemState,
+        anchor: POINT,
+        mon: &MonitorDesc,
+    ) {
         self.host.begin_show_round();
-        self.page = QsPage::Main;
+        self.page = page;
         self.edit_mode = false;
         self.add_picker_open = false;
         self.close_wifi_pw_prompt();
@@ -657,6 +731,9 @@ impl QuickSettingsFlyout {
             .snap(if sys.bt_enabled { 1.0 } else { 0.0 });
         self.wifi_toggle_spring
             .snap(if sys.wifi_enabled { 1.0 } else { 0.0 });
+        if page == QsPage::Projection {
+            self.proj_topology = query_display_topology();
+        }
         self.last_anchor = anchor;
         self.last_mon = Some(mon.clone());
         self.render(engine, cfg, sys);
@@ -959,6 +1036,8 @@ impl QuickSettingsFlyout {
         artwork: Option<&ID2D1Bitmap>,
         card: HitRect,
         clip: (f32, f32),
+        active_slider: &Option<(QsAction, f32)>,
+        drag_settle_until: Option<Instant>,
         ui: &mut QsInteraction,
     ) {
         let lang = Lang::resolve(cfg.language);
@@ -967,6 +1046,29 @@ impl QuickSettingsFlyout {
         stroke_round_rect(
             dc, card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 12.0, 1.0, pal.border,
         );
+
+        let can_jump = !media.source_aumid.is_empty() || !media.source_name.trim().is_empty();
+        let jump_rect = HitRect::new(card.x + 6.0, card.y + 6.0, card.w - 12.0, 82.0);
+        let jump_state = ui.ctrl_state(&QsControlId::MediaActivateSource);
+        if can_jump && matches!(jump_state, ControlVisualState::Hover | ControlVisualState::Pressed) {
+            let bg = if jump_state == ControlVisualState::Pressed {
+                pal.card_active
+            } else {
+                pal.card_hover
+            };
+            fill_round_rect(dc, jump_rect.x, jump_rect.y, jump_rect.w, jump_rect.h, 9.0, bg);
+        }
+        if can_jump {
+            Self::push_clipped_hit(
+                &mut ui.hits,
+                clip.0,
+                clip.1,
+                QsControlId::MediaActivateSource,
+                jump_rect,
+                Some(QsAction::MediaActivateSource),
+                false,
+            );
+        }
 
         let art = HitRect::new(card.x + 12.0, card.y + 12.0, 70.0, 70.0);
         fill_round_rect(dc, art.x, art.y, art.w, art.h, 9.0, pal.card_active);
@@ -999,20 +1101,31 @@ impl QuickSettingsFlyout {
         let label_y = card.y + 10.0;
         let fonts = &engine.fonts;
         let source = media.source_name.trim();
-        let status_w = if source.is_empty() {
-            meta_w
+        let jump_hint_w = if can_jump && jump_state != ControlVisualState::Rest {
+            16.0
         } else {
-            engine.measure_text_width(status, &fonts.caption, meta_w, 18.0).ceil() + 2.0
+            0.0
+        };
+        let status_w = if source.is_empty() {
+            (meta_w - jump_hint_w).max(20.0)
+        } else {
+            engine.measure_text_width(status, &fonts.caption, meta_w - jump_hint_w, 18.0).ceil() + 2.0
         };
         draw_media_label(
             dc, engine, source, &fonts.caption,
-            HitRect::new(meta_x, label_y, meta_w - status_w - 10.0, 18.0),
+            HitRect::new(meta_x, label_y, (meta_w - status_w - jump_hint_w - 8.0).max(20.0), 18.0),
             pal.text_secondary, false,
         );
         draw_text(
-            dc, status, &fonts.caption, meta_x + meta_w - status_w, label_y, status_w, 18.0,
+            dc, status, &fonts.caption, meta_x + meta_w - status_w - jump_hint_w, label_y, status_w, 18.0,
             if media.playing { pal.accent } else { pal.text_secondary },
         );
+        if jump_hint_w > 0.0 {
+            draw_text(
+                dc, "\u{E8A7}", &fonts.icon_xs,
+                meta_x + meta_w - 14.0, label_y + 1.0, 14.0, 16.0, pal.accent,
+            );
+        }
 
         let title = if media.title.trim().is_empty() {
             if lang == Lang::ZhCn { "未命名媒体" } else { "Untitled media" }
@@ -1074,14 +1187,74 @@ impl QuickSettingsFlyout {
             }
         }
 
+        if media.session_count > 1 {
+            let r_prev_s = HitRect::new(card.x + 12.0, controls_y + 4.0, 22.0, 24.0);
+            let st_ps = ui.ctrl_state(&QsControlId::MediaPrevSession);
+            Self::draw_subtle_btn(dc, r_prev_s, 6.0, pal, st_ps);
+            draw_text(
+                dc, "\u{E76B}", &fonts.icon_xs,
+                r_prev_s.x, r_prev_s.y, r_prev_s.w, r_prev_s.h, pal.text_secondary,
+            );
+            Self::push_clipped_hit(
+                &mut ui.hits,
+                clip.0,
+                clip.1,
+                QsControlId::MediaPrevSession,
+                r_prev_s,
+                Some(QsAction::MediaCycleSession(-1)),
+                false,
+            );
+
+            let r_next_s = HitRect::new(card.x + card.w - 34.0, controls_y + 4.0, 22.0, 24.0);
+            let st_ns = ui.ctrl_state(&QsControlId::MediaNextSession);
+            Self::draw_subtle_btn(dc, r_next_s, 6.0, pal, st_ns);
+            draw_text(
+                dc, "\u{E76C}", &fonts.icon_xs,
+                r_next_s.x, r_next_s.y, r_next_s.w, r_next_s.h, pal.text_secondary,
+            );
+            Self::push_clipped_hit(
+                &mut ui.hits,
+                clip.0,
+                clip.1,
+                QsControlId::MediaNextSession,
+                r_next_s,
+                Some(QsAction::MediaCycleSession(1)),
+                false,
+            );
+
+            let badge = format!("{}/{}", media.session_index + 1, media.session_count);
+            draw_text(
+                dc, &badge, &fonts.clock_date,
+                r_prev_s.x + r_prev_s.w + 2.0, controls_y + 8.0, 28.0, 16.0, pal.text_secondary,
+            );
+        }
+
         if let Some(timeline) = &media.timeline {
             let duration = timeline.duration_ms;
-            let position = timeline.position_ms(Instant::now());
+            let raw_pos = timeline.position_ms(Instant::now());
+            let raw_frac = if duration > 0 {
+                (raw_pos as f32 / duration as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let seek_act = QsAction::MediaSeek(duration);
+            let display_frac = if media.can_seek {
+                Self::resolve_slider_frac(
+                    active_slider,
+                    &ui.dragging_slider_id,
+                    drag_settle_until,
+                    &seek_act,
+                    raw_frac,
+                )
+            } else {
+                raw_frac
+            };
+            let display_pos = ((display_frac * duration as f32).round() as u64).min(duration);
             let show_hours = duration >= 3_600_000;
             let time_w = if show_hours { 51.0 } else { 36.0 };
             let time_y = card.y + 132.0;
             draw_text(
-                dc, &format_media_time(position, show_hours), &fonts.caption_center,
+                dc, &format_media_time(display_pos, show_hours), &fonts.caption_center,
                 card.x + 8.0, time_y, time_w, 16.0, pal.text_secondary,
             );
             draw_text(
@@ -1090,10 +1263,31 @@ impl QuickSettingsFlyout {
             );
             let track_x = card.x + time_w + 12.0;
             let track_w = (card.w - 2.0 * (track_x - card.x)).max(1.0);
-            let filled = track_w * (position as f32 / duration as f32).clamp(0.0, 1.0);
-            fill_round_rect(dc, track_x, time_y + 7.0, track_w, 3.0, 1.5, pal.switch_off);
-            if filled > 0.0 {
-                fill_round_rect(dc, track_x, time_y + 7.0, filled, 3.0, 1.5, pal.accent);
+            let st_seek = ui.ctrl_state(&QsControlId::MediaSeekSlider);
+            if media.can_seek
+                && matches!(
+                    st_seek,
+                    ControlVisualState::Hover | ControlVisualState::Pressed | ControlVisualState::Dragging
+                )
+            {
+                draw_fluent_slider(dc, track_x, time_y - 2.0, track_w, 20.0, display_frac, pal, st_seek);
+            } else {
+                let filled = track_w * display_frac;
+                fill_round_rect(dc, track_x, time_y + 7.0, track_w, 3.0, 1.5, pal.switch_off);
+                if filled > 0.0 {
+                    fill_round_rect(dc, track_x, time_y + 7.0, filled, 3.0, 1.5, pal.accent);
+                }
+            }
+            if media.can_seek && duration > 0 {
+                Self::push_clipped_hit(
+                    &mut ui.hits,
+                    clip.0,
+                    clip.1,
+                    QsControlId::MediaSeekSlider,
+                    HitRect::new(track_x, time_y - 2.0, track_w, 20.0),
+                    Some(seek_act),
+                    true,
+                );
             }
         }
     }
@@ -1196,18 +1390,19 @@ impl QuickSettingsFlyout {
             }
         }
         if self.page == QsPage::Wifi {
-            if let Some(pw_ssid) = self.wifi_pw_ssid.clone() {
+            if let Some(WifiExpandedTarget::Network(pw_ssid) | WifiExpandedTarget::Saved(pw_ssid)) =
+                self.wifi_expanded.clone()
+            {
                 if !sys.wifi_ssid.is_empty() && sys.wifi_ssid == pw_ssid {
                     self.close_wifi_pw_prompt();
                 }
+            } else if matches!(self.wifi_expanded, Some(WifiExpandedTarget::Hidden)) {
+                let target = self.wifi_hidden_ssid.trim();
+                if !target.is_empty() && !sys.wifi_ssid.is_empty() && sys.wifi_ssid == target {
+                    self.close_wifi_pw_prompt();
+                }
             } else if let Some((err_ssid, WifiConnectError::PasswordRequired)) = &sys.wifi_error {
-                self.wifi_pw_ssid = Some(err_ssid.clone());
-                self.wifi_pw_text.clear();
-                self.wifi_pw_reveal = false;
-                self.wifi_pw_auto_connect = true;
-                self.wifi_pw_local_err = None;
-                self.wifi_caret_on = true;
-                self.host.start_caret_blink();
+                self.open_wifi_expand(WifiExpandedTarget::Network(err_ssid.clone()), sys, false);
             }
         }
         self.host.begin_draw();
@@ -1283,6 +1478,8 @@ impl QuickSettingsFlyout {
                         self.media_artwork_bitmap.as_ref().and_then(|(_, bitmap)| bitmap.as_ref()),
                         card,
                         (main_clip_top, fy),
+                        &self.active_slider,
+                        self.drag_settle_until,
                         &mut self.ui,
                     );
                     y += media_advance as f32;
@@ -2798,6 +2995,12 @@ impl QuickSettingsFlyout {
                 let view_h = (clip_bottom - clip_top).max(1.0);
                 self.view_h = view_h;
 
+                let has_inputs = !sys.audio_inputs.is_empty() || sys.input_available;
+                let input_sec_h = if has_inputs {
+                    32.0 + 56.0 + sys.audio_inputs.len() as f32 * 42.0
+                } else {
+                    0.0
+                };
                 let pre_audio_h = sys.audio_outputs.len() as f32 * 42.0
                     + 32.0
                     + 56.0
@@ -2805,7 +3008,8 @@ impl QuickSettingsFlyout {
                         36.0
                     } else {
                         sys.app_sessions.len() as f32 * 56.0
-                    };
+                    }
+                    + input_sec_h;
                 self.content_h = pre_audio_h;
                 self.scroll_y = self
                     .scroll_y
@@ -3269,6 +3473,243 @@ impl QuickSettingsFlyout {
                     }
                 }
 
+                if has_inputs {
+                    let zh = lang == Lang::ZhCn;
+                    cy += 6.0;
+                    if cy + 22.0 >= clip_top && cy <= clip_bottom {
+                        draw_text(
+                            dc,
+                            if zh { "输入设备（麦克风）" } else { "Input devices (Mic)" },
+                            &engine.fonts.body_bold,
+                            18.0 + slide_dx,
+                            cy,
+                            wf - 36.0,
+                            22.0,
+                            pal.text_secondary,
+                        );
+                    }
+                    cy += 26.0;
+
+                    let card = HitRect::new(16.0 + slide_dx, cy, wf - 32.0, 50.0);
+                    if card.y + card.h >= clip_top && card.y <= clip_bottom {
+                        fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, pal.card_bg);
+                        stroke_round_rect(
+                            dc,
+                            card.x + 0.5,
+                            card.y + 0.5,
+                            card.w - 1.0,
+                            card.h - 1.0,
+                            8.0,
+                            1.0,
+                            pal.border,
+                        );
+                        fill_round_rect(
+                            dc,
+                            card.x + 2.0,
+                            card.y + 12.0,
+                            3.0,
+                            26.0,
+                            1.5,
+                            if sys.input_muted {
+                                pal.text_secondary.with_alpha(0.5)
+                            } else {
+                                pal.accent
+                            },
+                        );
+                        let default_in_name = sys
+                            .audio_inputs
+                            .iter()
+                            .find(|e| e.is_default)
+                            .map(|e| e.name.as_str())
+                            .unwrap_or("");
+                        let in_title = if default_in_name.is_empty() {
+                            if zh { "麦克风音量".to_string() } else { "Microphone volume".to_string() }
+                        } else {
+                            format!("{} · {}", if zh { "麦克风" } else { "Mic" }, default_in_name)
+                        };
+                        draw_text(
+                            dc,
+                            "\u{E720}",
+                            &engine.fonts.icon_md,
+                            card.x + 6.0,
+                            card.y + 11.0,
+                            26.0,
+                            28.0,
+                            if sys.input_muted {
+                                pal.text_secondary
+                            } else {
+                                pal.accent
+                            },
+                        );
+                        draw_text(
+                            dc,
+                            &in_title,
+                            &engine.fonts.caption,
+                            card.x + 37.0,
+                            card.y + 4.0,
+                            (card.w - 47.0).max(40.0),
+                            16.0,
+                            pal.text_primary,
+                        );
+
+                        let id_im = QsControlId::InputMute;
+                        let st_im = self.ui.ctrl_state(&id_im);
+                        let r_im = HitRect::new(card.x + 35.0, card.y + 21.0, 24.0, 24.0);
+                        Self::draw_subtle_btn(dc, r_im, 4.0, &pal, st_im);
+                        draw_text(
+                            dc,
+                            if sys.input_muted { "\u{F781}" } else { "\u{E720}" },
+                            &engine.fonts.icon_sm,
+                            r_im.x,
+                            r_im.y,
+                            r_im.w,
+                            r_im.h,
+                            if sys.input_muted { pal.text_secondary } else { pal.text_primary },
+                        );
+                        Self::push_clipped_hit(
+                            &mut self.ui.hits,
+                            clip_top,
+                            clip_bottom,
+                            id_im,
+                            r_im,
+                            Some(QsAction::ToggleInputMute),
+                            false,
+                        );
+
+                        let id_isl = QsControlId::InputVolSlider;
+                        let st_isl = self.ui.ctrl_state(&id_isl);
+                        let r_isl = HitRect::new(card.x + 62.0, card.y + 21.0, card.w - 108.0, 24.0);
+                        let raw_if = if sys.input_muted { 0.0 } else { sys.input_volume };
+                        let ivf = Self::resolve_slider_frac(
+                            &self.active_slider,
+                            &self.ui.dragging_slider_id,
+                            self.drag_settle_until,
+                            &QsAction::SetInputVol,
+                            raw_if,
+                        );
+                        draw_fluent_slider(dc, r_isl.x, r_isl.y, r_isl.w, r_isl.h, ivf, &pal, st_isl);
+                        Self::push_clipped_hit(
+                            &mut self.ui.hits,
+                            clip_top,
+                            clip_bottom,
+                            id_isl,
+                            r_isl,
+                            Some(QsAction::SetInputVol),
+                            true,
+                        );
+
+                        let i_pct = format!("{}%", (ivf * 100.0).round() as i32);
+                        let i_pct_col = if matches!(
+                            st_isl,
+                            ControlVisualState::Dragging | ControlVisualState::Pressed
+                        ) {
+                            pal.accent
+                        } else {
+                            pal.text_secondary
+                        };
+                        draw_text(
+                            dc,
+                            &i_pct,
+                            &engine.fonts.value_right,
+                            card.x + card.w - 44.0,
+                            card.y + 23.0,
+                            36.0,
+                            20.0,
+                            i_pct_col,
+                        );
+                    }
+                    cy += 56.0;
+
+                    for ep in &sys.audio_inputs {
+                        let card = HitRect::new(16.0 + slide_dx, cy, wf - 32.0, 36.0);
+                        if card.y + card.h >= clip_top && card.y <= clip_bottom {
+                            let id_ep = QsControlId::AudioInput(ep.id.clone());
+                            let st_ep = self.ui.ctrl_state(&id_ep);
+                            let bg = if st_ep == ControlVisualState::Pressed {
+                                pal.card_active
+                            } else if st_ep == ControlVisualState::Hover {
+                                pal.card_hover
+                            } else if ep.is_default {
+                                pal.card_active
+                            } else {
+                                pal.card_bg
+                            };
+                            fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, bg);
+                            stroke_round_rect(
+                                dc,
+                                card.x + 0.5,
+                                card.y + 0.5,
+                                card.w - 1.0,
+                                card.h - 1.0,
+                                8.0,
+                                1.0,
+                                if st_ep != ControlVisualState::Rest {
+                                    pal.border.with_alpha((pal.border.a * 1.9).clamp(0.18, 0.45))
+                                } else {
+                                    pal.border
+                                },
+                            );
+                            if ep.is_default {
+                                fill_round_rect(
+                                    dc,
+                                    card.x + 2.0,
+                                    card.y + 9.0,
+                                    3.0,
+                                    18.0,
+                                    1.5,
+                                    pal.accent,
+                                );
+                            }
+                            draw_text(
+                                dc,
+                                "\u{E720}",
+                                &engine.fonts.icon_md,
+                                card.x + 10.0,
+                                card.y + 2.0,
+                                26.0,
+                                32.0,
+                                if ep.is_default {
+                                    pal.accent
+                                } else {
+                                    pal.text_secondary
+                                },
+                            );
+                            draw_text(
+                                dc,
+                                &ep.name,
+                                &engine.fonts.body,
+                                card.x + 40.0,
+                                card.y,
+                                card.w - 72.0,
+                                card.h,
+                                pal.text_primary,
+                            );
+                            if ep.is_default {
+                                draw_text(
+                                    dc,
+                                    "\u{E73E}",
+                                    &engine.fonts.icon_sm,
+                                    card.x + card.w - 28.0,
+                                    card.y + 2.0,
+                                    22.0,
+                                    32.0,
+                                    pal.accent,
+                                );
+                            }
+                            Self::push_clipped_hit(
+                                &mut self.ui.hits,
+                                clip_top,
+                                clip_bottom,
+                                id_ep,
+                                card,
+                                Some(QsAction::SetDefaultAudio(ep.id.clone(), true)),
+                                false,
+                            );
+                        }
+                        cy += 42.0;
+                    }
+                }
+
                 self.content_h = (cy - start_y).max(0.0);
                 self.scroll_y = self
                     .scroll_y
@@ -3319,1113 +3760,38 @@ impl QuickSettingsFlyout {
             }
 
             QsPage::Wifi => {
-                let id_back = QsControlId::SubBack;
-                let st_back = self.ui.ctrl_state(&id_back);
-                let r_back = HitRect::new(14.0, y - 2.0, 32.0, 30.0);
-                Self::draw_subtle_btn(dc, r_back, 4.0, &pal, st_back);
-                draw_text(
+                let wifi_state = wifi::WifiPageState {
+                    expanded: &self.wifi_expanded,
+                    input_focus: self.wifi_input_focus,
+                    user_text: &self.wifi_user_text,
+                    pw_text: &self.wifi_pw_text,
+                    hidden_ssid: &self.wifi_hidden_ssid,
+                    hidden_sec: self.wifi_hidden_sec,
+                    pw_reveal: self.wifi_pw_reveal,
+                    pw_auto_connect: self.wifi_pw_auto_connect,
+                    pw_local_err: &self.wifi_pw_local_err,
+                    caret_on: self.wifi_caret_on,
+                    wifi_toggle_val: self.wifi_toggle_spring.value,
+                };
+                Self::render_wifi_page(
                     dc,
-                    "\u{E72B}",
-                    &engine.fonts.icon_md,
-                    r_back.x,
-                    r_back.y,
-                    r_back.w,
-                    r_back.h,
-                    pal.text_primary,
-                );
-                self.ui.push_hit(id_back, r_back, Some(QsAction::BackMain), false);
-
-                let header_clipped = slide_dx.abs() > 0.01;
-                if header_clipped {
-                    unsafe {
-                        dc.dc.PushAxisAlignedClip(
-                            &D2D_RECT_F {
-                                left: 48.0,
-                                top: (y - 6.0).max(0.0),
-                                right: wf - 8.0,
-                                bottom: y + 34.0,
-                            },
-                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        );
-                    }
-                }
-                draw_text(
-                    dc,
-                    s.wifi,
-                    &engine.fonts.title_md,
-                    52.0 + slide_dx,
-                    y - 2.0,
-                    140.0,
-                    30.0,
-                    pal.text_primary,
-                );
-
-                let id_tog = QsControlId::WifiRadioToggle;
-                let st_tog = self.ui.ctrl_state(&id_tog);
-                let r_toggle = HitRect::new(wf - 56.0 + slide_dx, y + 3.0, 40.0, 20.0);
-                draw_fluent_toggle(
-                    dc,
-                    r_toggle.x,
-                    r_toggle.y,
-                    self.wifi_toggle_spring.value,
+                    engine,
+                    cfg,
+                    sys,
                     &pal,
-                    st_tog,
+                    lang,
+                    s,
+                    wf,
+                    hf,
+                    y,
+                    slide_dx,
+                    anim_phase,
+                    &wifi_state,
+                    &mut self.ui,
+                    &mut self.scroll_y,
+                    &mut self.content_h,
+                    &mut self.view_h,
                 );
-                self.ui.push_hit(
-                    id_tog,
-                    HitRect::new(r_toggle.x - 4.0, r_toggle.y - 4.0, 48.0, 28.0),
-                    Some(QsAction::ToggleWifiRadio),
-                    false,
-                );
-                if header_clipped {
-                    unsafe {
-                        dc.dc.PopAxisAlignedClip();
-                    }
-                }
-                y += 38.0;
-
-                if sys.wifi_scanning
-                    || sys.wifi_toggling
-                    || sys.wifi_busy_ssid.is_some()
-                    || sys.wifi_disconnecting
-                {
-                    draw_indeterminate_bar(
-                        dc,
-                        14.0,
-                        y - 4.0,
-                        wf - 28.0,
-                        2.5,
-                        anim_phase,
-                        pal.accent,
-                        pal.pill_bg,
-                    );
-                }
-
-                let clip_top = y + 2.0;
-                let clip_bottom = hf - 46.0;
-                let view_h = (clip_bottom - clip_top).max(1.0);
-                self.view_h = view_h;
-
-                let others: Vec<_> = sys.wifi_networks.iter().filter(|n| !n.connected).collect();
-                let card_err_msg = |ssid: &str| -> Option<String> {
-                    if self.wifi_pw_ssid.as_deref() == Some(ssid) {
-                        if let Some(local) = &self.wifi_pw_local_err {
-                            return Some(local.clone());
-                        }
-                    }
-                    if let Some((err_ssid, err_kind)) = &sys.wifi_error {
-                        if err_ssid == ssid && !matches!(err_kind, WifiConnectError::PasswordRequired) {
-                            return Some(wifi_error_text(err_kind, lang));
-                        }
-                    }
-                    None
-                };
-                let net_card_height = |ssid: &str| -> f32 {
-                    let is_pw = self.wifi_pw_ssid.as_deref() == Some(ssid);
-                    let has_err = card_err_msg(ssid).is_some();
-                    if is_pw {
-                        if has_err { 174.0 } else { 156.0 }
-                    } else if has_err {
-                        66.0
-                    } else {
-                        48.0
-                    }
-                };
-                let pre_wifi_h = if !sys.wifi_enabled {
-                    36.0
-                } else {
-                    let conn_h = if sys.wifi_networks.iter().any(|n| n.connected) {
-                        92.0
-                    } else {
-                        0.0
-                    };
-                    let others_h = if others.is_empty() && conn_h == 0.0 {
-                        44.0
-                    } else {
-                        others.iter().map(|n| net_card_height(&n.ssid) + 6.0).sum()
-                    };
-                    let saved_h = if sys.wifi_saved_profiles.is_empty() {
-                        28.0
-                    } else {
-                        sys.wifi_saved_profiles.len() as f32 * 50.0
-                    };
-                    conn_h + others_h + 30.0 + saved_h
-                };
-                self.content_h = pre_wifi_h;
-                self.scroll_y = self
-                    .scroll_y
-                    .clamp(0.0, (self.content_h - view_h).max(0.0));
-
-                unsafe {
-                    dc.dc.PushAxisAlignedClip(
-                        &D2D_RECT_F {
-                            left: 8.0,
-                            top: clip_top,
-                            right: wf - 8.0,
-                            bottom: clip_bottom,
-                        },
-                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    );
-                }
-
-                let mut cy = clip_top - self.scroll_y;
-                let start_y = cy;
-
-                if !sys.wifi_enabled {
-                    if cy + 28.0 >= clip_top && cy <= clip_bottom {
-                        draw_win11_wifi_icon(
-                            dc,
-                            engine,
-                            18.0 + slide_dx,
-                            cy + 4.0,
-                            24.0,
-                            24.0,
-                            0,
-                            false,
-                            false,
-                            pal.text_secondary,
-                            pal.card_bg,
-                        );
-                        draw_text(
-                            dc,
-                            s.wifi_off,
-                            &engine.fonts.body,
-                            48.0 + slide_dx,
-                            cy + 2.0,
-                            wf - 64.0,
-                            26.0,
-                            pal.text_secondary,
-                        );
-                    }
-                    cy += 36.0;
-                } else {
-                    if let Some(conn) = sys.wifi_networks.iter().find(|n| n.connected) {
-                        let card = HitRect::new(14.0 + slide_dx, cy, wf - 28.0, 84.0);
-                        if card.y + card.h >= clip_top && card.y <= clip_bottom {
-                            let id_card = QsControlId::WifiConnectedCard;
-                            let id_info = QsControlId::WifiInfo;
-                            let id_disc = QsControlId::WifiDisconnect;
-                            let card_hov = self.ui.ctrl_state(&id_card) != ControlVisualState::Rest
-                                || self.ui.ctrl_state(&id_info) != ControlVisualState::Rest
-                                || self.ui.ctrl_state(&id_disc) != ControlVisualState::Rest;
-
-                            fill_round_rect(
-                                dc,
-                                card.x,
-                                card.y,
-                                card.w,
-                                card.h,
-                                8.0,
-                                pal.card_active,
-                            );
-                            stroke_round_rect(
-                                dc,
-                                card.x + 0.5,
-                                card.y + 0.5,
-                                card.w - 1.0,
-                                card.h - 1.0,
-                                8.0,
-                                1.0,
-                                if card_hov {
-                                    pal.border.with_alpha((pal.border.a * 1.9).clamp(0.18, 0.45))
-                                } else {
-                                    pal.border
-                                },
-                            );
-                            fill_round_rect(
-                                dc,
-                                card.x + 2.0,
-                                card.y + 14.0,
-                                3.0,
-                                card.h - 28.0,
-                                1.5,
-                                pal.accent,
-                            );
-                            Self::push_clipped_hit(
-                                &mut self.ui.hits,
-                                clip_top,
-                                clip_bottom,
-                                id_card,
-                                card,
-                               None,
-                                false,
-                            );
-
-                            draw_win11_wifi_icon(
-                                dc,
-                                engine,
-                                card.x + 12.0,
-                                card.y + 10.0,
-                                28.0,
-                                28.0,
-                                conn.signal,
-                                conn.secured,
-                                true,
-                                pal.text_primary,
-                                pal.card_active,
-                            );
-                            draw_text(
-                                dc,
-                                &conn.ssid,
-                                &engine.fonts.body_bold,
-                                card.x + 48.0,
-                                card.y + 8.0,
-                                card.w - 92.0,
-                                20.0,
-                                pal.text_primary,
-                            );
-                            let sec_str = if conn.secured {
-                                s.wifi_connected_secured
-                            } else {
-                                s.wifi_connected_open
-                            };
-                            let sub = format!("{sec_str} · {}%", conn.signal);
-                            draw_text(
-                                dc,
-                                &sub,
-                                &engine.fonts.caption,
-                                card.x + 48.0,
-                                card.y + 28.0,
-                                card.w - 92.0,
-                                16.0,
-                                pal.text_secondary,
-                            );
-
-                            let r_info = HitRect::new(card.x + card.w - 34.0, card.y + 10.0, 24.0, 24.0);
-                            let st_info = self.ui.ctrl_state(&id_info);
-                            Self::draw_subtle_btn(dc, r_info, 12.0, &pal, st_info);
-                            draw_text(
-                                dc,
-                                "\u{E946}",
-                                &engine.fonts.icon_sm,
-                                r_info.x,
-                                r_info.y,
-                                r_info.w,
-                                r_info.h,
-                                pal.accent,
-                            );
-                            Self::push_clipped_hit(
-                                &mut self.ui.hits,
-                                clip_top,
-                                clip_bottom,
-                                id_info,
-                                r_info,
-                                Some(QsAction::OpenWinUri("ms-settings:network-wifi")),
-                                false,
-                            );
-
-                            let r_disc = HitRect::new(
-                                card.x + card.w - 118.0,
-                                card.y + 48.0,
-                                106.0,
-                                28.0,
-                            );
-                            let st_disc = self.ui.ctrl_state(&id_disc);
-                            if sys.wifi_disconnecting {
-                                fill_round_rect(
-                                    dc,
-                                    r_disc.x,
-                                    r_disc.y,
-                                    r_disc.w,
-                                    r_disc.h,
-                                    4.0,
-                                    pal.pill_bg,
-                                );
-                                draw_spinner_ring(
-                                    engine,
-                                    dc,
-                                    r_disc.x + 15.0,
-                                    r_disc.y + r_disc.h * 0.5,
-                                    6.0,
-                                    1.8,
-                                    anim_phase,
-                                    pal.accent,
-                                );
-                                draw_text(
-                                    dc,
-                                    s.wifi_disconnecting,
-                                    &engine.fonts.caption,
-                                    r_disc.x + 26.0,
-                                    r_disc.y,
-                                    r_disc.w - 30.0,
-                                    r_disc.h,
-                                    pal.accent,
-                                );
-                            } else {
-                                Self::draw_btn(dc, r_disc, 4.0, &pal, st_disc);
-                                draw_text(
-                                    dc,
-                                    s.wifi_disconnect_full,
-                                    &engine.fonts.caption_center,
-                                    r_disc.x,
-                                    r_disc.y,
-                                    r_disc.w,
-                                    r_disc.h,
-                                    pal.text_primary,
-                                );
-                                Self::push_clipped_hit(
-                                    &mut self.ui.hits,
-                                    clip_top,
-                                    clip_bottom,
-                                    id_disc,
-                                    r_disc,
-                                    Some(QsAction::DisconnectWifi),
-                                    false,
-                                );
-                            }
-                        }
-                        cy += 92.0;
-                    }
-
-                    if others.is_empty() && !sys.wifi_networks.iter().any(|n| n.connected) {
-                        if cy + 40.0 >= clip_top && cy <= clip_bottom {
-                            crate::render::draw_text_clipped(
-                                dc.dc,
-                                s.wifi_no_nearby,
-                                &engine.fonts.caption_wrap,
-                                18.0 + slide_dx,
-                                cy + 4.0,
-                                wf - 36.0,
-                                38.0,
-                                pal.text_secondary,
-                            );
-                        }
-                        cy += 44.0;
-                    } else {
-                        let zh = lang == Lang::ZhCn;
-                        for net in &others {
-                            let is_pw_open = self.wifi_pw_ssid.as_deref() == Some(net.ssid.as_str());
-                            let err_msg = card_err_msg(&net.ssid);
-                            let card_h = net_card_height(&net.ssid);
-                            let card = HitRect::new(14.0 + slide_dx, cy, wf - 28.0, card_h);
-                            if card.y + card.h >= clip_top && card.y <= clip_bottom {
-                                let is_conn_busy =
-                                    sys.wifi_busy_ssid.as_deref() == Some(net.ssid.as_str());
-                                let id_row = QsControlId::WifiNetworkRow(net.ssid.clone());
-                                let id_btn = QsControlId::WifiConnect(net.ssid.clone());
-                                let row_hov = self.ui.ctrl_state(&id_row) != ControlVisualState::Rest
-                                    || self.ui.ctrl_state(&id_btn) != ControlVisualState::Rest;
-
-                                let row_bg = if is_conn_busy || is_pw_open {
-                                    pal.card_active
-                                } else if row_hov {
-                                    pal.card_hover
-                                } else {
-                                    pal.card_bg
-                                };
-                                fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, row_bg);
-                                stroke_round_rect(
-                                    dc,
-                                    card.x + 0.5,
-                                    card.y + 0.5,
-                                    card.w - 1.0,
-                                    card.h - 1.0,
-                                    8.0,
-                                    if is_pw_open { 1.3 } else { 1.0 },
-                                    if is_pw_open {
-                                        pal.accent.with_alpha(0.75)
-                                    } else if row_hov {
-                                        pal.border.with_alpha((pal.border.a * 1.9).clamp(0.18, 0.45))
-                                    } else {
-                                        pal.border
-                                    },
-                                );
-                                let row_click_act = if is_pw_open || is_conn_busy {
-                                    None
-                                } else if net.needs_password() {
-                                    Some(QsAction::OpenWifiPassword(net.ssid.clone()))
-                                } else {
-                                    Some(QsAction::ConnectWifi(net.ssid.clone()))
-                                };
-                                Self::push_clipped_hit(
-                                    &mut self.ui.hits,
-                                    clip_top,
-                                    clip_bottom,
-                                    id_row,
-                                    card,
-                                    row_click_act,
-                                    false,
-                                );
-
-                                draw_win11_wifi_icon(
-                                    dc,
-                                    engine,
-                                    card.x + 12.0,
-                                    card.y + 10.0,
-                                    28.0,
-                                    28.0,
-                                    net.signal,
-                                    net.secured,
-                                    true,
-                                    if is_conn_busy || is_pw_open {
-                                        pal.accent
-                                    } else {
-                                        pal.text_primary
-                                    },
-                                    row_bg,
-                                );
-
-                                draw_text(
-                                    dc,
-                                    &net.ssid,
-                                    &engine.fonts.body_bold,
-                                    card.x + 48.0,
-                                    card.y + 6.0,
-                                    card.w - (if is_pw_open { 62.0 } else { 134.0 }),
-                                    18.0,
-                                    pal.text_primary,
-                                );
-                                let sub = if is_conn_busy {
-                                    s.wifi_connecting.to_string()
-                                } else if is_pw_open {
-                                    if zh {
-                                        "输入网络安全密钥".to_string()
-                                    } else {
-                                        "Enter network security key".to_string()
-                                    }
-                                } else {
-                                    format!("{}%", net.signal)
-                                };
-                                draw_text(
-                                    dc,
-                                    &sub,
-                                    &engine.fonts.caption,
-                                    card.x + 48.0,
-                                    card.y + 25.0,
-                                    card.w - (if is_pw_open { 62.0 } else { 134.0 }),
-                                    16.0,
-                                    if is_conn_busy || is_pw_open {
-                                        pal.accent
-                                    } else {
-                                        pal.text_secondary
-                                    },
-                                );
-
-                                if !is_pw_open {
-                                    if net.is_saved && !is_conn_busy {
-                                        let bx = card.x + 88.0;
-                                        let bw = (engine.measure_text_width(
-                                            s.wifi_saved_badge,
-                                            &engine.fonts.clock_date,
-                                            70.0,
-                                            16.0,
-                                        ) + 12.0)
-                                            .clamp(42.0, 66.0);
-                                        if bx + bw < card.x + card.w - 80.0 {
-                                            fill_round_rect(
-                                                dc,
-                                                bx,
-                                                card.y + 25.0,
-                                                bw,
-                                                16.0,
-                                                4.0,
-                                                pal.pill_bg,
-                                            );
-                                            draw_text(
-                                                dc,
-                                                s.wifi_saved_badge,
-                                                &engine.fonts.clock_date,
-                                                bx,
-                                                card.y + 25.0,
-                                                bw,
-                                                16.0,
-                                                pal.text_secondary,
-                                            );
-                                        }
-                                    }
-
-                                    let r_btn =
-                                        HitRect::new(card.x + card.w - 76.0, card.y + 10.0, 66.0, 28.0);
-                                    if is_conn_busy {
-                                        fill_round_rect(
-                                            dc,
-                                            r_btn.x,
-                                            r_btn.y,
-                                            r_btn.w,
-                                            r_btn.h,
-                                            4.0,
-                                            pal.pill_bg,
-                                        );
-                                        draw_spinner_ring(
-                                            engine,
-                                            dc,
-                                            r_btn.x + r_btn.w * 0.5,
-                                            r_btn.y + r_btn.h * 0.5,
-                                            6.5,
-                                            1.8,
-                                            anim_phase,
-                                            pal.accent,
-                                        );
-                                    } else {
-                                        let st_btn = self.ui.ctrl_state(&id_btn);
-                                        Self::draw_btn(dc, r_btn, 4.0, &pal, st_btn);
-                                        draw_text(
-                                            dc,
-                                            s.connect,
-                                            &engine.fonts.caption_bold,
-                                            r_btn.x,
-                                            r_btn.y,
-                                            r_btn.w,
-                                            r_btn.h,
-                                            pal.accent,
-                                        );
-                                        let btn_act = if net.needs_password() {
-                                            QsAction::OpenWifiPassword(net.ssid.clone())
-                                        } else {
-                                            QsAction::ConnectWifi(net.ssid.clone())
-                                        };
-                                        Self::push_clipped_hit(
-                                            &mut self.ui.hits,
-                                            clip_top,
-                                            clip_bottom,
-                                            id_btn,
-                                            r_btn,
-                                            Some(btn_act),
-                                            false,
-                                        );
-                                    }
-                                    if let Some(err) = err_msg {
-                                        draw_text(
-                                            dc,
-                                            &err,
-                                            &engine.fonts.clock_date,
-                                            card.x + 14.0,
-                                            card.y + 45.0,
-                                            card.w - 28.0,
-                                            16.0,
-                                            Rgba::new(220, 68, 68, 1.0),
-                                        );
-                                    }
-                                } else {
-                                    // Expanded inline Win11 password entry UI
-                                    let dark = cfg.is_dark();
-                                    let r_input = HitRect::new(
-                                        card.x + 12.0,
-                                        card.y + 48.0,
-                                        card.w - 24.0,
-                                        30.0,
-                                    );
-                                    let in_bg = if dark {
-                                        Rgba::new(20, 22, 28, 0.72)
-                                    } else {
-                                        Rgba::new(255, 255, 255, 0.92)
-                                    };
-                                    fill_round_rect(dc, r_input.x, r_input.y, r_input.w, r_input.h, 5.0, in_bg);
-                                    stroke_round_rect(
-                                        dc,
-                                        r_input.x + 0.5,
-                                        r_input.y + 0.5,
-                                        r_input.w - 1.0,
-                                        r_input.h - 1.0,
-                                        5.0,
-                                        1.0,
-                                        pal.border,
-                                    );
-                                    fill_round_rect(
-                                        dc,
-                                        r_input.x + 1.0,
-                                        r_input.y + r_input.h - 2.0,
-                                        r_input.w - 2.0,
-                                        2.0,
-                                        1.0,
-                                        pal.accent,
-                                    );
-                                    Self::push_clipped_hit(
-                                        &mut self.ui.hits,
-                                        clip_top,
-                                        clip_bottom,
-                                        QsControlId::WifiPwInput,
-                                        HitRect::new(
-                                            r_input.x,
-                                            r_input.y,
-                                            r_input.w - 30.0,
-                                            r_input.h,
-                                        ),
-                                        None,
-                                        false,
-                                    );
-
-                                    let disp_pw: String = if self.wifi_pw_text.is_empty() {
-                                        String::new()
-                                    } else if self.wifi_pw_reveal {
-                                        self.wifi_pw_text.clone()
-                                    } else {
-                                        "\u{2022}".repeat(self.wifi_pw_text.chars().count())
-                                    };
-                                    let text_avail_w = (r_input.w - 42.0).max(40.0);
-                                    if disp_pw.is_empty() {
-                                        draw_text(
-                                            dc,
-                                            if zh { "输入网络密码" } else { "Enter security key" },
-                                            &engine.fonts.caption,
-                                            r_input.x + 9.0,
-                                            r_input.y,
-                                            text_avail_w,
-                                            r_input.h,
-                                            pal.text_secondary.with_alpha(0.75),
-                                        );
-                                        if self.wifi_caret_on {
-                                            fill_round_rect(
-                                                dc,
-                                                r_input.x + 9.0,
-                                                r_input.y + 7.0,
-                                                2.2,
-                                                r_input.h - 14.0,
-                                                1.1,
-                                                pal.text_primary,
-                                            );
-                                        }
-                                    } else {
-                                        draw_text(
-                                            dc,
-                                            &disp_pw,
-                                            &engine.fonts.caption,
-                                            r_input.x + 9.0,
-                                            r_input.y,
-                                            text_avail_w,
-                                            r_input.h,
-                                            pal.text_primary,
-                                        );
-                                        if self.wifi_caret_on {
-                                            let tw = engine.measure_text_width(
-                                                &disp_pw,
-                                                &engine.fonts.caption,
-                                                text_avail_w,
-                                                r_input.h,
-                                            );
-                                            let cx = (r_input.x + 9.0 + tw).min(r_input.x + r_input.w - 33.0);
-                                            fill_round_rect(
-                                                dc,
-                                                cx,
-                                                r_input.y + 7.0,
-                                                2.2,
-                                                r_input.h - 14.0,
-                                                1.1,
-                                                pal.text_primary,
-                                            );
-                                        }
-                                    }
-
-                                    let r_eye = HitRect::new(
-                                        r_input.x + r_input.w - 28.0,
-                                        r_input.y + 2.0,
-                                        26.0,
-                                        26.0,
-                                    );
-                                    let st_eye = self.ui.ctrl_state(&QsControlId::WifiPwReveal);
-                                    Self::draw_subtle_btn(dc, r_eye, 4.0, &pal, st_eye);
-                                    draw_text(
-                                        dc,
-                                        if self.wifi_pw_reveal { "\u{ED1A}" } else { "\u{E7B3}" },
-                                        &engine.fonts.icon_sm,
-                                        r_eye.x,
-                                        r_eye.y,
-                                        r_eye.w,
-                                        r_eye.h,
-                                        pal.text_secondary,
-                                    );
-                                    Self::push_clipped_hit(
-                                        &mut self.ui.hits,
-                                        clip_top,
-                                        clip_bottom,
-                                        QsControlId::WifiPwReveal,
-                                        r_eye,
-                                        Some(QsAction::ToggleWifiPwReveal),
-                                        false,
-                                    );
-
-                                    // Auto-connect checkbox row
-                                    let r_auto = HitRect::new(
-                                        card.x + 12.0,
-                                        card.y + 84.0,
-                                        card.w - 24.0,
-                                        22.0,
-                                    );
-                                    let box_r = HitRect::new(r_auto.x, r_auto.y + 3.0, 15.0, 15.0);
-                                    if self.wifi_pw_auto_connect {
-                                        fill_round_rect(
-                                            dc, box_r.x, box_r.y, box_r.w, box_r.h, 3.5, pal.accent,
-                                        );
-                                        draw_text(
-                                            dc,
-                                            "\u{E73E}",
-                                            &engine.fonts.icon_sm,
-                                            box_r.x - 1.0,
-                                            box_r.y - 1.0,
-                                            box_r.w + 2.0,
-                                            box_r.h + 2.0,
-                                            pal.accent_text,
-                                        );
-                                    } else {
-                                        fill_round_rect(
-                                            dc, box_r.x, box_r.y, box_r.w, box_r.h, 3.5, in_bg,
-                                        );
-                                        stroke_round_rect(
-                                            dc,
-                                            box_r.x + 0.5,
-                                            box_r.y + 0.5,
-                                            box_r.w - 1.0,
-                                            box_r.h - 1.0,
-                                            3.5,
-                                            1.0,
-                                            pal.text_secondary.with_alpha(0.55),
-                                        );
-                                    }
-                                    draw_text(
-                                        dc,
-                                        if zh { "自动连接" } else { "Connect automatically" },
-                                        &engine.fonts.caption,
-                                        r_auto.x + 22.0,
-                                        r_auto.y,
-                                        r_auto.w - 24.0,
-                                        r_auto.h,
-                                        pal.text_primary,
-                                    );
-                                    Self::push_clipped_hit(
-                                        &mut self.ui.hits,
-                                        clip_top,
-                                        clip_bottom,
-                                        QsControlId::WifiPwAutoConnect,
-                                        r_auto,
-                                        Some(QsAction::ToggleWifiPwAutoConnect),
-                                        false,
-                                    );
-
-                                    let mut btn_row_y = card.y + 114.0;
-                                    if let Some(err) = err_msg {
-                                        draw_text(
-                                            dc,
-                                            &err,
-                                            &engine.fonts.clock_date,
-                                            card.x + 12.0,
-                                            card.y + 109.0,
-                                            card.w - 24.0,
-                                            16.0,
-                                            Rgba::new(220, 68, 68, 1.0),
-                                        );
-                                        btn_row_y = card.y + 132.0;
-                                    }
-
-                                    let half_w = ((card.w - 30.0) * 0.5).max(70.0);
-                                    let r_sub = HitRect::new(card.x + 12.0, btn_row_y, half_w, 28.0);
-                                    if is_conn_busy {
-                                        fill_round_rect(
-                                            dc, r_sub.x, r_sub.y, r_sub.w, r_sub.h, 5.0, pal.accent,
-                                        );
-                                        draw_spinner_ring(
-                                            engine,
-                                            dc,
-                                            r_sub.x + r_sub.w * 0.5,
-                                            r_sub.y + r_sub.h * 0.5,
-                                            6.5,
-                                            1.8,
-                                            anim_phase,
-                                            pal.accent_text,
-                                        );
-                                    } else {
-                                        let st_sub = self.ui.ctrl_state(&QsControlId::WifiPwSubmit);
-                                        let sub_bg = match st_sub {
-                                            ControlVisualState::Pressed => pal.accent.with_alpha(0.84),
-                                            ControlVisualState::Hover => pal.accent.with_alpha(0.92),
-                                            _ => pal.accent,
-                                        };
-                                        fill_round_rect(
-                                            dc, r_sub.x, r_sub.y, r_sub.w, r_sub.h, 5.0, sub_bg,
-                                        );
-                                        draw_text(
-                                            dc,
-                                            s.connect,
-                                            &engine.fonts.caption_bold,
-                                            r_sub.x,
-                                            r_sub.y,
-                                            r_sub.w,
-                                            r_sub.h,
-                                            pal.accent_text,
-                                        );
-                                        Self::push_clipped_hit(
-                                            &mut self.ui.hits,
-                                            clip_top,
-                                            clip_bottom,
-                                            QsControlId::WifiPwSubmit,
-                                            r_sub,
-                                            Some(QsAction::SubmitWifiPassword),
-                                            false,
-                                        );
-                                    }
-
-                                    let r_can = HitRect::new(
-                                        card.x + 12.0 + half_w + 6.0,
-                                        btn_row_y,
-                                        half_w,
-                                        28.0,
-                                    );
-                                    let st_can = self.ui.ctrl_state(&QsControlId::WifiPwCancel);
-                                    Self::draw_btn(dc, r_can, 5.0, &pal, st_can);
-                                    draw_text(
-                                        dc,
-                                        if zh { "取消" } else { "Cancel" },
-                                        &engine.fonts.caption_center,
-                                        r_can.x,
-                                        r_can.y,
-                                        r_can.w,
-                                        r_can.h,
-                                        pal.text_primary,
-                                    );
-                                    Self::push_clipped_hit(
-                                        &mut self.ui.hits,
-                                        clip_top,
-                                        clip_bottom,
-                                        QsControlId::WifiPwCancel,
-                                        r_can,
-                                        Some(QsAction::CancelWifiPassword),
-                                        false,
-                                    );
-                                }
-                            }
-                            cy += card_h + 6.0;
-                        }
-                    }
-
-                    cy += 6.0;
-                    if cy + 20.0 >= clip_top && cy <= clip_bottom {
-                        draw_text(
-                            dc,
-                            s.wifi_saved_history,
-                            &engine.fonts.caption_bold,
-                            18.0 + slide_dx,
-                            cy,
-                            wf - 36.0,
-                            20.0,
-                            pal.text_secondary,
-                        );
-                    }
-                    cy += 24.0;
-
-                    if sys.wifi_saved_profiles.is_empty() {
-                        if cy + 24.0 >= clip_top && cy <= clip_bottom {
-                            draw_text(
-                                dc,
-                                s.wifi_no_saved,
-                                &engine.fonts.caption,
-                                18.0 + slide_dx,
-                                cy + 2.0,
-                                wf - 36.0,
-                                22.0,
-                                pal.text_secondary,
-                            );
-                        }
-                        cy += 28.0;
-                    } else {
-                        for prof in &sys.wifi_saved_profiles {
-                            let card = HitRect::new(14.0 + slide_dx, cy, wf - 28.0, 44.0);
-                            if card.y + card.h >= clip_top && card.y <= clip_bottom {
-                                let id_row = QsControlId::WifiSavedRow(prof.name.clone());
-                                let id_btn = QsControlId::WifiSavedConnect(prof.name.clone());
-                                let row_hov = self.ui.ctrl_state(&id_row) != ControlVisualState::Rest
-                                    || self.ui.ctrl_state(&id_btn) != ControlVisualState::Rest;
-                                let row_bg = if prof.connected {
-                                    pal.card_active
-                                } else if row_hov {
-                                    pal.card_hover
-                                } else {
-                                    pal.card_bg
-                                };
-                                fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, row_bg);
-                                stroke_round_rect(
-                                    dc,
-                                    card.x + 0.5,
-                                    card.y + 0.5,
-                                    card.w - 1.0,
-                                    card.h - 1.0,
-                                    8.0,
-                                    1.0,
-                                    if row_hov {
-                                        pal.border.with_alpha((pal.border.a * 1.9).clamp(0.18, 0.45))
-                                    } else {
-                                        pal.border
-                                    },
-                                );
-                                Self::push_clipped_hit(
-                                    &mut self.ui.hits,
-                                    clip_top,
-                                    clip_bottom,
-                                    id_row,
-                                    card,
-                                    if prof.in_range && !prof.connected {
-                                        Some(QsAction::ConnectWifi(prof.name.clone()))
-                                    } else {
-                                        None
-                                    },
-                                    false,
-                                );
-
-                                draw_win11_wifi_icon(
-                                    dc,
-                                    engine,
-                                    card.x + 12.0,
-                                    card.y + 8.0,
-                                    28.0,
-                                    28.0,
-                                    if prof.in_range { 100 } else { 50 },
-                                    false,
-                                    true,
-                                    if prof.connected {
-                                        pal.accent
-                                    } else {
-                                        pal.text_secondary
-                                    },
-                                    row_bg,
-                                );
-                                draw_text(
-                                    dc,
-                                    &prof.name,
-                                    &engine.fonts.body_bold,
-                                    card.x + 48.0,
-                                    card.y + 4.0,
-                                    card.w - 134.0,
-                                    18.0,
-                                    pal.text_primary,
-                                );
-
-                                let badge_txt = if prof.connected {
-                                    s.connected
-                                } else if prof.in_range {
-                                    s.wifi_in_range_badge
-                                } else {
-                                    s.wifi_saved_badge
-                                };
-                                let badge_col = if prof.connected {
-                                    pal.accent
-                                } else {
-                                    pal.text_secondary
-                                };
-                                draw_text(
-                                    dc,
-                                    badge_txt,
-                                    &engine.fonts.caption,
-                                    card.x + 48.0,
-                                    card.y + 23.0,
-                                    card.w - 134.0,
-                                    16.0,
-                                    badge_col,
-                                );
-
-                                if prof.in_range && !prof.connected {
-                                    let is_conn_busy =
-                                        sys.wifi_busy_ssid.as_deref() == Some(prof.name.as_str());
-                                    let r_btn = HitRect::new(
-                                        card.x + card.w - 76.0,
-                                        card.y + 8.0,
-                                        66.0,
-                                        28.0,
-                                    );
-                                    if is_conn_busy {
-                                        fill_round_rect(
-                                            dc,
-                                            r_btn.x,
-                                            r_btn.y,
-                                            r_btn.w,
-                                            r_btn.h,
-                                            4.0,
-                                            pal.pill_bg,
-                                        );
-                                        draw_spinner_ring(
-                                            engine,
-                                            dc,
-                                            r_btn.x + r_btn.w * 0.5,
-                                            r_btn.y + r_btn.h * 0.5,
-                                            6.5,
-                                            1.8,
-                                            anim_phase,
-                                            pal.accent,
-                                        );
-                                    } else {
-                                        let st_btn = self.ui.ctrl_state(&id_btn);
-                                        Self::draw_btn(dc, r_btn, 4.0, &pal, st_btn);
-                                        draw_text(
-                                            dc,
-                                            s.connect,
-                                            &engine.fonts.caption_bold,
-                                            r_btn.x,
-                                            r_btn.y,
-                                            r_btn.w,
-                                            r_btn.h,
-                                            pal.accent,
-                                        );
-                                        Self::push_clipped_hit(
-                                            &mut self.ui.hits,
-                                            clip_top,
-                                            clip_bottom,
-                                            id_btn,
-                                            r_btn,
-                                            Some(QsAction::ConnectWifi(prof.name.clone())),
-                                            false,
-                                        );
-                                    }
-                                }
-                            }
-                            cy += 50.0;
-                        }
-                    }
-                }
-
-                self.content_h = (cy - start_y).max(0.0);
-                self.scroll_y = self
-                    .scroll_y
-                    .clamp(0.0, (self.content_h - view_h).max(0.0));
-                unsafe {
-                    dc.dc.PopAxisAlignedClip();
-                }
-                Self::draw_scrollbar(dc, wf, clip_top, view_h, self.scroll_y, self.content_h, &pal);
-
-                let fy = hf - 42.0;
-                fill_round_rect(dc, 0.0, fy, wf, 1.0, 0.0, pal.border);
-                let id_more = QsControlId::WifiMoreSettings;
-                let st_more = self.ui.ctrl_state(&id_more);
-                let r_more = HitRect::new(14.0 + slide_dx, fy + 6.0, wf - 64.0, 30.0);
-                Self::draw_subtle_btn(dc, r_more, 4.0, &pal, st_more);
-                draw_text(
-                    dc,
-                    s.open_wifi_settings,
-                    &engine.fonts.body,
-                    r_more.x + 8.0,
-                    r_more.y,
-                    r_more.w - 12.0,
-                    r_more.h,
-                    pal.text_secondary,
-                );
-                self.ui.push_hit(
-                    id_more,
-                    r_more,
-                    Some(QsAction::OpenWinUri("ms-settings:network-wifi")),
-                    false,
-                );
-
-                let id_scan = QsControlId::WifiScan;
-                let st_scan = self.ui.ctrl_state(&id_scan);
-                let r_scan = HitRect::new(wf - 44.0 + slide_dx, fy + 6.0, 30.0, 30.0);
-                Self::draw_subtle_btn(dc, r_scan, 4.0, &pal, st_scan);
-                let rot_deg = if sys.wifi_scanning {
-                    (anim_phase * 390.0) % 360.0
-                } else {
-                    0.0
-                };
-                draw_rotating_text(
-                    dc,
-                    "\u{E72C}",
-                    &engine.fonts.icon_md,
-                    r_scan.x,
-                    r_scan.y,
-                    r_scan.w,
-                    r_scan.h,
-                    rot_deg,
-                    if sys.wifi_scanning {
-                        pal.accent
-                    } else {
-                        pal.text_primary
-                    },
-                );
-                self.ui.push_hit(id_scan, r_scan, Some(QsAction::ScanWifi), false);
             }
 
             QsPage::Projection => {
@@ -5004,7 +4370,7 @@ impl QuickSettingsFlyout {
                 QsSideEffect::None
             }
             PopupEvent::CaretTick => {
-                if self.page == QsPage::Wifi && self.wifi_pw_ssid.is_some() {
+                if self.page == QsPage::Wifi && self.wifi_has_text_input(sys) {
                     self.wifi_caret_on = !self.wifi_caret_on;
                     self.redraw_if_visible(engine, cfg, sys);
                 } else {
@@ -5013,30 +4379,40 @@ impl QuickSettingsFlyout {
                 QsSideEffect::None
             }
             PopupEvent::Char(ch) => {
-                if self.page == QsPage::Wifi && self.wifi_pw_ssid.is_some()
-                    && crate::accessibility::focused_key(self.host.hwnd).is_none_or(|key| key == "WifiPwInput") {
-                    if ch == '\u{0016}' {
-                        // Ctrl+V paste
-                        if let Some(clip) = read_text_from_clipboard(self.host.hwnd) {
-                            let clean: String = clip
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(64usize.saturating_sub(self.wifi_pw_text.chars().count()))
-                                .collect();
-                            if !clean.is_empty() {
-                                self.wifi_pw_text.push_str(&clean);
-                                self.wifi_pw_local_err = None;
-                                self.wifi_caret_on = true;
-                                self.host.start_caret_blink();
-                                self.redraw_if_visible(engine, cfg, sys);
+                if self.page == QsPage::Wifi && self.wifi_has_text_input(sys) {
+                    let active_key = self.wifi_active_input_key();
+                    let a11y_ok = crate::accessibility::focused_key(self.host.hwnd)
+                        .is_none_or(|key| active_key == Some(key.as_str()));
+                    if a11y_ok {
+                        if ch == '\u{0016}' {
+                            // Ctrl+V paste
+                            if let Some(clip) = read_text_from_clipboard(self.host.hwnd) {
+                                let clean: String = clip.chars().filter(|c| !c.is_control()).collect();
+                                if !clean.is_empty() {
+                                    if let Some((buf, cap)) = self.wifi_active_text_mut() {
+                                        let room = cap.saturating_sub(buf.chars().count());
+                                        let piece: String = clean.chars().take(room).collect();
+                                        if !piece.is_empty() {
+                                            buf.push_str(&piece);
+                                            self.wifi_pw_local_err = None;
+                                            self.wifi_caret_on = true;
+                                            self.host.start_caret_blink();
+                                            self.redraw_if_visible(engine, cfg, sys);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !ch.is_control() {
+                            if let Some((buf, cap)) = self.wifi_active_text_mut() {
+                                if buf.chars().count() < cap {
+                                    buf.push(ch);
+                                    self.wifi_pw_local_err = None;
+                                    self.wifi_caret_on = true;
+                                    self.host.start_caret_blink();
+                                    self.redraw_if_visible(engine, cfg, sys);
+                                }
                             }
                         }
-                    } else if !ch.is_control() && self.wifi_pw_text.chars().count() < 64 {
-                        self.wifi_pw_text.push(ch);
-                        self.wifi_pw_local_err = None;
-                        self.wifi_caret_on = true;
-                        self.host.start_caret_blink();
-                        self.redraw_if_visible(engine, cfg, sys);
                     }
                 }
                 QsSideEffect::None
@@ -5062,25 +4438,77 @@ impl QuickSettingsFlyout {
                 self.redraw_if_visible(engine, cfg, sys);
                 QsSideEffect::None
             }
-            PopupEvent::KeyDown(vk) if self.page == QsPage::Wifi && self.wifi_pw_ssid.is_some() => {
+            PopupEvent::KeyDown(vk) if self.page == QsPage::Wifi && self.wifi_expanded.is_some() => {
                 if vk == VK_ESCAPE.0 {
                     self.close_wifi_pw_prompt();
                     self.redraw_if_visible(engine, cfg, sys);
-                } else if vk == VK_BACK.0 && crate::accessibility::focused_key(self.host.hwnd).is_none_or(|key| key == "WifiPwInput") {
-                    if self.wifi_pw_text.pop().is_some() {
-                        self.wifi_pw_local_err = None;
-                    }
-                    self.wifi_caret_on = true;
-                    self.host.start_caret_blink();
+                } else if vk == VK_TAB.0 && self.cycle_wifi_input_focus(sys) {
                     self.redraw_if_visible(engine, cfg, sys);
+                } else if vk == VK_BACK.0 && self.wifi_has_text_input(sys) {
+                    let active_key = self.wifi_active_input_key();
+                    if crate::accessibility::focused_key(self.host.hwnd)
+                        .is_none_or(|key| active_key == Some(key.as_str()))
+                    {
+                        if let Some((buf, _)) = self.wifi_active_text_mut() {
+                            if buf.pop().is_some() {
+                                self.wifi_pw_local_err = None;
+                            }
+                        }
+                        self.wifi_caret_on = true;
+                        self.host.start_caret_blink();
+                        self.redraw_if_visible(engine, cfg, sys);
+                    }
                 } else if vk == VK_RETURN.0 {
-                    return self.trigger_action(
-                        QsAction::SubmitWifiPassword,
-                        engine,
-                        cfg,
-                        sys,
-                        hub,
-                    );
+                    match self.wifi_expanded.clone() {
+                        Some(WifiExpandedTarget::Hidden) => {
+                            return self.trigger_action(
+                                QsAction::SubmitWifiHidden,
+                                engine,
+                                cfg,
+                                sys,
+                                hub,
+                            );
+                        }
+                        Some(WifiExpandedTarget::Network(ssid)) => {
+                            let net = sys.wifi_networks.iter().find(|n| n.ssid == ssid);
+                            let act = if net.is_some_and(|n| n.is_enterprise() && !n.is_saved) {
+                                QsAction::SubmitWifiEnterprise
+                            } else if net.is_some_and(crate::services::WifiNetworkInfo::needs_password) {
+                                QsAction::SubmitWifiPassword
+                            } else if net.is_some_and(|n| !n.is_saved) {
+                                QsAction::ConnectWifiWithAuto(ssid)
+                            } else {
+                                QsAction::ConnectWifi(ssid)
+                            };
+                            return self.trigger_action(act, engine, cfg, sys, hub);
+                        }
+                        _ => {}
+                    }
+                }
+                QsSideEffect::None
+            }
+            PopupEvent::RightUp(x, y) => {
+                if self.page == QsPage::Wifi {
+                    if let Some(hit) = self
+                        .ui
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|h| h.rect.contains(x, y))
+                        .cloned()
+                    {
+                        let expand_target = match hit.id {
+                            QsControlId::WifiConnectedCard => Some(WifiExpandedTarget::Connected),
+                            QsControlId::WifiNetworkRow(ssid) => Some(WifiExpandedTarget::Network(ssid)),
+                            QsControlId::WifiSavedRow(name) => Some(WifiExpandedTarget::Saved(name)),
+                            QsControlId::WifiHiddenRow => Some(WifiExpandedTarget::Hidden),
+                            _ => None,
+                        };
+                        if let Some(t) = expand_target {
+                            self.open_wifi_expand(t, sys, true);
+                            self.redraw_if_visible(engine, cfg, sys);
+                        }
+                    }
                 }
                 QsSideEffect::None
             }
@@ -5318,6 +4746,7 @@ impl QuickSettingsFlyout {
         let now = Instant::now();
         let min_interval_ms = match act {
             QsAction::SetBrightness(_) => 70u64,
+            QsAction::MediaSeek(_) => 120u64,
             _ => 25u64,
         };
         if !force {
@@ -5332,12 +4761,17 @@ impl QuickSettingsFlyout {
         self.last_sent_val = frac;
         match act {
             QsAction::SetMasterVol => hub.send(ServiceCmd::SetMasterVolume(frac)),
+            QsAction::SetInputVol => hub.send(ServiceCmd::SetInputVolume(frac)),
             QsAction::SetAppVol(id) => hub.send(ServiceCmd::SetAppVolume(id.clone(), frac)),
             QsAction::SetBrightness(id) => {
                 hub.send(ServiceCmd::SetBrightness(
                     id.clone(),
                     (frac * 100.0).round() as u32,
                 ));
+            }
+            QsAction::MediaSeek(dur_ms) => {
+                let target_ms = ((frac.clamp(0.0, 1.0) * (*dur_ms as f32)).round() as u64).min(*dur_ms);
+                hub.send(ServiceCmd::MediaSeek(target_ms));
             }
             _ => {}
         }
@@ -5447,21 +4881,50 @@ impl QuickSettingsFlyout {
                     hub.send(ServiceCmd::ScanWifi);
                 }
             }
+            QsAction::ToggleWifiExpand(target) => {
+                let from_keyboard = crate::accessibility::focused_key(self.host.hwnd).is_some();
+                self.open_wifi_expand(target, sys, true);
+                self.redraw_if_visible(engine, cfg, sys);
+                if from_keyboard {
+                    if let Some(key) = self.wifi_active_input_key() {
+                        crate::accessibility::focus_control(self.host.hwnd, key);
+                    }
+                }
+            }
+            QsAction::OpenWifiPortal => {
+                self.host.hide();
+                shell_open("http://www.msftconnecttest.com/redirect", None);
+            }
             QsAction::ConnectWifi(ssid) => {
                 self.close_wifi_pw_prompt();
                 hub.send(ServiceCmd::ConnectWifi(ssid));
             }
-            QsAction::OpenWifiPassword(ssid) => {
-                let from_keyboard = crate::accessibility::focused_key(self.host.hwnd).is_some();
-                self.wifi_pw_ssid = Some(ssid);
-                self.wifi_pw_text.clear();
-                self.wifi_pw_reveal = false;
-                self.wifi_pw_auto_connect = true;
-                self.wifi_pw_local_err = None;
+            QsAction::ConnectWifiWithAuto(ssid) => {
+                let auto = self.wifi_pw_auto_connect;
+                self.close_wifi_pw_prompt();
+                hub.send(ServiceCmd::ConnectWifiWithOptions {
+                    ssid,
+                    auto_connect: auto,
+                });
+            }
+            QsAction::SetWifiAutoConnect {
+                profile_name,
+                auto_connect,
+            } => {
+                hub.send(ServiceCmd::SetWifiAutoConnect {
+                    profile_name,
+                    auto_connect,
+                });
+            }
+            QsAction::ForgetWifi(profile_name) => {
+                self.close_wifi_pw_prompt();
+                hub.send(ServiceCmd::ForgetWifi(profile_name));
+            }
+            QsAction::FocusWifiInput(field) => {
+                self.wifi_input_focus = field;
                 self.wifi_caret_on = true;
                 self.host.start_caret_blink();
                 self.redraw_if_visible(engine, cfg, sys);
-                if from_keyboard {crate::accessibility::focus_control(self.host.hwnd,"WifiPwInput");}
             }
             QsAction::ToggleWifiPwReveal => {
                 self.wifi_pw_reveal = !self.wifi_pw_reveal;
@@ -5474,7 +4937,7 @@ impl QuickSettingsFlyout {
                 self.redraw_if_visible(engine, cfg, sys);
             }
             QsAction::SubmitWifiPassword => {
-                if let Some(ssid) = self.wifi_pw_ssid.clone() {
+                if let Some(WifiExpandedTarget::Network(ssid)) = self.wifi_expanded.clone() {
                     let net = sys.wifi_networks.iter().find(|n| n.ssid == ssid);
                     let auth = net.map(|n| n.auth_algo).unwrap_or(7);
                     let cipher = net.map(|n| n.cipher_algo).unwrap_or(4);
@@ -5493,6 +4956,75 @@ impl QuickSettingsFlyout {
                         });
                         self.redraw_if_visible(engine, cfg, sys);
                     }
+                }
+            }
+            QsAction::SubmitWifiEnterprise => {
+                if let Some(WifiExpandedTarget::Network(ssid)) = self.wifi_expanded.clone() {
+                    if self.wifi_user_text.trim().is_empty() || self.wifi_pw_text.is_empty() {
+                        self.wifi_pw_local_err = Some(wifi_error_text(
+                            &WifiConnectError::CredentialsRequired,
+                            Lang::resolve(cfg.language),
+                        ));
+                        self.redraw_if_visible(engine, cfg, sys);
+                    } else {
+                        let auth_algo = sys
+                            .wifi_networks
+                            .iter()
+                            .find(|n| n.ssid == ssid)
+                            .map(|n| n.auth_algo)
+                            .unwrap_or(6);
+                        self.wifi_pw_local_err = None;
+                        hub.send(ServiceCmd::ConnectWifiEnterprise {
+                            ssid,
+                            auth_algo,
+                            username: self.wifi_user_text.trim().to_string(),
+                            password: self.wifi_pw_text.clone(),
+                            auto_connect: self.wifi_pw_auto_connect,
+                        });
+                        self.redraw_if_visible(engine, cfg, sys);
+                    }
+                }
+            }
+            QsAction::SetWifiHiddenSec(sec) => {
+                self.wifi_hidden_sec = sec;
+                self.wifi_pw_local_err = None;
+                if sec == WifiHiddenSecurity::Open {
+                    self.wifi_input_focus = WifiInputField::HiddenSsid;
+                }
+                self.redraw_if_visible(engine, cfg, sys);
+            }
+            QsAction::SubmitWifiHidden => {
+                let ssid = self.wifi_hidden_ssid.trim().to_string();
+                if ssid.is_empty() || ssid.len() > 32 {
+                    self.wifi_pw_local_err = Some(wifi_error_text(
+                        &WifiConnectError::InvalidSsid,
+                        Lang::resolve(cfg.language),
+                    ));
+                    self.redraw_if_visible(engine, cfg, sys);
+                } else {
+                    let (auth, pass_opt) = match self.wifi_hidden_sec {
+                        WifiHiddenSecurity::Open => (1, None),
+                        WifiHiddenSecurity::Wpa2Psk => (7, Some(self.wifi_pw_text.clone())),
+                        WifiHiddenSecurity::Wpa3Sae => (9, Some(self.wifi_pw_text.clone())),
+                    };
+                    if let Some(p) = pass_opt.as_deref() {
+                        if !validate_wifi_passphrase(auth, 4, p) {
+                            self.wifi_pw_local_err = Some(wifi_error_text(
+                                &WifiConnectError::InvalidPasswordLength,
+                                Lang::resolve(cfg.language),
+                            ));
+                            self.redraw_if_visible(engine, cfg, sys);
+                            return QsSideEffect::None;
+                        }
+                    }
+                    self.wifi_pw_local_err = None;
+                    hub.send(ServiceCmd::ConnectHiddenWifi {
+                        ssid,
+                        security: self.wifi_hidden_sec,
+                        password: pass_opt,
+                        auto_connect: self.wifi_pw_auto_connect,
+                    });
+                    self.redraw_if_visible(engine, cfg, sys);
                 }
             }
             QsAction::CancelWifiPassword => {
@@ -5519,11 +5051,28 @@ impl QuickSettingsFlyout {
                 }
             }
             QsAction::ToggleMute => hub.send(ServiceCmd::ToggleMute),
+            QsAction::ToggleInputMute => hub.send(ServiceCmd::ToggleInputMute),
             QsAction::SetDefaultAudio(id, inp) => hub.send(ServiceCmd::SetDefaultAudio(id, inp)),
             QsAction::ToggleAppMute(id) => hub.send(ServiceCmd::ToggleAppMute(id)),
+            QsAction::MediaActivateSource => {
+                let side_effect = QsSideEffect::ActivateMediaSource {
+                    aumid: sys.media.source_aumid.clone(),
+                    app_name: sys.media.source_name.clone(),
+                    title: sys.media.title.clone(),
+                    artist: sys.media.artist.clone(),
+                };
+                self.hide();
+                return side_effect;
+            }
             QsAction::MediaPrev => hub.send(ServiceCmd::MediaPrev),
             QsAction::MediaPlayPause => hub.send(ServiceCmd::MediaPlayPause),
             QsAction::MediaNext => hub.send(ServiceCmd::MediaNext),
+            QsAction::MediaCycleSession(delta) => {
+                if matches!(self.active_slider, Some((QsAction::MediaSeek(_), _))) {
+                    self.active_slider = None;
+                }
+                hub.send(ServiceCmd::MediaCycleSession(delta));
+            }
             QsAction::ToggleEditMode => {
                 if self.edit_mode {
                     self.exit_edit_mode();
@@ -5547,7 +5096,11 @@ impl QuickSettingsFlyout {
             QsAction::ResetDefaultTiles => {
                 return QsSideEffect::TileOp(QsTileOp::Reset);
             }
-            QsAction::SetMasterVol | QsAction::SetAppVol(_) | QsAction::SetBrightness(_) => {}
+            QsAction::SetMasterVol
+            | QsAction::SetInputVol
+            | QsAction::SetAppVol(_)
+            | QsAction::SetBrightness(_)
+            | QsAction::MediaSeek(_) => {}
         }
         self.redraw_if_visible(engine, cfg, sys);
         QsSideEffect::None

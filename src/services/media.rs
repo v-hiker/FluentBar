@@ -35,6 +35,8 @@ pub(super) enum MediaCommand {
     PlayPause,
     Previous,
     Next,
+    Seek(u64),
+    CycleSession(i32),
 }
 
 enum Work {
@@ -73,8 +75,11 @@ impl MediaWorker {
                     match work {
                         Work::Refresh => queued_bg.store(false, Ordering::Release),
                         Work::Command(command) => {
+                            let need_delay = !matches!(command, MediaCommand::CycleSession(_));
                             reader.command(command);
-                            std::thread::sleep(Duration::from_millis(120));
+                            if need_delay {
+                                std::thread::sleep(Duration::from_millis(120));
+                            }
                         }
                     }
                     let next = reader.snapshot(visible_bg.load(Ordering::Acquire));
@@ -129,31 +134,154 @@ struct TrackKey {
 #[derive(Default)]
 struct MediaReader {
     manager: Option<SessionManager>,
+    selected_key: Option<(String, usize)>,
     artwork_track: Option<TrackKey>,
     artwork: Option<Arc<MediaArtwork>>,
     artwork_retry_at: Option<Instant>,
 }
 
+pub(crate) fn cycle_session_index(current: usize, count: usize, delta: i32) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    let step = delta.rem_euclid(count as i32) as usize;
+    (current + step) % count
+}
+
+pub(crate) fn seek_ticks_from_offset(start: i64, end: i64, offset_ms: u64) -> Option<i64> {
+    let span = end.checked_sub(start)?;
+    if span <= 0 {
+        return None;
+    }
+    let req = i128::from(offset_ms) * i128::from(TICKS_PER_MS);
+    let target = i128::from(start) + req.clamp(0, i128::from(span));
+    i64::try_from(target).ok()
+}
+
+fn session_is_meaningful(session: &Session) -> bool {
+    if let Ok(info) = session.GetPlaybackInfo() {
+        if matches!(
+            info.PlaybackStatus().ok(),
+            Some(PlaybackStatus::Playing | PlaybackStatus::Paused)
+        ) {
+            return true;
+        }
+    }
+    if let Some(props) = session
+        .TryGetMediaPropertiesAsync()
+        .ok()
+        .and_then(|op| op.get().ok())
+    {
+        let has_meta = props.Title().is_ok_and(|s| !s.is_empty())
+            || props.Artist().is_ok_and(|s| !s.is_empty())
+            || props.AlbumTitle().is_ok_and(|s| !s.is_empty());
+        if has_meta {
+            return true;
+        }
+    }
+    false
+}
+
 impl MediaReader {
-    fn session(&mut self) -> Option<Session> {
+    fn ensure_manager(&mut self) -> Option<&SessionManager> {
         if self.manager.is_none() {
             self.manager = SessionManager::RequestAsync().ok()?.get().ok();
         }
-        self.manager.as_ref()?.GetCurrentSession().ok()
+        self.manager.as_ref()
+    }
+
+    fn collect_sessions(&mut self) -> (Vec<(Session, (String, usize))>, usize) {
+        let Some(mgr) = self.ensure_manager() else {
+            return (Vec::new(), 0);
+        };
+        let current = mgr.GetCurrentSession().ok();
+        let current_aumid = current
+            .as_ref()
+            .and_then(|s| s.SourceAppUserModelId().ok())
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+
+        let mut raw_list: Vec<Session> = Vec::new();
+        if let Ok(list) = mgr.GetSessions() {
+            let n = list.Size().unwrap_or(0);
+            for i in 0..n {
+                if let Ok(s) = list.GetAt(i) {
+                    if session_is_meaningful(&s) {
+                        raw_list.push(s);
+                    }
+                }
+            }
+        }
+        if raw_list.is_empty() {
+            if let Some(cur) = current {
+                raw_list.push(cur);
+            }
+        }
+        if raw_list.is_empty() {
+            self.selected_key = None;
+            return (Vec::new(), 0);
+        }
+
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut keyed = Vec::with_capacity(raw_list.len());
+        for s in raw_list {
+            let aumid = s
+                .SourceAppUserModelId()
+                .map(|id| id.to_string())
+                .unwrap_or_default();
+            let seq = counts.entry(aumid.clone()).or_insert(0);
+            let key = (aumid, *seq);
+            *seq += 1;
+            keyed.push((s, key));
+        }
+
+        let idx = if let Some(sel) = &self.selected_key {
+            if let Some(pos) = keyed.iter().position(|(_, k)| k == sel) {
+                pos
+            } else {
+                self.selected_key = None;
+                keyed
+                    .iter()
+                    .position(|(_, (id, _))| !current_aumid.is_empty() && id == &current_aumid)
+                    .unwrap_or(0)
+            }
+        } else {
+            keyed
+                .iter()
+                .position(|(_, (id, _))| !current_aumid.is_empty() && id == &current_aumid)
+                .unwrap_or(0)
+        };
+        (keyed, idx)
+    }
+
+    fn session(&mut self) -> Option<(Session, usize, usize)> {
+        let (mut sessions, idx) = self.collect_sessions();
+        let count = sessions.len();
+        if count == 0 {
+            return None;
+        }
+        let (session, key) = sessions.swap_remove(idx);
+        if self.selected_key.is_some() {
+            self.selected_key = Some(key);
+        }
+        Some((session, idx, count))
     }
 
     fn snapshot(&mut self, visible: bool) -> MediaInfo {
         let mut media = MediaInfo::default();
-        let Some(session) = self.session() else {
+        let Some((session, session_idx, session_count)) = self.session() else {
             self.artwork_track = None;
             self.artwork = None;
             self.artwork_retry_at = None;
             return media;
         };
+        media.session_index = session_idx;
+        media.session_count = session_count;
         let source = session
             .SourceAppUserModelId()
             .map(|id| id.to_string())
             .unwrap_or_default();
+        media.source_aumid = source.clone();
         if !source.is_empty() {
             media.source_name = notifications::resolve_app_display_name(&source);
         }
@@ -173,6 +301,7 @@ impl MediaReader {
                     .unwrap_or(false);
                 media.can_previous = controls.IsPreviousEnabled().unwrap_or(false);
                 media.can_next = controls.IsNextEnabled().unwrap_or(false);
+                media.can_seek = controls.IsPlaybackPositionEnabled().unwrap_or(false);
             }
         }
         if let Some(props) = session
@@ -228,10 +357,32 @@ impl MediaReader {
     }
 
     fn command(&mut self, command: MediaCommand) {
-        let Some(session) = self.session() else {
+        if let MediaCommand::CycleSession(delta) = command {
+            let (sessions, idx) = self.collect_sessions();
+            if !sessions.is_empty() {
+                let next_idx = cycle_session_index(idx, sessions.len(), delta);
+                self.selected_key = Some(sessions[next_idx].1.clone());
+            }
+            return;
+        }
+        let Some((session, _, _)) = self.session() else {
             return;
         };
         let request = match command {
+            MediaCommand::CycleSession(_) => return,
+            MediaCommand::Seek(offset_ms) => {
+                let Ok(timeline) = session.GetTimelineProperties() else {
+                    return;
+                };
+                let (Ok(start), Ok(end)) = (timeline.StartTime(), timeline.EndTime()) else {
+                    return;
+                };
+                let Some(target) = seek_ticks_from_offset(start.Duration, end.Duration, offset_ms)
+                else {
+                    return;
+                };
+                session.TryChangePlaybackPositionAsync(target)
+            }
             MediaCommand::Previous => session.TrySkipPreviousAsync(),
             MediaCommand::Next => session.TrySkipNextAsync(),
             MediaCommand::PlayPause => {
@@ -403,9 +554,13 @@ fn media_changed(before: &MediaInfo, after: &MediaInfo, now: Instant) -> bool {
         || before.artist != after.artist
         || before.album != after.album
         || before.source_name != after.source_name
+        || before.source_aumid != after.source_aumid
+        || before.session_index != after.session_index
+        || before.session_count != after.session_count
         || before.can_play_pause != after.can_play_pause
         || before.can_previous != after.can_previous
         || before.can_next != after.can_next
+        || before.can_seek != after.can_seek
         || match (&before.artwork, &after.artwork) {
             (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
             (None, None) => false,
@@ -473,5 +628,19 @@ mod tests {
             ..refreshed
         };
         assert!(media_changed(&previous, &sought, next));
+    }
+
+    #[test]
+    fn session_cycling_and_seek_ticks_clamp_properly() {
+        assert_eq!(cycle_session_index(0, 3, 1), 1);
+        assert_eq!(cycle_session_index(0, 3, -1), 2);
+        assert_eq!(cycle_session_index(2, 3, 1), 0);
+        assert_eq!(cycle_session_index(0, 1, -1), 0);
+
+        let start = 5_000 * TICKS_PER_MS;
+        let end = 65_000 * TICKS_PER_MS;
+        assert_eq!(seek_ticks_from_offset(start, end, 10_000), Some(15_000 * TICKS_PER_MS));
+        assert_eq!(seek_ticks_from_offset(start, end, 999_999), Some(end));
+        assert_eq!(seek_ticks_from_offset(start, start, 1_000), None);
     }
 }

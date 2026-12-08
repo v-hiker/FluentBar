@@ -46,7 +46,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
     DeregisterShellHookWindow, DestroyWindow, EndMenu, EnumThreadWindows, GetAncestor, GetClassNameW, GetCursorPos,
@@ -75,7 +77,7 @@ use crate::config::{
 };
 use crate::flyouts::calendar::{lunar_day_label, lunar_full_string, solar_to_lunar};
 use crate::flyouts::context_menu::{
-    ContextMenuAction, ContextMenuEntry, ContextMenuRequest, MenuIcon,
+    ContextMenuAction, ContextMenuEntry, ContextMenuRequest, FluentPanel, MenuIcon,
 };
 use crate::i18n::{strings, Lang};
 use crate::native::{
@@ -270,6 +272,7 @@ pub enum BarCommand {
         entry: Box<TaskbarEntry>,
         icon_screen_rect: RECT,
         shift: bool,
+        run_as_admin: bool,
         previous: Option<(isize, Instant)>,
     },
     RefitMaximizedWorkarea,
@@ -337,6 +340,8 @@ struct BarViewState {
     last_backdrop_sample_at: Option<Instant>,
     backdrop_resample_requested: bool,
     overlay_rgn_rects: Option<Option<Vec<RECT>>>,
+    overlay_rgn_hover_envelope: bool,
+    apps_lane_clip_px: Option<(i32, i32)>,
     icon_protrusions: Vec<RECT>,
     tooltip_protrusions: Vec<RECT>,
     overlay_hwnd: HWND,
@@ -384,6 +389,7 @@ struct BarViewState {
     suppress_lbutton_up_until: Option<Instant>,
     suppress_mbutton_up_until: Option<Instant>,
     last_frame: Instant,
+    dt_carry_sec: f32,
     needs_render: bool,
     attention_animating: bool,
     first_frame_presented: bool,

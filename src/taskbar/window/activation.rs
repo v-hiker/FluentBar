@@ -877,6 +877,7 @@ impl TaskbarManager {
         entry: &TaskbarEntry,
         icon_screen_rect: RECT,
         shift: bool,
+        run_as_admin: bool,
         previous: Option<(isize, Instant)>,
     ) {
         let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
@@ -886,6 +887,22 @@ impl TaskbarManager {
         let prev_fg_opt = self.resolve_prev_fg_for_slot_click(entry);
         self.fg_before_bar_click = None;
         self.app_overflow_prev_fg = None;
+        if run_as_admin {
+            self.finish_window_transition();
+            self.last_explicit_activate = None;
+            self.note_user_launched_entry(entry);
+            let admin_target = Self::best_entry_file_path(entry)
+                .filter(|p| !p.to_ascii_lowercase().starts_with("appsfolder:"));
+            if let Some(target) = admin_target {
+                let _ = crate::native::shell_run_as_admin(&target);
+            } else if entry.windows.is_empty() {
+                launch_pinned_entry(entry);
+            } else {
+                launch_new_instance(entry);
+            }
+            self.queue_window_list_refresh();
+            return;
+        }
         if shift {
             self.finish_window_transition();
             self.last_explicit_activate = None;
@@ -1031,8 +1048,9 @@ impl TaskbarManager {
                     entry,
                     icon_screen_rect,
                     shift,
+                    run_as_admin,
                 } => {
-                    self.activate_taskbar_entry(&entry, icon_screen_rect, shift, None);
+                    self.activate_taskbar_entry(&entry, icon_screen_rect, shift, run_as_admin, None);
                     need_render = true;
                 }
                 AppOverflowAction::LaunchNewInstance(entry) => {

@@ -51,8 +51,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, GetDIBits,
@@ -885,13 +885,50 @@ pub struct DCompSurface {
     dcomp_device: IDCompositionDevice,
 }
 
+unsafe fn create_composition_swap_chain(
+    factory: &IDXGIFactory2,
+    device: &IDXGIDevice,
+    width: u32,
+    height: u32,
+    buffer_count: u32,
+) -> windows::core::Result<IDXGISwapChain1> {
+    let mut desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: width.max(1),
+        Height: height.max(1),
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Stereo: false.into(),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: buffer_count.clamp(2, 3),
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+        Flags: 0,
+    };
+    if let Ok(sc) = factory.CreateSwapChainForComposition(device, &desc, None) {
+        return Ok(sc);
+    }
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    factory.CreateSwapChainForComposition(device, &desc, None)
+}
+
 impl DCompSurface {
     pub fn new(engine: &RenderEngine, hwnd: HWND, width: i32, height: i32) -> windows::core::Result<Self> {
-        Self::new_with_opts(engine, hwnd, width, height, true, 2)
+        Self::new_with_opts(engine, hwnd, width, height, true, 3)
     }
 
     pub fn new_popup(engine: &RenderEngine, hwnd: HWND, width: i32, height: i32) -> windows::core::Result<Self> {
         Self::new_with_opts(engine, hwnd, width, height, true, 2)
+    }
+
+    pub fn new_popup_buffered(
+        engine: &RenderEngine,
+        hwnd: HWND,
+        width: i32,
+        height: i32,
+        buffer_count: u32,
+    ) -> windows::core::Result<Self> {
+        Self::new_with_opts(engine, hwnd, width, height, true, buffer_count)
     }
 
     pub fn new_with_z(
@@ -916,23 +953,12 @@ impl DCompSurface {
         let h = height.max(1) as u32;
         let buffer_count = buffer_count.clamp(2, 3);
         unsafe {
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: w,
-                Height: h,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: false.into(),
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: buffer_count,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
-            };
-            let swap_chain = engine.dxgi_factory.CreateSwapChainForComposition(
+            let swap_chain = create_composition_swap_chain(
+                &engine.dxgi_factory,
                 &engine.dxgi_device,
-                &desc,
-                None,
+                w,
+                h,
+                buffer_count,
             )?;
             let dc = engine.d2d_device.CreateDeviceContext(Default::default())?;
             let brush = dc.CreateSolidColorBrush(&Rgba::new(255, 255, 255, 1.0).to_d2d(), None)?;
@@ -990,27 +1016,18 @@ impl DCompSurface {
                     .map(|d| d.GetDeviceRemovedReason().is_err())
                     .unwrap_or(true);
 
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: self.width.max(1) as u32,
-                Height: self.height.max(1) as u32,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: false.into(),
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: self.buffer_count,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
-            };
-
             let swap_res = if device_lost {
                 Err(windows::core::Error::from_hresult(
                     cause.unwrap_or(windows::core::HRESULT(-2005270523)),
                 ))
             } else {
-                self.dxgi_factory
-                    .CreateSwapChainForComposition(&self.dxgi_device, &desc, None)
+                create_composition_swap_chain(
+                    &self.dxgi_factory,
+                    &self.dxgi_device,
+                    self.width.max(1) as u32,
+                    self.height.max(1) as u32,
+                    self.buffer_count,
+                )
             };
 
             match swap_res {
@@ -1069,7 +1086,13 @@ impl DCompSurface {
                     let brush = dc.CreateSolidColorBrush(&Rgba::new(255, 255, 255, 1.0).to_d2d(), None)?;
                     let acrylic_noise_brush = create_acrylic_noise_brush(&dc);
                     let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
-                    let swap_chain = dxgi_factory.CreateSwapChainForComposition(&dxgi_device, &desc, None)?;
+                    let swap_chain = create_composition_swap_chain(
+                        &dxgi_factory,
+                        &dxgi_device,
+                        self.width.max(1) as u32,
+                        self.height.max(1) as u32,
+                        self.buffer_count,
+                    )?;
                     let visual = dcomp_device.CreateVisual()?;
                     visual.SetContent(&swap_chain)?;
                     // Release old same-HWND same-layer DirectComposition target before binding the new device target
@@ -1179,7 +1202,7 @@ impl DCompSurface {
         self.draw_bar_material_ex(x, y, w, h, r, tint, pal, material, mica_wp, mica_crop_in_mon, None);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn draw_bar_material_ex(
         &self,
         x: f32,
@@ -1299,6 +1322,17 @@ impl DCompSurface {
             self.needs_recover_redraw = true;
             self.bind_backbuffer()
         }
+    }
+
+    /// Ensures the swapchain backs at least `min_width x min_height` without shrinking,
+    /// avoiding DXGI `ResizeBuffers` reallocations during width/height animations.
+    pub fn ensure_capacity(&mut self, min_width: i32, min_height: i32) -> windows::core::Result<()> {
+        let w = min_width.max(1);
+        let h = min_height.max(1);
+        if self.width >= w && self.height >= h {
+            return Ok(());
+        }
+        self.resize(self.width.max(w), self.height.max(h))
     }
 
     /// Shrinks dormant hidden popup swap-chains down to 1×1 to release GPU/shared memory while hidden.
@@ -3996,7 +4030,7 @@ pub fn draw_atrium_dock_glass_ex(
     );
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct DockSurfaceCacheKey {
     bar_w_px: u32,
     bar_h_px: u32,
@@ -4009,12 +4043,13 @@ struct DockSurfaceCacheKey {
     shadow_strength_bits: u32,
     highlight_bits: u32,
     dark: bool,
+    docked_edge: Option<BarEdge>,
     mica_key: Option<String>,
     mica_crop_bits: Option<[u32; 6]>,
     device_gen: u64,
 }
 
-/// Caches one floating dock's shadow and glass plate for its surface's device generation.
+/// Caches a floating dock or docked taskbar's glass plate (and dock shadow) for its surface's device generation.
 #[derive(Default)]
 pub struct DockSurfaceCache {
     key: Option<DockSurfaceCacheKey>,
@@ -4055,10 +4090,92 @@ impl DockSurfaceCache {
         mica_crop_in_mon: Option<(D2D_RECT_F, f32, f32)>,
         noise_brush: Option<&ID2D1BitmapBrush1>,
     ) {
-        const PAD_L: f32 = 14.0;
-        const PAD_T: f32 = 14.0;
-        const PAD_R: f32 = 14.0;
-        const PAD_B: f32 = 20.0;
+        self.draw_inner(
+            dc,
+            dpi_scale,
+            device_gen,
+            x,
+            y,
+            w,
+            h,
+            r,
+            tint,
+            pal,
+            material,
+            shadow_strength,
+            highlight_strength,
+            mica_wp,
+            mica_crop_in_mon,
+            noise_brush,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_docked(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        dpi_scale: f32,
+        device_gen: u64,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        tint: Rgba,
+        pal: &ThemePalette,
+        material: BackdropMaterial,
+        mica_wp: Option<&MicaWallpaperCache>,
+        mica_crop_in_mon: Option<(D2D_RECT_F, f32, f32)>,
+        noise_brush: Option<&ID2D1BitmapBrush1>,
+        docked_edge: BarEdge,
+    ) {
+        self.draw_inner(
+            dc,
+            dpi_scale,
+            device_gen,
+            x,
+            y,
+            w,
+            h,
+            0.0,
+            tint,
+            pal,
+            material,
+            0.0,
+            pal.glass_highlight,
+            mica_wp,
+            mica_crop_in_mon,
+            noise_brush,
+            Some(docked_edge),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_inner(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        dpi_scale: f32,
+        device_gen: u64,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        tint: Rgba,
+        pal: &ThemePalette,
+        material: BackdropMaterial,
+        shadow_strength: f32,
+        highlight_strength: f32,
+        mica_wp: Option<&MicaWallpaperCache>,
+        mica_crop_in_mon: Option<(D2D_RECT_F, f32, f32)>,
+        noise_brush: Option<&ID2D1BitmapBrush1>,
+        docked_edge: Option<BarEdge>,
+    ) {
+        let (pad_l, pad_t, pad_r, pad_b) = if docked_edge.is_some() {
+            (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        } else {
+            (14.0f32, 14.0f32, 14.0f32, 20.0f32)
+        };
 
         let scale = dpi_scale.max(1.0);
         let bar_w_px = (w * scale).round().max(1.0) as u32;
@@ -4083,6 +4200,7 @@ impl DockSurfaceCache {
             shadow_strength_bits: shadow_strength.to_bits(),
             highlight_bits: highlight_strength.to_bits(),
             dark: pal.text_primary.r > 0.5,
+            docked_edge,
             mica_key,
             mica_crop_bits,
             device_gen,
@@ -4090,10 +4208,10 @@ impl DockSurfaceCache {
 
         if self.key.as_ref() != Some(&key) || self.bitmap.is_none() {
             self.invalidate();
-            let pad_l_px = (PAD_L * scale).ceil() as u32;
-            let pad_t_px = (PAD_T * scale).ceil() as u32;
-            let pad_r_px = (PAD_R * scale).ceil() as u32;
-            let pad_b_px = (PAD_B * scale).ceil() as u32;
+            let pad_l_px = (pad_l * scale).ceil() as u32;
+            let pad_t_px = (pad_t * scale).ceil() as u32;
+            let pad_r_px = (pad_r * scale).ceil() as u32;
+            let pad_b_px = (pad_b * scale).ceil() as u32;
             let tex_w = bar_w_px.saturating_add(pad_l_px).saturating_add(pad_r_px).max(1);
             let tex_h = bar_h_px.saturating_add(pad_t_px).saturating_add(pad_b_px).max(1);
             let pad_l_dip = pad_l_px as f32 / scale;
@@ -4120,10 +4238,40 @@ impl DockSurfaceCache {
                 off_dc.SetDpi(dpi, dpi);
                 off_dc.BeginDraw();
                 off_dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-                draw_atrium_dock_glass_ex(
-                    &off_dc, pad_l_dip, pad_t_dip, w, h, r, tint, pal, material,
-                    shadow_strength, highlight_strength, mica_wp, mica_crop_in_mon, noise_brush,
-                );
+                if let Some(edge) = docked_edge {
+                    draw_bar_material_surface_ex(
+                        &off_dc,
+                        pad_l_dip,
+                        pad_t_dip,
+                        w,
+                        h,
+                        r,
+                        tint,
+                        pal,
+                        material,
+                        mica_wp,
+                        mica_crop_in_mon,
+                        noise_brush,
+                        Some(edge),
+                    );
+                } else {
+                    draw_atrium_dock_glass_ex(
+                        &off_dc,
+                        pad_l_dip,
+                        pad_t_dip,
+                        w,
+                        h,
+                        r,
+                        tint,
+                        pal,
+                        material,
+                        shadow_strength,
+                        highlight_strength,
+                        mica_wp,
+                        mica_crop_in_mon,
+                        noise_brush,
+                    );
+                }
                 let end_ok = off_dc.EndDraw(None, None).is_ok();
                 off_dc.SetTarget(None);
                 clear_dc_render_caches(&off_dc);
@@ -4144,6 +4292,22 @@ impl DockSurfaceCache {
             let top = y - self.pad_t_dip;
             let dst = D2D_RECT_F { left, top, right: left + self.tex_w_dip, bottom: top + self.tex_h_dip };
             unsafe { dc.DrawBitmap(bmp, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None) };
+        } else if let Some(edge) = docked_edge {
+            draw_bar_material_surface_ex(
+                dc,
+                x,
+                y,
+                w,
+                h,
+                r,
+                tint,
+                pal,
+                material,
+                mica_wp,
+                mica_crop_in_mon,
+                noise_brush,
+                Some(edge),
+            );
         } else {
             draw_atrium_dock_glass_ex(
                 dc, x, y, w, h, r, tint, pal, material, shadow_strength, highlight_strength,
@@ -7963,12 +8127,39 @@ mod tests {
         drop(s1);
 
         let mut s2 = DCompSurface::new_popup(&engine, _g1.0, 240, 48).expect("s2 after s1 drop");
+        assert!(s2.ensure_capacity(120, 40).is_ok());
+        assert_eq!((s2.width, s2.height), (240, 48));
+        assert!(!s2.needs_recover_redraw);
         s2.begin_draw(1.0);
         s2.fast_fill_rect(0.0, 0.0, 100.0, 20.0, Rgba::new(40, 50, 60, 0.8));
         s2.end_and_present().expect("s2 present");
         drop(s2);
 
         clear_render_thread_caches();
+    }
+
+    #[test]
+    fn dock_surface_cache_key_distinguishes_docked_edges_and_floating() {
+        let pal = ThemePalette::for_mode(true, 0.4, BackdropMaterial::LiquidGlass);
+        let mk = |edge: Option<BarEdge>| DockSurfaceCacheKey {
+            bar_w_px: 3840,
+            bar_h_px: 96,
+            scale_bits: 2.0f32.to_bits(),
+            r_bits: 0.0f32.to_bits(),
+            material: BackdropMaterial::LiquidGlass,
+            tint: rgba_bits(pal.bar_tint),
+            border: rgba_bits(pal.border),
+            liquid_specular: pal.liquid_specular,
+            shadow_strength_bits: 0.0f32.to_bits(),
+            highlight_bits: pal.glass_highlight.to_bits(),
+            dark: true,
+            docked_edge: edge,
+            mica_key: None,
+            mica_crop_bits: None,
+            device_gen: 0,
+        };
+        assert_ne!(mk(None), mk(Some(BarEdge::Bottom)));
+        assert_ne!(mk(Some(BarEdge::Bottom)), mk(Some(BarEdge::Top)));
     }
 
     #[test]

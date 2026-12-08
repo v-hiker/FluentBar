@@ -456,17 +456,6 @@ pub(crate) fn compute_overlay_clip_rects(
     Some(rects)
 }
 
-pub(super) fn compute_overlay_clip_rects_for_bar(bar: &BarViewState, cfg: &Config) -> Option<Vec<RECT>> {
-    let base_rc = compute_overlay_base_clip_rect(bar, cfg);
-    compute_overlay_clip_rects(
-        base_rc,
-        &bar.icon_protrusions,
-        &bar.tooltip_protrusions,
-        bar.ov_w,
-        bar.ov_h,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compute_resting_proxy_apps_px(
     group_left: f32,
@@ -538,14 +527,180 @@ pub(crate) fn is_cursor_outside_bar_interactive_area(
     })
 }
 
+pub(crate) fn region_rects_contain_all(applied: &[RECT], required: &[RECT]) -> bool {
+    required.iter().all(|req| {
+        applied.iter().any(|app| {
+            app.left <= req.left
+                && app.top <= req.top
+                && app.right >= req.right
+                && app.bottom >= req.bottom
+        })
+    })
+}
+
+pub(crate) fn compute_hover_headroom_envelope(
+    base_rc: RECT,
+    lane_px: Option<(i32, i32)>,
+    icon_protrusions: &[RECT],
+    bar_edge: BarEdge,
+    ov_w: i32,
+    ov_h: i32,
+) -> Option<RECT> {
+    if ov_w <= 0 || ov_h <= 0 {
+        return None;
+    }
+    let (mut left, mut right) = lane_px.unwrap_or((base_rc.left, base_rc.right));
+    for rc in icon_protrusions {
+        left = left.min(rc.left);
+        right = right.max(rc.right);
+    }
+    left = left.clamp(0, ov_w);
+    right = right.clamp(0, ov_w);
+    // Include base_rc vertically so icon rects that straddle the bar rim are contained by a single rect.
+    let (top, bottom) = if bar_edge == BarEdge::Top {
+        (base_rc.top.clamp(0, ov_h), ov_h)
+    } else {
+        (0, base_rc.bottom.clamp(0, ov_h))
+    };
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(RECT {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+pub(crate) fn merge_protrusions_padded(
+    rects: &[RECT],
+    pad_px: i32,
+    ov_w: i32,
+    ov_h: i32,
+) -> Option<RECT> {
+    if rects.is_empty() || ov_w <= 0 || ov_h <= 0 {
+        return None;
+    }
+    let mut left = i32::MAX;
+    let mut top = i32::MAX;
+    let mut right = i32::MIN;
+    let mut bottom = i32::MIN;
+    for rc in rects {
+        left = left.min(rc.left);
+        top = top.min(rc.top);
+        right = right.max(rc.right);
+        bottom = bottom.max(rc.bottom);
+    }
+    let pad = pad_px.max(0);
+    let clamped = RECT {
+        left: left.saturating_sub(pad).clamp(0, ov_w),
+        top: top.saturating_sub(pad).clamp(0, ov_h),
+        right: right.saturating_add(pad).clamp(0, ov_w),
+        bottom: bottom.saturating_add(pad).clamp(0, ov_h),
+    };
+    if clamped.right <= clamped.left || clamped.bottom <= clamped.top {
+        None
+    } else {
+        Some(clamped)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_overlay_clip_region(
+    applied: Option<&Option<Vec<RECT>>>,
+    applied_was_hover_env: bool,
+    base_rc: Option<RECT>,
+    icon_protrusions: &[RECT],
+    tooltip_protrusions: &[RECT],
+    lane_px: Option<(i32, i32)>,
+    bar_edge: BarEdge,
+    ov_w: i32,
+    ov_h: i32,
+    hover_active: bool,
+) -> Option<(Option<Vec<RECT>>, bool)> {
+    let required = compute_overlay_clip_rects(base_rc, icon_protrusions, tooltip_protrusions, ov_w, ov_h);
+    let Some(req_rects) = required else {
+        return if applied == Some(&None) {
+            None
+        } else {
+            Some((None, false))
+        };
+    };
+    let brc = base_rc?;
+    let has_protrusions = !icon_protrusions.is_empty() || !tooltip_protrusions.is_empty();
+    if !has_protrusions {
+        return if applied == Some(&Some(req_rects.clone())) && !applied_was_hover_env {
+            None
+        } else {
+            Some((Some(req_rects), false))
+        };
+    }
+
+    if hover_active {
+        if let Some(Some(app)) = applied {
+            if applied_was_hover_env && region_rects_contain_all(app, &req_rects) {
+                return None;
+            }
+        }
+        let mut extra_icons = Vec::new();
+        if let Some(env) =
+            compute_hover_headroom_envelope(brc, lane_px, icon_protrusions, bar_edge, ov_w, ov_h)
+        {
+            extra_icons.push(env);
+        }
+        let mut extra_tips = Vec::new();
+        if let Some(tip_env) = merge_protrusions_padded(tooltip_protrusions, 4, ov_w, ov_h) {
+            extra_tips.push(tip_env);
+        }
+        let next = compute_overlay_clip_rects(Some(brc), &extra_icons, &extra_tips, ov_w, ov_h)
+            .unwrap_or(req_rects);
+        return Some((Some(next), true));
+    }
+
+    if !applied_was_hover_env {
+        if let Some(Some(app)) = applied {
+            if region_rects_contain_all(app, &req_rects) {
+                return None;
+            }
+        }
+    }
+
+    let mut extra_icons = Vec::new();
+    if let Some(icon_env) = merge_protrusions_padded(icon_protrusions, 6, ov_w, ov_h) {
+        extra_icons.push(icon_env);
+    }
+    let mut extra_tips = Vec::new();
+    if let Some(tip_env) = merge_protrusions_padded(tooltip_protrusions, 4, ov_w, ov_h) {
+        extra_tips.push(tip_env);
+    }
+    let next = compute_overlay_clip_rects(Some(brc), &extra_icons, &extra_tips, ov_w, ov_h)
+        .unwrap_or(req_rects);
+    Some((Some(next), false))
+}
+
 pub(super) fn sync_overlay_clip_region_for_bar(bar: &mut BarViewState, cfg: &Config) {
     if bar.overlay_hwnd.0.is_null() {
         return;
     }
-    let target_rgn = compute_overlay_clip_rects_for_bar(bar, cfg);
-    if bar.overlay_rgn_rects.as_ref() == Some(&target_rgn) {
+    let hover_active = bar.cursor_local.is_some()
+        || bar.drag_active
+        || bar.tray_drag_active
+        || bar.ctx_locked_cursor_x.is_some();
+    let Some((target_rgn, next_hover_env)) = plan_overlay_clip_region(
+        bar.overlay_rgn_rects.as_ref(),
+        bar.overlay_rgn_hover_envelope,
+        compute_overlay_base_clip_rect(bar, cfg),
+        &bar.icon_protrusions,
+        &bar.tooltip_protrusions,
+        bar.apps_lane_clip_px,
+        cfg.bar_edge,
+        bar.ov_w,
+        bar.ov_h,
+        hover_active,
+    ) else {
         return;
-    }
+    };
     unsafe {
         match target_rgn {
             Some(ref rects) => {
@@ -580,6 +735,7 @@ pub(super) fn sync_overlay_clip_region_for_bar(bar: &mut BarViewState, cfg: &Con
         }
     }
     bar.overlay_rgn_rects = Some(target_rgn);
+    bar.overlay_rgn_hover_envelope = next_hover_env;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

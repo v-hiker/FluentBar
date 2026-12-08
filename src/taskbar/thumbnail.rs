@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, IsWindow,
     KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SetCursor, SetTimer, SetWindowPos,
     ShowWindow, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_SHOWWINDOW,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SW_HIDE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
     WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
@@ -130,6 +130,8 @@ struct ThumbSlot {
     thumb_rect: HitRect,
     title: String,
     thumb_handle: isize,
+    src_size: Option<SIZE>,
+    src_crop: Option<Option<RECT>>,
 }
 
 #[derive(Clone, Copy)]
@@ -303,6 +305,8 @@ pub struct ThumbnailPopup {
     anim_x: Spring,
     anim_w: Spring,
     last_anim_tick: Option<Instant>,
+    refresh_hz: u32,
+    dt_carry_sec: f32,
     cur_win_x: i32,
     cur_win_y: i32,
     cur_win_w: i32,
@@ -440,6 +444,8 @@ impl ThumbnailPopup {
                 anim_x: Spring::new(0.0, 0.12, 0.0),
                 anim_w: Spring::new(240.0, 0.12, 0.0),
                 last_anim_tick: None,
+                refresh_hz: crate::native::max_display_refresh_hz(),
+                dt_carry_sec: 0.0,
                 cur_win_x: 0,
                 cur_win_y: 0,
                 cur_win_w: 0,
@@ -910,6 +916,8 @@ impl ThumbnailPopup {
                     thumb_rect,
                     title: w.title.clone(),
                     thumb_handle: 0,
+                    src_size: None,
+                    src_crop: None,
                 });
             }
         } else {
@@ -920,8 +928,11 @@ impl ThumbnailPopup {
                 self.slots[i].card_rect = card_rect;
                 self.slots[i].close_rect = close_rect;
                 self.slots[i].thumb_rect = thumb_rect;
+                self.slots[i].src_size = None;
+                self.slots[i].src_crop = None;
             }
         }
+        self.refresh_hz = crate::native::max_display_refresh_hz();
         let was_animating = self.is_animating();
         let smooth_switch = was_visible
             && prev_bounds == screen_bounds
@@ -935,6 +946,7 @@ impl ThumbnailPopup {
             if !was_animating {
                 self.anim_x.snap(self.cur_win_x as f32);
                 self.anim_w.snap(self.cur_win_w as f32);
+                self.dt_carry_sec = 0.0;
             }
             self.anim_x.set_target(px as f32);
             self.anim_w.set_target(total_w as f32);
@@ -943,6 +955,7 @@ impl ThumbnailPopup {
             self.anim_x.snap(px as f32);
             self.anim_w.snap(total_w as f32);
             self.last_anim_tick = None;
+            self.dt_carry_sec = 0.0;
         }
         let draw_w = self.anim_w.value.round().max(1.0) as i32;
         let draw_x = clamp_thumb_x(self.anim_x.value.round() as i32, draw_w, screen_bounds, pad_x);
@@ -950,7 +963,11 @@ impl ThumbnailPopup {
         self.cur_win_y = self.target_win_y;
         self.cur_win_w = draw_w;
         self.cur_win_h = self.target_win_h;
-        let _ = self.surface.resize(draw_w, total_h);
+        if smooth_switch {
+            let _ = self.surface.ensure_capacity(draw_w.max(total_w), total_h);
+        } else {
+            let _ = self.surface.resize(draw_w, total_h);
+        }
         self.sync_slot_dwm_thumbnails();
 
         if !self.redraw_cards() && !self.visible {
@@ -983,7 +1000,8 @@ impl ThumbnailPopup {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             if !self.list_mode {
-                Self::update_all_dwm_thumbnails(&self.slots, scale, self.active_x_scale(), draw_w);
+                let x_scale = self.active_x_scale();
+                Self::update_all_dwm_thumbnails(&mut self.slots, scale, x_scale, draw_w);
             }
         }
         self.visible = true;
@@ -999,11 +1017,20 @@ impl ThumbnailPopup {
     pub fn tick_vsync(&mut self) -> bool {
         if !self.is_animating() {
             self.last_anim_tick = None;
+            self.dt_carry_sec = 0.0;
             return false;
         }
         let now = Instant::now();
-        let dt = self.last_anim_tick.replace(now)
-            .map_or(0.016, |last| now.duration_since(last).as_secs_f32().clamp(0.001, 0.033));
+        let dt = match self.last_anim_tick.replace(now) {
+            Some(last) => {
+                let raw_dt = now.duration_since(last).as_secs_f32();
+                crate::render::motion::pace_vsync_dt(raw_dt, self.refresh_hz, &mut self.dt_carry_sec)
+            }
+            None => {
+                self.dt_carry_sec = 0.0;
+                (1.0 / (self.refresh_hz.clamp(30, 500) as f32)).clamp(0.002, 0.033)
+            }
+        };
         for spring in [&mut self.anim_x, &mut self.anim_w] {
             spring.step(dt);
             if (spring.value - spring.target).abs() < 0.45 && spring.velocity.abs() < 15.0 {
@@ -1024,7 +1051,7 @@ impl ThumbnailPopup {
         if size_changed || pos_changed {
             let _lock = enter_wndproc_lock(&THUMB_LOCK);
             if size_changed {
-                let _ = self.surface.resize(next_w, self.cur_win_h);
+                let _ = self.surface.ensure_capacity(next_w, self.cur_win_h);
                 self.backdrop.sync_from_params(
                     self.hwnd,
                     self.last_dark,
@@ -1044,16 +1071,18 @@ impl ThumbnailPopup {
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd, HWND_TOPMOST, next_x, self.cur_win_y, next_w, self.cur_win_h,
-                    SWP_NOACTIVATE | sizing,
+                    SWP_NOACTIVATE | SWP_NOZORDER | sizing,
                 );
                 if size_changed && !self.list_mode {
-                    Self::update_all_dwm_thumbnails(&self.slots, self.scale, self.active_x_scale(), next_w);
+                    let x_scale = self.active_x_scale();
+                    Self::update_all_dwm_thumbnails(&mut self.slots, self.scale, x_scale, next_w);
                 }
             }
         }
         let animating = self.is_animating();
         if !animating {
             self.last_anim_tick = None;
+            self.dt_carry_sec = 0.0;
         }
         animating
     }
@@ -1080,7 +1109,7 @@ impl ThumbnailPopup {
         }
     }
 
-    unsafe fn update_all_dwm_thumbnails(slots: &[ThumbSlot], scale: f32, x_scale: f32, max_w_px: i32) {
+    unsafe fn update_all_dwm_thumbnails(slots: &mut [ThumbSlot], scale: f32, x_scale: f32, max_w_px: i32) {
         for slot in slots {
             if slot.thumb_handle == 0 {
                 continue;
@@ -1093,25 +1122,41 @@ impl ThumbnailPopup {
             if avail_h < 1 {
                 continue;
             }
-            let src_sz = DwmQueryThumbnailSourceSize(slot.thumb_handle)
-                .unwrap_or(SIZE { cx: avail_w, cy: avail_h });
-
-            let target = HWND(slot.hwnd as *mut _);
-            let mut win_rc = RECT::default();
-            let mut crop_opt = None;
-            if GetWindowRect(target, &mut win_rc).is_ok() {
-                let mut ext_rc = win_rc;
-                if DwmGetWindowAttribute(
-                    target,
-                    DWMWA_EXTENDED_FRAME_BOUNDS,
-                    &mut ext_rc as *mut _ as *mut _,
-                    std::mem::size_of::<RECT>() as u32,
-                )
-                .is_ok()
-                {
-                    crop_opt = compute_thumbnail_source_crop(win_rc, ext_rc, src_sz);
+            let src_sz = match slot.src_size {
+                Some(sz) if sz.cx > 0 && sz.cy > 0 => sz,
+                _ => {
+                    let queried = DwmQueryThumbnailSourceSize(slot.thumb_handle)
+                        .unwrap_or(SIZE { cx: avail_w, cy: avail_h });
+                    if queried.cx > 0 && queried.cy > 0 {
+                        slot.src_size = Some(queried);
+                    }
+                    queried
                 }
-            }
+            };
+
+            let crop_opt = match slot.src_crop {
+                Some(cached) => cached,
+                None => {
+                    let target = HWND(slot.hwnd as *mut _);
+                    let mut win_rc = RECT::default();
+                    let mut computed = None;
+                    if GetWindowRect(target, &mut win_rc).is_ok() {
+                        let mut ext_rc = win_rc;
+                        if DwmGetWindowAttribute(
+                            target,
+                            DWMWA_EXTENDED_FRAME_BOUNDS,
+                            &mut ext_rc as *mut _ as *mut _,
+                            std::mem::size_of::<RECT>() as u32,
+                        )
+                        .is_ok()
+                        {
+                            computed = compute_thumbnail_source_crop(win_rc, ext_rc, src_sz);
+                        }
+                    }
+                    slot.src_crop = Some(computed);
+                    computed
+                }
+            };
 
             let (eff_w, eff_h) = if let Some(cr) = crop_opt {
                 ((cr.right - cr.left).max(1), (cr.bottom - cr.top).max(1))
@@ -1339,7 +1384,7 @@ impl ThumbnailPopup {
             unsafe {
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, nx, ny, w_px, h_px, SWP_NOACTIVATE);
                 if !self.list_mode {
-                    Self::update_all_dwm_thumbnails(&self.slots, self.scale, 1.0, w_px);
+                    Self::update_all_dwm_thumbnails(&mut self.slots, self.scale, 1.0, w_px);
                 }
             }
         }

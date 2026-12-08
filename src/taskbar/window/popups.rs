@@ -870,9 +870,10 @@ impl TaskbarManager {
                 unsafe { let _ = PostMessageW(self.main_hwnd, WM_NULL, WPARAM(0), LPARAM(0)); }
             }
             let now = Instant::now();
-            let prep = now.checked_sub(Duration::from_millis(8)).unwrap_or(now);
             for b in &mut self.bars {
-                b.last_frame = prep;
+                let nominal = Duration::from_secs_f64(1.0 / b.mon.refresh_hz.clamp(30, 500) as f64);
+                b.last_frame = now.checked_sub(nominal).unwrap_or(now);
+                b.dt_carry_sec = 0.0;
             }
         }
     }
