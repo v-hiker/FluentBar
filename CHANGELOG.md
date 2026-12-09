@@ -4,6 +4,11 @@
 
 > 发布工作流说明：推送 `v0.0.x` 标签时，GitHub Actions 会自动从本文件提取对应的 `## [v0.0.x]` 章节作为发布说明；若尚未手动编写，则会按自上一个标签以来的提交记录自动归类生成。
 
+## [v0.0.15]
+
+### 🐛 问题修复
+- **OneDrive 等 Toast 通知 CDATA 文本解析与历史迁移修复**：重写 Toast XML `<text>` 与标签属性扫描逻辑以完整支持 XML `<![CDATA[...]]>` 节点（含拆分写法 `]]]]><![CDATA[>`、CDATA 内字面量实体/伪标签保留、XML 注释与标签边界检查），修复 OneDrive 等通知直接显示原始 `<![CDATA[...]]>` 的问题；同步将 `unescape_xml` 改为单遍扫描消除双重反转义，并完善 `NotificationRuntime` 历史记录全量变更检测及 `notification_history.toml` 旧 CDATA 条目启动自愈迁移。
+
 ## [v0.0.14]
 
 ### ✨ 新增功能
