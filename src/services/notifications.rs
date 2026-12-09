@@ -234,8 +234,84 @@ fn history_store_path() -> PathBuf {
     crate::config::Config::config_dir().join("notification_history.toml")
 }
 
-fn history_fingerprint(items: &[NotificationItem]) -> Vec<(i64, bool, bool)> {
-    items.iter().map(|n| (n.id, n.read, n.pinned)).collect()
+fn unwrap_full_cdata_segment(seg: &str) -> Option<String> {
+    let t = seg.trim();
+    if !t.starts_with("<![CDATA[") || !t.ends_with("]]>") {
+        return None;
+    }
+    let mut out = String::new();
+    let mut pos = 0usize;
+    while pos < t.len() {
+        let rest = &t[pos..];
+        let body = rest.strip_prefix("<![CDATA[")?;
+        let end = body.find("]]>")?;
+        out.push_str(&body[..end]);
+        pos += 9 + end + 3;
+    }
+    Some(out.trim().to_string())
+}
+
+fn split_legacy_body_outside_cdata(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            if let Some(end_rel) = s[i + 9..].find("]]>") {
+                i += 9 + end_rel + 3;
+                continue;
+            }
+            break;
+        }
+        if s[i..].starts_with(" · ") {
+            parts.push(&s[seg_start..i]);
+            i += " · ".len();
+            seg_start = i;
+            continue;
+        }
+        let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    parts.push(&s[seg_start..]);
+    parts
+}
+
+fn sanitize_legacy_cdata_field(s: &str, split_body: bool) -> Option<String> {
+    if !s.contains("<![CDATA[") {
+        return None;
+    }
+    if !split_body {
+        return unwrap_full_cdata_segment(s);
+    }
+    let mut changed = false;
+    let mut parts = Vec::new();
+    for seg in split_legacy_body_outside_cdata(s) {
+        if let Some(unwrapped) = unwrap_full_cdata_segment(seg) {
+            changed = true;
+            if !unwrapped.is_empty() {
+                parts.push(unwrapped);
+            }
+        } else if !seg.trim().is_empty() {
+            parts.push(seg.to_string());
+        }
+    }
+    changed.then(|| parts.join(" · "))
+}
+
+pub(crate) fn sanitize_legacy_cdata_history(items: &mut [NotificationItem]) -> bool {
+    let mut changed = false;
+    for item in items {
+        if let Some(clean_title) = sanitize_legacy_cdata_field(&item.title, false) {
+            item.title = clean_title;
+            changed = true;
+        }
+        if let Some(clean_body) = sanitize_legacy_cdata_field(&item.body, true) {
+            item.body = clean_body;
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub fn sort_notification_history(items: &mut [NotificationItem]) {
@@ -548,7 +624,11 @@ fn notif_runtime() -> &'static Mutex<NotificationRuntime> {
             .and_then(|s| toml::from_str::<NotificationHistoryFile>(&s).ok())
             .map(|f| f.items)
             .unwrap_or_default();
+        let migrated = sanitize_legacy_cdata_history(&mut history);
         sort_notification_history(&mut history);
+        if migrated {
+            save_notification_history(&history);
+        }
         Mutex::new(NotificationRuntime { dismissed, history })
     })
 }
@@ -568,11 +648,9 @@ impl NotificationRuntime {
     ) -> (Vec<NotificationItem>, Vec<NotificationItem>, bool, bool) {
         let dismissed_changed = prune_dismissed_state(&mut self.dismissed);
         let read_history_by_id = collect_read_history_by_id(&self.history);
-        let before_fp = history_fingerprint(&self.history);
         let merged =
             merge_notification_history_with_state(&self.history, raw, &self.dismissed, max_items);
-        let history_changed =
-            history_fingerprint(&merged) != before_fp || merged.len() != self.history.len();
+        let history_changed = merged != self.history;
         self.history = merged;
 
         let pinned_ids: HashSet<i64> = self
@@ -595,10 +673,9 @@ impl NotificationRuntime {
     }
 
     pub fn apply_history_limit(&mut self, max_items: usize) -> bool {
-        let before_fp = history_fingerprint(&self.history);
-        let before_len = self.history.len();
+        let before = self.history.clone();
         trim_notification_history(&mut self.history, max_items);
-        self.history.len() != before_len || history_fingerprint(&self.history) != before_fp
+        self.history != before
     }
 
     pub fn apply_dismiss(&mut self, id: i64) {
@@ -1885,30 +1962,169 @@ pub fn normalize_toast_image_src(raw: &str) -> String {
     }
 }
 
-fn find_opening_tag_attrs<'a>(xml: &'a str, lower: &str, tag: &str) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    let needle = format!("<{tag}");
-    let mut offset = 0usize;
-    while let Some(pos) = lower[offset..].find(&needle) {
-        let abs = offset + pos;
-        let after = abs + needle.len();
-        let next_ch = xml[after..].chars().next();
-        if matches!(next_ch, Some(c) if c == '>' || c == '/' || c.is_ascii_whitespace()) {
-            let Some(gt_rel) = xml[after..].find('>') else {
+fn find_xml_tag_end(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn match_closing_text_tag(bytes: &[u8], lt: usize) -> Option<usize> {
+    let rest = bytes.get(lt..)?;
+    if rest.len() < 7 || !rest[..6].eq_ignore_ascii_case(b"</text") {
+        return None;
+    }
+    let mut j = lt + 6;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    (j < bytes.len() && bytes[j] == b'>').then_some(j + 1)
+}
+
+fn extract_toast_text_elements(xml: &str) -> Vec<String> {
+    let bytes = xml.as_bytes();
+    let mut texts = Vec::new();
+    let mut i = 0usize;
+    while let Some(lt_rel) = xml[i..].find('<') {
+        let lt = i + lt_rel;
+        let after = &bytes[lt..];
+        if after.starts_with(b"<![CDATA[") {
+            if let Some(end_rel) = xml[lt + 9..].find("]]>") {
+                i = lt + 9 + end_rel + 3;
+                continue;
+            }
+            break;
+        }
+        if after.starts_with(b"<!--") {
+            if let Some(end_rel) = xml[lt + 4..].find("-->") {
+                i = lt + 4 + end_rel + 3;
+                continue;
+            }
+            break;
+        }
+        if after.len() >= 6
+            && after[..5].eq_ignore_ascii_case(b"<text")
+            && matches!(after[5], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+        {
+            let Some(gt) = find_xml_tag_end(bytes, lt + 5) else {
                 break;
             };
-            out.push(&xml[after..after + gt_rel]);
-            offset = after + gt_rel + 1;
+            let mut k = gt;
+            while k > lt + 5 && bytes[k - 1].is_ascii_whitespace() {
+                k -= 1;
+            }
+            if k > lt + 5 && bytes[k - 1] == b'/' {
+                i = gt + 1;
+                continue;
+            }
+
+            let mut buf = String::new();
+            let mut seg_start = gt + 1;
+            let mut pos = seg_start;
+            let mut closed = false;
+            while let Some(inner_lt_rel) = xml[pos..].find('<') {
+                let inner_lt = pos + inner_lt_rel;
+                let inner_after = &bytes[inner_lt..];
+                if inner_after.starts_with(b"<![CDATA[") {
+                    if inner_lt > seg_start {
+                        buf.push_str(&unescape_xml(&xml[seg_start..inner_lt]));
+                    }
+                    let cdata_start = inner_lt + 9;
+                    if let Some(end_rel) = xml[cdata_start..].find("]]>") {
+                        let cdata_end = cdata_start + end_rel;
+                        buf.push_str(&xml[cdata_start..cdata_end]);
+                        pos = cdata_end + 3;
+                        seg_start = pos;
+                    } else {
+                        break;
+                    }
+                } else if inner_after.starts_with(b"<!--") {
+                    if inner_lt > seg_start {
+                        buf.push_str(&unescape_xml(&xml[seg_start..inner_lt]));
+                    }
+                    let comment_start = inner_lt + 4;
+                    if let Some(end_rel) = xml[comment_start..].find("-->") {
+                        pos = comment_start + end_rel + 3;
+                        seg_start = pos;
+                    } else {
+                        break;
+                    }
+                } else if let Some(close_end) = match_closing_text_tag(bytes, inner_lt) {
+                    if inner_lt > seg_start {
+                        buf.push_str(&unescape_xml(&xml[seg_start..inner_lt]));
+                    }
+                    closed = true;
+                    i = close_end;
+                    break;
+                } else {
+                    pos = inner_lt + 1;
+                }
+            }
+            if !closed {
+                break;
+            }
+            let trimmed = buf.trim();
+            if !trimmed.is_empty() {
+                texts.push(trimmed.to_string());
+            }
+            continue;
+        }
+        i = lt + 1;
+    }
+    texts
+}
+
+fn find_opening_tag_attrs<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let bytes = xml.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let mut i = 0usize;
+    while let Some(lt_rel) = xml[i..].find('<') {
+        let lt = i + lt_rel;
+        let after = &bytes[lt..];
+        if after.starts_with(b"<![CDATA[") {
+            if let Some(end_rel) = xml[lt + 9..].find("]]>") {
+                i = lt + 9 + end_rel + 3;
+                continue;
+            }
+            break;
+        }
+        if after.starts_with(b"<!--") {
+            if let Some(end_rel) = xml[lt + 4..].find("-->") {
+                i = lt + 4 + end_rel + 3;
+                continue;
+            }
+            break;
+        }
+        let name_start = lt + 1;
+        let name_end = name_start + tag_bytes.len();
+        if name_end < bytes.len()
+            && bytes[name_start..name_end].eq_ignore_ascii_case(tag_bytes)
+            && matches!(bytes[name_end], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+        {
+            let Some(gt) = find_xml_tag_end(bytes, name_end) else {
+                break;
+            };
+            out.push(&xml[name_end..gt]);
+            i = gt + 1;
         } else {
-            offset = after;
+            i = lt + 1;
         }
     }
     out
 }
 
 fn find_opening_toast_tag_attrs(xml: &str) -> Option<&str> {
-    let lower = xml.to_ascii_lowercase();
-    find_opening_tag_attrs(xml, &lower, "toast").into_iter().next()
+    find_opening_tag_attrs(xml, "toast").into_iter().next()
 }
 
 fn is_dismiss_toast_action(content: &str, args: &str) -> bool {
@@ -1922,10 +2138,9 @@ fn is_dismiss_toast_action(content: &str, args: &str) -> bool {
 }
 
 fn extract_toast_primary_action_uri(xml: &str) -> String {
-    let lower = xml.to_ascii_lowercase();
     let mut proto_hit = None;
     let mut fallback_hit = None;
-    for attrs in find_opening_tag_attrs(xml, &lower, "action") {
+    for attrs in find_opening_tag_attrs(xml, "action") {
         let Some(args) = extract_xml_attr(attrs, "arguments") else {
             continue;
         };
@@ -2019,27 +2234,7 @@ pub fn parse_toast_payload(xml: &str) -> ParsedToast {
         }
     }
 
-    let mut texts: Vec<String> = Vec::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find("<text") {
-        let after_tag = &rest[start..];
-        let Some(gt) = after_tag.find('>') else {
-            break;
-        };
-        if after_tag[..gt].ends_with('/') {
-            rest = &after_tag[gt + 1..];
-            continue;
-        }
-        let body_start = &after_tag[gt + 1..];
-        let Some(end) = body_start.find("</text>") else {
-            break;
-        };
-        let raw_text = unescape_xml(body_start[..end].trim());
-        if !raw_text.is_empty() {
-            texts.push(raw_text);
-        }
-        rest = &body_start[end + 7..];
-    }
+    let texts = extract_toast_text_elements(xml);
 
     let title = texts.first().cloned().unwrap_or_default();
     let body = if texts.len() > 1 {
@@ -2052,8 +2247,7 @@ pub fn parse_toast_payload(xml: &str) -> ParsedToast {
     let mut logo_circle = false;
     let mut hero_image = String::new();
     let mut inline_image = String::new();
-    let xml_lower = xml.to_ascii_lowercase();
-    for attrs in find_opening_tag_attrs(xml, &xml_lower, "image") {
+    for attrs in find_opening_tag_attrs(xml, "image") {
         let Some(src_raw) = extract_xml_attr(attrs, "src") else {
             continue;
         };
@@ -2370,26 +2564,33 @@ pub fn resolve_notification_openable_url(item: &NotificationItem) -> Option<Stri
 }
 
 fn unescape_xml(s: &str) -> String {
-    let basic = s
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'");
-    if !basic.contains("&#") {
-        return basic;
+    if !s.contains('&') {
+        return s.to_string();
     }
-    let mut out = String::with_capacity(basic.len());
-    let mut rest = basic.as_str();
-    while let Some(pos) = rest.find("&#") {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + 2..];
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
         if let Some(semi) = after.find(';') {
-            let num_part = &after[..semi];
-            let decoded = if let Some(hex) = num_part.strip_prefix('x').or_else(|| num_part.strip_prefix('X')) {
-                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
-            } else {
-                num_part.parse::<u32>().ok().and_then(char::from_u32)
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => entity.strip_prefix('#').and_then(|num| {
+                    if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+                        (!hex.is_empty())
+                            .then(|| u32::from_str_radix(hex, 16).ok().and_then(char::from_u32))
+                            .flatten()
+                    } else if !num.is_empty() {
+                        num.parse::<u32>().ok().and_then(char::from_u32)
+                    } else {
+                        None
+                    }
+                }),
             };
             if let Some(ch) = decoded {
                 out.push(ch);
@@ -2397,7 +2598,7 @@ fn unescape_xml(s: &str) -> String {
                 continue;
             }
         }
-        out.push_str("&#");
+        out.push('&');
         rest = after;
     }
     out.push_str(rest);
@@ -4586,5 +4787,77 @@ mod tests {
             super::substitute_toast_launch_args("-ToastActivated \"%1\"", "bad\0arg"),
             None
         );
+    }
+
+    #[test]
+    fn toast_cdata_and_xml_edge_cases_parse_cleanly() {
+        let onedrive_xml = r#"<toast><visual><binding template="ToastGeneric"><text><![CDATA[回顾记忆]]></text><text><![CDATA[十二月 9]]></text></binding></visual></toast>"#;
+        let parsed = parse_toast_payload(onedrive_xml);
+        assert_eq!(parsed.title, "回顾记忆");
+        assert_eq!(parsed.body, "十二月 9");
+
+        // CDATA preserves literal XML/entities; entities outside CDATA are unescaped once.
+        let mixed_xml = r#"<toast><visual><binding template="ToastGeneric">
+            <!-- <text>ignored comment</text> -->
+            <textBox id="reply" placeholderContent="ignored"/>
+            <text/>
+            <Text id="1">Hi &amp; <![CDATA[A &amp; B <1>]]><!-- inner comment --> &amp;lt; &amp;#65;</Text>
+            <text><![CDATA[split ]]]]><![CDATA[> ok & </text> <image src="C:\fake.png"/>]]></text>
+        </binding></visual></toast>"#;
+        let mixed = parse_toast_payload(mixed_xml);
+        assert_eq!(mixed.title, "Hi & A &amp; B <1> &lt; &#65;");
+        assert_eq!(mixed.body, r#"split ]]> ok & </text> <image src="C:\fake.png"/>"#);
+        assert_eq!(mixed.inline_image, "");
+    }
+
+    #[test]
+    fn unescape_xml_is_single_pass() {
+        assert_eq!(super::unescape_xml("&amp;lt;&amp;#65;&amp;amp;"), "&lt;&#65;&amp;");
+        assert_eq!(super::unescape_xml("&#65;&#x42;&#X43;"), "ABC");
+        assert_eq!(super::unescape_xml("a & b &unknown; c"), "a & b &unknown; c");
+    }
+
+    #[test]
+    fn apply_refresh_marks_history_changed_when_text_updates() {
+        let mut rt = NotificationRuntime::default();
+        let mut legacy = make_test_notif(9001, 6_000_001, "OneDrive");
+        legacy.title = "<![CDATA[回顾记忆]]>".to_string();
+        legacy.body = "<![CDATA[十二月 9]]>".to_string();
+        let (_, _, _, first_changed) = rt.apply_refresh(&[legacy]);
+        assert!(first_changed);
+        rt.apply_dismiss(9001);
+
+        let mut clean = make_test_notif(9001, 6_000_001, "OneDrive");
+        clean.title = "回顾记忆".to_string();
+        clean.body = "十二月 9".to_string();
+        let (_, hist, _, second_changed) = rt.apply_refresh(&[clean]);
+        assert!(second_changed);
+        assert_eq!(hist[0].title, "回顾记忆");
+        assert_eq!(hist[0].body, "十二月 9");
+        assert!(hist[0].read);
+    }
+
+    #[test]
+    fn sanitize_legacy_cdata_history_unwraps_only_full_cdata_segments() {
+        let mut items = vec![
+            NotificationItem {
+                id: 1,
+                title: "<![CDATA[回顾记忆]]>".to_string(),
+                body: "<![CDATA[十二月 9]]> · <![CDATA[split ]]]]><![CDATA[> ok]]>".to_string(),
+                ..Default::default()
+            },
+            NotificationItem {
+                id: 2,
+                title: "fix <![CDATA[foo]]> bug".to_string(),
+                body: "<![CDATA[a · b]]> · plain".to_string(),
+                ..Default::default()
+            },
+        ];
+        assert!(super::sanitize_legacy_cdata_history(&mut items));
+        assert_eq!(items[0].title, "回顾记忆");
+        assert_eq!(items[0].body, "十二月 9 · split ]]> ok");
+        assert_eq!(items[1].title, "fix <![CDATA[foo]]> bug");
+        assert_eq!(items[1].body, "a · b · plain");
+        assert!(!super::sanitize_legacy_cdata_history(&mut items));
     }
 }
