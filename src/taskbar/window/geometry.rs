@@ -255,6 +255,7 @@ pub(crate) fn should_clamp_overlay_insert_after(
     anchor_raw: isize,
     overlay_raw: isize,
     insert_after_above_anchor: bool,
+    overlay_is_topmost: bool,
 ) -> bool {
     if anchor_raw == 0 || anchor_raw == overlay_raw || insert_after == anchor_raw {
         return false;
@@ -263,6 +264,9 @@ pub(crate) fn should_clamp_overlay_insert_after(
         return false;
     }
     if insert_after == HWND_BOTTOM.0 as isize || insert_after == HWND_NOTOPMOST.0 as isize {
+        return false;
+    }
+    if !overlay_is_topmost && insert_after == HWND_TOPMOST.0 as isize {
         return false;
     }
     insert_after == 0
@@ -606,6 +610,22 @@ pub(crate) fn merge_protrusions_padded(
     }
 }
 
+pub(crate) fn overlay_clip_region_needs_expand_before_present(
+    applied: Option<&Option<Vec<RECT>>>,
+    base_rc: Option<RECT>,
+    icon_protrusions: &[RECT],
+    tooltip_protrusions: &[RECT],
+    ov_w: i32,
+    ov_h: i32,
+) -> bool {
+    let required = compute_overlay_clip_rects(base_rc, icon_protrusions, tooltip_protrusions, ov_w, ov_h);
+    match (applied, required) {
+        (Some(None), _) => false,
+        (None, _) | (_, None) => true,
+        (Some(Some(app)), Some(req)) => !region_rects_contain_all(app, &req),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_overlay_clip_region(
     applied: Option<&Option<Vec<RECT>>>,
@@ -724,13 +744,15 @@ pub(super) fn sync_overlay_clip_region_for_bar(bar: &mut BarViewState, cfg: &Con
                         return;
                     }
                 }
-                if SetWindowRgn(bar.overlay_hwnd, region, false) == 0 {
+                if SetWindowRgn(bar.overlay_hwnd, region, true) == 0 {
                     let _ = DeleteObject(region);
                     return;
                 }
             }
             None => {
-                let _ = SetWindowRgn(bar.overlay_hwnd, HRGN::default(), false);
+                if SetWindowRgn(bar.overlay_hwnd, HRGN::default(), true) == 0 {
+                    return;
+                }
             }
         }
     }

@@ -25,12 +25,14 @@ pub(super) unsafe fn clamp_host_overlay_windowpos_changing_atomic(hwnd: HWND, lp
         && wp.hwndInsertAfter != hwnd
         && IsWindow(wp.hwndInsertAfter).as_bool()
         && crate::native::pick_lower_in_z_order(anchor, wp.hwndInsertAfter) == anchor;
+    let overlay_is_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
     if should_clamp_overlay_insert_after(
         wp.hwndInsertAfter.0 as isize,
         wp.flags.0,
         anchor.0 as isize,
         hwnd.0 as isize,
         insert_after_above_anchor,
+        overlay_is_topmost,
     ) {
         wp.hwndInsertAfter = anchor;
     }
@@ -411,12 +413,14 @@ impl TaskbarManager {
                 && wp.hwndInsertAfter != hwnd
                 && IsWindow(wp.hwndInsertAfter).as_bool()
                 && crate::native::pick_lower_in_z_order(anchor, wp.hwndInsertAfter) == anchor;
+            let overlay_is_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
             if should_clamp_overlay_insert_after(
                 wp.hwndInsertAfter.0 as isize,
                 wp.flags.0,
                 anchor.0 as isize,
                 hwnd.0 as isize,
                 insert_after_above_anchor,
+                overlay_is_topmost,
             ) {
                 wp.hwndInsertAfter = anchor;
             }

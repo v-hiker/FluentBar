@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyWindow, EnumWindows, FindWindowW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
     PostMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW, SendNotifyMessageW,
     SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, WindowFromPoint, ASFW_ANY, CREATESTRUCTW, CS_DBLCLKS, GUITHREADINFO, GUI_INMENUMODE,
@@ -54,9 +54,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CONTEXTMENU, WM_COPYDATA, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 use crate::config::{BackdropMaterial, BarEdge, Config, TrayNotificationEffect, TrayOverflowLayout};
@@ -5418,6 +5419,7 @@ unsafe fn find_matching_owner_hover_popup(
         if w.0.is_null()
             || ctx.pre_existing.contains(&(w.0 as isize))
             || !IsWindowVisible(w).as_bool()
+            || IsIconic(w).as_bool()
         {
             return BOOL(1);
         }
@@ -5428,27 +5430,24 @@ unsafe fn find_matching_owner_hover_popup(
         }
         let style = GetWindowLongPtrW(w, GWL_STYLE) as u32;
         let ex = GetWindowLongPtrW(w, GWL_EXSTYLE) as u32;
-        if (style & WS_POPUP.0) == 0 || (ex & WS_EX_APPWINDOW.0) != 0 {
-            return BOOL(1);
-        }
         let mut cls = [0u16; 64];
         let clen = GetClassNameW(w, &mut cls);
         let cname = String::from_utf16_lossy(&cls[..clen as usize]);
-        if matches!(
-            cname.as_str(),
-            "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "Progman"
-                | "WorkerW"
-                | "BattenTooltip"
-                | "BattenTrayOverflow"
-                | "FluentBarOverlay"
-                | "BattenBackdrop"
-        ) {
+        let mut rc = RECT::default();
+        if GetWindowRect(w, &mut rc).is_err() {
             return BOOL(1);
         }
-        let mut rc = RECT::default();
-        if GetWindowRect(w, &mut rc).is_err() || rc.right <= rc.left || rc.bottom <= rc.top {
+        let maximized = IsZoomed(w).as_bool();
+        let work_area = monitor_work_area_for_rect(rc);
+        if !is_tray_popup_window_style_and_bounds(
+            style,
+            ex,
+            maximized,
+            rc,
+            work_area,
+            &cname,
+            false,
+        ) {
             return BOOL(1);
         }
         if let Some(pt) = ctx.anchor_check {
@@ -5937,7 +5936,10 @@ pub(crate) fn sync_tray_popup_layers(
             if pid != popup.pid || tid != popup.tid {
                 return false;
             }
+            let still_popup = is_classic_tray_menu(popup.hwnd)
+                || is_candidate_tray_popup(popup.hwnd, HWND::default(), popup.pid);
             if enabled
+                && still_popup
                 && IsWindowVisible(popup.hwnd).as_bool()
                 && !crate::native::is_window_cloaked_native(popup.hwnd)
             {
@@ -6416,8 +6418,74 @@ impl Drop for TrayTooltipPopup {
     }
 }
 
+unsafe fn monitor_work_area_for_rect(rc: RECT) -> Option<RECT> {
+    let hmon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    if hmon.0.is_null() {
+        return None;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    GetMonitorInfoW(hmon, &mut mi).as_bool().then_some(mi.rcWork)
+}
+
+pub(crate) fn is_tray_popup_window_style_and_bounds(
+    style: u32,
+    ex_style: u32,
+    maximized: bool,
+    rect: RECT,
+    work_area: Option<RECT>,
+    class_name: &str,
+    exclude_tooltips: bool,
+) -> bool {
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return false;
+    }
+    if (style & WS_POPUP.0) == 0 || (ex_style & WS_EX_APPWINDOW.0) != 0 {
+        return false;
+    }
+    if maximized || (style & WS_MAXIMIZE.0) != 0 {
+        return false;
+    }
+    let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+    let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+    let has_min_max_box = (style & (WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0)) != 0;
+    let has_resizable_sysmenu =
+        (style & WS_THICKFRAME.0) != 0 && (style & WS_SYSMENU.0) != 0;
+    if !is_tool_window && (has_caption || has_min_max_box || has_resizable_sysmenu) {
+        return false;
+    }
+    if let Some(work) = work_area {
+        let work_w = work.right - work.left;
+        let work_h = work.bottom - work.top;
+        let win_w = rect.right - rect.left;
+        let win_h = rect.bottom - rect.top;
+        if work_w > 0 && work_h > 0 && win_w * 4 >= work_w * 3 && win_h * 4 >= work_h * 3 {
+            return false;
+        }
+    }
+    if (exclude_tooltips && class_name.eq_ignore_ascii_case("tooltips_class32"))
+        || class_name.eq_ignore_ascii_case("Shell_TrayWnd")
+        || class_name.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+        || class_name.eq_ignore_ascii_case("Progman")
+        || class_name.eq_ignore_ascii_case("WorkerW")
+        || class_name.eq_ignore_ascii_case("BattenTooltip")
+        || class_name.eq_ignore_ascii_case("BattenTrayOverflow")
+        || class_name.eq_ignore_ascii_case("FluentBarOverlay")
+        || class_name.eq_ignore_ascii_case("BattenBackdrop")
+    {
+        return false;
+    }
+    true
+}
+
 unsafe fn is_candidate_tray_popup(w: HWND, pop_hwnd: HWND, owner_pid: u32) -> bool {
-    if w.0.is_null() || w == pop_hwnd || !IsWindowVisible(w).as_bool() {
+    if w.0.is_null()
+        || w == pop_hwnd
+        || !IsWindowVisible(w).as_bool()
+        || IsIconic(w).as_bool()
+    {
         return false;
     }
     if owner_pid != 0 {
@@ -6429,22 +6497,16 @@ unsafe fn is_candidate_tray_popup(w: HWND, pop_hwnd: HWND, owner_pid: u32) -> bo
     }
     let style = GetWindowLongPtrW(w, GWL_STYLE) as u32;
     let ex = GetWindowLongPtrW(w, GWL_EXSTYLE) as u32;
-    if (style & WS_POPUP.0) == 0 || (ex & WS_EX_APPWINDOW.0) != 0 {
-        return false;
-    }
     let mut cls = [0u16; 64];
     let clen = GetClassNameW(w, &mut cls);
     let cname = String::from_utf16_lossy(&cls[..clen as usize]);
-    if cname.eq_ignore_ascii_case("tooltips_class32")
-        || cname.eq_ignore_ascii_case("Shell_TrayWnd")
-        || cname.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
-        || cname.eq_ignore_ascii_case("Progman")
-        || cname.eq_ignore_ascii_case("WorkerW")
-    {
+    let mut rc = RECT::default();
+    if GetWindowRect(w, &mut rc).is_err() {
         return false;
     }
-    let mut rc = RECT::default();
-    GetWindowRect(w, &mut rc).is_ok() && rc.right > rc.left && rc.bottom > rc.top
+    let maximized = IsZoomed(w).as_bool();
+    let work_area = monitor_work_area_for_rect(rc);
+    is_tray_popup_window_style_and_bounds(style, ex, maximized, rc, work_area, &cname, true)
 }
 
 unsafe fn snapshot_process_popups(pop_hwnd: HWND, owner_pid: u32) -> HashSet<isize> {
@@ -9058,13 +9120,170 @@ mod tests {
 
         let complete_retries = AtomicU32::new(0);
         let complete_last_at = Mutex::new(Some(t0));
-        assert!(!apply_harvest_retry_decision(
-            &complete_retries,
-            &complete_last_at,
-            HarvestRetryDecision::FinishComplete,
-            t1,
-        ));
+        assert_eq!(
+            apply_harvest_retry_decision(
+                &complete_retries,
+                &complete_last_at,
+                HarvestRetryDecision::FinishComplete,
+                t1,
+            ),
+            false
+        );
         assert_eq!(complete_retries.load(Ordering::SeqCst), MAX_HARVEST_RETRIES);
         assert_eq!(harvest_retry_delay_secs(complete_retries.load(Ordering::SeqCst)), None);
+    }
+
+    #[test]
+    fn tray_popup_candidate_rejects_qt_app_windows_and_accepts_real_popups() {
+        let work = Some(RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2064,
+        });
+
+        // Maximized AyuGram / Qt5 main window (WS_POPUP + WS_CAPTION + WS_THICKFRAME + WS_MAXIMIZE, no WS_EX_APPWINDOW)
+        let ayu_max_rc = RECT {
+            left: -13,
+            top: -13,
+            right: 3853,
+            bottom: 2077,
+        };
+        assert!(!is_tray_popup_window_style_and_bounds(
+            0x97CF_0000,
+            0x0000_0100,
+            true,
+            ayu_max_rc,
+            work,
+            "Qt51519QWindowIcon",
+            true,
+        ));
+        assert!(!is_tray_popup_window_style_and_bounds(
+            0x97CF_0000,
+            0x0000_0100,
+            true,
+            ayu_max_rc,
+            work,
+            "Qt51519QWindowIcon",
+            false,
+        ));
+
+        // Unmaximized AyuGram / Qt5 main window (framed WS_POPUP without WS_EX_APPWINDOW)
+        assert!(!is_tray_popup_window_style_and_bounds(
+            0x96CF_0000,
+            0x0000_0100,
+            false,
+            RECT {
+                left: 200,
+                top: 100,
+                right: 1400,
+                bottom: 1000,
+            },
+            work,
+            "Qt51519QWindowIcon",
+            true,
+        ));
+
+        // Pure borderless WS_POPUP covering >=75% of work area or maximized
+        assert!(!is_tray_popup_window_style_and_bounds(
+            WS_POPUP.0,
+            0,
+            false,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 3200,
+                bottom: 1800,
+            },
+            work,
+            "BorderlessApp",
+            true,
+        ));
+        assert!(!is_tray_popup_window_style_and_bounds(
+            WS_POPUP.0,
+            0,
+            true,
+            RECT {
+                left: 100,
+                top: 100,
+                right: 500,
+                bottom: 400,
+            },
+            work,
+            "BorderlessApp",
+            true,
+        ));
+
+        // Real Qt tray context menu
+        assert!(is_tray_popup_window_style_and_bounds(
+            WS_POPUP.0 | windows::Win32::UI::WindowsAndMessaging::WS_CLIPSIBLINGS.0 | WS_CLIPCHILDREN.0,
+            WS_EX_TOOLWINDOW.0,
+            false,
+            RECT {
+                left: 3400,
+                top: 1680,
+                right: 3660,
+                bottom: 2020,
+            },
+            work,
+            "Qt51519QWindowPopupDropShadowSaveBits",
+            true,
+        ));
+
+        // Custom tray flyout & test STATIC popup
+        assert!(is_tray_popup_window_style_and_bounds(
+            WS_POPUP.0,
+            0,
+            false,
+            RECT {
+                left: 3200,
+                top: 1400,
+                right: 3620,
+                bottom: 2000,
+            },
+            work,
+            "CustomTrayFlyout",
+            true,
+        ));
+        assert!(is_tray_popup_window_style_and_bounds(
+            WS_POPUP.0,
+            0,
+            false,
+            RECT {
+                left: 25,
+                top: 25,
+                right: 225,
+                bottom: 145,
+            },
+            work,
+            "STATIC",
+            true,
+        ));
+
+        // tooltips_class32 excluded only when exclude_tooltips is true
+        let tip_rc = RECT {
+            left: 3200,
+            top: 1980,
+            right: 3380,
+            bottom: 2020,
+        };
+        assert!(!is_tray_popup_window_style_and_bounds(
+            WS_POPUP.0,
+            WS_EX_TOOLWINDOW.0,
+            false,
+            tip_rc,
+            work,
+            "tooltips_class32",
+            true,
+        ));
+        assert!(is_tray_popup_window_style_and_bounds(
+            WS_POPUP.0,
+            WS_EX_TOOLWINDOW.0,
+            false,
+            tip_rc,
+            work,
+            "tooltips_class32",
+            false,
+        ));
     }
 }

@@ -1004,6 +1004,18 @@ pub(super) unsafe fn enforce_bar_z_order(
     if !IsWindowVisible(bar.overlay_hwnd).as_bool() {
         ov_flags |= SWP_SHOWWINDOW;
     }
+    let ov_is_topmost = (GetWindowLongPtrW(bar.overlay_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+    if overlay_after != HWND_TOPMOST && !ov_is_topmost {
+        let _ = SetWindowPos(
+            bar.overlay_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
     let _ = SetWindowPos(bar.overlay_hwnd, overlay_after, 0, 0, 0, 0, ov_flags);
 
     let want_backdrop = bar_needs_backdrop_host(cfg) && bar.rounded_backdrop.is_some();
@@ -1015,6 +1027,18 @@ pub(super) unsafe fn enforce_bar_z_order(
         let mut bd_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         if !IsWindowVisible(bar.backdrop_hwnd).as_bool() {
             bd_flags |= SWP_SHOWWINDOW;
+        }
+        let bd_is_topmost = (GetWindowLongPtrW(bar.backdrop_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+        if !bd_is_topmost {
+            let _ = SetWindowPos(
+                bar.backdrop_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
         }
         let _ = SetWindowPos(bar.backdrop_hwnd, bar.overlay_hwnd, 0, 0, 0, 0, bd_flags);
     }

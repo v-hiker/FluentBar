@@ -1085,26 +1085,29 @@ use crate::config::SysMonitorLayout;
     fn overlay_z_order_clamp_keeps_host_below_proxy_anchor() {
         let anchor = 0x2000isize;
         let overlay = 0x1000isize;
-        assert!(should_clamp_overlay_insert_after(0, 0, anchor, overlay, false));
+        assert!(should_clamp_overlay_insert_after(0, 0, anchor, overlay, false, true));
         assert!(should_clamp_overlay_insert_after(
             HWND_TOP.0 as isize,
             0,
             anchor,
             overlay,
-            false
+            false,
+            true
         ));
         assert!(should_clamp_overlay_insert_after(
             HWND_TOPMOST.0 as isize,
             0,
             anchor,
             overlay,
-            false
+            false,
+            true
         ));
         assert!(should_clamp_overlay_insert_after(
             0x3000,
             0,
             anchor,
             overlay,
+            true,
             true
         ));
         assert!(!should_clamp_overlay_insert_after(
@@ -1112,42 +1115,81 @@ use crate::config::SysMonitorLayout;
             0,
             anchor,
             overlay,
-            false
+            false,
+            true
         ));
         assert!(!should_clamp_overlay_insert_after(
             HWND_BOTTOM.0 as isize,
             0,
             anchor,
             overlay,
-            false
+            false,
+            true
         ));
         assert!(!should_clamp_overlay_insert_after(
             HWND_NOTOPMOST.0 as isize,
             0,
             anchor,
             overlay,
-            false
+            false,
+            true
         ));
         assert!(!should_clamp_overlay_insert_after(
             HWND_TOPMOST.0 as isize,
             SWP_NOZORDER.0,
             anchor,
             overlay,
-            false
+            false,
+            true
         ));
         assert!(!should_clamp_overlay_insert_after(
             HWND_TOPMOST.0 as isize,
             SWP_HIDEWINDOW.0,
             anchor,
             overlay,
-            false
+            false,
+            true
         ));
         assert!(!should_clamp_overlay_insert_after(
             anchor,
             0,
             anchor,
             overlay,
+            true,
             true
+        ));
+        // When overlay lost WS_EX_TOPMOST, allow HWND_TOPMOST promotion while still clamping others.
+        assert!(!should_clamp_overlay_insert_after(
+            HWND_TOPMOST.0 as isize,
+            0,
+            anchor,
+            overlay,
+            false,
+            false
+        ));
+        assert!(should_clamp_overlay_insert_after(
+            0,
+            0,
+            anchor,
+            overlay,
+            false,
+            false
+        ));
+        assert!(should_clamp_overlay_insert_after(
+            HWND_TOP.0 as isize,
+            0,
+            anchor,
+            overlay,
+            false,
+            false
+        ));
+        assert!(should_clamp_overlay_insert_after(
+            0x3000,
+            0,
+            anchor,
+            overlay,
+            true,
+            false
         ));
     }
 
@@ -2089,6 +2131,91 @@ use crate::config::SysMonitorLayout;
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn overlay_clip_region_expands_before_present_and_tightens_after() {
+        let base_rc = RECT {
+            left: 0,
+            top: 128,
+            right: 3840,
+            bottom: 224,
+        };
+        let env_rc = RECT {
+            left: 600,
+            top: 0,
+            right: 2600,
+            bottom: 224,
+        };
+        let icon_inside_env = RECT {
+            left: 900,
+            top: 40,
+            right: 1020,
+            bottom: 132,
+        };
+        let tip_outside_env = RECT {
+            left: 3000,
+            top: 32,
+            right: 3260,
+            bottom: 84,
+        };
+
+        assert!(overlay_clip_region_needs_expand_before_present(
+            None,
+            Some(base_rc),
+            &[],
+            &[],
+            3840,
+            224,
+        ));
+        assert!(!overlay_clip_region_needs_expand_before_present(
+            Some(&None),
+            Some(base_rc),
+            &[icon_inside_env],
+            &[],
+            3840,
+            224,
+        ));
+        assert!(!overlay_clip_region_needs_expand_before_present(
+            Some(&Some(vec![base_rc])),
+            Some(base_rc),
+            &[],
+            &[],
+            3840,
+            224,
+        ));
+        assert!(overlay_clip_region_needs_expand_before_present(
+            Some(&Some(vec![base_rc])),
+            Some(base_rc),
+            &[icon_inside_env],
+            &[],
+            3840,
+            224,
+        ));
+        assert!(!overlay_clip_region_needs_expand_before_present(
+            Some(&Some(vec![base_rc, env_rc])),
+            Some(base_rc),
+            &[icon_inside_env],
+            &[],
+            3840,
+            224,
+        ));
+        assert!(overlay_clip_region_needs_expand_before_present(
+            Some(&Some(vec![base_rc, env_rc])),
+            Some(base_rc),
+            &[icon_inside_env],
+            &[tip_outside_env],
+            3840,
+            224,
+        ));
+        assert!(!overlay_clip_region_needs_expand_before_present(
+            Some(&Some(vec![base_rc, env_rc])),
+            Some(base_rc),
+            &[],
+            &[],
+            3840,
+            224,
+        ));
     }
 
     #[test]

@@ -1829,6 +1829,8 @@ impl TaskbarManager {
     pub(super) fn recover_after_dwm_composition_changed(&mut self) {
         for bar in &mut self.bars {
             bar.rounded_backdrop = None;
+            bar.overlay_rgn_rects = None;
+            bar.overlay_rgn_hover_envelope = false;
             bar.dock_surface_cache.invalidate();
             bar.needs_render = true;
         }

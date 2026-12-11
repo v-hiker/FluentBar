@@ -1815,19 +1815,26 @@ impl TaskbarManager {
                         }
                     } else {
                         let ov_vis = unsafe { IsWindowVisible(hb.overlay_hwnd).as_bool() };
+                        let ov_topmost = unsafe {
+                            (GetWindowLongPtrW(hb.overlay_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0
+                        };
                         let want_bd = bar_needs_backdrop_host(&self.cfg)
                             && hb.rounded_backdrop.is_some();
                         let bd_mismatch = want_bd
                             && unsafe {
                                 !IsWindowVisible(hb.backdrop_hwnd).as_bool()
-                                    || GetWindow(hb.overlay_hwnd, GW_HWNDNEXT).unwrap_or_default() != hb.backdrop_hwnd
+                                    || (GetWindowLongPtrW(hb.backdrop_hwnd, GWL_EXSTYLE) as u32
+                                        & WS_EX_TOPMOST.0)
+                                        == 0
+                                    || GetWindow(hb.overlay_hwnd, GW_HWNDNEXT).unwrap_or_default()
+                                        != hb.backdrop_hwnd
                             };
                         let proxy_lost_fw = !proxy.is_findwindow_winner();
                         let proxy_z_mismatch = unsafe {
                             IsWindowVisible(proxy.hwnd).as_bool()
                                 && GetWindow(proxy.hwnd, GW_HWNDNEXT).unwrap_or_default() != hb.overlay_hwnd
                         };
-                        if !ov_vis || bd_mismatch || proxy_lost_fw || proxy_z_mismatch {
+                        if !ov_vis || !ov_topmost || bd_mismatch || proxy_lost_fw || proxy_z_mismatch {
                             proxy.keep_topmost(true, bar_bottom_visible_hwnd(hb, &self.cfg));
                             unsafe {
                                 enforce_bar_z_order(hb, &self.cfg, true, above_anchor_now);
@@ -1837,6 +1844,23 @@ impl TaskbarManager {
                 } else if let (Some(hb), Some(ah)) = (host_bar_ref, above_anchor_now) {
                     unsafe {
                         enforce_bar_z_order(hb, &self.cfg, true, Some(ah));
+                    }
+                }
+            } else if let Some(hb) = host_bar_ref {
+                let ov_lost_topmost = unsafe {
+                    (GetWindowLongPtrW(hb.overlay_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) == 0
+                };
+                let want_bd = bar_needs_backdrop_host(&self.cfg) && hb.rounded_backdrop.is_some();
+                let bd_lost_topmost = want_bd
+                    && unsafe {
+                        IsWindowVisible(hb.backdrop_hwnd).as_bool()
+                            && (GetWindowLongPtrW(hb.backdrop_hwnd, GWL_EXSTYLE) as u32
+                                & WS_EX_TOPMOST.0)
+                                == 0
+                    };
+                if ov_lost_topmost || bd_lost_topmost {
+                    unsafe {
+                        enforce_bar_z_order(hb, &self.cfg, true, above_anchor_now);
                     }
                 }
             }
@@ -1889,17 +1913,33 @@ impl TaskbarManager {
                     right: bar.bar_x + bar.bar_w,
                     bottom: bar.bar_y + bar.bar_h,
                 };
-                if crate::native::has_protected_topmost_above(bar.overlay_hwnd, bar_rc) {
-                    continue;
-                }
                 let ov_vis = unsafe { IsWindowVisible(bar.overlay_hwnd).as_bool() };
                 let ov_topmost = unsafe {
                     (GetWindowLongPtrW(bar.overlay_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0
                 };
+                let bd_lost_topmost = want_bd
+                    && bar.rounded_backdrop.is_some()
+                    && unsafe {
+                        IsWindowVisible(bar.backdrop_hwnd).as_bool()
+                            && (GetWindowLongPtrW(bar.backdrop_hwnd, GWL_EXSTYLE) as u32
+                                & WS_EX_TOPMOST.0)
+                                == 0
+                    };
+                if crate::native::has_protected_topmost_above(bar.overlay_hwnd, bar_rc) {
+                    if !ov_topmost || bd_lost_topmost {
+                        unsafe {
+                            enforce_bar_z_order(bar, &self.cfg, true, None);
+                        }
+                    }
+                    continue;
+                }
                 let bd_mismatch = want_bd
                     && bar.rounded_backdrop.is_some()
                     && unsafe {
                         !IsWindowVisible(bar.backdrop_hwnd).as_bool()
+                            || (GetWindowLongPtrW(bar.backdrop_hwnd, GWL_EXSTYLE) as u32
+                                & WS_EX_TOPMOST.0)
+                                == 0
                             || GetWindow(bar.overlay_hwnd, GW_HWNDNEXT).unwrap_or_default()
                                 != bar.backdrop_hwnd
                     };

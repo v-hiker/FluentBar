@@ -2197,6 +2197,18 @@ impl TaskbarManager {
 
         bar.segment_dark_backdrop = resolved_dark_strip;
         bar.draw_keyboard_focus(ctrl_y, ctrl_h, ctrl_r, &pal, &self.tray_promoted);
+        bar.icon_protrusions = icon_protrusions;
+        bar.tooltip_protrusions = tooltip_protrusions;
+        if overlay_clip_region_needs_expand_before_present(
+            bar.overlay_rgn_rects.as_ref(),
+            base_clip_rc,
+            &bar.icon_protrusions,
+            &bar.tooltip_protrusions,
+            bar.ov_w,
+            bar.ov_h,
+        ) {
+            sync_overlay_clip_region_for_bar(bar, cfg);
+        }
         let present_ok = bar.surface.present_clean();
         device_recovered |= bar.sync_surface_generation();
         if present_ok {
@@ -2217,8 +2229,6 @@ impl TaskbarManager {
             bar.dock_surface_cache.invalidate();
             bar.mica_wallpaper = None;
         }
-        bar.icon_protrusions = icon_protrusions;
-        bar.tooltip_protrusions = tooltip_protrusions;
         let _ = (is_dock, self.tray_hover.is_some());
         sync_overlay_clip_region_for_bar(bar, cfg);
         let want_dock_w = if is_dock && cfg.dock_auto_width && !self.in_dock_resize {

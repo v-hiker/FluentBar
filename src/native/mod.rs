@@ -93,8 +93,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
     WM_CONTEXTMENU, WM_COPYDATA, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY,
     WM_QUIT, WM_RBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASSW,
-    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX,
-    WS_POPUP, WS_THICKFRAME,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::config::{BackdropMaterial, BarEdge, BarStyle, HotkeyBinding, HotkeyConfig};
@@ -2495,6 +2495,37 @@ pub fn is_screenshot_overlay_active() -> bool {
     false
 }
 
+pub(crate) fn is_protected_topmost_window_style(
+    style: u32,
+    ex_style: u32,
+    maximized: bool,
+    is_fg_or_owned: bool,
+) -> bool {
+    let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+    if (maximized || (style & WS_MAXIMIZE.0) != 0) && !is_tool_window {
+        return false;
+    }
+    let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+    let has_min_max_box = (style & (WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0)) != 0;
+    let has_resizable_sysmenu =
+        (style & WS_THICKFRAME.0) != 0 && (style & WS_SYSMENU.0) != 0;
+    let is_app_chrome_window =
+        !is_tool_window && (has_caption || has_min_max_box || has_resizable_sysmenu);
+    if (ex_style & WS_EX_APPWINDOW.0) == 0
+        && (is_tool_window || ((style & WS_POPUP.0) != 0 && !is_app_chrome_window))
+    {
+        return true;
+    }
+    const WS_EX_NOACTIVATE_U32: u32 = 0x0800_0000;
+    if (ex_style & WS_EX_NOACTIVATE_U32) != 0
+        && (ex_style & WS_EX_APPWINDOW.0) == 0
+        && !is_app_chrome_window
+    {
+        return true;
+    }
+    is_fg_or_owned
+}
+
 fn is_protected_topmost_candidate(hwnd: HWND) -> bool {
     let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
     if (ex & WS_EX_TOPMOST.0) == 0 {
@@ -2556,16 +2587,8 @@ fn is_protected_topmost_candidate(hwnd: HWND) -> bool {
         }
         let fg = GetForegroundWindow();
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        if (ex & WS_EX_APPWINDOW.0) == 0
-            && ((ex & WS_EX_TOOLWINDOW.0) != 0 || (style & WS_POPUP.0) != 0)
-        {
-            return true;
-        }
-        const WS_EX_NOACTIVATE_U32: u32 = 0x0800_0000;
-        if (ex & WS_EX_NOACTIVATE_U32) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
-            return true;
-        }
-        cur_eq_fg_or_owned(hwnd, fg)
+        let maximized = IsZoomed(hwnd).as_bool();
+        is_protected_topmost_window_style(style, ex, maximized, cur_eq_fg_or_owned(hwnd, fg))
     }
 }
 
@@ -6491,5 +6514,73 @@ mod tests {
         assert!(!is_ordinary_typing_vk(VK_LWIN.0, 0, 0));
         assert!(!is_ordinary_typing_vk(VK_CAPITAL.0, 0, 0));
         assert!(!is_ordinary_typing_vk(VK_SPACE.0, 0, 0));
+    }
+
+    #[test]
+    fn protected_topmost_style_excludes_maximized_and_unfocused_framed_popup_apps() {
+        const WS_EX_WINDOWEDGE_U32: u32 = 0x0000_0100;
+        const WS_EX_NOACTIVATE_U32: u32 = 0x0800_0000;
+        let ayu_max_style = 0x97CF_0000u32;
+        let ayu_restored_style = 0x96CF_0000u32;
+        let topmost_app_ex = WS_EX_TOPMOST.0 | WS_EX_WINDOWEDGE_U32;
+
+        // Maximized framed Qt/AyuGram window is never protected, even if foreground/owned.
+        assert!(!is_protected_topmost_window_style(
+            ayu_max_style,
+            topmost_app_ex,
+            true,
+            true,
+        ));
+        assert!(!is_protected_topmost_window_style(
+            ayu_max_style,
+            topmost_app_ex,
+            true,
+            false,
+        ));
+
+        // Unfocused non-maximized framed WS_POPUP app without WS_EX_APPWINDOW is not treated as a tray popup.
+        assert!(!is_protected_topmost_window_style(
+            ayu_restored_style,
+            topmost_app_ex,
+            false,
+            false,
+        ));
+
+        // Focused non-maximized always-on-top app stays protected.
+        assert!(is_protected_topmost_window_style(
+            ayu_restored_style,
+            topmost_app_ex,
+            false,
+            true,
+        ));
+
+        // Unframed floating WS_POPUP / toolwindow / noactivate popups remain protected.
+        assert!(is_protected_topmost_window_style(
+            WS_POPUP.0,
+            WS_EX_TOPMOST.0,
+            false,
+            false,
+        ));
+        assert!(is_protected_topmost_window_style(
+            WS_POPUP.0,
+            WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0,
+            false,
+            false,
+        ));
+        assert!(is_protected_topmost_window_style(
+            WS_POPUP.0,
+            WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE_U32,
+            false,
+            false,
+        ));
+
+        // Maximized standard overlapped window is never protected.
+        let overlapped_max = WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_MAXIMIZE.0;
+        assert!(!is_protected_topmost_window_style(
+            overlapped_max,
+            WS_EX_TOPMOST.0 | WS_EX_APPWINDOW.0,
+            true,
+            true,
+        ));
     }
 }
