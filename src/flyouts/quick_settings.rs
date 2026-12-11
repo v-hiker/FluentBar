@@ -87,6 +87,10 @@ enum QsControlId {
     InputVolSlider,
     AppMute(String),
     AppVolSlider(String),
+    SavedAppAudioToggle,
+    SavedAppMute(String),
+    SavedAppVolSlider(String),
+    SavedAppRemove(String),
     AudioMoreSettings,
     AudioRefresh,
     WifiRadioToggle,
@@ -169,6 +173,10 @@ enum QsAction {
     SetDefaultAudio(String, bool),
     SetAppVol(String),
     ToggleAppMute(String),
+    ToggleSavedAppAudio,
+    SetSavedAppVol(String),
+    ToggleSavedAppMute(String),
+    RemoveSavedAppAudio(String),
     SetBrightness(String),
     MediaActivateSource,
     MediaPrev,
@@ -543,6 +551,8 @@ pub struct QuickSettingsFlyout {
     anim_epoch: Instant,
     bt_toggle_spring: Spring,
     wifi_toggle_spring: Spring,
+    saved_audio_expanded: bool,
+    saved_audio_spring: Spring,
     last_toggle_tick: Instant,
     proj_topology: Option<DisplayTopology>,
     last_anchor: POINT,
@@ -637,6 +647,8 @@ impl QuickSettingsFlyout {
             anim_epoch: now,
             bt_toggle_spring: Spring::new(0.0, 0.24, 0.0),
             wifi_toggle_spring: Spring::new(0.0, 0.24, 0.0),
+            saved_audio_expanded: false,
+            saved_audio_spring: Spring::new(0.0, 0.22, 0.0),
             last_toggle_tick: now,
             proj_topology: None,
             last_anchor: POINT { x: 0, y: 0 },
@@ -717,6 +729,8 @@ impl QuickSettingsFlyout {
         self.page = page;
         self.edit_mode = false;
         self.add_picker_open = false;
+        self.saved_audio_expanded = false;
+        self.saved_audio_spring.snap(0.0);
         self.close_wifi_pw_prompt();
         self.tile_drag = None;
         self.tile_grid_meta = None;
@@ -792,11 +806,14 @@ impl QuickSettingsFlyout {
                 .set_target(if sys.bt_enabled { 1.0 } else { 0.0 });
             self.wifi_toggle_spring
                 .set_target(if sys.wifi_enabled { 1.0 } else { 0.0 });
+            let saved_target = if self.saved_audio_expanded { 1.0 } else { 0.0 };
+            self.saved_audio_spring.set_target(saved_target);
             if !cfg.animations_enabled {
                 self.bt_toggle_spring
                     .snap(if sys.bt_enabled { 1.0 } else { 0.0 });
                 self.wifi_toggle_spring
                     .snap(if sys.wifi_enabled { 1.0 } else { 0.0 });
+                self.saved_audio_spring.snap(saved_target);
             }
             self.render(engine, cfg, sys);
             if self.ui.recompute_hover() {
@@ -815,6 +832,8 @@ impl QuickSettingsFlyout {
             || self.bt_toggle_spring.velocity.abs() > 0.005
             || (self.wifi_toggle_spring.value - self.wifi_toggle_spring.target).abs() > 0.005
             || self.wifi_toggle_spring.velocity.abs() > 0.005
+            || (self.saved_audio_spring.value - self.saved_audio_spring.target).abs() > 0.005
+            || self.saved_audio_spring.velocity.abs() > 0.005
     }
 
     fn needs_continuous_anim(&self, cfg: &Config, sys: &SystemState) -> bool {
@@ -849,8 +868,12 @@ impl QuickSettingsFlyout {
         let had_internal = self.has_pending_internal_anim();
         let bt_moving = self.bt_toggle_spring.step(dt);
         let wifi_moving = self.wifi_toggle_spring.step(dt);
-        let need_redraw =
-            had_internal || bt_moving || wifi_moving || self.needs_continuous_anim(cfg, sys);
+        let saved_moving = self.saved_audio_spring.step(dt);
+        let need_redraw = had_internal
+            || bt_moving
+            || wifi_moving
+            || saved_moving
+            || self.needs_continuous_anim(cfg, sys);
         if need_redraw {
             self.render(engine, cfg, sys);
             if self.host.placement_is_current() {
@@ -859,7 +882,7 @@ impl QuickSettingsFlyout {
                 self.present_after_render(engine, cfg, sys, false, false);
             }
         }
-        bt_moving || wifi_moving || self.needs_continuous_anim(cfg, sys)
+        bt_moving || wifi_moving || saved_moving || self.needs_continuous_anim(cfg, sys)
     }
 
     fn tile_meta<'a>(
@@ -3001,6 +3024,16 @@ impl QuickSettingsFlyout {
                 } else {
                     0.0
                 };
+                let saved_sec_h = 40.0
+                    + if self.saved_audio_expanded {
+                        if sys.saved_app_audio.is_empty() {
+                            36.0
+                        } else {
+                            sys.saved_app_audio.len() as f32 * 56.0
+                        }
+                    } else {
+                        0.0
+                    };
                 let pre_audio_h = sys.audio_outputs.len() as f32 * 42.0
                     + 32.0
                     + 56.0
@@ -3009,6 +3042,7 @@ impl QuickSettingsFlyout {
                     } else {
                         sys.app_sessions.len() as f32 * 56.0
                     }
+                    + saved_sec_h
                     + input_sec_h;
                 self.content_h = pre_audio_h;
                 self.scroll_y = self
@@ -3470,6 +3504,318 @@ impl QuickSettingsFlyout {
                             );
                         }
                         cy += 56.0;
+                    }
+                }
+
+                // Default-collapsed section for previously adjusted (currently inactive) apps
+                {
+                    let zh = lang == Lang::ZhCn;
+                    let card = HitRect::new(16.0 + slide_dx, cy, wf - 32.0, 34.0);
+                    if card.y + card.h >= clip_top && card.y <= clip_bottom {
+                        let id_tog = QsControlId::SavedAppAudioToggle;
+                        let st_tog = self.ui.ctrl_state(&id_tog);
+                        let bg = if st_tog == ControlVisualState::Pressed {
+                            pal.card_active
+                        } else if st_tog == ControlVisualState::Hover {
+                            pal.card_hover
+                        } else {
+                            pal.card_bg
+                        };
+                        fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, bg);
+                        stroke_round_rect(
+                            dc,
+                            card.x + 0.5,
+                            card.y + 0.5,
+                            card.w - 1.0,
+                            card.h - 1.0,
+                            8.0,
+                            1.0,
+                            if st_tog != ControlVisualState::Rest {
+                                pal.border.with_alpha((pal.border.a * 1.9).clamp(0.18, 0.45))
+                            } else {
+                                pal.border
+                            },
+                        );
+                        draw_text(
+                            dc,
+                            "\u{E81C}",
+                            &engine.fonts.icon_sm,
+                            card.x + 10.0,
+                            card.y + 1.0,
+                            20.0,
+                            32.0,
+                            pal.text_secondary,
+                        );
+                        let hdr_title = if zh {
+                            "已调整应用（未占用）"
+                        } else {
+                            "Adjusted apps (inactive)"
+                        };
+                        draw_text(
+                            dc,
+                            hdr_title,
+                            &engine.fonts.body,
+                            card.x + 34.0,
+                            card.y,
+                            (card.w - 98.0).max(60.0),
+                            card.h,
+                            pal.text_primary,
+                        );
+                        let count_txt = format!("{}", sys.saved_app_audio.len());
+                        let badge_w = if count_txt.len() >= 2 { 28.0 } else { 22.0 };
+                        let badge = HitRect::new(card.x + card.w - 30.0 - badge_w, card.y + 8.0, badge_w, 18.0);
+                        let has_pending = sys.saved_app_audio.iter().any(|e| e.pending_apply);
+                        fill_round_rect(dc, badge.x, badge.y, badge.w, badge.h, 9.0, pal.pill_bg);
+                        if has_pending {
+                            stroke_round_rect(
+                                dc,
+                                badge.x + 0.5,
+                                badge.y + 0.5,
+                                badge.w - 1.0,
+                                badge.h - 1.0,
+                                9.0,
+                                1.0,
+                                pal.accent.with_alpha(0.65),
+                            );
+                        }
+                        draw_text(
+                            dc,
+                            &count_txt,
+                            &engine.fonts.caption_center,
+                            badge.x,
+                            badge.y,
+                            badge.w,
+                            badge.h,
+                            if has_pending { pal.accent } else { pal.text_secondary },
+                        );
+                        dc.draw_animated_chevron(
+                            card.x + card.w - 16.0,
+                            card.y + card.h * 0.5,
+                            8.5,
+                            1.3,
+                            self.saved_audio_spring.value * 180.0,
+                            pal.text_secondary,
+                        );
+                        Self::push_clipped_hit(
+                            &mut self.ui.hits,
+                            clip_top,
+                            clip_bottom,
+                            id_tog,
+                            card,
+                            Some(QsAction::ToggleSavedAppAudio),
+                            false,
+                        );
+                    }
+                    cy += 40.0;
+
+                    if self.saved_audio_expanded {
+                        if sys.saved_app_audio.is_empty() {
+                            if cy + 26.0 >= clip_top && cy <= clip_bottom {
+                                draw_text(
+                                    dc,
+                                    if zh {
+                                        "暂无未占用的已调整应用"
+                                    } else {
+                                        "No inactive adjusted apps yet"
+                                    },
+                                    &engine.fonts.caption,
+                                    18.0 + slide_dx,
+                                    cy + 6.0,
+                                    wf - 36.0,
+                                    24.0,
+                                    pal.text_secondary,
+                                );
+                            }
+                            cy += 36.0;
+                        } else {
+                            for saved in &sys.saved_app_audio {
+                                let card = HitRect::new(16.0 + slide_dx, cy, wf - 32.0, 50.0);
+                                if card.y + card.h >= clip_top && card.y <= clip_bottom {
+                                    fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, pal.card_bg);
+                                    stroke_round_rect(
+                                        dc,
+                                        card.x + 0.5,
+                                        card.y + 0.5,
+                                        card.w - 1.0,
+                                        card.h - 1.0,
+                                        8.0,
+                                        1.0,
+                                        pal.border,
+                                    );
+
+                                    if let Some(bmp) = self.icons.get_or_extract(
+                                        dc.dc,
+                                        &saved.exe_path,
+                                        &saved.exe_path,
+                                        0,
+                                    ) {
+                                        draw_bitmap(
+                                            dc.dc,
+                                            &bmp,
+                                            D2D_RECT_F {
+                                                left: card.x + 8.0,
+                                                top: card.y + 14.0,
+                                                right: card.x + 30.0,
+                                                bottom: card.y + 36.0,
+                                            },
+                                        );
+                                    } else {
+                                        draw_text(
+                                            dc,
+                                            "\u{E767}",
+                                            &engine.fonts.icon_md,
+                                            card.x + 6.0,
+                                            card.y + 11.0,
+                                            26.0,
+                                            28.0,
+                                            pal.text_secondary,
+                                        );
+                                    }
+
+                                    let name_x = if saved.pending_apply {
+                                        fill_round_rect(
+                                            dc,
+                                            card.x + 37.0,
+                                            card.y + 10.0,
+                                            5.0,
+                                            5.0,
+                                            2.5,
+                                            pal.accent,
+                                        );
+                                        card.x + 46.0
+                                    } else {
+                                        card.x + 37.0
+                                    };
+                                    let label = if saved.pending_apply {
+                                        if zh {
+                                            format!("{} · 待生效", saved.name)
+                                        } else {
+                                            format!("{} · Pending", saved.name)
+                                        }
+                                    } else {
+                                        saved.name.clone()
+                                    };
+                                    let name_w = (card.x + card.w - 28.0 - name_x).max(40.0);
+                                    draw_text(
+                                        dc,
+                                        &label,
+                                        &engine.fonts.caption,
+                                        name_x,
+                                        card.y + 4.0,
+                                        name_w,
+                                        16.0,
+                                        pal.text_primary,
+                                    );
+
+                                    let id_rm = QsControlId::SavedAppRemove(saved.app_key.clone());
+                                    let st_rm = self.ui.ctrl_state(&id_rm);
+                                    let r_rm = HitRect::new(card.x + card.w - 24.0, card.y + 2.0, 18.0, 18.0);
+                                    Self::draw_subtle_btn(dc, r_rm, 4.0, &pal, st_rm);
+                                    draw_text(
+                                        dc,
+                                        "\u{E711}",
+                                        &engine.fonts.icon_xs,
+                                        r_rm.x,
+                                        r_rm.y,
+                                        r_rm.w,
+                                        r_rm.h,
+                                        if st_rm != ControlVisualState::Rest {
+                                            pal.text_primary
+                                        } else {
+                                            pal.text_secondary
+                                        },
+                                    );
+                                    Self::push_clipped_hit(
+                                        &mut self.ui.hits,
+                                        clip_top,
+                                        clip_bottom,
+                                        id_rm,
+                                        r_rm,
+                                        Some(QsAction::RemoveSavedAppAudio(saved.app_key.clone())),
+                                        false,
+                                    );
+
+                                    let id_m = QsControlId::SavedAppMute(saved.app_key.clone());
+                                    let st_m = self.ui.ctrl_state(&id_m);
+                                    let r_m = HitRect::new(card.x + 35.0, card.y + 21.0, 24.0, 24.0);
+                                    Self::draw_subtle_btn(dc, r_m, 4.0, &pal, st_m);
+                                    draw_text(
+                                        dc,
+                                        if saved.muted { "\u{E74F}" } else { "\u{E767}" },
+                                        &engine.fonts.icon_sm,
+                                        r_m.x,
+                                        r_m.y,
+                                        r_m.w,
+                                        r_m.h,
+                                        pal.text_primary,
+                                    );
+                                    Self::push_clipped_hit(
+                                        &mut self.ui.hits,
+                                        clip_top,
+                                        clip_bottom,
+                                        id_m,
+                                        r_m,
+                                        Some(QsAction::ToggleSavedAppMute(saved.app_key.clone())),
+                                        false,
+                                    );
+
+                                    let id_sl = QsControlId::SavedAppVolSlider(saved.app_key.clone());
+                                    let st_sl = self.ui.ctrl_state(&id_sl);
+                                    let r_sl = HitRect::new(
+                                        card.x + 62.0,
+                                        card.y + 21.0,
+                                        card.w - 108.0,
+                                        24.0,
+                                    );
+                                    let raw_vf = if saved.muted {
+                                        0.0
+                                    } else {
+                                        saved.volume.clamp(0.0, 1.0)
+                                    };
+                                    let saved_act = QsAction::SetSavedAppVol(saved.app_key.clone());
+                                    let vf = Self::resolve_slider_frac(
+                                        &self.active_slider,
+                                        &self.ui.dragging_slider_id,
+                                        self.drag_settle_until,
+                                        &saved_act,
+                                        raw_vf,
+                                    );
+                                    draw_fluent_slider(
+                                        dc, r_sl.x, r_sl.y, r_sl.w, r_sl.h, vf, &pal, st_sl,
+                                    );
+                                    Self::push_clipped_hit(
+                                        &mut self.ui.hits,
+                                        clip_top,
+                                        clip_bottom,
+                                        id_sl,
+                                        r_sl,
+                                        Some(saved_act),
+                                        true,
+                                    );
+
+                                    let pct = format!("{}%", (vf * 100.0).round() as i32);
+                                    let pct_col = if matches!(
+                                        st_sl,
+                                        ControlVisualState::Dragging | ControlVisualState::Pressed
+                                    ) {
+                                        pal.accent
+                                    } else {
+                                        pal.text_secondary
+                                    };
+                                    draw_text(
+                                        dc,
+                                        &pct,
+                                        &engine.fonts.value_right,
+                                        card.x + card.w - 44.0,
+                                        card.y + 23.0,
+                                        36.0,
+                                        20.0,
+                                        pct_col,
+                                    );
+                                }
+                                cy += 56.0;
+                            }
+                        }
                     }
                 }
 
@@ -4322,6 +4668,8 @@ impl QuickSettingsFlyout {
         self.drag_settle_until = None;
         self.edit_mode = false;
         self.add_picker_open = false;
+        self.saved_audio_expanded = false;
+        self.saved_audio_spring.snap(0.0);
         self.close_wifi_pw_prompt();
         self.host.hide();
     }
@@ -4763,6 +5111,9 @@ impl QuickSettingsFlyout {
             QsAction::SetMasterVol => hub.send(ServiceCmd::SetMasterVolume(frac)),
             QsAction::SetInputVol => hub.send(ServiceCmd::SetInputVolume(frac)),
             QsAction::SetAppVol(id) => hub.send(ServiceCmd::SetAppVolume(id.clone(), frac)),
+            QsAction::SetSavedAppVol(key) => {
+                hub.send(ServiceCmd::SetSavedAppVolume(key.clone(), frac));
+            }
             QsAction::SetBrightness(id) => {
                 hub.send(ServiceCmd::SetBrightness(
                     id.clone(),
@@ -4803,6 +5154,8 @@ impl QuickSettingsFlyout {
                 self.scroll_y = 0.0;
                 self.content_h = 0.0;
                 self.ui.pressed_id = None;
+                self.saved_audio_expanded = false;
+                self.saved_audio_spring.snap(0.0);
                 self.close_wifi_pw_prompt();
                 self.page_slide_dir = -1.0;
                 self.page_anim_start = if cfg.animations_enabled {
@@ -4837,7 +5190,11 @@ impl QuickSettingsFlyout {
                             hub.send(ServiceCmd::RefreshBluetooth);
                         }
                     }
-                    QsPage::Audio => hub.send(ServiceCmd::RefreshAudio),
+                    QsPage::Audio => {
+                        self.saved_audio_expanded = false;
+                        self.saved_audio_spring.snap(0.0);
+                        hub.send(ServiceCmd::RefreshAudio);
+                    }
                     QsPage::Wifi => {
                         if sys.wifi_enabled {
                             hub.send(ServiceCmd::ScanWifi);
@@ -5054,6 +5411,22 @@ impl QuickSettingsFlyout {
             QsAction::ToggleInputMute => hub.send(ServiceCmd::ToggleInputMute),
             QsAction::SetDefaultAudio(id, inp) => hub.send(ServiceCmd::SetDefaultAudio(id, inp)),
             QsAction::ToggleAppMute(id) => hub.send(ServiceCmd::ToggleAppMute(id)),
+            QsAction::ToggleSavedAppAudio => {
+                self.saved_audio_expanded = !self.saved_audio_expanded;
+                let target = if self.saved_audio_expanded { 1.0 } else { 0.0 };
+                if cfg.animations_enabled {
+                    self.saved_audio_spring.set_target(target);
+                } else {
+                    self.saved_audio_spring.snap(target);
+                }
+                self.redraw_if_visible(engine, cfg, sys);
+                if self.needs_continuous_anim(cfg, sys) && !self.host.is_vsync_driven() {
+                    self.host.ensure_anim_timer();
+                }
+                return QsSideEffect::None;
+            }
+            QsAction::ToggleSavedAppMute(key) => hub.send(ServiceCmd::ToggleSavedAppMute(key)),
+            QsAction::RemoveSavedAppAudio(key) => hub.send(ServiceCmd::RemoveSavedAppAudio(key)),
             QsAction::MediaActivateSource => {
                 let side_effect = QsSideEffect::ActivateMediaSource {
                     aumid: sys.media.source_aumid.clone(),
@@ -5099,6 +5472,7 @@ impl QuickSettingsFlyout {
             QsAction::SetMasterVol
             | QsAction::SetInputVol
             | QsAction::SetAppVol(_)
+            | QsAction::SetSavedAppVol(_)
             | QsAction::SetBrightness(_)
             | QsAction::MediaSeek(_) => {}
         }

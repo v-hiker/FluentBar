@@ -121,6 +121,29 @@ impl QuickSettingsFlyout {
                     };
                     format!("{} · {label}", a.name)
                 }
+                SavedAppAudioToggle => {
+                    role = Role::Toggle(self.saved_audio_expanded);
+                    tr("已调整应用（未占用）", "Adjusted apps (inactive)").into()
+                }
+                SavedAppVolSlider(key) | SavedAppMute(key) => {
+                    let Some(a) = sys.saved_app_audio.iter().find(|a| &a.app_key == key) else {
+                        continue;
+                    };
+                    let label = if hit.is_slider {
+                        role = self.percent_role(hit, a.volume);
+                        tr("预设音量", "Preset volume")
+                    } else {
+                        role = Role::Toggle(a.muted);
+                        tr("静音", "Mute")
+                    };
+                    format!("{} · {label}", a.name)
+                }
+                SavedAppRemove(key) => {
+                    let Some(a) = sys.saved_app_audio.iter().find(|a| &a.app_key == key) else {
+                        continue;
+                    };
+                    format!("{} {}", tr("移除", "Remove"), a.name)
+                }
                 AudioOutput(id) | AudioInput(id) => {
                     let Some(d) = sys
                         .audio_outputs
@@ -494,6 +517,74 @@ mod tests {
                     .iter()
                     .any(|r| r.key == "MasterVolSlider" && r.action == Action::SetValue(55.)));
             }
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn audio_subpage_collapses_saved_app_audio_by_default_and_exposes_controls_when_expanded() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        {
+            use crate::config::LanguagePref;
+            use crate::services::SavedAppAudio;
+
+            let engine = RenderEngine::new().unwrap();
+            unsafe fn callback(_: usize, _event: PopupEvent) {}
+            let mut qs = QuickSettingsFlyout::new(&engine, 0, callback).unwrap();
+            qs.page = QsPage::Audio;
+            let cfg = Config {
+                language: LanguagePref::ZhCn,
+                ..Default::default()
+            };
+            let sys = SystemState {
+                audio_available: true,
+                saved_app_audio: vec![SavedAppAudio {
+                    app_key: r"c:\apps\player.exe".to_string(),
+                    name: "Player".to_string(),
+                    exe_path: r"C:\Apps\Player.exe".to_string(),
+                    volume: 0.35,
+                    muted: false,
+                    pending_apply: true,
+                    updated_at: 100,
+                }],
+                ..Default::default()
+            };
+
+            assert!(!qs.saved_audio_expanded);
+            qs.render(&engine, &cfg, &sys);
+            assert!(qs
+                .ui
+                .hits
+                .iter()
+                .any(|h| matches!(h.id, QsControlId::SavedAppAudioToggle)));
+            assert!(!qs
+                .ui
+                .hits
+                .iter()
+                .any(|h| matches!(h.id, QsControlId::SavedAppVolSlider(_))));
+
+            qs.saved_audio_expanded = true;
+            qs.saved_audio_spring.snap(1.0);
+            qs.render(&engine, &cfg, &sys);
+            assert!(qs
+                .ui
+                .hits
+                .iter()
+                .any(|h| matches!(h.id, QsControlId::SavedAppVolSlider(_))));
+            assert!(qs
+                .ui
+                .hits
+                .iter()
+                .any(|h| matches!(h.id, QsControlId::SavedAppMute(_))));
+            assert!(qs
+                .ui
+                .hits
+                .iter()
+                .any(|h| matches!(h.id, QsControlId::SavedAppRemove(_))));
         }
         unsafe {
             CoUninitialize();

@@ -48,6 +48,19 @@ pub struct AppAudioSession {
     pub is_default_device: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SavedAppAudio {
+    pub app_key: String,
+    pub name: String,
+    pub exe_path: String,
+    pub volume: f32,
+    pub muted: bool,
+    #[serde(default)]
+    pub pending_apply: bool,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothDeviceInfo {
     pub address: u64,
@@ -265,6 +278,7 @@ pub struct SystemState {
     pub input_muted: bool,
     pub input_available: bool,
     pub app_sessions: Vec<AppAudioSession>,
+    pub saved_app_audio: Vec<SavedAppAudio>,
 
     pub bt_available: bool,
     pub bt_enabled: bool,
@@ -341,9 +355,10 @@ fn service_med_sig(st: &SystemState) -> ServiceMedSig {
 
 fn service_slow_sig(
     st: &SystemState,
-) -> (usize, bool, bool, usize, usize, bool, bool, u32, String, usize) {
+) -> (usize, usize, bool, bool, usize, usize, bool, bool, u32, String, usize) {
     (
         st.app_sessions.len(),
+        st.saved_app_audio.len(),
         st.bt_available,
         st.bt_enabled,
         st.bt_devices.len(),
@@ -379,6 +394,10 @@ pub enum ServiceCmd {
     SetDefaultAudio(String, bool),
     SetAppVolume(String, f32),
     ToggleAppMute(String),
+    SetSavedAppVolume(String, f32),
+    ToggleSavedAppMute(String),
+    RemoveSavedAppAudio(String),
+    AudioSessionCreated,
     ToggleBluetoothRadio(bool),
     ToggleBluetoothAudioDevice(u64, bool),
     ScanWifi,
@@ -601,17 +620,21 @@ fn coalesce_slider_commands(
         ServiceCmd::SetMasterVolume(_)
             | ServiceCmd::SetInputVolume(_)
             | ServiceCmd::SetAppVolume(_, _)
+            | ServiceCmd::SetSavedAppVolume(_, _)
             | ServiceCmd::SetBrightness(_, _)
+            | ServiceCmd::AudioSessionCreated
     ) {
         return cur;
     }
     for next in rx.try_iter().take(64) {
         match (&cur, &next) {
             (ServiceCmd::SetMasterVolume(_), ServiceCmd::SetMasterVolume(_))
-            | (ServiceCmd::SetInputVolume(_), ServiceCmd::SetInputVolume(_)) => {
+            | (ServiceCmd::SetInputVolume(_), ServiceCmd::SetInputVolume(_))
+            | (ServiceCmd::AudioSessionCreated, ServiceCmd::AudioSessionCreated) => {
                 cur = next;
             }
             (ServiceCmd::SetAppVolume(id1, _), ServiceCmd::SetAppVolume(id2, _))
+            | (ServiceCmd::SetSavedAppVolume(id1, _), ServiceCmd::SetSavedAppVolume(id2, _))
             | (ServiceCmd::SetBrightness(id1, _), ServiceCmd::SetBrightness(id2, _)) if id1 == id2 => {
                 cur = next;
             }
@@ -775,6 +798,14 @@ impl ServiceHub {
                     Arc::clone(&notify_bg),
                     Arc::clone(&shutdown_bg),
                 );
+                let mut session_sub = if shutdown_bg.load(Ordering::Acquire) {
+                    None
+                } else {
+                    audio::subscribe_session_notifications(
+                        tx_clone.clone(),
+                        Arc::clone(&shutdown_bg),
+                    )
+                };
 
                 let mut telemetry_interval = Duration::from_millis(1000);
                 let mut qs_open = false;
@@ -821,6 +852,12 @@ impl ServiceHub {
                                     vol_sub = audio::subscribe_master_volume(
                                         Arc::clone(&state_bg),
                                         Arc::clone(&notify_bg),
+                                        Arc::clone(&shutdown_bg),
+                                    );
+                                }
+                                if !shutdown_bg.load(Ordering::Acquire) {
+                                    session_sub = audio::subscribe_session_notifications(
+                                        tx_clone.clone(),
                                         Arc::clone(&shutdown_bg),
                                     );
                                 }
@@ -873,6 +910,12 @@ impl ServiceHub {
                                         Arc::clone(&shutdown_bg),
                                     );
                                 }
+                                if !shutdown_bg.load(Ordering::Acquire) {
+                                    session_sub = audio::subscribe_session_notifications(
+                                        tx_clone.clone(),
+                                        Arc::clone(&shutdown_bg),
+                                    );
+                                }
                                 post_update();
                             }
                             ServiceCmd::RefreshBrightness => {
@@ -914,6 +957,9 @@ impl ServiceHub {
                                 let just_opened = open && !qs_open;
                                 qs_open = open;
                                 media.set_visible(open);
+                                if !open {
+                                    audio::flush_saved_app_audio();
+                                }
                                 if just_opened {
                                     media.refresh();
                                     last_media_poll = std::time::Instant::now();
@@ -924,6 +970,7 @@ impl ServiceHub {
                                         post_update();
                                     } else if published_differs(&state_bg, &published_bg, |a, b| {
                                         a.app_sessions != b.app_sessions
+                                            || a.saved_app_audio != b.saved_app_audio
                                     }) {
                                         publish_snapshot(&state_bg, &published_bg, &publish_seq_bg);
                                     }
@@ -954,6 +1001,12 @@ impl ServiceHub {
                                     Arc::clone(&notify_bg),
                                     Arc::clone(&shutdown_bg),
                                 );
+                                if !shutdown_bg.load(Ordering::Acquire) {
+                                    session_sub = audio::subscribe_session_notifications(
+                                        tx_clone.clone(),
+                                        Arc::clone(&shutdown_bg),
+                                    );
+                                }
                                 post_update();
                             }
                             ServiceCmd::SetAppVolume(id, v) => {
@@ -963,6 +1016,31 @@ impl ServiceHub {
                             ServiceCmd::ToggleAppMute(id) => {
                                 audio::toggle_app_mute(&state_bg, &id);
                                 post_update();
+                            }
+                            ServiceCmd::SetSavedAppVolume(key, v) => {
+                                audio::set_saved_app_volume(&state_bg, &key, v);
+                                post_update();
+                            }
+                            ServiceCmd::ToggleSavedAppMute(key) => {
+                                audio::toggle_saved_app_mute(&state_bg, &key);
+                                post_update();
+                            }
+                            ServiceCmd::RemoveSavedAppAudio(key) => {
+                                audio::remove_saved_app_audio(&state_bg, &key);
+                                post_update();
+                            }
+                            ServiceCmd::AudioSessionCreated => {
+                                audio::reconcile_live_sessions(&state_bg);
+                                if published_differs(&state_bg, &published_bg, |a, b| {
+                                    a.app_sessions != b.app_sessions
+                                        || a.saved_app_audio != b.saved_app_audio
+                                }) {
+                                    if qs_open {
+                                        post_update();
+                                    } else {
+                                        publish_snapshot(&state_bg, &published_bg, &publish_seq_bg);
+                                    }
+                                }
                             }
                             ServiceCmd::ToggleBluetoothRadio(on) => {
                                 let already = state_bg.lock().map(|g| g.bt_toggling).unwrap_or(false);
@@ -1354,6 +1432,7 @@ impl ServiceHub {
                         last_telemetry_poll = Instant::now();
                     }
                     if last_med_poll.elapsed() >= med_interval {
+                        audio::flush_saved_app_audio();
                         let prev_sig = state_bg.lock().ok().map(|st| service_med_sig(&st));
                         wifi::refresh_battery(&state_bg);
                         let media_period = Duration::from_secs(if qs_open { 4 } else { 30 });
@@ -1377,7 +1456,9 @@ impl ServiceHub {
                         let next_sig = state_bg.lock().ok().map(|st| service_slow_sig(&st));
                         updated |= prev_sig != next_sig;
                         snapshot_dirty |= published_differs(&state_bg, &published_bg, |a, b| {
-                            a.bt_devices != b.bt_devices || a.app_sessions != b.app_sessions
+                            a.bt_devices != b.bt_devices
+                                || a.app_sessions != b.app_sessions
+                                || a.saved_app_audio != b.saved_app_audio
                         });
                     }
                     if updated {
@@ -1386,8 +1467,10 @@ impl ServiceHub {
                         publish_snapshot(&state_bg, &published_bg, &publish_seq_bg);
                     }
                 }
+                drop(session_sub);
                 drop(vol_sub);
                 drop(audio_notif);
+                audio::flush_saved_app_audio();
                 let (lock, cv) = &*bright_bg;
                 if let Ok(mut g) = lock.lock() {
                     g.1 = true;
@@ -1837,5 +1920,35 @@ mod tests {
         let overdue =
             compute_service_wait_timeout(false, Duration::from_secs(1), Duration::ZERO, slow_rem);
         assert_eq!(overdue, Duration::ZERO);
+    }
+
+    #[test]
+    fn coalesce_slider_commands_coalesces_saved_app_volume_and_session_created() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(ServiceCmd::SetSavedAppVolume("c:\\app\\a.exe".into(), 0.25)).unwrap();
+        tx.send(ServiceCmd::SetSavedAppVolume("c:\\app\\a.exe".into(), 0.65)).unwrap();
+        tx.send(ServiceCmd::SetSavedAppVolume("c:\\app\\b.exe".into(), 0.4)).unwrap();
+
+        let mut pending = None;
+        let first = rx.recv().unwrap();
+        let coalesced = coalesce_slider_commands(first, &rx, &mut pending);
+        assert!(matches!(
+            coalesced,
+            ServiceCmd::SetSavedAppVolume(ref k, v) if k == "c:\\app\\a.exe" && (v - 0.65).abs() < 1e-4
+        ));
+        assert!(matches!(
+            pending,
+            Some(ServiceCmd::SetSavedAppVolume(ref k, v)) if k == "c:\\app\\b.exe" && (v - 0.4).abs() < 1e-4
+        ));
+
+        let (tx2, rx2) = mpsc::channel();
+        tx2.send(ServiceCmd::AudioSessionCreated).unwrap();
+        tx2.send(ServiceCmd::AudioSessionCreated).unwrap();
+        tx2.send(ServiceCmd::RefreshAudio).unwrap();
+        let mut pending2 = None;
+        let first2 = rx2.recv().unwrap();
+        let coalesced2 = coalesce_slider_commands(first2, &rx2, &mut pending2);
+        assert!(matches!(coalesced2, ServiceCmd::AudioSessionCreated));
+        assert!(matches!(pending2, Some(ServiceCmd::RefreshAudio)));
     }
 }

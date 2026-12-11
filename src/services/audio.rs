@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{implement, GUID, HRESULT, Interface, PCWSTR, PROPVARIANT, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, S_OK};
@@ -13,9 +14,9 @@ use windows::Win32::Media::Audio::Endpoints::{
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive,
     AudioSessionStateExpired, IAudioSessionControl, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
-    ISimpleAudioVolume, MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE,
-    DEVICE_STATE_ACTIVE,
+    IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDevice, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator,
+    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
@@ -32,8 +33,338 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
+use crate::config::Config;
 use crate::native::to_wide;
-use crate::services::{AppAudioSession, AudioEndpointInfo, ServiceCmd, SystemState};
+use crate::services::{AppAudioSession, AudioEndpointInfo, SavedAppAudio, ServiceCmd, SystemState};
+
+const MAX_SAVED_APP_AUDIO: usize = 64;
+const SAVED_AUDIO_DEBOUNCE_MS: u64 = 500;
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct SavedAppAudioFile {
+    #[serde(default)]
+    items: Vec<SavedAppAudio>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SavedAppAudioStore {
+    pub(crate) items: Vec<SavedAppAudio>,
+    dirty: bool,
+    last_saved: Option<Instant>,
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub fn normalize_app_audio_key(exe_path: &str) -> Option<String> {
+    let trimmed = exe_path.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_lowercase())
+    }
+}
+
+fn app_audio_prefs_path() -> PathBuf {
+    Config::config_dir().join("app_audio_prefs.toml")
+}
+
+impl SavedAppAudioStore {
+    fn load_from_disk() -> Self {
+        let mut items = std::fs::read_to_string(app_audio_prefs_path())
+            .ok()
+            .and_then(|s| toml::from_str::<SavedAppAudioFile>(&s).ok())
+            .map(|f| f.items)
+            .unwrap_or_default();
+        let mut deduped: Vec<SavedAppAudio> = Vec::with_capacity(items.len());
+        let mut seen = HashSet::new();
+        for mut item in items.drain(..) {
+            let Some(key) = normalize_app_audio_key(&item.exe_path)
+                .or_else(|| normalize_app_audio_key(&item.app_key))
+            else {
+                continue;
+            };
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            item.app_key = key;
+            if item.exe_path.trim().is_empty() {
+                item.exe_path = item.app_key.clone();
+            }
+            if item.name.trim().is_empty() {
+                item.name = Path::new(&item.exe_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("App")
+                    .to_string();
+            }
+            item.volume = if item.volume.is_finite() {
+                item.volume.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            deduped.push(item);
+        }
+        Self::evict_to_cap(&mut deduped);
+        Self {
+            items: deduped,
+            dirty: false,
+            last_saved: None,
+        }
+    }
+
+    fn evict_to_cap(items: &mut Vec<SavedAppAudio>) {
+        if items.len() <= MAX_SAVED_APP_AUDIO {
+            return;
+        }
+        items.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.app_key.cmp(&b.app_key))
+        });
+        items.truncate(MAX_SAVED_APP_AUDIO);
+    }
+
+    fn persist_now(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let payload = SavedAppAudioFile {
+            items: self.items.clone(),
+        };
+        if let Ok(body) = toml::to_string_pretty(&payload) {
+            let _ = Config::write_toml_atomically(&app_audio_prefs_path(), &body, None);
+        }
+        self.dirty = false;
+        self.last_saved = Some(Instant::now());
+    }
+
+    fn persist_debounced(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        if self
+            .last_saved
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(SAVED_AUDIO_DEBOUNCE_MS))
+        {
+            self.persist_now();
+        }
+    }
+
+    pub(crate) fn record_live_adjustment(
+        &mut self,
+        exe_path: &str,
+        name: &str,
+        volume: f32,
+        muted: bool,
+        now_secs: u64,
+    ) -> bool {
+        let Some(key) = normalize_app_audio_key(exe_path) else {
+            return false;
+        };
+        let vol = volume.clamp(0.0, 1.0);
+        let clean_name = if name.trim().is_empty() {
+            key.clone()
+        } else {
+            name.trim().to_string()
+        };
+        if let Some(existing) = self.items.iter_mut().find(|e| e.app_key == key) {
+            existing.name = clean_name;
+            existing.exe_path = exe_path.trim().to_string();
+            existing.volume = vol;
+            existing.muted = muted;
+            existing.pending_apply = false;
+            existing.updated_at = now_secs;
+        } else {
+            self.items.push(SavedAppAudio {
+                app_key: key,
+                name: clean_name,
+                exe_path: exe_path.trim().to_string(),
+                volume: vol,
+                muted,
+                pending_apply: false,
+                updated_at: now_secs,
+            });
+            Self::evict_to_cap(&mut self.items);
+        }
+        self.dirty = true;
+        true
+    }
+
+    pub(crate) fn set_saved_volume(
+        &mut self,
+        app_key: &str,
+        level: f32,
+        live_applied: bool,
+        now_secs: u64,
+    ) -> Option<SavedAppAudio> {
+        let key = normalize_app_audio_key(app_key)?;
+        let clamped = level.clamp(0.0, 1.0);
+        let unmute = clamped > 0.01;
+        let entry = self.items.iter_mut().find(|e| e.app_key == key)?;
+        entry.volume = clamped;
+        if unmute {
+            entry.muted = false;
+        }
+        entry.pending_apply = !live_applied;
+        entry.updated_at = now_secs;
+        self.dirty = true;
+        Some(entry.clone())
+    }
+
+    pub(crate) fn toggle_saved_mute(
+        &mut self,
+        app_key: &str,
+        live_applied_mute: Option<bool>,
+        now_secs: u64,
+    ) -> Option<SavedAppAudio> {
+        let key = normalize_app_audio_key(app_key)?;
+        let entry = self.items.iter_mut().find(|e| e.app_key == key)?;
+        if let Some(m) = live_applied_mute {
+            entry.muted = m;
+            entry.pending_apply = false;
+        } else {
+            entry.muted = !entry.muted;
+            entry.pending_apply = true;
+        }
+        entry.updated_at = now_secs;
+        self.dirty = true;
+        Some(entry.clone())
+    }
+
+    pub(crate) fn remove(&mut self, app_key: &str) -> bool {
+        let Some(key) = normalize_app_audio_key(app_key) else {
+            return false;
+        };
+        let before = self.items.len();
+        self.items.retain(|e| e.app_key != key);
+        let removed = self.items.len() != before;
+        if removed {
+            self.dirty = true;
+        }
+        removed
+    }
+
+    pub(crate) fn reconcile_with_live(
+        &mut self,
+        live: &[AppAudioSession],
+        now_secs: u64,
+    ) -> (Vec<(String, f32, bool)>, bool) {
+        let mut deduped: HashMap<String, &AppAudioSession> = HashMap::new();
+        for s in live {
+            let Some(key) = normalize_app_audio_key(&s.exe_path) else {
+                continue;
+            };
+            deduped
+                .entry(key)
+                .and_modify(|prev| {
+                    if s.is_active && !prev.is_active {
+                        *prev = s;
+                    }
+                })
+                .or_insert(s);
+        }
+
+        let mut to_apply = Vec::new();
+        let mut changed = false;
+        for (key, sess) in deduped {
+            if let Some(entry) = self.items.iter_mut().find(|e| e.app_key == key) {
+                let clean_name = sess.name.trim();
+                if !clean_name.is_empty() && entry.name != clean_name {
+                    entry.name = clean_name.to_string();
+                    changed = true;
+                }
+                let clean_path = sess.exe_path.trim();
+                if !clean_path.is_empty() && entry.exe_path != clean_path {
+                    entry.exe_path = clean_path.to_string();
+                    changed = true;
+                }
+                if entry.pending_apply {
+                    to_apply.push((key, entry.volume, entry.muted));
+                } else {
+                    if (entry.volume - sess.volume).abs() > 0.005 {
+                        entry.volume = sess.volume.clamp(0.0, 1.0);
+                        changed = true;
+                    }
+                    if entry.muted != sess.muted {
+                        entry.muted = sess.muted;
+                        changed = true;
+                    }
+                }
+            } else if (sess.volume - 1.0).abs() > 0.015 || sess.muted {
+                let clean_name = if sess.name.trim().is_empty() {
+                    key.clone()
+                } else {
+                    sess.name.trim().to_string()
+                };
+                self.items.push(SavedAppAudio {
+                    app_key: key,
+                    name: clean_name,
+                    exe_path: sess.exe_path.trim().to_string(),
+                    volume: sess.volume.clamp(0.0, 1.0),
+                    muted: sess.muted,
+                    pending_apply: false,
+                    updated_at: now_secs,
+                });
+                Self::evict_to_cap(&mut self.items);
+                changed = true;
+            }
+        }
+        if changed {
+            self.dirty = true;
+        }
+        (to_apply, changed)
+    }
+
+    pub(crate) fn mark_applied(&mut self, applied_keys: &HashSet<String>) -> bool {
+        let mut changed = false;
+        for entry in &mut self.items {
+            if entry.pending_apply && applied_keys.contains(&entry.app_key) {
+                entry.pending_apply = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+
+    pub(crate) fn inactive_snapshot(&self, live: &[AppAudioSession]) -> Vec<SavedAppAudio> {
+        let live_keys: HashSet<String> = live
+            .iter()
+            .filter_map(|s| normalize_app_audio_key(&s.exe_path))
+            .collect();
+        let mut out: Vec<SavedAppAudio> = self
+            .items
+            .iter()
+            .filter(|e| !live_keys.contains(&e.app_key))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.app_key.cmp(&b.app_key))
+        });
+        out
+    }
+}
+
+static APP_AUDIO_STORE: OnceLock<Mutex<SavedAppAudioStore>> = OnceLock::new();
+
+fn app_audio_store() -> &'static Mutex<SavedAppAudioStore> {
+    APP_AUDIO_STORE.get_or_init(|| Mutex::new(SavedAppAudioStore::load_from_disk()))
+}
+
+pub fn flush_saved_app_audio() {
+    if let Ok(mut store) = app_audio_store().lock() {
+        store.persist_now();
+    }
+}
 
 // PKEY_Device_ContainerId: {8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c}, pid 2
 const PKEY_CONTAINER_ID: PROPERTYKEY = PROPERTYKEY {
@@ -255,6 +586,75 @@ pub fn current_default_render_id() -> String {
     }
 }
 
+#[implement(IAudioSessionNotification)]
+struct AudioSessionNotifClient {
+    tx: Sender<ServiceCmd>,
+    shutdown_flag: Arc<AtomicBool>,
+}
+
+impl IAudioSessionNotification_Impl for AudioSessionNotifClient_Impl {
+    fn OnSessionCreated(
+        &self,
+        _newsession: Option<&IAudioSessionControl>,
+    ) -> windows::core::Result<()> {
+        if !self.shutdown_flag.load(Ordering::Acquire) {
+            let _ = self.tx.send(ServiceCmd::AudioSessionCreated);
+        }
+        Ok(())
+    }
+}
+
+pub struct SessionNotificationRegistration {
+    entries: Vec<(IAudioSessionManager2, IAudioSessionNotification)>,
+}
+
+impl Drop for SessionNotificationRegistration {
+    fn drop(&mut self) {
+        unsafe {
+            for (mgr, cb) in &self.entries {
+                let _ = mgr.UnregisterSessionNotification(cb);
+            }
+        }
+    }
+}
+
+pub fn subscribe_session_notifications(
+    tx: Sender<ServiceCmd>,
+    shutdown_flag: Arc<AtomicBool>,
+) -> Option<SessionNotificationRegistration> {
+    if shutdown_flag.load(Ordering::Acquire) {
+        return None;
+    }
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let mut entries = Vec::new();
+        for dev in collect_render_devices(&enumerator) {
+            if shutdown_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                continue;
+            };
+            let cb: IAudioSessionNotification = AudioSessionNotifClient {
+                tx: tx.clone(),
+                shutdown_flag: Arc::clone(&shutdown_flag),
+            }
+            .into();
+            if mgr.RegisterSessionNotification(&cb).is_ok() {
+                // Per MSDN, GetSessionEnumerator must be called to start receiving OnSessionCreated callbacks.
+                let _ = mgr.GetSessionEnumerator();
+                entries.push((mgr, cb));
+            }
+        }
+        if entries.is_empty() {
+            None
+        } else {
+            Some(SessionNotificationRegistration { entries })
+        }
+    }
+}
+
 pub fn subscribe_master_volume(
     state: Arc<Mutex<SystemState>>,
     notify_raw: Arc<AtomicIsize>,
@@ -385,7 +785,7 @@ pub fn refresh(state: &Arc<Mutex<SystemState>>) {
 
         let outputs = enumerate_endpoints(&enumerator, eRender, &default_render_id, false);
         let inputs = enumerate_endpoints(&enumerator, eCapture, &default_capture_id, true);
-        let sessions = enumerate_sessions(&enumerator);
+        let (sessions, saved) = enumerate_and_reconcile_sessions(&enumerator);
 
         if let Ok(mut g) = state.lock() {
             g.master_volume = master_vol;
@@ -397,18 +797,24 @@ pub fn refresh(state: &Arc<Mutex<SystemState>>) {
             g.audio_outputs = outputs;
             g.audio_inputs = inputs;
             g.app_sessions = sessions;
+            g.saved_app_audio = saved;
         }
     }
 }
 
 pub fn refresh_sessions_only(state: &Arc<Mutex<SystemState>>) {
+    reconcile_live_sessions(state);
+}
+
+pub fn reconcile_live_sessions(state: &Arc<Mutex<SystemState>>) {
     unsafe {
         let Ok(enumerator) = cached_device_enumerator() else {
             return;
         };
-        let sessions = enumerate_sessions(&enumerator);
+        let (sessions, saved) = enumerate_and_reconcile_sessions(&enumerator);
         if let Ok(mut g) = state.lock() {
             g.app_sessions = sessions;
+            g.saved_app_audio = saved;
         }
     }
 }
@@ -1035,6 +1441,8 @@ pub fn set_app_volume(state: &Arc<Mutex<SystemState>>, session_id: &str, level: 
             let _ = vol.SetMute(false, std::ptr::null());
         }
     });
+    let mut touched_live: Option<(String, String, f32, bool)> = None;
+    let mut live_snapshot = Vec::new();
     if let Ok(mut g) = state.lock() {
         if let Some(s) = g
             .app_sessions
@@ -1044,6 +1452,20 @@ pub fn set_app_volume(state: &Arc<Mutex<SystemState>>, session_id: &str, level: 
             s.volume = clamped;
             if unmute {
                 s.muted = false;
+            }
+            touched_live = Some((s.exe_path.clone(), s.name.clone(), s.volume, s.muted));
+        }
+        live_snapshot = g.app_sessions.clone();
+    }
+    if let Some((exe_path, name, vol, muted)) = touched_live {
+        if let Ok(mut store) = app_audio_store().lock() {
+            if store.record_live_adjustment(&exe_path, &name, vol, muted, now_unix_secs()) {
+                store.persist_debounced();
+            }
+            let saved = store.inactive_snapshot(&live_snapshot);
+            drop(store);
+            if let Ok(mut g) = state.lock() {
+                g.saved_app_audio = saved;
             }
         }
     }
@@ -1060,6 +1482,8 @@ pub fn toggle_app_mute(state: &Arc<Mutex<SystemState>>, session_id: &str) {
         let _ = vol.SetMute(target, std::ptr::null());
     });
     if let Some(m) = new_mute {
+        let mut touched_live: Option<(String, String, f32, bool)> = None;
+        let mut live_snapshot = Vec::new();
         if let Ok(mut g) = state.lock() {
             if let Some(s) = g
                 .app_sessions
@@ -1067,9 +1491,276 @@ pub fn toggle_app_mute(state: &Arc<Mutex<SystemState>>, session_id: &str) {
                 .find(|s| s.id == session_id || s.session_ids.iter().any(|x| x == session_id))
             {
                 s.muted = m;
+                touched_live = Some((s.exe_path.clone(), s.name.clone(), s.volume, s.muted));
+            }
+            live_snapshot = g.app_sessions.clone();
+        }
+        if let Some((exe_path, name, vol, muted)) = touched_live {
+            if let Ok(mut store) = app_audio_store().lock() {
+                if store.record_live_adjustment(&exe_path, &name, vol, muted, now_unix_secs()) {
+                    store.persist_now();
+                }
+                let saved = store.inactive_snapshot(&live_snapshot);
+                drop(store);
+                if let Ok(mut g) = state.lock() {
+                    g.saved_app_audio = saved;
+                }
             }
         }
     }
+}
+
+pub fn set_saved_app_volume(state: &Arc<Mutex<SystemState>>, app_key: &str, level: f32) {
+    let Some(key) = normalize_app_audio_key(app_key) else {
+        return;
+    };
+    let clamped = level.clamp(0.0, 1.0);
+    let unmute = clamped > 0.01;
+    let live_applied = unsafe {
+        modify_live_app_by_key(&key, Some(clamped), if unmute { Some(false) } else { None })
+    };
+    if let Ok(mut store) = app_audio_store().lock() {
+        let updated = store.set_saved_volume(&key, clamped, live_applied, now_unix_secs());
+        if updated.is_some() {
+            store.persist_debounced();
+        }
+        let live_snapshot = state
+            .lock()
+            .map(|mut g| {
+                if live_applied {
+                    for s in &mut g.app_sessions {
+                        if normalize_app_audio_key(&s.exe_path).as_deref() == Some(key.as_str()) {
+                            s.volume = clamped;
+                            if unmute {
+                                s.muted = false;
+                            }
+                        }
+                    }
+                }
+                g.app_sessions.clone()
+            })
+            .unwrap_or_default();
+        let saved = store.inactive_snapshot(&live_snapshot);
+        drop(store);
+        if let Ok(mut g) = state.lock() {
+            g.saved_app_audio = saved;
+        }
+    }
+}
+
+pub fn toggle_saved_app_mute(state: &Arc<Mutex<SystemState>>, app_key: &str) {
+    let Some(key) = normalize_app_audio_key(app_key) else {
+        return;
+    };
+    let cur_muted = app_audio_store()
+        .lock()
+        .ok()
+        .and_then(|s| s.items.iter().find(|e| e.app_key == key).map(|e| e.muted));
+    let Some(cur_m) = cur_muted else {
+        return;
+    };
+    let target_mute = !cur_m;
+    let live_applied = unsafe { modify_live_app_by_key(&key, None, Some(target_mute)) };
+    if let Ok(mut store) = app_audio_store().lock() {
+        let updated = store.toggle_saved_mute(
+            &key,
+            if live_applied { Some(target_mute) } else { None },
+            now_unix_secs(),
+        );
+        if updated.is_some() {
+            store.persist_now();
+        }
+        let live_snapshot = state
+            .lock()
+            .map(|mut g| {
+                if live_applied {
+                    for s in &mut g.app_sessions {
+                        if normalize_app_audio_key(&s.exe_path).as_deref() == Some(key.as_str()) {
+                            s.muted = target_mute;
+                        }
+                    }
+                }
+                g.app_sessions.clone()
+            })
+            .unwrap_or_default();
+        let saved = store.inactive_snapshot(&live_snapshot);
+        drop(store);
+        if let Ok(mut g) = state.lock() {
+            g.saved_app_audio = saved;
+        }
+    }
+}
+
+pub fn remove_saved_app_audio(state: &Arc<Mutex<SystemState>>, app_key: &str) {
+    let Some(key) = normalize_app_audio_key(app_key) else {
+        return;
+    };
+    if let Ok(mut store) = app_audio_store().lock() {
+        if store.remove(&key) {
+            store.persist_now();
+            let live_snapshot = state
+                .lock()
+                .map(|g| g.app_sessions.clone())
+                .unwrap_or_default();
+            let saved = store.inactive_snapshot(&live_snapshot);
+            drop(store);
+            if let Ok(mut g) = state.lock() {
+                g.saved_app_audio = saved;
+            }
+        }
+    }
+}
+
+unsafe fn enumerate_and_reconcile_sessions(
+    enumerator: &IMMDeviceEnumerator,
+) -> (Vec<AppAudioSession>, Vec<SavedAppAudio>) {
+    let mut sessions = enumerate_sessions(enumerator);
+    let now_secs = now_unix_secs();
+    let (to_apply, store_changed) = {
+        let Ok(mut store) = app_audio_store().lock() else {
+            return (sessions, Vec::new());
+        };
+        store.reconcile_with_live(&sessions, now_secs)
+    };
+
+    if !to_apply.is_empty() {
+        let target_map: HashMap<String, (f32, bool)> = to_apply
+            .into_iter()
+            .map(|(k, v, m)| (k, (v, m)))
+            .collect();
+        let applied = modify_sessions_by_app_key(&target_map);
+        for s in &mut sessions {
+            if let Some(key) = normalize_app_audio_key(&s.exe_path) {
+                if applied.contains(&key) {
+                    if let Some(&(v, m)) = target_map.get(&key) {
+                        s.volume = v;
+                        s.muted = m;
+                    }
+                }
+            }
+        }
+        if let Ok(mut store) = app_audio_store().lock() {
+            let marked = store.mark_applied(&applied);
+            if marked || store_changed {
+                store.persist_now();
+            }
+            let saved = store.inactive_snapshot(&sessions);
+            return (sessions, saved);
+        }
+    } else if let Ok(mut store) = app_audio_store().lock() {
+        if store_changed {
+            store.persist_debounced();
+        }
+        let saved = store.inactive_snapshot(&sessions);
+        return (sessions, saved);
+    }
+    (sessions, Vec::new())
+}
+
+unsafe fn modify_sessions_by_app_key(targets: &HashMap<String, (f32, bool)>) -> HashSet<String> {
+    let mut applied = HashSet::new();
+    if targets.is_empty() {
+        return applied;
+    }
+    let Ok(enumerator) = cached_device_enumerator() else {
+        return applied;
+    };
+    for dev in collect_render_devices(&enumerator) {
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            continue;
+        };
+        let Ok(list) = mgr.GetSessionEnumerator() else {
+            continue;
+        };
+        let count = list.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = list.GetSession(i) else {
+                continue;
+            };
+            if ctrl.GetState().ok() == Some(AudioSessionStateExpired) {
+                continue;
+            }
+            let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                continue;
+            };
+            if ctrl2.IsSystemSoundsSession() == S_OK {
+                continue;
+            }
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            if pid == 0 {
+                continue;
+            }
+            let Some((_, exe_path)) = process_info_from_pid(pid) else {
+                continue;
+            };
+            let Some(key) = normalize_app_audio_key(&exe_path) else {
+                continue;
+            };
+            let Some(&(target_vol, target_mute)) = targets.get(&key) else {
+                continue;
+            };
+            if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                let _ = vol.SetMasterVolume(target_vol.clamp(0.0, 1.0), std::ptr::null());
+                let _ = vol.SetMute(target_mute, std::ptr::null());
+                applied.insert(key);
+            }
+        }
+    }
+    applied
+}
+
+unsafe fn modify_live_app_by_key(
+    target_key: &str,
+    volume: Option<f32>,
+    mute: Option<bool>,
+) -> bool {
+    let mut applied = false;
+    let Ok(enumerator) = cached_device_enumerator() else {
+        return false;
+    };
+    for dev in collect_render_devices(&enumerator) {
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            continue;
+        };
+        let Ok(list) = mgr.GetSessionEnumerator() else {
+            continue;
+        };
+        let count = list.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = list.GetSession(i) else {
+                continue;
+            };
+            if ctrl.GetState().ok() == Some(AudioSessionStateExpired) {
+                continue;
+            }
+            let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                continue;
+            };
+            if ctrl2.IsSystemSoundsSession() == S_OK {
+                continue;
+            }
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            if pid == 0 {
+                continue;
+            }
+            let Some((_, exe_path)) = process_info_from_pid(pid) else {
+                continue;
+            };
+            if normalize_app_audio_key(&exe_path).as_deref() != Some(target_key) {
+                continue;
+            }
+            if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                if let Some(v) = volume {
+                    let _ = vol.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null());
+                }
+                if let Some(m) = mute {
+                    let _ = vol.SetMute(m, std::ptr::null());
+                }
+                applied = true;
+            }
+        }
+    }
+    applied
 }
 
 fn modify_session(target_ids: &HashSet<String>, mut f: impl FnMut(&ISimpleAudioVolume)) {
@@ -1119,7 +1810,30 @@ pub fn find_all_audio_container_ids_and_connect(target_name_or_addr: &str, conne
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_app_mixer_display;
+    use super::{
+        normalize_app_audio_key, resolve_app_mixer_display, SavedAppAudioFile, SavedAppAudioStore,
+        MAX_SAVED_APP_AUDIO,
+    };
+    use crate::services::AppAudioSession;
+    use std::collections::HashSet;
+
+    fn make_live_session(exe_path: &str, name: &str, volume: f32, muted: bool) -> AppAudioSession {
+        AppAudioSession {
+            pid: 1000,
+            id: format!("sid:{name}"),
+            name: name.to_string(),
+            exe_path: exe_path.to_string(),
+            is_active: true,
+            volume,
+            muted,
+            session_ids: vec![format!("sid:{name}")],
+            device_id: "dev0".to_string(),
+            device_name: "Speakers".to_string(),
+            device_volume: 1.0,
+            device_muted: false,
+            is_default_device: true,
+        }
+    }
 
     #[test]
     fn app_mixer_display_reflects_master_mute_while_preserving_relative_ratio() {
@@ -1143,5 +1857,99 @@ mod tests {
             resolve_app_mixer_display(0.4, false, 0.5, false),
             (0.4, false, false)
         );
+    }
+
+    #[test]
+    fn saved_app_audio_store_tracks_pre_adjustments_and_applies_on_reappear() {
+        let mut store = SavedAppAudioStore::default();
+        let chrome_exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        let qq_exe = r"C:\Program Files\QQ\QQ.exe";
+
+        // 1. Live adjustment records into store
+        assert!(store.record_live_adjustment(chrome_exe, "Google Chrome", 0.35, false, 100));
+        assert!(store.inactive_snapshot(&[make_live_session(chrome_exe, "Google Chrome", 0.35, false)]).is_empty());
+
+        // 2. Chrome closes -> appears in inactive snapshot; pre-adjust sets pending_apply = true
+        let inactive = store.inactive_snapshot(&[]);
+        assert_eq!(inactive.len(), 1);
+        assert_eq!(inactive[0].name, "Google Chrome");
+        assert!(!inactive[0].pending_apply);
+
+        let updated = store.set_saved_volume(&inactive[0].app_key, 0.22, false, 200).unwrap();
+        assert!(updated.pending_apply);
+        assert!((updated.volume - 0.22).abs() < 1e-4);
+
+        let toggled = store.toggle_saved_mute(&inactive[0].app_key, None, 205).unwrap();
+        assert!(toggled.muted);
+        assert!(toggled.pending_apply);
+
+        // 3. Chrome restarts at default 100% unmuted -> reconcile requests applying 22% muted
+        let chrome_restarted = vec![make_live_session(chrome_exe, "Google Chrome", 1.0, false)];
+        let (to_apply, _) = store.reconcile_with_live(&chrome_restarted, 300);
+        assert_eq!(to_apply.len(), 1);
+        assert_eq!(to_apply[0].0, normalize_app_audio_key(chrome_exe).unwrap());
+        assert!((to_apply[0].1 - 0.22).abs() < 1e-4);
+        assert!(to_apply[0].2);
+
+        let mut applied = HashSet::new();
+        applied.insert(to_apply[0].0.clone());
+        assert!(store.mark_applied(&applied));
+        assert!(!store.items[0].pending_apply);
+
+        // 4. Non-default live session (QQ at 60%) auto-seeds; default 100% unmuted does not
+        let qq_and_default = vec![
+            make_live_session(qq_exe, "QQ", 0.60, false),
+            make_live_session(r"C:\Windows\notepad.exe", "Notepad", 1.0, false),
+        ];
+        let (to_apply2, changed2) = store.reconcile_with_live(&qq_and_default, 400);
+        assert!(to_apply2.is_empty());
+        assert!(changed2);
+        assert_eq!(store.items.len(), 2);
+
+        // 5. Passive sync when pending_apply == false updates volume without bumping updated_at
+        let qq_external = vec![make_live_session(qq_exe, "QQ", 0.45, true)];
+        let (_, changed3) = store.reconcile_with_live(&qq_external, 999);
+        assert!(changed3);
+        let qq_entry = store
+            .items
+            .iter()
+            .find(|e| e.app_key == normalize_app_audio_key(qq_exe).unwrap())
+            .unwrap();
+        assert!((qq_entry.volume - 0.45).abs() < 1e-4);
+        assert!(qq_entry.muted);
+        assert_eq!(qq_entry.updated_at, 400);
+    }
+
+    #[test]
+    fn saved_app_audio_store_sorts_stably_removes_caps_and_roundtrips_toml() {
+        let mut store = SavedAppAudioStore::default();
+        for i in 0..(MAX_SAVED_APP_AUDIO + 4) {
+            let path = format!(r"C:\Apps\App{i:03}.exe");
+            let name = format!("App{:03}", 100 - i);
+            assert!(store.record_live_adjustment(&path, &name, 0.5, false, (i + 1) as u64));
+        }
+        assert_eq!(store.items.len(), MAX_SAVED_APP_AUDIO);
+        // Oldest entries (0..4) were evicted
+        assert!(!store.items.iter().any(|e| e.updated_at <= 4));
+
+        // Stable alphabetical order by lowercase name
+        let snap = store.inactive_snapshot(&[]);
+        assert_eq!(snap.len(), MAX_SAVED_APP_AUDIO);
+        for pair in snap.windows(2) {
+            assert!(pair[0].name.to_lowercase() <= pair[1].name.to_lowercase());
+        }
+
+        // Remove entry
+        let victim = snap[0].app_key.clone();
+        assert!(store.remove(&victim));
+        assert_eq!(store.items.len(), MAX_SAVED_APP_AUDIO - 1);
+
+        // TOML round-trip
+        let toml_text = toml::to_string_pretty(&SavedAppAudioFile {
+            items: store.items.clone(),
+        })
+        .unwrap();
+        let parsed: SavedAppAudioFile = toml::from_str(&toml_text).unwrap();
+        assert_eq!(parsed.items, store.items);
     }
 }
