@@ -4,6 +4,15 @@
 
 > 发布工作流说明：推送 `v0.0.x` 标签时，GitHub Actions 会自动从本文件提取对应的 `## [v0.0.x]` 章节作为发布说明；若尚未手动编写，则会按自上一个标签以来的提交记录自动归类生成。
 
+## [v0.0.16]
+
+### ✨ 新增功能
+- **单应用音量偏好持久化与自动恢复**：新增 `SavedAppAudioStore` 与 `IAudioSessionNotification` 监听，自动保存并恢复各应用的音量与静音状态；应用重新启动或新建音频会话时自动回填已保存配置，并在快捷设置音频页新增默认折叠的「历史应用音量」管理区域（支持调节、静音、移除及无障碍访问）。
+
+### 🐛 问题修复
+- **Qt / AyuGram 等无 `WS_EX_APPWINDOW` 主窗口最大化遮挡任务栏修复**：收紧系统托盘弹窗判定（`is_tray_popup_window_style_and_bounds`）并新增活跃托盘层重校验，避免 AyuGram 等带 `WS_POPUP` 与标准边框的主窗口从托盘恢复或最大化时被误判为托盘弹窗并强行提升为 `HWND_TOPMOST`；同步修正 `is_protected_topmost_candidate`，不再让最大化或非前台带框 `WS_POPUP` 应用将任务栏压在下方。
+- **任务栏置顶自愈与放大裁剪区域前置扩展**：在 `enforce_bar_z_order`、`slow_tick` 与 `WM_WINDOWPOSCHANGING` 钳制逻辑中补齐 `WS_EX_TOPMOST` 丢失后的自动恢复，避免任务栏和模糊背景层跌出置顶层；在 `present_clean()` 之前按需前置扩展 `SetWindowRgn`（启用 `bRedraw = true`），并在 DWM 合成重置时清空区域缓存，消除悬停放大首帧截断。
+
 ## [v0.0.15]
 
 ### 🐛 问题修复
