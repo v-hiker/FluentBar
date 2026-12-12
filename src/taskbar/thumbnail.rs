@@ -1553,6 +1553,8 @@ impl Drop for ThumbnailPopup {
         let _lock = enter_wndproc_lock(&THUMB_LOCK);
         THUMB_ACTIVE_PTR.store(0, std::sync::atomic::Ordering::SeqCst);
         self.unregister_thumbs();
+        self.backdrop.invalidate();
+        self.surface.detach_for_destroy();
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }

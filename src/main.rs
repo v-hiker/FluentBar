@@ -353,6 +353,12 @@ impl AppRuntime {
         }
         self.engine = fresh;
         self.invalidate_flyout_backdrops();
+        if let Some(settings) = &mut self.settings_win {
+            settings.invalidate_wallpaper_cache();
+            if settings.visible && !settings.is_minimized() {
+                settings.render_and_present(&self.engine, &self.cfg);
+            }
+        }
     }
 
     fn settings_tab(&self) -> SettingsTab {
@@ -3315,6 +3321,7 @@ impl AppRuntime {
                     self.redraw_visible_flyouts_and_settings();
                 }
                 BarCommand::DwmCompositionChanged => {
+                    self.sync_engine_after_taskbar_rebuild();
                     self.invalidate_flyout_backdrops();
                     self.taskbar.refresh_popups_theme();
                     self.redraw_visible_flyouts_and_settings();
@@ -4756,6 +4763,7 @@ fn main() {
             }
         }
         drain_pending_modal_actions();
+        crate::render::drain_retired_winrt_compositors(false);
     };
 
     let mut exit_code: i32 = 0;

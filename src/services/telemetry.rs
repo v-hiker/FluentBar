@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{FILETIME, FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{
@@ -328,6 +329,31 @@ struct NvmlSample {
     vram_total: Option<u64>,
     clock_mhz: Option<f32>,
     fan_pct: Option<u32>,
+}
+
+impl NvmlSample {
+    fn is_empty(&self) -> bool {
+        self.pct.is_none()
+            && self.power_w.is_none()
+            && self.temp_c.is_none()
+            && self.vram_used.is_none()
+            && self.vram_total.is_none()
+            && self.clock_mhz.is_none()
+            && self.fan_pct.is_none()
+    }
+}
+
+fn should_reprobe_nvml(
+    has_nvml: bool,
+    fail_streak: u8,
+    elapsed_since_probe: Option<Duration>,
+) -> bool {
+    let elapsed_ok = |min_gap: Duration| elapsed_since_probe.is_none_or(|d| d >= min_gap);
+    if has_nvml {
+        fail_streak >= 3 && elapsed_ok(Duration::from_secs(5))
+    } else {
+        elapsed_ok(Duration::from_secs(10))
+    }
 }
 
 struct NvmlProbe {
@@ -899,6 +925,8 @@ pub(crate) struct SysTelemetrySampler {
     pdh: Option<PdhSampler>,
     nvml: Option<NvmlProbe>,
     nvml_probed: bool,
+    nvml_fail_streak: u8,
+    nvml_last_probe_at: Option<Instant>,
     demand: TelemetryDemand,
     history: TelemetryHistory,
     sample_seq: u64,
@@ -926,12 +954,15 @@ impl SysTelemetrySampler {
     pub fn new(demand: TelemetryDemand) -> Self {
         let nvml_probed = demand.need_gpu_any;
         let nvml = if nvml_probed { NvmlProbe::new() } else { None };
+        let nvml_last_probe_at = nvml_probed.then(Instant::now);
         let pdh = PdhSampler::new(demand, nvml.is_some());
         Self {
             previous_cpu_times: Self::cpu_times(),
             pdh,
             nvml,
             nvml_probed,
+            nvml_fail_streak: 0,
+            nvml_last_probe_at,
             demand,
             history: TelemetryHistory::default(),
             sample_seq: 0,
@@ -945,6 +976,8 @@ impl SysTelemetrySampler {
         if next.need_gpu_any && !self.nvml_probed {
             self.nvml_probed = true;
             self.nvml = NvmlProbe::new();
+            self.nvml_last_probe_at = Some(Instant::now());
+            self.nvml_fail_streak = 0;
         }
         let pdh_needs_rebuild = self.demand.need_net != next.need_net
             || self.demand.need_disk != next.need_disk
@@ -980,7 +1013,26 @@ impl SysTelemetrySampler {
         });
 
         let nvml_sample = if self.demand.need_gpu_any {
-            self.nvml.as_ref().map(|n| n.sample())
+            let sample = self.nvml.as_ref().map(|n| n.sample());
+            if sample.as_ref().is_some_and(NvmlSample::is_empty) {
+                self.nvml_fail_streak = self.nvml_fail_streak.saturating_add(1);
+            } else if sample.is_some() {
+                self.nvml_fail_streak = 0;
+            }
+            let elapsed = self.nvml_last_probe_at.map(|t| t.elapsed());
+            if should_reprobe_nvml(self.nvml.is_some(), self.nvml_fail_streak, elapsed) {
+                let had_nvml = self.nvml.is_some();
+                self.nvml = None;
+                self.nvml = NvmlProbe::new();
+                self.nvml_last_probe_at = Some(Instant::now());
+                self.nvml_fail_streak = 0;
+                if self.nvml.is_some() != had_nvml {
+                    self.pdh = PdhSampler::new(self.demand, self.nvml.is_some());
+                }
+                self.nvml.as_ref().map(|n| n.sample())
+            } else {
+                sample
+            }
         } else {
             None
         };
@@ -1137,5 +1189,16 @@ mod tests {
         cfg.sys_monitor_layout = SysMonitorLayout::Curves;
         let d_curves = TelemetryDemand::from_config(&cfg, false, false);
         assert!(d_curves.record_history);
+    }
+
+    #[test]
+    fn nvml_reprobe_policy_handles_driver_loss_and_backoff() {
+        assert!(!should_reprobe_nvml(true, 2, Some(Duration::from_secs(30))));
+        assert!(!should_reprobe_nvml(true, 3, Some(Duration::from_secs(4))));
+        assert!(should_reprobe_nvml(true, 3, Some(Duration::from_secs(5))));
+        assert!(should_reprobe_nvml(true, 3, None));
+        assert!(!should_reprobe_nvml(false, 0, Some(Duration::from_secs(9))));
+        assert!(should_reprobe_nvml(false, 0, Some(Duration::from_secs(10))));
+        assert!(should_reprobe_nvml(false, 0, None));
     }
 }

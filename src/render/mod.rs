@@ -668,10 +668,19 @@ pub struct RenderEngine {
     pub dcomp_device: IDCompositionDevice,
     pub dwrite_factory: IDWriteFactory,
     pub fonts: FontBank,
+    pub is_warp: bool,
 }
 
 impl RenderEngine {
     pub fn new() -> windows::core::Result<Self> {
+        Self::new_inner(true)
+    }
+
+    pub fn new_hardware_only() -> windows::core::Result<Self> {
+        Self::new_inner(false)
+    }
+
+    fn new_inner(allow_warp: bool) -> windows::core::Result<Self> {
         unsafe {
             let mut d3d_dev: Option<ID3D11Device> = None;
             let levels = [D3D_FEATURE_LEVEL_11_0];
@@ -686,7 +695,12 @@ impl RenderEngine {
                 None,
                 None,
             );
-            if res.is_err() {
+            let mut is_warp = false;
+            if let Err(hw_err) = res {
+                if !allow_warp {
+                    return Err(hw_err);
+                }
+                is_warp = true;
                 D3D11CreateDevice(
                     None,
                     D3D_DRIVER_TYPE_WARP,
@@ -722,6 +736,7 @@ impl RenderEngine {
                 dcomp_device,
                 dwrite_factory,
                 fonts,
+                is_warp,
             })
         }
     }
@@ -876,6 +891,7 @@ pub struct DCompSurface {
     pub target_bmp: Option<ID2D1Bitmap1>,
     pub needs_recover_redraw: bool,
     pub device_generation: u64,
+    pub is_warp: bool,
     pub in_draw: std::cell::Cell<bool>,
     topmost_over_children: bool,
     buffer_count: u32,
@@ -982,6 +998,7 @@ impl DCompSurface {
                 target_bmp: None,
                 needs_recover_redraw: false,
                 device_generation: 0,
+                is_warp: engine.is_warp,
                 in_draw: std::cell::Cell::new(false),
                 topmost_over_children,
                 buffer_count,
@@ -1050,6 +1067,7 @@ impl DCompSurface {
                     // Underlying DXGI/D3D device was removed/reset (driver reset or TDR): rebuild per-surface devices
                     let mut d3d_dev: Option<ID3D11Device> = None;
                     let levels = [D3D_FEATURE_LEVEL_11_0];
+                    let mut next_is_warp = false;
                     if D3D11CreateDevice(
                         None,
                         D3D_DRIVER_TYPE_HARDWARE,
@@ -1063,6 +1081,7 @@ impl DCompSurface {
                     )
                     .is_err()
                     {
+                        next_is_warp = true;
                         D3D11CreateDevice(
                             None,
                             D3D_DRIVER_TYPE_WARP,
@@ -1096,12 +1115,15 @@ impl DCompSurface {
                     let visual = dcomp_device.CreateVisual()?;
                     visual.SetContent(&swap_chain)?;
                     // Release old same-HWND same-layer DirectComposition target before binding the new device target
+                    let old_device_lost = self.is_device_lost();
                     if let Some(old_tgt) = self.dcomp_target.take() {
                         let _ = old_tgt.SetRoot(None);
                         drop(old_tgt);
                     }
                     let _ = self.visual.SetContent(None);
-                    let _ = self.dcomp_device.Commit();
+                    if !old_device_lost {
+                        let _ = self.dcomp_device.Commit();
+                    }
                     let dcomp_target = dcomp_device.CreateTargetForHwnd(self.hwnd, self.topmost_over_children)?;
                     dcomp_target.SetRoot(&visual)?;
                     dcomp_device.Commit()?;
@@ -1116,6 +1138,7 @@ impl DCompSurface {
                     self.dcomp_target = Some(dcomp_target);
                     self.swap_chain = swap_chain;
                     self.device_generation = self.device_generation.wrapping_add(1);
+                    self.is_warp = next_is_warp;
                     self.bind_backbuffer()?;
                 }
             }
@@ -1435,25 +1458,46 @@ impl DCompSurface {
         let ok = res.is_ok() && !self.needs_recover_redraw;
         ok
     }
-}
 
-impl Drop for DCompSurface {
-    fn drop(&mut self) {
+    pub fn is_device_lost(&self) -> bool {
+        unsafe {
+            self.dxgi_device
+                .cast::<ID3D11Device>()
+                .map(|d| d.GetDeviceRemovedReason().is_err())
+                .unwrap_or(true)
+        }
+    }
+
+    /// Idempotently detaches DirectComposition targets and D2D surface references BEFORE
+    /// `DestroyWindow(self.hwnd)` runs, avoiding dead-device commits on lost adapters.
+    pub fn detach_for_destroy(&mut self) {
         clear_active_dc_brush(&self.dc);
         clear_dc_render_caches(&self.dc);
+        let lost = self.is_device_lost();
         unsafe {
             if self.in_draw.replace(false) {
                 let _ = self.dc.EndDraw(None, None);
             }
             self.dc.SetTarget(None);
             self.target_bmp = None;
-            if let Some(old_tgt) = self.dcomp_target.take() {
+            let had_target = if let Some(old_tgt) = self.dcomp_target.take() {
                 let _ = old_tgt.SetRoot(None);
                 drop(old_tgt);
-            }
+                true
+            } else {
+                false
+            };
             let _ = self.visual.SetContent(None);
-            let _ = self.dcomp_device.Commit();
+            if had_target && !lost {
+                let _ = self.dcomp_device.Commit();
+            }
         }
+    }
+}
+
+impl Drop for DCompSurface {
+    fn drop(&mut self) {
+        self.detach_for_destroy();
     }
 }
 
@@ -6275,14 +6319,14 @@ pub fn compute_glass_vibrancy_saturation(
 /// Exact-radius WinRT Composition host backdrop blur for FloatingDock HWNDs and popups.
 pub struct RoundedBackdropHost {
     hwnd: HWND,
-    compositor: windows::UI::Composition::Compositor,
-    _target: windows::UI::Composition::Desktop::DesktopWindowTarget,
-    visual: windows::UI::Composition::SpriteVisual,
+    _target: Option<windows::UI::Composition::Desktop::DesktopWindowTarget>,
+    visual: Option<windows::UI::Composition::SpriteVisual>,
     round_clip: Option<windows::UI::Composition::CompositionGeometricClip>,
     round_geom: Option<windows::UI::Composition::CompositionRoundedRectangleGeometry>,
-    host_brush: windows::UI::Composition::CompositionBrush,
     owned_brush: Option<windows::UI::Composition::CompositionBrush>,
     owned_factory: Option<windows::UI::Composition::CompositionEffectFactory>,
+    // Declared LAST so every child WinRT object drops before the shared Compositor session.
+    session: std::rc::Rc<WinrtCompositorSession>,
     w_px: f32,
     h_px: f32,
     radius_px: f32,
@@ -6448,16 +6492,67 @@ impl windows::Win32::System::WinRT::Graphics::Direct2D::IGraphicsEffectD2D1Inter
     }
 }
 
-struct SharedWinrtComposition {
-    compositor: windows::UI::Composition::Compositor,
-    host_brush: windows::UI::Composition::CompositionBrush,
+struct WinrtCompositorSession {
+    // Child brush declared BEFORE compositor so child drops first even on fallback drop.
+    host_brush: Option<windows::UI::Composition::CompositionBrush>,
+    compositor: Option<windows::UI::Composition::Compositor>,
+    retired: std::cell::Cell<bool>,
 }
+
+impl WinrtCompositorSession {
+    fn new(
+        compositor: windows::UI::Composition::Compositor,
+        host_brush: windows::UI::Composition::CompositionBrush,
+    ) -> Self {
+        Self {
+            host_brush: Some(host_brush),
+            compositor: Some(compositor),
+            retired: std::cell::Cell::new(false),
+        }
+    }
+
+    #[inline]
+    fn compositor(&self) -> Option<&windows::UI::Composition::Compositor> {
+        self.compositor.as_ref()
+    }
+
+    #[inline]
+    fn host_brush(&self) -> Option<&windows::UI::Composition::CompositionBrush> {
+        self.host_brush.as_ref()
+    }
+
+    #[inline]
+    fn is_retired(&self) -> bool {
+        self.retired.get()
+    }
+
+    fn close_and_clear(&mut self) {
+        if let Some(brush) = self.host_brush.take() {
+            let _ = brush.Close();
+            drop(brush);
+        }
+        if let Some(comp) = self.compositor.take() {
+            let _ = comp.Close();
+            drop(comp);
+        }
+    }
+}
+
+impl Drop for WinrtCompositorSession {
+    fn drop(&mut self) {
+        self.close_and_clear();
+    }
+}
+
+const RETIRED_WINRT_COMPOSITOR_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 thread_local! {
     static DQ_GUARD: std::cell::RefCell<Option<windows::System::DispatcherQueueController>> =
         const { std::cell::RefCell::new(None) };
-    static SHARED_WINRT_COMP: std::cell::RefCell<Option<SharedWinrtComposition>> =
+    static SHARED_WINRT_COMP: std::cell::RefCell<Option<std::rc::Rc<WinrtCompositorSession>>> =
         const { std::cell::RefCell::new(None) };
+    static RETIRED_WINRT_COMPS: std::cell::RefCell<Vec<(std::rc::Rc<WinrtCompositorSession>, std::time::Instant)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn ensure_thread_dispatcher_queue() {
@@ -6481,23 +6576,15 @@ fn ensure_thread_dispatcher_queue() {
     });
 }
 
-fn acquire_shared_winrt_composition() -> Result<
-    (
-        windows::UI::Composition::Compositor,
-        windows::UI::Composition::CompositionBrush,
-        bool,
-    ),
-    String,
-> {
+fn acquire_shared_winrt_composition() -> Result<(std::rc::Rc<WinrtCompositorSession>, bool), String> {
     use windows::UI::Composition::{CompositionBrush, Compositor};
     ensure_thread_dispatcher_queue();
-    if let Some(pair) = SHARED_WINRT_COMP.with(|cell| {
-        cell.try_borrow().ok().and_then(|g| {
-            g.as_ref()
-                .map(|s| (s.compositor.clone(), s.host_brush.clone()))
-        })
+    if let Some(session) = SHARED_WINRT_COMP.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|s| !s.is_retired()).cloned())
     }) {
-        return Ok((pair.0, pair.1, true));
+        return Ok((session, true));
     }
     let compositor = Compositor::new().map_err(|e| format!("Compositor::new: {e}"))?;
     let host_brush: CompositionBrush = compositor
@@ -6505,35 +6592,71 @@ fn acquire_shared_winrt_composition() -> Result<
         .map_err(|e| format!("CreateHostBackdropBrush: {e}"))?
         .cast()
         .map_err(|e| format!("cast HostBackdropBrush: {e}"))?;
+    let session = std::rc::Rc::new(WinrtCompositorSession::new(compositor, host_brush));
     SHARED_WINRT_COMP.with(|cell| {
         if let Ok(mut g) = cell.try_borrow_mut() {
-            *g = Some(SharedWinrtComposition {
-                compositor: compositor.clone(),
-                host_brush: host_brush.clone(),
-            });
+            *g = Some(std::rc::Rc::clone(&session));
         }
     });
-    Ok((compositor, host_brush, false))
+    Ok((session, false))
 }
 
-/// Clears the cached thread-local WinRT `Compositor` session so newly created backdrop hosts
-/// build a fresh compositor after DWM restarts or DXGI device resets, without closing sibling
-/// hosts that may still be finishing teardown.
+/// Retires the cached thread-local WinRT `Compositor` session so newly created backdrop hosts
+/// build a fresh compositor after DWM restarts or DXGI device resets, while keeping the retired
+/// `Compositor` alive until sibling hosts detach and top-level message dispatch drains it safely.
 pub fn reset_shared_winrt_compositor() {
-    SHARED_WINRT_COMP.with(|cell| {
-        if let Ok(mut g) = cell.try_borrow_mut() {
-            *g = None;
-        }
+    let taken = SHARED_WINRT_COMP.with(|cell| {
+        cell.try_borrow_mut().ok().and_then(|mut g| g.take())
     });
+    if let Some(session) = taken {
+        session.retired.set(true);
+        RETIRED_WINRT_COMPS.with(|cell| {
+            if let Ok(mut queue) = cell.try_borrow_mut() {
+                queue.push((session, std::time::Instant::now()));
+            }
+        });
+    }
+}
+
+/// Closes and releases retired WinRT `Compositor` sessions whose child hosts have all dropped
+/// and whose grace window has elapsed (or immediately when `force` is true).
+/// Must be called outside any `WndProc` / DirectComposition callback so `dcomp.dll` never hits
+/// re-entrant `FinalRelease session critsec` (`0xc0000602`).
+pub fn drain_retired_winrt_compositors(force: bool) -> usize {
+    let to_close = RETIRED_WINRT_COMPS.with(|cell| {
+        let Ok(mut queue) = cell.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let mut ready = Vec::new();
+        let mut idx = 0usize;
+        while idx < queue.len() {
+            let unreferenced = std::rc::Rc::strong_count(&queue[idx].0) == 1;
+            let expired = force || queue[idx].1.elapsed() >= RETIRED_WINRT_COMPOSITOR_GRACE;
+            if unreferenced && expired {
+                ready.push(queue.swap_remove(idx).0);
+            } else {
+                idx += 1;
+            }
+        }
+        ready
+    });
+    let drained = to_close.len();
+    for session in to_close {
+        if let Ok(mut owned) = std::rc::Rc::try_unwrap(session) {
+            owned.close_and_clear();
+        }
+    }
+    drained
+}
+
+#[cfg(test)]
+fn retired_winrt_compositor_count() -> usize {
+    RETIRED_WINRT_COMPS.with(|cell| cell.try_borrow().map(|q| q.len()).unwrap_or(0))
 }
 
 fn shutdown_shared_winrt_compositor() {
-    if let Some(s) = SHARED_WINRT_COMP.with(|cell| {
-        cell.try_borrow_mut().ok().and_then(|mut g| g.take())
-    }) {
-        let _ = s.host_brush.Close();
-        let _ = s.compositor.Close();
-    }
+    reset_shared_winrt_compositor();
+    let _ = drain_retired_winrt_compositors(true);
     DQ_GUARD.with(|cell| {
         if let Ok(mut g) = cell.try_borrow_mut() {
             *g = None;
@@ -6780,10 +6903,16 @@ impl RoundedBackdropHost {
         use_round_clip: bool,
     ) -> Result<Self, String> {
         use windows::Foundation::Numerics::Vector2;
-        use windows::UI::Composition::{CompositionBrush, CompositionClip, Compositor};
+        use windows::UI::Composition::CompositionClip;
         use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 
-        let try_attach = |compositor: &Compositor, host_brush: &CompositionBrush| -> Result<Self, String> {
+        let try_attach = |session: &std::rc::Rc<WinrtCompositorSession>| -> Result<Self, String> {
+            let compositor = session
+                .compositor()
+                .ok_or_else(|| "WinRT Compositor session already closed".to_string())?;
+            let host_brush = session
+                .host_brush()
+                .ok_or_else(|| "WinRT HostBackdropBrush already closed".to_string())?;
             let interop: ICompositorDesktopInterop = compositor
                 .cast()
                 .map_err(|e| format!("cast ICompositorDesktopInterop: {e}"))?;
@@ -6845,14 +6974,13 @@ impl RoundedBackdropHost {
             };
             let host = Self {
                 hwnd,
-                compositor: compositor.clone(),
-                _target: target,
-                visual,
+                _target: Some(target),
+                visual: Some(visual),
                 round_clip,
                 round_geom,
-                host_brush: host_brush.clone(),
                 owned_brush: built.owned_brush,
                 owned_factory: built.owned_factory,
+                session: std::rc::Rc::clone(session),
                 w_px: sz.X,
                 h_px: sz.Y,
                 radius_px: rr,
@@ -6864,14 +6992,14 @@ impl RoundedBackdropHost {
             Ok(host)
         };
 
-        let (compositor, host_brush, reused) = acquire_shared_winrt_composition()?;
-        match try_attach(&compositor, &host_brush) {
+        let (session, reused) = acquire_shared_winrt_composition()?;
+        match try_attach(&session) {
             Ok(host) => Ok(host),
             Err(first_err) if reused => {
                 reset_shared_winrt_compositor();
-                let (fresh_comp, fresh_brush, _) = acquire_shared_winrt_composition()
+                let (fresh_session, _) = acquire_shared_winrt_composition()
                     .map_err(|_| first_err.clone())?;
-                try_attach(&fresh_comp, &fresh_brush)
+                try_attach(&fresh_session)
             }
             Err(err) => Err(err),
         }
@@ -7070,7 +7198,9 @@ impl RoundedBackdropHost {
         if size_changed {
             self.w_px = sz.X;
             self.h_px = sz.Y;
-            self.visual.SetSize(sz)?;
+            if let Some(ref visual) = self.visual {
+                visual.SetSize(sz)?;
+            }
         }
         if let Some(ref round_geom) = self.round_geom {
             if size_changed {
@@ -7100,16 +7230,19 @@ impl RoundedBackdropHost {
         dy_px: f32,
     ) {
         use windows::Foundation::Numerics::Vector3;
+        let Some(ref visual) = self.visual else {
+            return;
+        };
         let px = self.w_px * pivot_x_frac.clamp(0.0, 1.0);
         let py = self.h_px * pivot_y_frac.clamp(0.0, 1.0);
         let tx = px * (1.0 - scale) + dx_px;
         let ty = py * (1.0 - scale) + dy_px;
-        let _ = self.visual.SetScale(Vector3 {
+        let _ = visual.SetScale(Vector3 {
             X: scale,
             Y: scale,
             Z: 1.0,
         });
-        let _ = self.visual.SetOffset(Vector3 {
+        let _ = visual.SetOffset(Vector3 {
             X: tx,
             Y: ty,
             Z: 0.0,
@@ -7125,14 +7258,19 @@ impl RoundedBackdropHost {
         saturation: f32,
         opacity: f32,
     ) -> Result<(), String> {
+        if self.session.is_retired() {
+            return Err("WinRT Compositor session retired".into());
+        }
         let mut dirty = self
             .apply_geometry_changes(w_px, h_px, radius_px)
             .map_err(|e| format!("RoundedBackdropHost::update: {e}"))?;
         let eff_op = opacity.clamp(0.0, 1.0);
         if (self.opacity - eff_op).abs() >= 0.005 {
-            self.visual
-                .SetOpacity(eff_op)
-                .map_err(|e| format!("RoundedBackdropHost::SetOpacity: {e}"))?;
+            if let Some(ref visual) = self.visual {
+                visual
+                    .SetOpacity(eff_op)
+                    .map_err(|e| format!("RoundedBackdropHost::SetOpacity: {e}"))?;
+            }
             self.opacity = eff_op;
             dirty = true;
         }
@@ -7141,10 +7279,20 @@ impl RoundedBackdropHost {
             || ((self.sigma >= 0.05) != (sigma >= 0.05))
             || (self.saturation - eff_sat).abs() >= 0.02
         {
-            let built = build_backdrop_brush(&self.compositor, &self.host_brush, sigma, eff_sat)?;
-            self.visual
-                .SetBrush(&built.brush)
-                .map_err(|e| format!("RoundedBackdropHost::SetBrush: {e}"))?;
+            let compositor = self
+                .session
+                .compositor()
+                .ok_or_else(|| "WinRT Compositor closed".to_string())?;
+            let host_brush = self
+                .session
+                .host_brush()
+                .ok_or_else(|| "WinRT HostBackdropBrush closed".to_string())?;
+            let built = build_backdrop_brush(compositor, host_brush, sigma, eff_sat)?;
+            if let Some(ref visual) = self.visual {
+                visual
+                    .SetBrush(&built.brush)
+                    .map_err(|e| format!("RoundedBackdropHost::SetBrush: {e}"))?;
+            }
             let prev_brush = self.owned_brush.take();
             let prev_factory = self.owned_factory.take();
             if let Some(b) = prev_brush {
@@ -7166,16 +7314,19 @@ impl RoundedBackdropHost {
     }
 
     pub fn commit_sync(&self) {
-        if let Ok(dev2) = self.compositor.cast::<IDCompositionDevice2>() {
+        let Some(compositor) = self.session.compositor() else {
+            return;
+        };
+        if let Ok(dev2) = compositor.cast::<IDCompositionDevice2>() {
             unsafe {
                 let _ = dev2.Commit();
             }
-        } else if let Ok(dev) = self.compositor.cast::<IDCompositionDevice>() {
+        } else if let Ok(dev) = compositor.cast::<IDCompositionDevice>() {
             unsafe {
                 let _ = dev.Commit();
             }
         } else {
-            let _ = self.compositor.RequestCommitAsync();
+            let _ = compositor.RequestCommitAsync();
         }
     }
 
@@ -7189,12 +7340,16 @@ impl RoundedBackdropHost {
 
     #[cfg(test)]
     fn compositor_ptr(&self) -> usize {
-        windows::core::Interface::as_raw(&self.compositor) as usize
+        self.session
+            .compositor()
+            .map_or(0, |c| windows::core::Interface::as_raw(c) as usize)
     }
 
     #[cfg(test)]
     fn host_brush_ptr(&self) -> usize {
-        windows::core::Interface::as_raw(&self.host_brush) as usize
+        self.session
+            .host_brush()
+            .map_or(0, |b| windows::core::Interface::as_raw(b) as usize)
     }
 }
 
@@ -7203,26 +7358,39 @@ impl Drop for RoundedBackdropHost {
         use windows::Win32::Foundation::BOOL;
         use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
         use windows::Win32::UI::WindowsAndMessaging::IsWindow;
-        let _ = self._target.SetRoot(None);
-        let _ = self.visual.SetClip(None);
-        let _ = self.visual.SetBrush(None);
-        let _ = self._target.Close();
-        let _ = self.visual.Close();
-        if let Some(ref clip) = self.round_clip {
+        if let Some(target) = self._target.take() {
+            let _ = target.SetRoot(None);
+            let _ = target.Close();
+            drop(target);
+        }
+        if let Some(visual) = self.visual.take() {
+            let _ = visual.SetClip(None);
+            let _ = visual.SetBrush(None);
+            let _ = visual.Close();
+            drop(visual);
+        }
+        if let Some(clip) = self.round_clip.take() {
             let _ = clip.Close();
+            drop(clip);
         }
-        if let Some(ref g) = self.round_geom {
-            let _ = g.Close();
+        if let Some(geom) = self.round_geom.take() {
+            let _ = geom.Close();
+            drop(geom);
         }
-        if let Some(ref b) = self.owned_brush {
-            let _ = b.Close();
+        if let Some(brush) = self.owned_brush.take() {
+            let _ = brush.Close();
+            drop(brush);
         }
-        if let Some(ref f) = self.owned_factory {
-            let _ = f.Close();
+        if let Some(factory) = self.owned_factory.take() {
+            let _ = factory.Close();
+            drop(factory);
         }
-        self.commit_sync();
+        let hwnd_alive = unsafe { IsWindow(self.hwnd).as_bool() };
+        if hwnd_alive && crate::native::is_dwm_composition_enabled() {
+            self.commit_sync();
+        }
         unsafe {
-            if IsWindow(self.hwnd).as_bool() {
+            if hwnd_alive {
                 let off = BOOL::from(false);
                 let _ = DwmSetWindowAttribute(
                     self.hwnd,
@@ -8111,19 +8279,36 @@ mod tests {
 
         // Simulate DWM restart recovery via shared compositor reset
         reset_shared_winrt_compositor();
+        assert!(
+            retired_winrt_compositor_count() >= 1,
+            "reset_shared_winrt_compositor should defer retirement until outer drain"
+        );
         let mut host_recovered = RoundedBackdropHost::new_checked_with_options(
             _g1.0, 240.0, 48.0, 12.0, 14.0, 1.05, 0.9,
         )
         .expect("host_recovered after compositor reset");
-        let _ = host_recovered.compositor_ptr();
+        let recovered_compositor_ptr = host_recovered.compositor_ptr();
+        assert_ne!(recovered_compositor_ptr, prev_compositor_ptr);
         assert!(host_recovered.update_effect(256.0, 50.0, 12.0, 15.0, 1.1, 0.95).is_ok());
+
+        // Same-HWND immediate reattachment after reset + drop must succeed without dead-compositor conflicts
         drop(host_recovered);
+        reset_shared_winrt_compositor();
+        let host_reattached = RoundedBackdropHost::new_checked_with_options(
+            _g1.0, 240.0, 48.0, 12.0, 14.0, 1.05, 0.9,
+        )
+        .expect("reattaching same HWND immediately after reset + drop");
+        drop(host_reattached);
+        assert!(drain_retired_winrt_compositors(true) >= 1);
+        assert_eq!(retired_winrt_compositor_count(), 0);
 
         // Verify DCompSurface::drop cleanly detaches visual/target so the same HWND can immediately host a new surface
         let mut s1 = DCompSurface::new_popup(&engine, _g1.0, 240, 48).expect("s1");
         s1.begin_draw(1.0);
         s1.fast_fill_rect(0.0, 0.0, 100.0, 20.0, Rgba::new(20, 30, 40, 0.8));
         s1.end_and_present().expect("s1 present");
+        s1.detach_for_destroy();
+        s1.detach_for_destroy();
         drop(s1);
 
         let mut s2 = DCompSurface::new_popup(&engine, _g1.0, 240, 48).expect("s2 after s1 drop");

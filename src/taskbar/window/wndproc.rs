@@ -529,6 +529,32 @@ impl TaskbarManager {
         }
     }
 
+    pub(super) fn arm_device_recovery_retry(&mut self) {
+        if self.main_hwnd.0.is_null() || self.device_recovery_timer_armed {
+            return;
+        }
+        unsafe {
+            if SetTimer(
+                self.main_hwnd,
+                DEVICE_RECOVERY_RETRY_TIMER_ID,
+                DEVICE_RECOVERY_RETRY_MS,
+                None,
+            ) != 0
+            {
+                self.device_recovery_timer_armed = true;
+            }
+        }
+    }
+
+    pub(super) fn disarm_device_recovery_retry(&mut self) {
+        if self.device_recovery_timer_armed && !self.main_hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.main_hwnd, DEVICE_RECOVERY_RETRY_TIMER_ID);
+            }
+        }
+        self.device_recovery_timer_armed = false;
+    }
+
     pub(super) fn queue_deferred_rebuild(&mut self, invalidate_wallpaper: bool) {
         self.deferred_rebuild_invalidate_wallpaper |= invalidate_wallpaper;
         if !self.deferred_rebuild_pending {
@@ -547,7 +573,27 @@ impl TaskbarManager {
             self.invalidate_wallpaper_cache();
         }
         let cfg = self.cfg.clone();
-        let _ = self.rebuild_monitors(&cfg);
+        let prebuilt = self.pending_prebuilt_engine.take();
+        let prev_engine_ptr = Arc::as_ptr(&self.engine);
+        let rebuild_ok = self.rebuild_monitors_with_engine(&cfg, prebuilt).is_ok();
+        if rebuild_ok && Arc::as_ptr(&self.engine) != prev_engine_ptr {
+            self.pending_cmds.push(BarCommand::DwmCompositionChanged);
+        }
+        let all_presented = self.all_bars_presented();
+        if should_schedule_device_recovery_retry(
+            rebuild_ok,
+            self.engine.is_device_lost(),
+            self.engine.is_warp,
+            self.bars.is_empty(),
+            all_presented,
+            self.device_recovery_retries,
+        ) {
+            self.device_recovery_retries = self.device_recovery_retries.saturating_add(1);
+            self.arm_device_recovery_retry();
+        } else {
+            self.device_recovery_retries = 0;
+            self.disarm_device_recovery_retry();
+        }
     }
 
     pub fn handle_message(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
@@ -748,7 +794,12 @@ impl TaskbarManager {
                         proxy.reset_harvest_for_explorer_restart();
                     }
                     let cfg = self.cfg.clone();
-                    if self.engine.is_device_lost() || self.monitors_layout_changed(&cfg) {
+                    self.device_recovery_retries = 0;
+                    if self.engine.is_device_lost()
+                        || self.engine.is_warp
+                        || self.bars.is_empty()
+                        || self.monitors_layout_changed(&cfg)
+                    {
                         self.queue_deferred_rebuild(false);
                     } else {
                         self.refresh_in_place_after_system_event();
@@ -1091,6 +1142,32 @@ impl TaskbarManager {
                         }
                         self.wake_vsync();
                     }
+                } else if wparam.0 == DEVICE_RECOVERY_RETRY_TIMER_ID {
+                    unsafe {
+                        let _ = KillTimer(hwnd, DEVICE_RECOVERY_RETRY_TIMER_ID);
+                    }
+                    self.device_recovery_timer_armed = false;
+                    if !self.engine.is_device_lost()
+                        && self.engine.is_warp
+                        && !self.bars.is_empty()
+                        && self.all_bars_presented()
+                    {
+                        match RenderEngine::new_hardware_only() {
+                            Ok(hw) => {
+                                self.pending_prebuilt_engine = Some(hw);
+                                self.queue_deferred_rebuild(true);
+                            }
+                            Err(_) => {
+                                if self.device_recovery_retries < MAX_DEVICE_RECOVERY_RETRIES {
+                                    self.device_recovery_retries =
+                                        self.device_recovery_retries.saturating_add(1);
+                                    self.arm_device_recovery_retry();
+                                }
+                            }
+                        }
+                    } else {
+                        self.queue_deferred_rebuild(true);
+                    }
                 }
                 Some(LRESULT(0))
             }
@@ -1190,7 +1267,12 @@ impl TaskbarManager {
                 self.reset_window_transition_geometry();
                 self.queue_topology_refresh();
                 let cfg = self.cfg.clone();
-                if self.engine.is_device_lost() || self.monitors_layout_changed(&cfg) {
+                self.device_recovery_retries = 0;
+                if self.engine.is_device_lost()
+                    || self.engine.is_warp
+                    || self.bars.is_empty()
+                    || self.monitors_layout_changed(&cfg)
+                {
                     self.queue_deferred_rebuild(true);
                 } else {
                     self.refresh_in_place_after_system_event();
@@ -1216,7 +1298,12 @@ impl TaskbarManager {
                     && (wparam.0 == PBT_APMRESUMEAUTOMATIC_CODE || wparam.0 == PBT_APMRESUMESUSPEND_CODE)
                 {
                     let cfg = self.cfg.clone();
-                    if self.engine.is_device_lost() || self.monitors_layout_changed(&cfg) {
+                    self.device_recovery_retries = 0;
+                    if self.engine.is_device_lost()
+                        || self.engine.is_warp
+                        || self.bars.is_empty()
+                        || self.monitors_layout_changed(&cfg)
+                    {
                         self.queue_deferred_rebuild(true);
                     } else {
                         self.refresh_in_place_after_system_event();
@@ -1233,7 +1320,12 @@ impl TaskbarManager {
                     )
                 {
                     let cfg = self.cfg.clone();
-                    if self.engine.is_device_lost() || self.monitors_layout_changed(&cfg) {
+                    self.device_recovery_retries = 0;
+                    if self.engine.is_device_lost()
+                        || self.engine.is_warp
+                        || self.bars.is_empty()
+                        || self.monitors_layout_changed(&cfg)
+                    {
                         self.queue_deferred_rebuild(true);
                     } else {
                         self.refresh_in_place_after_system_event();

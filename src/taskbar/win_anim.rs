@@ -1844,6 +1844,7 @@ impl Drop for WindowAnimator {
         let _ = ANIM_PTR.compare_exchange(
             self as *mut Self as isize, 0, Ordering::SeqCst, Ordering::SeqCst,
         );
+        self.warp_surface = None;
         unsafe {
             let _ = DestroyWindow(self.overlay);
         }

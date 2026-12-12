@@ -1670,6 +1670,17 @@ impl TaskbarManager {
 
     pub(super) fn slow_tick(&mut self) {
         crate::native::poll_hotkey_resync();
+        if self.engine.is_device_lost()
+            || self.bars.is_empty()
+            || self.bars.iter().any(|b| b.surface.is_device_lost())
+        {
+            self.queue_deferred_rebuild(true);
+        } else if (self.engine.is_warp || self.bars.iter().any(|b| b.surface.is_warp))
+            && !self.device_recovery_timer_armed
+            && self.device_recovery_retries < MAX_DEVICE_RECOVERY_RETRIES
+        {
+            self.arm_device_recovery_retry();
+        }
         if self.is_animating {
             return;
         }

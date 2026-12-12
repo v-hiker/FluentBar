@@ -2491,4 +2491,29 @@ mod control_plate_tests {
             0,
         ));
     }
+
+    #[test]
+    fn device_recovery_retry_policy_covers_driver_swap_and_warp_fallback() {
+        assert!(!should_schedule_device_recovery_retry(
+            true, false, false, false, true, 0
+        ));
+        assert!(should_schedule_device_recovery_retry(
+            false, false, false, false, true, 0
+        ));
+        assert!(should_schedule_device_recovery_retry(
+            true, true, false, false, true, 0
+        ));
+        assert!(should_schedule_device_recovery_retry(
+            true, false, true, false, true, 0
+        ));
+        assert!(should_schedule_device_recovery_retry(
+            true, false, false, true, true, 0
+        ));
+        assert!(should_schedule_device_recovery_retry(
+            true, false, false, false, false, 0
+        ));
+        assert!(!should_schedule_device_recovery_retry(
+            false, true, true, true, false, MAX_DEVICE_RECOVERY_RETRIES
+        ));
+    }
 }

@@ -159,6 +159,9 @@ const IME_REFRESH_TIMER_ID: usize = 8;
 const DISPLAY_TOPOLOGY_TIMER_ID: usize = 9;
 const WINDOW_TOGGLE_VERIFY_TIMER_ID: usize = 10;
 const ATTENTION_WAKE_TIMER_ID: usize = 11;
+const DEVICE_RECOVERY_RETRY_TIMER_ID: usize = 12;
+const MAX_DEVICE_RECOVERY_RETRIES: u8 = 25;
+const DEVICE_RECOVERY_RETRY_MS: u32 = 600;
 const APP_SWITCH_SETTLE_TIME: Duration = Duration::from_millis(450);
 const DBT_DEVNODES_CHANGED: usize = 0x0007;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -525,6 +528,20 @@ struct PendingToggleVerify {
     native_restore: bool,
 }
 
+pub(crate) fn should_schedule_device_recovery_retry(
+    rebuild_ok: bool,
+    engine_lost: bool,
+    engine_warp: bool,
+    bars_empty: bool,
+    all_presented: bool,
+    retries: u8,
+) -> bool {
+    if retries >= MAX_DEVICE_RECOVERY_RETRIES {
+        return false;
+    }
+    !rebuild_ok || engine_lost || engine_warp || bars_empty || !all_presented
+}
+
 pub struct TaskbarManager {
     pub main_hwnd: HWND,
     engine: Arc<RenderEngine>,
@@ -598,6 +615,9 @@ pub struct TaskbarManager {
     last_sys_state: Arc<SystemState>,
     deferred_rebuild_pending: bool,
     deferred_rebuild_invalidate_wallpaper: bool,
+    device_recovery_retries: u8,
+    device_recovery_timer_armed: bool,
+    pending_prebuilt_engine: Option<RenderEngine>,
     open_flyouts: OpenFlyoutFlags,
     vol_osd_until: Option<Instant>,
     is_animating: bool,
@@ -677,9 +697,11 @@ impl Drop for TaskbarManager {
         MANAGER_PTR.store(0, std::sync::atomic::Ordering::SeqCst);
         unregister_appbar();
         for b in self.bars.drain(..) {
+            let (ov, bd) = (b.overlay_hwnd, b.backdrop_hwnd);
+            drop(b);
             unsafe {
-                let _ = DestroyWindow(b.overlay_hwnd);
-                let _ = DestroyWindow(b.backdrop_hwnd);
+                let _ = DestroyWindow(ov);
+                let _ = DestroyWindow(bd);
             }
         }
         if !self.main_hwnd.0.is_null() {

@@ -765,6 +765,8 @@ impl Drop for AppOverflowPopup {
         self.stop_anim_timer();
         let _lock = enter_wndproc_lock(&APP_OVERFLOW_LOCK);
         APP_OVERFLOW_ACTIVE_PTR.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.backdrop.invalidate();
+        self.surface.detach_for_destroy();
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }

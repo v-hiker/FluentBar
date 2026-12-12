@@ -1210,6 +1210,8 @@ pub fn was_recently_deactivated(ts: Option<Instant>, window: std::time::Duration
 
 impl Drop for PopupHost {
     fn drop(&mut self) {
+        self.backdrop.invalidate();
+        self.surface.detach_for_destroy();
         unsafe {
             let edit = popup_user_data(self.hwnd)
                 .as_mut()

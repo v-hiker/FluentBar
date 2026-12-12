@@ -111,6 +111,9 @@ impl TaskbarManager {
             last_sys_state: sys_state.into(),
             deferred_rebuild_pending: false,
             deferred_rebuild_invalidate_wallpaper: false,
+            device_recovery_retries: 0,
+            device_recovery_timer_armed: false,
+            pending_prebuilt_engine: None,
             open_flyouts: OpenFlyoutFlags::default(),
             vol_osd_until: None,
             is_animating: false,
@@ -864,6 +867,14 @@ impl TaskbarManager {
     }
 
     pub fn rebuild_monitors(&mut self, cfg: &Config) -> windows::core::Result<()> {
+        self.rebuild_monitors_with_engine(cfg, None)
+    }
+
+    pub(super) fn rebuild_monitors_with_engine(
+        &mut self,
+        cfg: &Config,
+        prebuilt_engine: Option<RenderEngine>,
+    ) -> windows::core::Result<()> {
         let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         struct HwndGuard(HWND);
         impl Drop for HwndGuard {
@@ -879,54 +890,71 @@ impl TaskbarManager {
         impl Drop for PartialBarsGuard {
             fn drop(&mut self) {
                 for b in self.0.drain(..) {
+                    let (ov, bd) = (b.overlay_hwnd, b.backdrop_hwnd);
+                    drop(b);
                     unsafe {
-                        let _ = DestroyWindow(b.overlay_hwnd);
-                        let _ = DestroyWindow(b.backdrop_hwnd);
+                        let _ = DestroyWindow(ov);
+                        let _ = DestroyWindow(bd);
                     }
                 }
             }
         }
-
-        if self.engine.is_device_lost() {
-            if let Ok(fresh) = RenderEngine::new() {
-                crate::render::reset_shared_winrt_compositor();
-                self.engine = Arc::new(fresh);
-                self.icons.clear();
-                self.tray_bitmaps.clear();
-                self.tray_overflow = None;
-                self.app_overflow = None;
-                self.thumbnails = None;
-                self.tray_tooltip = None;
-                self.win_anim = None;
-                if !self.main_hwnd.0.is_null() {
-                    self.tray_overflow =
-                        TrayOverflowPopup::new(Arc::clone(&self.engine), self.main_hwnd);
-                    self.app_overflow =
-                        AppOverflowPopup::new(Arc::clone(&self.engine), self.main_hwnd);
-                    self.thumbnails =
-                        ThumbnailPopup::new(Arc::clone(&self.engine), self.main_hwnd);
-                    let tray_overflow_hwnd = self
-                        .tray_overflow
-                        .as_ref()
-                        .map(|popup| popup.hwnd)
-                        .unwrap_or_default();
-                    self.tray_tooltip =
-                        TrayTooltipPopup::new(Arc::clone(&self.engine), tray_overflow_hwnd);
-                    self.win_anim = WindowAnimator::new(Arc::clone(&self.engine));
-                    if let Some(wa) = &mut self.win_anim {
-                        wa.bind_ptr();
-                    }
-                }
-            }
-        }
-
-        sync_running_order(&self.pinned, &self.live_windows, &mut self.running_order);
 
         let monitors = crate::native::enumerate_monitors();
         let filtered: Vec<MonitorDesc> = match cfg.multi_monitor_mode {
             MultiMonitorMode::PrimaryOnly => monitors.into_iter().filter(|m| m.is_primary).collect(),
             MultiMonitorMode::AllMonitors => monitors,
         };
+        if filtered.is_empty() {
+            return Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_FAIL,
+            ));
+        }
+
+        let replacement_engine = if let Some(fresh) = prebuilt_engine {
+            Some(fresh)
+        } else if self.engine.is_device_lost() {
+            Some(RenderEngine::new()?)
+        } else if self.engine.is_warp {
+            RenderEngine::new_hardware_only().ok()
+        } else {
+            None
+        };
+        if let Some(fresh) = replacement_engine {
+            crate::render::reset_shared_winrt_compositor();
+            self.engine = Arc::new(fresh);
+            self.icons.clear();
+            self.tray_bitmaps.clear();
+            self.tray_overflow = None;
+            self.app_overflow = None;
+            self.thumbnails = None;
+            self.tray_tooltip = None;
+            self.win_anim = None;
+            if let Some(proxy) = &mut self.tray_proxy {
+                proxy.rebind_dcomp(&self.engine);
+            }
+            if !self.main_hwnd.0.is_null() {
+                self.tray_overflow =
+                    TrayOverflowPopup::new(Arc::clone(&self.engine), self.main_hwnd);
+                self.app_overflow =
+                    AppOverflowPopup::new(Arc::clone(&self.engine), self.main_hwnd);
+                self.thumbnails =
+                    ThumbnailPopup::new(Arc::clone(&self.engine), self.main_hwnd);
+                let tray_overflow_hwnd = self
+                    .tray_overflow
+                    .as_ref()
+                    .map(|popup| popup.hwnd)
+                    .unwrap_or_default();
+                self.tray_tooltip =
+                    TrayTooltipPopup::new(Arc::clone(&self.engine), tray_overflow_hwnd);
+                self.win_anim = WindowAnimator::new(Arc::clone(&self.engine));
+                if let Some(wa) = &mut self.win_anim {
+                    wa.bind_ptr();
+                }
+            }
+        }
+
+        sync_running_order(&self.pinned, &self.live_windows, &mut self.running_order);
 
         let hinst = unsafe { GetModuleHandleW(PCWSTR::null()).unwrap_or_default() };
         let bd_cls = to_wide("BattenBackdrop");
@@ -1257,9 +1285,11 @@ impl TaskbarManager {
             let _ = DwmFlush();
         }
         for b in old_bars {
+            let (ov, bd) = (b.overlay_hwnd, b.backdrop_hwnd);
+            drop(b);
             unsafe {
-                let _ = DestroyWindow(b.overlay_hwnd);
-                let _ = DestroyWindow(b.backdrop_hwnd);
+                let _ = DestroyWindow(ov);
+                let _ = DestroyWindow(bd);
             }
         }
         self.sync_host_z_anchor_atomics();
@@ -1838,7 +1868,12 @@ impl TaskbarManager {
         crate::render::reset_shared_winrt_compositor();
 
         let cfg = self.cfg.clone();
-        if self.engine.is_device_lost() || self.monitors_layout_changed(&cfg) {
+        self.device_recovery_retries = 0;
+        if self.engine.is_device_lost()
+            || self.engine.is_warp
+            || self.bars.is_empty()
+            || self.monitors_layout_changed(&cfg)
+        {
             self.reset_window_transition_geometry();
             self.queue_deferred_rebuild(true);
         } else {

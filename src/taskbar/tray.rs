@@ -1699,6 +1699,7 @@ pub struct TrayProxy {
     pub mstask_list_hwnd: HWND,
     _dcomp_target: Option<IDCompositionTarget>,
     _dcomp_visual: Option<IDCompositionVisual>,
+    _dcomp_device: Option<windows::Win32::Graphics::DirectComposition::IDCompositionDevice>,
     pub icons: Arc<Mutex<Vec<TrayIconEntry>>>,
     pub native_promoted: NativePromotedMatch,
     pub native_registry: NativeTrayRegistryState,
@@ -2182,6 +2183,7 @@ impl TrayProxy {
                 mstask_list_hwnd,
                 _dcomp_target: dcomp_target,
                 _dcomp_visual: dcomp_visual,
+                _dcomp_device: Some(engine.dcomp_device.clone()),
                 icons,
                 native_promoted,
                 native_registry,
@@ -2199,6 +2201,34 @@ impl TrayProxy {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = proxy.ensure_findwindow_topmost();
             Some(proxy)
+        }
+    }
+
+    pub fn rebind_dcomp(&mut self, engine: &RenderEngine) {
+        unsafe {
+            if let Some(old_tgt) = self._dcomp_target.take() {
+                let _ = old_tgt.SetRoot(None);
+                drop(old_tgt);
+            }
+            if let Some(old_vis) = self._dcomp_visual.take() {
+                let _ = old_vis.SetContent(None);
+                drop(old_vis);
+            }
+            if let Some(old_dev) = self._dcomp_device.take() {
+                let _ = old_dev.Commit();
+            }
+            if !IsWindow(self.hwnd).as_bool() {
+                return;
+            }
+            let dcomp_visual = engine.dcomp_device.CreateVisual().ok();
+            let dcomp_target = engine.dcomp_device.CreateTargetForHwnd(self.hwnd, false).ok();
+            if let (Some(tgt), Some(vis)) = (&dcomp_target, &dcomp_visual) {
+                let _ = tgt.SetRoot(vis);
+                let _ = engine.dcomp_device.Commit();
+            }
+            self._dcomp_target = dcomp_target;
+            self._dcomp_visual = dcomp_visual;
+            self._dcomp_device = Some(engine.dcomp_device.clone());
         }
     }
 
@@ -2879,6 +2909,17 @@ impl TrayProxy {
 impl Drop for TrayProxy {
     fn drop(&mut self) {
         unsafe {
+            if let Some(old_tgt) = self._dcomp_target.take() {
+                let _ = old_tgt.SetRoot(None);
+                drop(old_tgt);
+            }
+            if let Some(old_vis) = self._dcomp_visual.take() {
+                let _ = old_vis.SetContent(None);
+                drop(old_vis);
+            }
+            if let Some(old_dev) = self._dcomp_device.take() {
+                let _ = old_dev.Commit();
+            }
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -5374,6 +5415,8 @@ impl Drop for TrayOverflowPopup {
         }
         let _guard = enter_wndproc_lock(&OVERFLOW_LOCK);
         OVERFLOW_ACTIVE_PTR.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.backdrop.invalidate();
+        self.surface.detach_for_destroy();
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
@@ -6412,6 +6455,7 @@ impl TrayTooltipPopup {
 
 impl Drop for TrayTooltipPopup {
     fn drop(&mut self) {
+        self.surface.detach_for_destroy();
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
@@ -7452,12 +7496,41 @@ mod tests {
 
     #[test]
     fn tray_right_click_reaches_hidden_callback_and_detects_the_new_menu() {
+        // Isolate private-desktop window/foreground/DComp state from UIA and sibling GUI tests.
+        const CHILD: &str = "BATTEN_TRAY_MENU_DESKTOP_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::tray_right_click_reaches_hidden_callback_and_detects_the_new_menu"
+                    )
+                    .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+                    .unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated tray menu test failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         use windows::core::HSTRING;
         use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
         use windows::Win32::System::StationsAndDesktops::{
-            CloseDesktop, CreateDesktopW, SetThreadDesktop, DESKTOP_CONTROL_FLAGS,
-            DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, HDESK,
+            CloseDesktop, CreateDesktopW, GetThreadDesktop, SetThreadDesktop,
+            DESKTOP_CONTROL_FLAGS, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS,
+            DESKTOP_WRITEOBJECTS, HDESK,
         };
+        use windows::Win32::System::Threading::GetCurrentThreadId;
         use windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA;
 
         const CALLBACK: u32 = 0x8001;
@@ -7491,6 +7564,7 @@ mod tests {
         }.unwrap();
         let desktop_handle = desktop.0 as usize;
         let result = std::thread::spawn(move || unsafe {
+            let original = GetThreadDesktop(GetCurrentThreadId()).unwrap();
             SetThreadDesktop(HDESK(desktop_handle as *mut _)).unwrap();
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
             let instance = GetModuleHandleW(PCWSTR::null()).unwrap();
@@ -7550,9 +7624,18 @@ mod tests {
                 DestroyWindow(hwnd).unwrap();
             }
             CoUninitialize();
+            let _ = SetThreadDesktop(original);
         }).join();
-        unsafe { CloseDesktop(desktop).unwrap() };
+        let mut close = unsafe { CloseDesktop(desktop) };
+        for _ in 1..40 {
+            if !matches!(&close, Err(error) if error.code().0 as u32 == 0x800700aa) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            close = unsafe { CloseDesktop(desktop) };
+        }
         result.unwrap();
+        close.unwrap();
     }
 
     fn mk_tray(stable_id: &str, exe_name: &str) -> TrayIconEntry {
@@ -7589,6 +7672,7 @@ mod tests {
             mstask_list_hwnd: HWND::default(),
             _dcomp_target: None,
             _dcomp_visual: None,
+            _dcomp_device: None,
             icons: Default::default(),
             native_promoted: Default::default(),
             native_registry: Default::default(),

@@ -2269,6 +2269,7 @@ struct HeroMeta {
 impl Drop for SettingsWindow {
     fn drop(&mut self) {
         self.stop_anim_timer();
+        self.surface.detach_for_destroy();
         unsafe {
             let _ = DestroyWindow(self.hwnd);
             if !self.icon_big.0.is_null() {

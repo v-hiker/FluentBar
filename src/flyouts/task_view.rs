@@ -373,6 +373,7 @@ impl TaskViewPane {
 impl Drop for TaskViewPane {
     fn drop(&mut self) {
         self.unregister_thumbs();
+        self.surface.detach_for_destroy();
         unsafe {
             if !self.hwnd.0.is_null() {
                 let _ = DestroyWindow(self.hwnd);
