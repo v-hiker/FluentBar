@@ -4,6 +4,12 @@
 
 > 发布工作流说明：推送 `v0.0.x` 标签时，GitHub Actions 会自动从本文件提取对应的 `## [v0.0.x]` 章节作为发布说明；若尚未手动编写，则会按自上一个标签以来的提交记录自动归类生成。
 
+## [v0.0.17]
+
+### 🐛 问题修复
+- **显卡驱动重装 / DWM 重置触发 `dcomp.dll` Fail-Fast 崩溃修复**：将共享 WinRT `Compositor` 改造为带延迟退休队列的 `WinrtCompositorSession` 并在主消息循环外安全释放，调整 `RoundedBackdropHost` 字段析构顺序（子对象先于会话释放）与按条件 `commit_sync()`，同时统一全项目任务栏、托盘代理、设置窗与各浮窗在 `DestroyWindow` 前先解绑 DirectComposition / WinRT 目标并跳过失效设备上的 `Commit()`，避免驱动重置期间触发 `FinalRelease session critsec`（`0xc0000602`）强杀进程并遗留原生任务栏隐藏状态。
+- **显卡驱动切换期间的自愈重试与 WARP 自动回升**：在显示器瞬态为空时保留既有任务栏并启动有界恢复重试定时器；当设备丢失临时回退到 WARP 软渲染时后台定时探测硬件设备，待新驱动就绪后通过顶层异步重建无闪烁升回硬件渲染并同步更新 `TrayProxy`、飞出面板与设置窗口引擎；同时为 NVML GPU 遥测补充连续失活/缺失后的自动卸载重探与 PDH 回退切换。
+
 ## [v0.0.16]
 
 ### ✨ 新增功能
