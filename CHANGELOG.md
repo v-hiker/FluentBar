@@ -4,6 +4,15 @@
 
 > 发布工作流说明：推送 `v0.0.x` 标签时，GitHub Actions 会自动从本文件提取对应的 `## [v0.0.x]` 章节作为发布说明；若尚未手动编写，则会按自上一个标签以来的提交记录自动归类生成。
 
+## [v0.0.19]
+
+### 🏗️ 架构与重构
+- **6 个核心大文件模块化拆分**：在不改变对外接口与运行时行为的前提下，将 `src/render/mod.rs`（10 子模块）、`src/taskbar/tray.rs`（7 子模块）、`src/flyouts/quick_settings.rs`（7 新子模块，引入 `QsRenderEnv`/`QsPageMut` 拆借辅助）、`src/taskbar/ime.rs`（7 子模块）、`src/native/mod.rs`（8 新子模块）与 `src/main.rs`（拆出 `src/app/` 6 个子模块）按职责解耦，显著降低单文件维护复杂度。
+
+### 🧪 测试与工程稳定性
+- **修复并发测试 COM STA 初始化缺陷**：修复 `render::tests::decode_wallpaper_scaled_bgra_caches_by_file_signature_and_invalidates_on_change` 在独立或并发测试线程未初始化 COM 时创建 WIC 工厂失败的问题，引入带安全析构守卫的共享测试基础设施 `src/test_support.rs`（`ComStaTestGuard`、`TempTestDir` 及显示器/托盘/配置夹具）。
+- **测试套件拆分与精简重构**：将 3,500+ 行 `src/taskbar/window/tests.rs` 拆分为 5 个主题测试子模块并将 3 个超大综合用例拆解为单职责/表驱动测试（总有效用例数增至 566 项）；合并重复时钟格式用例，抽离 `settings_ui`、`config`、`render`、`tray` 中的重复夹具与校验样板，并将 `notif_takeover`、`crash_diag`、`watchdog` 中 5 处临时目录测试统一迁移为并发安全且自动清理的 `TempTestDir`。
+
 ## [v0.0.18]
 
 ### ✨ 新增功能
