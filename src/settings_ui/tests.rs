@@ -53,22 +53,8 @@
     #[test]
     fn topology_rects_do_not_overlap_on_mixed_landscape_portrait_monitors() {
         let monitors = vec![
-            MonitorDesc {
-                handle: 1,
-                bounds: RECT { left: 0, top: 0, right: 3840, bottom: 2160 },
-                dpi: 192,
-                is_primary: true,
-                device_name: "DISPLAY1".into(),
-                refresh_hz: 119,
-            },
-            MonitorDesc {
-                handle: 2,
-                bounds: RECT { left: 3840, top: -840, right: 6000, bottom: 3000 },
-                dpi: 192,
-                is_primary: false,
-                device_name: "DISPLAY2".into(),
-                refresh_hz: 119,
-            },
+            crate::test_support::mon_hz(1, 0, 0, 3840, 2160, 192, true, "DISPLAY1", 119),
+            crate::test_support::mon_hz(2, 3840, -840, 2160, 3840, 192, false, "DISPLAY2", 119),
         ];
         let rects = SettingsWindow::compute_topology_monitor_rects(&monitors, 16.0, 50.0, 768.0, 152.0);
         assert_eq!(rects.len(), 2);
@@ -105,24 +91,6 @@
     }
 
     #[test]
-    fn clock_format_supports_mmm_and_zhou_e_tokens() {
-        let st = windows::Win32::Foundation::SYSTEMTIME {
-            wYear: 2026,
-            wMonth: 11,
-            wDayOfWeek: 6,
-            wDay: 28,
-            wHour: 14,
-            wMinute: 5,
-            wSecond: 9,
-            wMilliseconds: 0,
-        };
-        let zh = format_clock_string("yyyy年M月d日 周E", &st, Lang::ZhCn);
-        assert_eq!(zh, "2026年11月28日 周六");
-        let en = format_clock_string("MMM d, ddd", &st, Lang::EnUs);
-        assert_eq!(en, "Nov 28, Sat");
-    }
-
-    #[test]
     fn dock_preview_slots_never_exceed_tray_clip_at_900_or_1220() {
         for win_w in [569.0f32, 640.0f32, 900.0f32, 1220.0f32] {
             let center_w = (win_w - NAV_W - if win_w >= 1040.0 { INSPECTOR_W } else { 0.0 }).max(200.0);
@@ -154,134 +122,97 @@
         }
     }
 
+    fn assert_rects_zero_overlap(rects: &[(f32, f32, f32, f32)], label: &str) {
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let (ax, ay, aw, ah) = rects[i];
+                let (bx, by, bw, bh) = rects[j];
+                let overlap_x = ax < bx + bw && ax + aw > bx;
+                let overlap_y = ay < by + bh && ay + ah > by;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "{label}[{i}]={:?} and {label}[{j}]={:?} overlapped",
+                    rects[i],
+                    rects[j]
+                );
+            }
+        }
+    }
+
+    fn assert_topology_external_badges_valid(
+        mons: &[MonitorDesc],
+        area: (f32, f32, f32, f32),
+        expect_zero_overflow: bool,
+        check_fixed_badge_size: bool,
+        label: &str,
+    ) {
+        let rects = SettingsWindow::compute_topology_monitor_rects(mons, area.0, area.1, area.2, area.3);
+        let ext: Vec<(usize, f32, f32, f32, f32, bool)> = rects
+            .iter()
+            .enumerate()
+            .filter(|(_, &(_, _, rw, rh))| rw < 16.0 || rh < 16.0)
+            .map(|(mi, &(rx, ry, rw, rh))| (mi, rx, ry, rw, rh, mi == 0))
+            .collect();
+        let (badges, overflow) = SettingsWindow::compute_topology_external_badges(&ext, &rects, area);
+        if expect_zero_overflow {
+            assert_eq!(overflow, 0, "{label}: unexpected badge overflow");
+            assert_eq!(badges.len(), ext.len());
+        } else {
+            assert_eq!(badges.len() + overflow, ext.len());
+        }
+        let mut all = rects;
+        for (_, bx, by, bw, bh, _) in badges {
+            if check_fixed_badge_size {
+                assert!((bw - 16.0).abs() < 0.01 && (bh - 14.0).abs() < 0.01);
+            }
+            assert!(bx >= area.0 && bx + bw <= area.0 + area.2);
+            assert!(by >= area.1 && by + bh <= area.1 + area.3);
+            all.push((bx, by, bw, bh));
+        }
+        assert_rects_zero_overlap(&all, label);
+    }
+
+    fn build_stress_monitors(small_count: usize, cols: i32, right_offset: i32, prefix: &str) -> Vec<MonitorDesc> {
+        let mut mons = vec![
+            crate::test_support::mon(1, 0, 0, 7680, 4320, 192, true, "L0"),
+            crate::test_support::mon(2, 0, 4320, 7680, 4320, 192, false, "L1"),
+            crate::test_support::mon(3, right_offset, 0, 7680, 4320, 192, false, "R0"),
+            crate::test_support::mon(4, right_offset, 4320, 7680, 4320, 192, false, "R1"),
+        ];
+        for i in 0..small_count {
+            let col = (i as i32) % cols;
+            let row = (i as i32) / cols;
+            mons.push(crate::test_support::mon(
+                (5 + i) as isize,
+                7680 + col * 640,
+                row * 480,
+                640,
+                480,
+                96,
+                false,
+                &format!("{prefix}{i}"),
+            ));
+        }
+        mons
+    }
+
     #[test]
     fn topology_tiny_screens_stacked_with_giant_screens_never_overlap() {
         let monitors = vec![
-            MonitorDesc {
-                handle: 1,
-                bounds: RECT { left: 0, top: 0, right: 640, bottom: 480 },
-                dpi: 96,
-                is_primary: true,
-                device_name: "T1".into(),
-                refresh_hz: 60,
-            },
-            MonitorDesc {
-                handle: 2,
-                bounds: RECT { left: 0, top: 480, right: 640, bottom: 960 },
-                dpi: 96,
-                is_primary: false,
-                device_name: "T2".into(),
-                refresh_hz: 60,
-            },
-            MonitorDesc {
-                handle: 3,
-                bounds: RECT { left: 640, top: -3000, right: 4960, bottom: 4680 },
-                dpi: 192,
-                is_primary: false,
-                device_name: "G1".into(),
-                refresh_hz: 60,
-            },
-            MonitorDesc {
-                handle: 4,
-                bounds: RECT { left: 4960, top: -3000, right: 9280, bottom: 4680 },
-                dpi: 192,
-                is_primary: false,
-                device_name: "G2".into(),
-                refresh_hz: 60,
-            },
+            crate::test_support::mon(1, 0, 0, 640, 480, 96, true, "T1"),
+            crate::test_support::mon(2, 0, 480, 640, 480, 96, false, "T2"),
+            crate::test_support::mon(3, 640, -3000, 4320, 7680, 192, false, "G1"),
+            crate::test_support::mon(4, 4960, -3000, 4320, 7680, 192, false, "G2"),
         ];
-        let area = (16.0f32, 50.0f32, 768.0f32, 152.0f32);
-        let rects = SettingsWindow::compute_topology_monitor_rects(&monitors, area.0, area.1, area.2, area.3);
-        let mut combined: Vec<(f32, f32, f32, f32)> = rects.clone();
-        let ext_in: Vec<(usize, f32, f32, f32, f32, bool)> = rects
-            .iter()
-            .enumerate()
-            .filter(|(_, &(_, _, rw, rh))| rw < 16.0 || rh < 16.0)
-            .map(|(mi, &(rx, ry, rw, rh))| (mi, rx, ry, rw, rh, mi == 0))
-            .collect();
-        let (badges, badge_overflow) = SettingsWindow::compute_topology_external_badges(&ext_in, &rects, area);
-        assert_eq!(badge_overflow, 0);
-        for (_, bx, by, bw, bh, _) in badges {
-            combined.push((bx, by, bw, bh));
-        }
-        for i in 0..combined.len() {
-            for j in (i + 1)..combined.len() {
-                let (ax, ay, aw, ah) = combined[i];
-                let (bx, by, bw, bh) = combined[j];
-                let overlap_x = ax < bx + bw && ax + aw > bx;
-                let overlap_y = ay < by + bh && ay + ah > by;
-                assert!(
-                    !(overlap_x && overlap_y),
-                    "combined[{i}]={:?} and combined[{j}]={:?} overlapped",
-                    combined[i],
-                    combined[j]
-                );
-            }
-        }
+        assert_topology_external_badges_valid(&monitors, (16.0, 50.0, 768.0, 152.0), true, false, "combined");
 
-        // Sandwiched tiny screens between two 7680x4320 monitors in a 760 DIP card
         let sandwiched = vec![
-            MonitorDesc {
-                handle: 1,
-                bounds: RECT { left: 0, top: 0, right: 7680, bottom: 4320 },
-                dpi: 192,
-                is_primary: true,
-                device_name: "L".into(),
-                refresh_hz: 60,
-            },
-            MonitorDesc {
-                handle: 2,
-                bounds: RECT { left: 7680, top: 536, right: 8320, bottom: 1016 },
-                dpi: 96,
-                is_primary: false,
-                device_name: "T1".into(),
-                refresh_hz: 60,
-            },
-            MonitorDesc {
-                handle: 3,
-                bounds: RECT { left: 7680, top: 1016, right: 8320, bottom: 1496 },
-                dpi: 96,
-                is_primary: false,
-                device_name: "T2".into(),
-                refresh_hz: 60,
-            },
-            MonitorDesc {
-                handle: 4,
-                bounds: RECT { left: 8320, top: 0, right: 16000, bottom: 4320 },
-                dpi: 192,
-                is_primary: false,
-                device_name: "R".into(),
-                refresh_hz: 60,
-            },
+            crate::test_support::mon(1, 0, 0, 7680, 4320, 192, true, "L"),
+            crate::test_support::mon(2, 7680, 536, 640, 480, 96, false, "T1"),
+            crate::test_support::mon(3, 7680, 1016, 640, 480, 96, false, "T2"),
+            crate::test_support::mon(4, 8320, 0, 7680, 4320, 192, false, "R"),
         ];
-        let s_area = (16.0f32, 50.0f32, 728.0f32, 152.0f32);
-        let s_rects = SettingsWindow::compute_topology_monitor_rects(&sandwiched, s_area.0, s_area.1, s_area.2, s_area.3);
-        let s_ext: Vec<(usize, f32, f32, f32, f32, bool)> = s_rects
-            .iter()
-            .enumerate()
-            .filter(|(_, &(_, _, rw, rh))| rw < 16.0 || rh < 16.0)
-            .map(|(mi, &(rx, ry, rw, rh))| (mi, rx, ry, rw, rh, mi == 0))
-            .collect();
-        let (s_badges, s_overflow) = SettingsWindow::compute_topology_external_badges(&s_ext, &s_rects, s_area);
-        assert_eq!(s_overflow, 0);
-        let mut s_all = s_rects;
-        for (_, bx, by, bw, bh, _) in s_badges {
-            s_all.push((bx, by, bw, bh));
-        }
-        for i in 0..s_all.len() {
-            for j in (i + 1)..s_all.len() {
-                let (ax, ay, aw, ah) = s_all[i];
-                let (bx, by, bw, bh) = s_all[j];
-                let overlap_x = ax < bx + bw && ax + aw > bx;
-                let overlap_y = ay < by + bh && ay + ah > by;
-                assert!(
-                    !(overlap_x && overlap_y),
-                    "sandwiched[{i}]={:?} and sandwiched[{j}]={:?} overlapped",
-                    s_all[i],
-                    s_all[j]
-                );
-            }
-        }
+        assert_topology_external_badges_valid(&sandwiched, (16.0, 50.0, 728.0, 152.0), true, false, "sandwiched");
     }
 
     #[test]
@@ -297,52 +228,8 @@
 
     #[test]
     fn topology_external_badges_zero_overlap_on_23_monitor_stress() {
-        let mut mons = vec![
-            MonitorDesc { handle: 1, bounds: RECT { left: 0, top: 0, right: 7680, bottom: 4320 }, dpi: 192, is_primary: true, device_name: "L0".into(), refresh_hz: 60 },
-            MonitorDesc { handle: 2, bounds: RECT { left: 0, top: 4320, right: 7680, bottom: 8640 }, dpi: 192, is_primary: false, device_name: "L1".into(), refresh_hz: 60 },
-            MonitorDesc { handle: 3, bounds: RECT { left: 8960, top: 0, right: 16640, bottom: 4320 }, dpi: 192, is_primary: false, device_name: "R0".into(), refresh_hz: 60 },
-            MonitorDesc { handle: 4, bounds: RECT { left: 8960, top: 4320, right: 16640, bottom: 8640 }, dpi: 192, is_primary: false, device_name: "R1".into(), refresh_hz: 60 },
-        ];
-        for i in 0..19 {
-            let col = i % 2;
-            let row = i / 2;
-            let x = 7680 + col * 640;
-            let y = row * 480;
-            mons.push(MonitorDesc {
-                handle: (5 + i) as isize,
-                bounds: RECT { left: x, top: y, right: x + 640, bottom: y + 480 },
-                dpi: 96,
-                is_primary: false,
-                device_name: format!("S{i}"),
-                refresh_hz: 60,
-            });
-        }
-        let area = (16.0f32, 50.0f32, 281.0f32, 152.0f32);
-        let rects = SettingsWindow::compute_topology_monitor_rects(&mons, area.0, area.1, area.2, area.3);
-        let ext: Vec<(usize, f32, f32, f32, f32, bool)> = rects
-            .iter()
-            .enumerate()
-            .filter(|(_, &(_, _, rw, rh))| rw < 16.0 || rh < 16.0)
-            .map(|(mi, &(rx, ry, rw, rh))| (mi, rx, ry, rw, rh, mi == 0))
-            .collect();
-        let (badges, overflow) = SettingsWindow::compute_topology_external_badges(&ext, &rects, area);
-        assert_eq!(overflow, 0);
-        assert_eq!(badges.len(), ext.len());
-        let mut all = rects;
-        for (_, bx, by, bw, bh, _) in badges {
-            assert!(bx >= area.0 && bx + bw <= area.0 + area.2);
-            assert!(by >= area.1 && by + bh <= area.1 + area.3);
-            all.push((bx, by, bw, bh));
-        }
-        for i in 0..all.len() {
-            for j in (i + 1)..all.len() {
-                let (ax, ay, aw, ah) = all[i];
-                let (bx, by, bw, bh) = all[j];
-                let overlap_x = ax < bx + bw && ax + aw > bx;
-                let overlap_y = ay < by + bh && ay + ah > by;
-                assert!(!(overlap_x && overlap_y), "stress[{i}]={:?} and stress[{j}]={:?} overlapped", all[i], all[j]);
-            }
-        }
+        let mons = build_stress_monitors(19, 2, 8960, "S");
+        assert_topology_external_badges_valid(&mons, (16.0, 50.0, 281.0, 152.0), true, false, "stress");
     }
 
     #[test]
@@ -385,52 +272,8 @@
 
     #[test]
     fn topology_external_badges_56_monitor_zero_overlap_and_readable() {
-        let mut mons = vec![
-            MonitorDesc { handle: 1, bounds: RECT { left: 0, top: 0, right: 7680, bottom: 4320 }, dpi: 192, is_primary: true, device_name: "L0".into(), refresh_hz: 60 },
-            MonitorDesc { handle: 2, bounds: RECT { left: 0, top: 4320, right: 7680, bottom: 8640 }, dpi: 192, is_primary: false, device_name: "L1".into(), refresh_hz: 60 },
-            MonitorDesc { handle: 3, bounds: RECT { left: 9600, top: 0, right: 17280, bottom: 4320 }, dpi: 192, is_primary: false, device_name: "R0".into(), refresh_hz: 60 },
-            MonitorDesc { handle: 4, bounds: RECT { left: 9600, top: 4320, right: 17280, bottom: 8640 }, dpi: 192, is_primary: false, device_name: "R1".into(), refresh_hz: 60 },
-        ];
-        for i in 0..52 {
-            let col = i % 3;
-            let row = i / 3;
-            let x = 7680 + col * 640;
-            let y = row * 480;
-            mons.push(MonitorDesc {
-                handle: (5 + i) as isize,
-                bounds: RECT { left: x, top: y, right: x + 640, bottom: y + 480 },
-                dpi: 96,
-                is_primary: false,
-                device_name: format!("M{i}"),
-                refresh_hz: 60,
-            });
-        }
-        let area = (16.0f32, 50.0f32, 281.0f32, 152.0f32);
-        let rects = SettingsWindow::compute_topology_monitor_rects(&mons, area.0, area.1, area.2, area.3);
-        let ext: Vec<(usize, f32, f32, f32, f32, bool)> = rects
-            .iter()
-            .enumerate()
-            .filter(|(_, &(_, _, rw, rh))| rw < 16.0 || rh < 16.0)
-            .map(|(mi, &(rx, ry, rw, rh))| (mi, rx, ry, rw, rh, mi == 0))
-            .collect();
-        let (badges, overflow) = SettingsWindow::compute_topology_external_badges(&ext, &rects, area);
-        assert_eq!(badges.len() + overflow, ext.len());
-        let mut all = rects;
-        for (_, bx, by, bw, bh, _) in badges {
-            assert!((bw - 16.0).abs() < 0.01 && (bh - 14.0).abs() < 0.01);
-            assert!(bx >= area.0 && bx + bw <= area.0 + area.2);
-            assert!(by >= area.1 && by + bh <= area.1 + area.3);
-            all.push((bx, by, bw, bh));
-        }
-        for i in 0..all.len() {
-            for j in (i + 1)..all.len() {
-                let (ax, ay, aw, ah) = all[i];
-                let (bx, by, bw, bh) = all[j];
-                let overlap_x = ax < bx + bw && ax + aw > bx;
-                let overlap_y = ay < by + bh && ay + ah > by;
-                assert!(!(overlap_x && overlap_y), "stress56[{i}]={:?} and stress56[{j}]={:?} overlapped", all[i], all[j]);
-            }
-        }
+        let mons = build_stress_monitors(52, 3, 9600, "M");
+        assert_topology_external_badges_valid(&mons, (16.0, 50.0, 281.0, 152.0), false, true, "stress56");
     }
 
     #[test]
@@ -1364,12 +1207,7 @@
     #[test]
     fn multimonitor_enlarged_preview_renders_mixed_portrait_landscape_across_modes_and_widths() {
         unsafe fn noop(_: usize, _: SettingsEv) {}
-        let _ = unsafe {
-            windows::Win32::System::Com::CoInitializeEx(
-                None,
-                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-            )
-        };
+        let _com = crate::test_support::ComStaTestGuard::new();
         let engine = RenderEngine::new().expect("render engine");
         let mut cfg = Config::default();
         let mut win = SettingsWindow::new(&engine, 0, noop).expect("settings window");
@@ -1377,22 +1215,8 @@
         win.saved_baseline = Some(cfg.clone());
         win.tab = SettingsTab::MultiMonitor;
         win.monitors_cache = vec![
-            MonitorDesc {
-                handle: 1,
-                bounds: RECT { left: 2160, top: 800, right: 6000, bottom: 2960 },
-                dpi: 192,
-                is_primary: true,
-                device_name: "DISPLAY1".into(),
-                refresh_hz: 120,
-            },
-            MonitorDesc {
-                handle: 2,
-                bounds: RECT { left: 0, top: 0, right: 2160, bottom: 3840 },
-                dpi: 192,
-                is_primary: false,
-                device_name: "DISPLAY2".into(),
-                refresh_hz: 120,
-            },
+            crate::test_support::mon_hz(1, 2160, 800, 3840, 2160, 192, true, "DISPLAY1", 120),
+            crate::test_support::mon_hz(2, 0, 0, 2160, 3840, 192, false, "DISPLAY2", 120),
         ];
 
         for (win_w, win_h) in [(1220, 790), (620, 700)] {

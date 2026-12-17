@@ -1114,16 +1114,14 @@ mod tests {
 
     #[test]
     fn restore_marker_roundtrip_and_cleanup_work() {
-        let dir = std::env::temp_dir().join("batten_test_takeover_marker");
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("notif_takeover_restore.json");
+        let dir = crate::test_support::TempTestDir::new("batten_test_takeover_marker");
+        let path = dir.path().join("notif_takeover_restore.json");
         let marker = TakeoverRestoreMarker {
             owner_pid: 4242,
             saved_profile: 0,
         };
         write_marker_to(&path, &marker);
         assert_eq!(read_marker_from(&path), Some(marker));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1314,18 +1312,15 @@ mod tests {
             assert!(wav[44..].iter().any(|&b| b != 0), "preset {preset:?} silent");
         }
 
-        let dir = std::env::temp_dir().join("batten_test_wav_validation");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let good = dir.join("good.wav");
+        let dir = crate::test_support::TempTestDir::new("batten_test_wav_validation");
+        let good = dir.path().join("good.wav");
         fs::write(&good, build_subtle_chime_wav()).unwrap();
         assert!(is_valid_wav_file(&good));
 
-        let bad = dir.join("bad.wav");
+        let bad = dir.path().join("bad.wav");
         fs::write(&bad, b"NOT_A_VALID_RIFF_WAVE_FILE_DATA_1234567890_1234567890").unwrap();
         assert!(!is_valid_wav_file(&bad));
-        assert!(!is_valid_wav_file(&dir.join("missing.wav")));
-        let _ = fs::remove_dir_all(&dir);
+        assert!(!is_valid_wav_file(&dir.path().join("missing.wav")));
     }
 
     #[test]
@@ -1341,9 +1336,8 @@ mod tests {
         }
         assert_eq!(profile_str_to_code("Unknown"), None);
 
-        let dir = std::env::temp_dir().join("batten_test_live_owner_guard");
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("notif_takeover_restore.json");
+        let dir = crate::test_support::TempTestDir::new("batten_test_live_owner_guard");
+        let path = dir.path().join("notif_takeover_restore.json");
         let other_pid = std::process::id().wrapping_add(9999).max(1);
         let marker = TakeoverRestoreMarker {
             owner_pid: other_pid,
@@ -1364,7 +1358,6 @@ mod tests {
         };
         write_marker_to(&path, &self_marker);
         assert!(read_marker_from(&path).is_some());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

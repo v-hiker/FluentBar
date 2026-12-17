@@ -543,12 +543,8 @@ mod tests {
 
     #[test]
     fn append_crash_log_creates_appends_and_rotates_over_limit() {
-        let dir = std::env::temp_dir().join(format!(
-            "batten-crash-diag-test-{}",
-            std::process::id()
-        ));
-        let path = dir.join("crash.log");
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_support::TempTestDir::new("batten-crash-diag-test");
+        let path = dir.path().join("crash.log");
 
         append_crash_log_text_to(&path, "first-line\n");
         append_crash_log_text_to(&path, "second-line\n");
@@ -567,7 +563,5 @@ mod tests {
         let final_text = fs::read_to_string(&path).expect("read rotated crash log");
         assert!(final_text.contains("newest-marker-entry"));
         assert!(!final_text.contains("first-line"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

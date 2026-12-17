@@ -457,9 +457,8 @@ mod tests {
 
     #[test]
     fn recovery_journal_roundtrips_atomically_and_sanitizes_bits() {
-        let dir = std::env::temp_dir().join(format!("batten_journal_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("taskbar-recovery.toml");
+        let dir = crate::test_support::TempTestDir::new("batten_journal_test");
+        let path = dir.path().join("taskbar-recovery.toml");
 
         let dirty_state = (ABS_AUTOHIDE | ABS_ALWAYSONTOP) as i32 | 0x00F0_0000u32 as i32;
         let j = TaskbarRecoveryJournal::new(4321, dirty_state, true);
@@ -469,6 +468,7 @@ mod tests {
         let loaded = read_recovery_journal_from(&path).expect("read journal");
         assert_eq!(loaded, j);
         assert!(!dir
+            .path()
             .join(format!("taskbar-recovery.toml.{}.tmp", std::process::id()))
             .exists());
 
@@ -482,7 +482,6 @@ mod tests {
 
         remove_recovery_journal_at(&path);
         assert!(!path.exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

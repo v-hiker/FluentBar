@@ -1931,30 +1931,34 @@ impl Config {
 mod tests {
     use super::*;
 
+    fn assert_modified_roundtrip(def: &Config, mutate: impl FnOnce(&mut Config)) -> Config {
+        let mut modified = def.clone();
+        mutate(&mut modified);
+        assert!(!def.approx_eq(&modified));
+        crate::test_support::config_roundtrip(&modified)
+    }
+
     #[test]
     fn component_preferences_round_trip_and_old_configs_enable_management() {
         let old: Config = toml::from_str("bar_height = 48").unwrap();
         assert!(old.disabled_taskbar_components.is_empty());
-        let mut changed = old.clone();
-        changed.disabled_taskbar_components.push("component-a".to_owned());
-        assert!(!old.approx_eq(&changed));
-        let restored: Config = toml::from_str(&toml::to_string(&changed).unwrap()).unwrap();
-        assert!(changed.approx_eq(&restored));
+        let restored = assert_modified_roundtrip(&old, |c| {
+            c.disabled_taskbar_components.push("component-a".to_owned());
+        });
+        assert!(restored.disabled_taskbar_components == vec!["component-a".to_owned()]);
     }
 
     #[test]
     fn existing_profiles_keep_their_directory_across_the_rename() {
-        let base = std::env::temp_dir().join(format!("batten-profile-test-{}", std::process::id()));
+        let dir = crate::test_support::TempTestDir::new("batten-profile-test");
+        let base = dir.path();
         let legacy = base.join("FluentBar");
         let current = base.join("Batten");
-        assert_eq!(Config::profile_dir_in(&base), current);
+        assert_eq!(Config::profile_dir_in(base), current);
         fs::create_dir_all(&legacy).unwrap();
-        assert_eq!(Config::profile_dir_in(&base), legacy);
+        assert_eq!(Config::profile_dir_in(base), legacy);
         fs::create_dir(&current).unwrap();
-        assert_eq!(Config::profile_dir_in(&base), current);
-        fs::remove_dir(current).unwrap();
-        fs::remove_dir(legacy).unwrap();
-        fs::remove_dir(base).unwrap();
+        assert_eq!(Config::profile_dir_in(base), current);
     }
 
     #[test]
@@ -2004,8 +2008,8 @@ mod tests {
         cfg.clock_single_line = true;
         cfg.calendar_panel_layout = CalendarPanelLayout::Expanded;
 
-        let dir = std::env::temp_dir().join("batten_test_cfg_v3");
-        let path = dir.join("config.toml");
+        let dir = crate::test_support::TempTestDir::new("batten_test_cfg_v3");
+        let path = dir.path().join("config.toml");
         cfg.save_to(&path).expect("save config");
         let loaded = Config::load_from(&path);
         assert_eq!(loaded.language, LanguagePref::ZhCn);
@@ -2027,7 +2031,6 @@ mod tests {
         assert_eq!(loaded.notif_panel_width, 520);
         assert!(loaded.clock_single_line);
         assert_eq!(loaded.calendar_panel_layout, CalendarPanelLayout::Expanded);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2035,8 +2038,8 @@ mod tests {
         let def = Config::default();
         assert_eq!(def.notif_history_limit, 300);
 
-        let dir = std::env::temp_dir().join("batten_test_cfg_hist_limit");
-        let path = dir.join("config.toml");
+        let dir = crate::test_support::TempTestDir::new("batten_test_cfg_hist_limit");
+        let path = dir.path().join("config.toml");
 
         let mut unlimited = def.clone();
         unlimited.notif_history_limit = 0;
@@ -2058,8 +2061,6 @@ mod tests {
         custom.notif_history_limit = 1000;
         custom.save_to(&path).expect("save custom");
         assert_eq!(Config::load_from(&path).notif_history_limit, 1000);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2167,9 +2168,8 @@ mod tests {
 
     #[test]
     fn atomic_save_creates_backup_and_recovers_corrupt_toml() {
-        let dir = std::env::temp_dir().join(format!("batten_atomic_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let temp_dir = crate::test_support::TempTestDir::new("batten_atomic_test");
+        let dir = temp_dir.path().to_path_buf();
         let path = dir.join("config.toml");
 
         let mut cfg1 = Config::default();
@@ -2241,8 +2241,6 @@ mod tests {
         assert_eq!(rec_legacy.tray_overflow_layout, TrayOverflowLayout::FixedColumns);
         assert_eq!(rec_legacy.tray_overflow_fixed_count, 5);
         assert!(!rec_legacy.tray_overflow_scrollable);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2326,8 +2324,7 @@ mod tests {
 
         let mut cfg = Config::default();
         cfg.hotkeys = rec;
-        let toml_str = toml::to_string_pretty(&cfg).expect("serialize config");
-        let parsed: Config = toml::from_str(&toml_str).expect("deserialize config");
+        let parsed = crate::test_support::config_roundtrip(&cfg);
         assert!(parsed.hotkeys.intercept_win_n);
         assert!(parsed.hotkeys.intercept_win_space);
     }
@@ -2342,15 +2339,12 @@ mod tests {
         assert_eq!(def.update_route, UpdateRoute::Auto);
         assert_eq!(def.update_proxy, "https://gh-proxy.com/");
 
-        let mut mod_cfg = def.clone();
-        mod_cfg.update_notify_new = false;
-        mod_cfg.update_show_notes_after = false;
-        mod_cfg.update_route = UpdateRoute::ProxyOnly;
-        mod_cfg.update_proxy = "https://ghfast.top/".to_string();
-        assert!(!def.approx_eq(&mod_cfg));
-
-        let toml_str = toml::to_string_pretty(&mod_cfg).expect("serialize update cfg");
-        let parsed: Config = toml::from_str(&toml_str).expect("deserialize update cfg");
+        let parsed = assert_modified_roundtrip(&def, |c| {
+            c.update_notify_new = false;
+            c.update_show_notes_after = false;
+            c.update_route = UpdateRoute::ProxyOnly;
+            c.update_proxy = "https://ghfast.top/".to_string();
+        });
         assert!(!parsed.update_notify_new);
         assert!(!parsed.update_show_notes_after);
         assert_eq!(parsed.update_route, UpdateRoute::ProxyOnly);
@@ -2358,8 +2352,7 @@ mod tests {
 
         let mut blank_proxy = parsed;
         blank_proxy.update_proxy = "   ".to_string();
-        let cleaned = blank_proxy.sanitized();
-        assert_eq!(cleaned.update_proxy, "https://gh-proxy.com/");
+        assert_eq!(blank_proxy.sanitized().update_proxy, "https://gh-proxy.com/");
     }
 
     #[test]
@@ -2369,14 +2362,11 @@ mod tests {
         assert!(def.middle_click_thumb_close);
         assert!(def.middle_click_qs_mute);
 
-        let mut custom = def.clone();
-        custom.taskbar_middle_click = MiddleClickAction::MinimizeOrRestore;
-        custom.middle_click_thumb_close = false;
-        custom.middle_click_qs_mute = false;
-        assert!(!def.approx_eq(&custom));
-
-        let toml_str = toml::to_string_pretty(&custom).expect("serialize middle-click cfg");
-        let parsed: Config = toml::from_str(&toml_str).expect("deserialize middle-click cfg");
+        let parsed = assert_modified_roundtrip(&def, |c| {
+            c.taskbar_middle_click = MiddleClickAction::MinimizeOrRestore;
+            c.middle_click_thumb_close = false;
+            c.middle_click_qs_mute = false;
+        });
         assert_eq!(parsed.taskbar_middle_click, MiddleClickAction::MinimizeOrRestore);
         assert!(!parsed.middle_click_thumb_close);
         assert!(!parsed.middle_click_qs_mute);
@@ -2394,41 +2384,20 @@ mod tests {
         ] {
             let mut custom = def.clone();
             custom.taskbar_multi_window_click = variant;
-            if variant == MultiWindowClickAction::SmartToggle {
-                assert!(def.approx_eq(&custom));
-            } else {
-                assert!(!def.approx_eq(&custom));
-            }
-            let toml_str = toml::to_string_pretty(&custom).expect("serialize multi-window click cfg");
-            let parsed: Config =
-                toml::from_str(&toml_str).expect("deserialize multi-window click cfg");
-            assert_eq!(parsed.taskbar_multi_window_click, variant);
+            assert_eq!(def.approx_eq(&custom), variant == MultiWindowClickAction::SmartToggle);
+            assert_eq!(crate::test_support::config_roundtrip(&custom).taskbar_multi_window_click, variant);
         }
 
-        let stripped = r#"
-            theme_mode = "system"
-        "#;
-        let parsed_default: Config =
-            toml::from_str(stripped).expect("deserialize config without multi-window click field");
-        assert_eq!(
-            parsed_default.taskbar_multi_window_click,
-            MultiWindowClickAction::SmartToggle
-        );
+        let parsed_default: Config = toml::from_str("theme_mode = \"system\"").expect("deserialize");
+        assert_eq!(parsed_default.taskbar_multi_window_click, MultiWindowClickAction::SmartToggle);
     }
 
     #[test]
     fn scroll_volume_setting_defaults_true_and_roundtrips() {
         let def = Config::default();
         assert!(def.scroll_volume_enabled);
-
-        let mut custom = def.clone();
-        custom.scroll_volume_enabled = false;
-        assert!(!def.approx_eq(&custom));
-
-        let toml_str = toml::to_string_pretty(&custom).expect("serialize scroll volume cfg");
-        let parsed: Config = toml::from_str(&toml_str).expect("deserialize scroll volume cfg");
+        let parsed = assert_modified_roundtrip(&def, |c| c.scroll_volume_enabled = false);
         assert!(!parsed.scroll_volume_enabled);
-
         let omitted: Config = toml::from_str("").expect("deserialize empty config");
         assert!(omitted.scroll_volume_enabled);
     }
@@ -2437,25 +2406,18 @@ mod tests {
     fn ime_order_defaults_empty_and_roundtrips() {
         let def = Config::default();
         assert!(def.ime_order.is_empty());
-
-        let mut custom = def.clone();
-        custom.ime_order = vec![
+        let expected = vec![
             "kbd:0409:04090409".to_string(),
-            "tip:0804:{4FDCA82D-E923-49BF-9E75-BB906B93B8BB}{8119F8E0-CF81-423B-9189-C0D7374324B3}"
-                .to_string(),
+            "tip:0804:{4FDCA82D-E923-49BF-9E75-BB906B93B8BB}{8119F8E0-CF81-423B-9189-C0D7374324B3}".to_string(),
         ];
-        assert!(!def.approx_eq(&custom));
-
-        let toml_str = toml::to_string_pretty(&custom).expect("serialize ime_order cfg");
-        let parsed: Config = toml::from_str(&toml_str).expect("deserialize ime_order cfg");
-        assert_eq!(parsed.ime_order, custom.ime_order);
+        let parsed = assert_modified_roundtrip(&def, |c| c.ime_order = expected.clone());
+        assert_eq!(parsed.ime_order, expected);
     }
 
     #[test]
     fn ime_hidden_in_win_space_defaults_empty_sanitizes_and_roundtrips() {
         let def = Config::default();
         assert!(def.ime_hidden_in_win_space.is_empty());
-
         let mut custom = def.clone();
         custom.ime_hidden_in_win_space = vec![
             " tip:0804:{9D2B2E2B-3C93-4D2F-9D35-6EEB85F0D2B0}{2B4D4B3A-4D4F-4C0A-8E66-7F771A2B9C10} ".to_string(),
@@ -2465,10 +2427,7 @@ mod tests {
         custom = custom.sanitized();
         assert_eq!(custom.ime_hidden_in_win_space.len(), 1);
         assert!(!def.approx_eq(&custom));
-
-        let toml_str = toml::to_string_pretty(&custom).expect("serialize ime_hidden_in_win_space cfg");
-        let parsed: Config = toml::from_str(&toml_str).expect("deserialize ime_hidden_in_win_space cfg");
-        assert_eq!(parsed.ime_hidden_in_win_space, custom.ime_hidden_in_win_space);
+        assert_eq!(crate::test_support::config_roundtrip(&custom).ime_hidden_in_win_space, custom.ime_hidden_in_win_space);
     }
 
     #[test]
@@ -2735,15 +2694,12 @@ mod tests {
 
     #[test]
     fn notif_sound_preset_and_custom_path_roundtrip_and_compare() {
-        let mut cfg = Config::default();
-        cfg.notif_takeover_sound_preset = NotifSoundPreset::Custom;
-        cfg.notif_takeover_custom_sound_path = r"C:\Sounds\chime.wav".to_string();
-        assert!(!Config::default().approx_eq(&cfg));
-
-        let serialized = toml::to_string(&cfg).expect("serialize sound config");
-        let parsed: Config = toml::from_str(&serialized).expect("deserialize sound config");
+        let def = Config::default();
+        let parsed = assert_modified_roundtrip(&def, |c| {
+            c.notif_takeover_sound_preset = NotifSoundPreset::Custom;
+            c.notif_takeover_custom_sound_path = r"C:\Sounds\chime.wav".to_string();
+        });
         assert_eq!(parsed.notif_takeover_sound_preset, NotifSoundPreset::Custom);
         assert_eq!(parsed.notif_takeover_custom_sound_path, r"C:\Sounds\chime.wav");
-        assert!(cfg.approx_eq(&parsed));
     }
 }
