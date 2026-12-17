@@ -828,6 +828,406 @@ use crate::config::SysMonitorLayout;
     }
 
     #[test]
+    fn multimonitor_fullscreen_and_autohide_isolation_rules() {
+        let mon_a = 101isize;
+        let mon_b = 202isize;
+
+        // Clicking Desktop (Progman/WorkerW) even when mapped by MonitorFromWindow to mon_a
+        // must NOT suppress Z-scan on mon_a and MUST clear any summoned state on mon_a.
+        assert!(should_allow_fullscreen_bg_z_scan(
+            false,
+            false,
+            false,
+            false,
+            Some(mon_a),
+            mon_a,
+        ));
+        assert!(should_allow_fullscreen_bg_z_scan(
+            false,
+            false,
+            false,
+            true,
+            Some(mon_a),
+            mon_a,
+        ));
+        assert!(!fg_summons_bar_on_monitor(false, false, Some(mon_a), mon_a));
+        assert!(should_clear_fullscreen_summoned(true, true, false, false));
+
+        // Focusing Batten chrome or native Start/QS on mon_b disables Z-scan only on mon_b,
+        // keeps mon_a scanning, and clears any summoned state on mon_a.
+        assert!(should_allow_fullscreen_bg_z_scan(
+            true,
+            false,
+            false,
+            true,
+            Some(mon_b),
+            mon_a,
+        ));
+        assert!(should_allow_fullscreen_bg_z_scan(
+            false,
+            true,
+            false,
+            true,
+            Some(mon_b),
+            mon_a,
+        ));
+        assert!(!should_allow_fullscreen_bg_z_scan(
+            true,
+            false,
+            false,
+            false,
+            Some(mon_b),
+            mon_b,
+        ));
+        assert!(!should_allow_fullscreen_bg_z_scan(
+            false,
+            true,
+            false,
+            false,
+            Some(mon_b),
+            mon_b,
+        ));
+
+        // Focusing Batten chrome or native Start/QS on mon_a disables Z-scan on mon_a and preserves summoned state.
+        assert!(!should_allow_fullscreen_bg_z_scan(
+            true,
+            false,
+            false,
+            false,
+            Some(mon_a),
+            mon_a,
+        ));
+        assert!(!should_allow_fullscreen_bg_z_scan(
+            false,
+            true,
+            false,
+            false,
+            Some(mon_a),
+            mon_a,
+        ));
+        assert!(fg_summons_bar_on_monitor(true, false, Some(mon_a), mon_a));
+        assert!(fg_summons_bar_on_monitor(false, true, Some(mon_a), mon_a));
+        assert!(!should_clear_fullscreen_summoned(true, true, true, false));
+
+        // Transient menu (#32768) on mon_a keeps Z-scan enabled while not summoned (e.g. player context menu),
+        // and keeps bar open only when mon_a was already explicitly summoned.
+        assert!(should_allow_fullscreen_bg_z_scan(
+            false,
+            false,
+            true,
+            false,
+            Some(mon_a),
+            mon_a,
+        ));
+        assert!(!should_allow_fullscreen_bg_z_scan(
+            false,
+            false,
+            true,
+            true,
+            Some(mon_a),
+            mon_a,
+        ));
+        assert!(!should_clear_fullscreen_summoned(true, true, false, true));
+
+        // OpenFlyoutFlags::any_open_on_monitor isolates single-monitor flyouts but wakes all for Task View.
+        let start_on_b = OpenFlyoutFlags {
+            start: true,
+            monitor_handle: Some(mon_b),
+            ..Default::default()
+        };
+        assert!(!start_on_b.any_open_on_monitor(mon_a));
+        assert!(start_on_b.any_open_on_monitor(mon_b));
+
+        let tv_on_b = OpenFlyoutFlags {
+            task_view: true,
+            monitor_handle: Some(mon_b),
+            ..Default::default()
+        };
+        assert!(tv_on_b.any_open_on_monitor(mon_a));
+        assert!(tv_on_b.any_open_on_monitor(mon_b));
+
+        let qs_unknown_mon = OpenFlyoutFlags {
+            qs: true,
+            monitor_handle: None,
+            ..Default::default()
+        };
+        assert!(qs_unknown_mon.any_open_on_monitor(mon_a));
+        assert!(qs_unknown_mon.any_open_on_monitor(mon_b));
+
+        let only_clock_tick = OpenFlyoutFlags {
+            clock_second_tick: true,
+            monitor_handle: Some(mon_b),
+            ..Default::default()
+        };
+        assert!(!only_clock_tick.any_open_on_monitor(mon_a));
+        assert!(!only_clock_tick.any_open_on_monitor(mon_b));
+
+        // Half-open monitor bounds prevent shared-edge bleed into adjacent monitors.
+        let bounds_a = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let bounds_b_right = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let bounds_b_below = RECT { left: 0, top: 1080, right: 1920, bottom: 2160 };
+
+        assert!(cursor_in_auto_hide_trigger_band(
+            BarEdge::Bottom,
+            bounds_a,
+            3,
+            POINT { x: 1919, y: 1077 },
+        ));
+        assert!(cursor_in_auto_hide_trigger_band(
+            BarEdge::Bottom,
+            bounds_a,
+            3,
+            POINT { x: 1919, y: 1079 },
+        ));
+        assert!(!cursor_in_auto_hide_trigger_band(
+            BarEdge::Bottom,
+            bounds_a,
+            3,
+            POINT { x: 1920, y: 1079 },
+        ));
+        assert!(!cursor_in_auto_hide_trigger_band(
+            BarEdge::Bottom,
+            bounds_a,
+            3,
+            POINT { x: 500, y: 1080 },
+        ));
+        assert!(cursor_in_auto_hide_trigger_band(
+            BarEdge::Bottom,
+            bounds_b_right,
+            3,
+            POINT { x: 1920, y: 1079 },
+        ));
+        assert!(cursor_in_auto_hide_trigger_band(
+            BarEdge::Top,
+            bounds_b_below,
+            3,
+            POINT { x: 500, y: 1080 },
+        ));
+        assert!(cursor_in_auto_hide_trigger_band(
+            BarEdge::Top,
+            bounds_b_below,
+            3,
+            POINT { x: 500, y: 1082 },
+        ));
+        assert!(!cursor_in_auto_hide_trigger_band(
+            BarEdge::Top,
+            bounds_b_below,
+            3,
+            POINT { x: 500, y: 1083 },
+        ));
+
+        assert!(!cursor_in_auto_hide_keep_band(
+            BarEdge::Bottom,
+            bounds_a,
+            1032,
+            48,
+            14,
+            POINT { x: 1920, y: 1050 },
+        ));
+        assert!(!cursor_in_auto_hide_keep_band(
+            BarEdge::Bottom,
+            bounds_a,
+            1032,
+            48,
+            14,
+            POINT { x: 500, y: 1080 },
+        ));
+        assert!(cursor_in_auto_hide_keep_band(
+            BarEdge::Bottom,
+            bounds_a,
+            1032,
+            48,
+            14,
+            POINT { x: 1919, y: 1050 },
+        ));
+    }
+
+    #[test]
+    fn fullscreen_bottom_seam_cover_geometry_covers_only_1_to_2px_bottom_shrink() {
+        let primary = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let secondary_neg = RECT {
+            left: -2160,
+            top: -1676,
+            right: 0,
+            bottom: 2164,
+        };
+
+        // Focused fullscreen (0px gap): no seam cover needed.
+        assert_eq!(compute_fullscreen_bottom_seam_rect(primary, primary), None);
+
+        // Background Chromium hack (-1px bottom): exact 1px bottom cover on primary.
+        let fs_bg_1px = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2159,
+        };
+        assert_eq!(
+            compute_fullscreen_bottom_seam_rect(fs_bg_1px, primary),
+            Some(RECT {
+                left: 0,
+                top: 2159,
+                right: 3840,
+                bottom: 2160,
+            })
+        );
+
+        // 2px bottom gap on negative-coordinate secondary monitor.
+        let fs_sec_2px = RECT {
+            left: -2160,
+            top: -1676,
+            right: 0,
+            bottom: 2162,
+        };
+        assert_eq!(
+            compute_fullscreen_bottom_seam_rect(fs_sec_2px, secondary_neg),
+            Some(RECT {
+                left: -2160,
+                top: 2162,
+                right: 0,
+                bottom: 2164,
+            })
+        );
+
+        // 3px, 48px taskbar-sized, or non-covering gaps must be rejected.
+        assert_eq!(
+            compute_fullscreen_bottom_seam_rect(
+                RECT {
+                    bottom: 2157,
+                    ..primary
+                },
+                primary
+            ),
+            None
+        );
+        assert_eq!(
+            compute_fullscreen_bottom_seam_rect(
+                RECT {
+                    bottom: 2112,
+                    ..primary
+                },
+                primary
+            ),
+            None
+        );
+        assert_eq!(
+            compute_fullscreen_bottom_seam_rect(
+                RECT {
+                    left: 100,
+                    bottom: 2159,
+                    ..primary
+                },
+                primary
+            ),
+            None
+        );
+        assert_eq!(
+            compute_fullscreen_bottom_seam_rect(
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                primary
+            ),
+            None
+        );
+        assert_eq!(
+            compute_fullscreen_bottom_seam_rect(
+                fs_bg_1px,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 2160,
+                }
+            ),
+            None
+        );
+
+        // Spanning multi-monitor fullscreen clips destination seam to target monitor.
+        let spanning = RECT {
+            left: -1920,
+            top: 0,
+            right: 3840,
+            bottom: 2159,
+        };
+        assert_eq!(
+            compute_fullscreen_bottom_seam_rect(spanning, primary),
+            Some(RECT {
+                left: 0,
+                top: 2159,
+                right: 3840,
+                bottom: 2160,
+            })
+        );
+
+        // Source thumbnail cropping: single-monitor 1:1 & 2px gap.
+        assert_eq!(
+            compute_fullscreen_seam_source_rect(fs_bg_1px, primary, 3840, 2159, 1),
+            Some(RECT {
+                left: 0,
+                top: 2158,
+                right: 3840,
+                bottom: 2159,
+            })
+        );
+        assert_eq!(
+            compute_fullscreen_seam_source_rect(
+                RECT {
+                    bottom: 2158,
+                    ..primary
+                },
+                primary,
+                3840,
+                2158,
+                2
+            ),
+            Some(RECT {
+                left: 0,
+                top: 2156,
+                right: 3840,
+                bottom: 2158,
+            })
+        );
+
+        // Multi-monitor spanning source maps horizontally into monitor slice.
+        assert_eq!(
+            compute_fullscreen_seam_source_rect(spanning, primary, 5760, 2159, 1),
+            Some(RECT {
+                left: 1920,
+                top: 2158,
+                right: 5760,
+                bottom: 2159,
+            })
+        );
+
+        // Invalid dimensions or out-of-range gap return None.
+        assert_eq!(
+            compute_fullscreen_seam_source_rect(fs_bg_1px, primary, 0, 2159, 1),
+            None
+        );
+        assert_eq!(
+            compute_fullscreen_seam_source_rect(fs_bg_1px, primary, 3840, 0, 1),
+            None
+        );
+        assert_eq!(
+            compute_fullscreen_seam_source_rect(fs_bg_1px, primary, 3840, 2159, 0),
+            None
+        );
+        assert_eq!(
+            compute_fullscreen_seam_source_rect(fs_bg_1px, primary, 3840, 2159, 3),
+            None
+        );
+    }
+
+    #[test]
     fn slow_tick_separates_host_bar_visibility_from_secondary_bar_visibility() {
         assert_eq!(
             compute_slow_tick_bar_visibility([false, true], 0),
@@ -1193,64 +1593,319 @@ use crate::config::SysMonitorLayout;
         ));
     }
 
+    fn test_live_window(hwnd: isize) -> LiveWindow {
+        LiveWindow {
+            hwnd,
+            pid: 1000,
+            process_image: r"C:\App\test.exe".into(),
+            process_creation_time: 1,
+            title: "Test".into(),
+            exe_path: r"C:\App\test.exe".into(),
+            exe_name: "test.exe".into(),
+            app_user_model_id: None,
+            monitor_handle: 1,
+            is_active: false,
+            is_flashing: false,
+        }
+    }
+
+    fn test_probe(
+        hwnd: isize,
+        is_iconic: bool,
+        is_fg: bool,
+        is_active: bool,
+        mru_rank: u64,
+    ) -> AppSlotWindowProbe {
+        AppSlotWindowProbe {
+            hwnd,
+            is_iconic,
+            is_fg,
+            is_active,
+            mru_rank,
+        }
+    }
+
     #[test]
-    fn decide_app_slot_click_target_minimizes_single_or_sole_unminimized_fg_window() {
+    fn stabilize_live_window_order_keeps_creation_order_and_seeds_mru_from_zorder() {
+        let mut order_seq = HashMap::new();
+        let mut next_order = 0u64;
+        let mut mru_seq = HashMap::new();
+        let mut next_mru = 0u64;
+
+        let mut initial = vec![
+            test_live_window(20),
+            test_live_window(10),
+            test_live_window(30),
+        ];
+        stabilize_live_window_order(
+            &mut initial,
+            &mut order_seq,
+            &mut next_order,
+            &mut mru_seq,
+            &mut next_mru,
+        );
+        let hwnds: Vec<isize> = initial.iter().map(|w| w.hwnd).collect();
+        assert_eq!(hwnds, vec![20, 10, 30]);
+        assert!(mru_seq[&20] > mru_seq[&10] && mru_seq[&10] > mru_seq[&30]);
+
+        // Focus flips Z-order to [30, 10, 20], plus new window 40 appended; 10 closed next pass.
+        let mut reordered = vec![
+            test_live_window(30),
+            test_live_window(10),
+            test_live_window(40),
+            test_live_window(20),
+        ];
+        stabilize_live_window_order(
+            &mut reordered,
+            &mut order_seq,
+            &mut next_order,
+            &mut mru_seq,
+            &mut next_mru,
+        );
+        let hwnds2: Vec<isize> = reordered.iter().map(|w| w.hwnd).collect();
+        assert_eq!(hwnds2, vec![20, 10, 30, 40]);
+
+        let mut after_close = vec![
+            test_live_window(30),
+            test_live_window(40),
+            test_live_window(20),
+        ];
+        stabilize_live_window_order(
+            &mut after_close,
+            &mut order_seq,
+            &mut next_order,
+            &mut mru_seq,
+            &mut next_mru,
+        );
+        let hwnds3: Vec<isize> = after_close.iter().map(|w| w.hwnd).collect();
+        assert_eq!(hwnds3, vec![20, 30, 40]);
+        assert!(!order_seq.contains_key(&10));
+        assert!(!mru_seq.contains_key(&10));
+    }
+
+    #[test]
+    fn decide_app_slot_click_target_covers_single_and_all_multi_window_modes() {
         assert_eq!(decide_app_slot_click_target(&[]), AppSlotClickPlan::Launch);
         assert_eq!(
-            decide_app_slot_click_target(&[AppSlotWindowProbe {
-                hwnd: 10,
-                is_iconic: false,
-                is_fg: true,
-                is_active: true,
-            }]),
+            decide_app_slot_click_target(&[test_probe(10, false, true, true, 1)]),
             AppSlotClickPlan::Minimize(10)
         );
         assert_eq!(
-            decide_app_slot_click_target(&[AppSlotWindowProbe {
-                hwnd: 10,
-                is_iconic: false,
-                is_fg: false,
-                is_active: false,
-            }]),
+            decide_app_slot_click_target(&[test_probe(10, false, false, false, 1)]),
             AppSlotClickPlan::Activate(10)
         );
-        // When a multi-window entry has one foreground window and remaining windows are iconic,
-        // clicking the taskbar slot minimizes that sole unminimized foreground window instead of waking iconic ones.
         assert_eq!(
-            decide_app_slot_click_target(&[
-                AppSlotWindowProbe {
-                    hwnd: 10,
-                    is_iconic: false,
-                    is_fg: true,
-                    is_active: true,
-                },
-                AppSlotWindowProbe {
-                    hwnd: 20,
-                    is_iconic: true,
-                    is_fg: false,
-                    is_active: false,
-                },
-            ]),
-            AppSlotClickPlan::Minimize(10)
+            decide_app_slot_click_target(&[test_probe(10, true, false, false, 1)]),
+            AppSlotClickPlan::Activate(10)
         );
-        // Multiple visible windows still cycle as before.
+
+        // Scheme B (SmartToggle, default):
+        // 1) App not foreground with 2 visible windows -> activates MRU window.
         assert_eq!(
-            decide_app_slot_click_target(&[
-                AppSlotWindowProbe {
-                    hwnd: 10,
-                    is_iconic: false,
-                    is_fg: true,
-                    is_active: true,
-                },
-                AppSlotWindowProbe {
-                    hwnd: 20,
-                    is_iconic: false,
-                    is_fg: false,
-                    is_active: false,
-                },
-            ]),
+            decide_app_slot_click_target_ex(
+                &[
+                    test_probe(10, false, false, false, 5),
+                    test_probe(20, false, false, false, 9),
+                ],
+                MultiWindowClickAction::SmartToggle,
+                false,
+                true,
+                None,
+            ),
             AppSlotClickPlan::Activate(20)
         );
+        // 2) App not foreground with 1 visible + 1 higher-MRU iconic -> prefers visible window.
+        assert_eq!(
+            decide_app_slot_click_target_ex(
+                &[
+                    test_probe(10, true, false, false, 9),
+                    test_probe(20, false, false, false, 2),
+                ],
+                MultiWindowClickAction::SmartToggle,
+                false,
+                true,
+                None,
+            ),
+            AppSlotClickPlan::Activate(20)
+        );
+        // 3) All iconic -> activates highest-MRU iconic window.
+        assert_eq!(
+            decide_app_slot_click_target_ex(
+                &[
+                    test_probe(10, true, false, false, 3),
+                    test_probe(20, true, false, false, 8),
+                ],
+                MultiWindowClickAction::SmartToggle,
+                false,
+                true,
+                None,
+            ),
+            AppSlotClickPlan::Activate(20)
+        );
+        // 4) Foreground (1 visible fg + 1 iconic, or 2 visible) -> opens thumbnails immediately.
+        assert_eq!(
+            decide_app_slot_click_target_ex(
+                &[
+                    test_probe(10, false, true, true, 9),
+                    test_probe(20, true, false, false, 2),
+                ],
+                MultiWindowClickAction::SmartToggle,
+                false,
+                true,
+                None,
+            ),
+            AppSlotClickPlan::ToggleThumbnails
+        );
+        // 5) SmartToggle in AppOverflow (allow_thumbnails = false) falls back to cycling.
+        assert_eq!(
+            decide_app_slot_click_target_ex(
+                &[
+                    test_probe(10, false, true, true, 9),
+                    test_probe(20, true, false, false, 2),
+                ],
+                MultiWindowClickAction::SmartToggle,
+                false,
+                false,
+                None,
+            ),
+            AppSlotClickPlan::Activate(20)
+        );
+
+        // Scheme A (ShowThumbnails): always toggles thumbnails on taskbar slot, even if not fg.
+        assert_eq!(
+            decide_app_slot_click_target_ex(
+                &[
+                    test_probe(10, true, false, false, 9),
+                    test_probe(20, true, false, false, 2),
+                ],
+                MultiWindowClickAction::ShowThumbnails,
+                false,
+                true,
+                None,
+            ),
+            AppSlotClickPlan::ToggleThumbnails
+        );
+        assert_eq!(
+            decide_app_slot_click_target_ex(
+                &[
+                    test_probe(10, true, false, false, 9),
+                    test_probe(20, true, false, false, 2),
+                ],
+                MultiWindowClickAction::ShowThumbnails,
+                false,
+                false,
+                None,
+            ),
+            AppSlotClickPlan::Activate(10)
+        );
+
+        // Scheme C (CycleWindows): A -> B -> C -> MinimizeAll([A, B, C]).
+        assert_eq!(
+            decide_app_slot_click_target_ex(
+                &[
+                    test_probe(10, false, false, true, 9),
+                    test_probe(20, false, false, false, 5),
+                    test_probe(30, false, false, false, 2),
+                ],
+                MultiWindowClickAction::CycleWindows,
+                false,
+                true,
+                None,
+            ),
+            // Does NOT jump when is_fg == false even if stale is_active == true.
+            AppSlotClickPlan::Activate(10)
+        );
+        assert_eq!(
+            decide_app_slot_click_target_ex(
+                &[
+                    test_probe(10, false, true, true, 9),
+                    test_probe(20, false, false, false, 5),
+                    test_probe(30, false, false, false, 2),
+                ],
+                MultiWindowClickAction::CycleWindows,
+                false,
+                true,
+                Some(&[10]),
+            ),
+            AppSlotClickPlan::Activate(20)
+        );
+        assert_eq!(
+            decide_app_slot_click_target_ex(
+                &[
+                    test_probe(10, false, false, false, 5),
+                    test_probe(20, false, true, true, 9),
+                    test_probe(30, false, false, false, 2),
+                ],
+                MultiWindowClickAction::CycleWindows,
+                false,
+                true,
+                Some(&[10, 20]),
+            ),
+            AppSlotClickPlan::Activate(30)
+        );
+        assert_eq!(
+            decide_app_slot_click_target_ex(
+                &[
+                    test_probe(10, false, false, false, 5),
+                    test_probe(20, false, false, false, 2),
+                    test_probe(30, false, true, true, 9),
+                ],
+                MultiWindowClickAction::CycleWindows,
+                false,
+                true,
+                Some(&[10, 20, 30]),
+            ),
+            AppSlotClickPlan::MinimizeAll(vec![10, 20, 30])
+        );
+        // Mixed visible + iconic: reaches iconic B before MinimizeAll.
+        assert_eq!(
+            decide_app_slot_click_target_ex(
+                &[
+                    test_probe(10, false, true, true, 9),
+                    test_probe(20, true, false, false, 2),
+                ],
+                MultiWindowClickAction::CycleWindows,
+                false,
+                true,
+                None,
+            ),
+            AppSlotClickPlan::Activate(20)
+        );
+
+        // Ctrl+Click in all modes cycles without opening thumbnails or minimizing all.
+        for mode in [
+            MultiWindowClickAction::SmartToggle,
+            MultiWindowClickAction::ShowThumbnails,
+            MultiWindowClickAction::CycleWindows,
+        ] {
+            assert_eq!(
+                decide_app_slot_click_target_ex(
+                    &[
+                        test_probe(10, false, false, false, 2),
+                        test_probe(20, false, true, true, 9),
+                        test_probe(30, false, false, false, 5),
+                    ],
+                    mode,
+                    true,
+                    true,
+                    Some(&[10, 20, 30]),
+                ),
+                AppSlotClickPlan::Activate(30)
+            );
+            assert_eq!(
+                decide_app_slot_click_target_ex(
+                    &[
+                        test_probe(10, false, false, false, 2),
+                        test_probe(20, false, false, false, 9),
+                    ],
+                    mode,
+                    true,
+                    true,
+                    None,
+                ),
+                AppSlotClickPlan::Activate(20)
+            );
+        }
     }
 
     #[test]
@@ -1879,6 +2534,49 @@ use crate::config::SysMonitorLayout;
         assert!(ax + aw <= hx + 0.1, "active plate right {} overlaps hover plate left {}", ax + aw, hx);
         assert!(ay + ah <= bar_top + bar_h - 2.0 + 0.01);
         assert!(hy + hh <= bar_top + bar_h - 2.0 + 0.01);
+    }
+
+    #[test]
+    fn rest_app_slot_plates_preserve_gap_and_enclose_indicator_pill() {
+        for (bar_h, rest_sz, gap) in [(48.0f32, 28.0f32, 10.0f32), (48.0, 28.0, 8.0), (40.0, 24.0, 8.0)] {
+            let bar_top = 0.0;
+            let cx_a = 100.0;
+            let cx_b = cx_a + rest_sz + gap;
+            let (ax, ay, aw, ah, _ar) = compute_app_slot_plate_rect(
+                cx_a,
+                bar_top + bar_h * 0.5,
+                rest_sz,
+                rest_sz,
+                bar_top,
+                bar_h,
+                false,
+                true,
+                gap,
+            );
+            let (bx, _by, _bw, _bh, _br) = compute_app_slot_plate_rect(
+                cx_b,
+                bar_top + bar_h * 0.5,
+                rest_sz,
+                rest_sz,
+                bar_top,
+                bar_h,
+                false,
+                true,
+                gap,
+            );
+            assert!(
+                ax + aw + 2.5 <= bx + 0.01,
+                "adjacent rest plates must preserve gap for bar_h={bar_h}, rest_sz={rest_sz}, gap={gap}: right={} left={}",
+                ax + aw,
+                bx
+            );
+            let pill_top = bar_top + bar_h - 7.0;
+            let pill_bot = pill_top + 2.5;
+            let icon_bot = bar_top + bar_h * 0.5 + rest_sz * 0.5;
+            assert!(ay + 1.0 < pill_top, "pill_top={pill_top} too high for plate_top={ay}");
+            assert!(pill_bot < ay + ah - 0.5, "pill_bot={pill_bot} collides with plate_bot={}", ay + ah);
+            assert!(icon_bot < pill_top + 0.01, "icon_bot={icon_bot} collides with pill_top={pill_top}");
+        }
     }
 
     #[test]
@@ -2514,6 +3212,291 @@ mod control_plate_tests {
         ));
         assert!(!should_schedule_device_recovery_retry(
             false, true, true, true, false, MAX_DEVICE_RECOVERY_RETRIES
+        ));
+    }
+
+    #[test]
+    fn monitors_layout_differs_detects_count_bounds_dpi_primary_and_device_changes() {
+        let m1 = MonitorDesc {
+            handle: 1,
+            bounds: RECT { left: 0, top: 0, right: 3840, bottom: 2160 },
+            dpi: 192,
+            is_primary: true,
+            device_name: "\\\\.\\DISPLAY1".into(),
+            refresh_hz: 120,
+        };
+        let m2 = MonitorDesc {
+            handle: 2,
+            bounds: RECT { left: 3840, top: 0, right: 6000, bottom: 3840 },
+            dpi: 192,
+            is_primary: false,
+            device_name: "\\\\.\\DISPLAY2".into(),
+            refresh_hz: 120,
+        };
+        assert!(!monitors_layout_differs(&[m1.clone(), m2.clone()], &[m1.clone(), m2.clone()]));
+        assert!(monitors_layout_differs(&[m1.clone(), m2.clone()], &[m1.clone()]));
+
+        let mut dpi_changed = m1.clone();
+        dpi_changed.dpi = 144;
+        assert!(monitors_layout_differs(&[dpi_changed], &[m1.clone()]));
+
+        let mut dev_changed = m1.clone();
+        dev_changed.device_name = "\\\\.\\DISPLAY118".into();
+        assert!(monitors_layout_differs(&[dev_changed], &[m1.clone()]));
+
+        let mut bounds_changed = m1.clone();
+        bounds_changed.bounds.right = 2560;
+        assert!(monitors_layout_differs(&[bounds_changed], &[m1]));
+    }
+
+    #[test]
+    fn device_recovery_retry_delay_ramps_fast_then_caps() {
+        assert_eq!(device_recovery_retry_delay_ms(0), 120);
+        assert_eq!(device_recovery_retry_delay_ms(1), 240);
+        assert_eq!(device_recovery_retry_delay_ms(2), 450);
+        assert_eq!(device_recovery_retry_delay_ms(3), DEVICE_RECOVERY_RETRY_MS);
+        assert_eq!(device_recovery_retry_delay_ms(20), DEVICE_RECOVERY_RETRY_MS);
+    }
+
+    #[test]
+    fn deferred_rebuild_coalesce_delay_respects_urgency_and_burst_cap() {
+        assert_eq!(plan_deferred_rebuild_delay_ms(0, false, false, 0), 0);
+        assert_eq!(plan_deferred_rebuild_delay_ms(70, true, false, 0), 0);
+        assert_eq!(plan_deferred_rebuild_delay_ms(70, false, true, 0), 0);
+        assert_eq!(plan_deferred_rebuild_delay_ms(70, false, false, 0), 70);
+        assert_eq!(
+            plan_deferred_rebuild_delay_ms(70, false, false, DEFERRED_REBUILD_MAX_COALESCE_MS - 15),
+            15
+        );
+        assert_eq!(
+            plan_deferred_rebuild_delay_ms(70, false, false, DEFERRED_REBUILD_MAX_COALESCE_MS),
+            0
+        );
+    }
+
+    #[test]
+    fn deferred_rebuild_path_prefers_in_place_when_healthy_and_handles_match() {
+        let m1 = MonitorDesc {
+            handle: 101,
+            bounds: RECT { left: 0, top: 0, right: 2560, bottom: 1600 },
+            dpi: 192,
+            is_primary: true,
+            device_name: "\\\\.\\DISPLAY1".into(),
+            refresh_hz: 165,
+        };
+        let m2 = MonitorDesc {
+            handle: 202,
+            bounds: RECT { left: 2560, top: 0, right: 4720, bottom: 3840 },
+            dpi: 192,
+            is_primary: false,
+            device_name: "\\\\.\\DISPLAY2".into(),
+            refresh_hz: 120,
+        };
+        let cur = [m1.clone(), m2.clone()];
+
+        assert_eq!(
+            decide_deferred_rebuild_path(false, false, false, false, true, &cur, &cur),
+            DeferredRebuildPath::LightRefreshInPlace
+        );
+
+        let mut resized = m1.clone();
+        resized.bounds.right = 1920;
+        resized.dpi = 144;
+        assert_eq!(
+            decide_deferred_rebuild_path(false, false, false, false, true, &[resized, m2.clone()], &cur),
+            DeferredRebuildPath::RepositionInPlace
+        );
+
+        let mut swapped_handle = m2.clone();
+        swapped_handle.handle = 303;
+        assert_eq!(
+            decide_deferred_rebuild_path(false, false, false, false, true, &[m1.clone(), swapped_handle], &cur),
+            DeferredRebuildPath::FullRebuild
+        );
+
+        assert_eq!(
+            decide_deferred_rebuild_path(false, true, false, false, true, &cur, &cur),
+            DeferredRebuildPath::FullRebuild
+        );
+        assert_eq!(
+            decide_deferred_rebuild_path(false, false, true, false, true, &cur, &cur),
+            DeferredRebuildPath::FullRebuild
+        );
+        assert_eq!(
+            decide_deferred_rebuild_path(false, false, false, true, true, &cur, &cur),
+            DeferredRebuildPath::FullRebuild
+        );
+        assert_eq!(
+            decide_deferred_rebuild_path(false, false, false, false, false, &cur, &cur),
+            DeferredRebuildPath::FullRebuild
+        );
+    }
+
+    #[test]
+    fn smart_dodge_and_maximized_dynamic_appearance_decisions() {
+        assert!(!should_bar_dodge_hide(AutoHideMode::Never, true, true));
+        assert!(should_bar_dodge_hide(AutoHideMode::Always, false, false));
+        assert!(!should_bar_dodge_hide(AutoHideMode::DodgeWindows, false, false));
+        assert!(should_bar_dodge_hide(AutoHideMode::DodgeWindows, true, false));
+        assert!(should_bar_dodge_hide(AutoHideMode::DodgeWindows, false, true));
+        assert!(!should_bar_dodge_hide(AutoHideMode::DodgeMaximized, true, false));
+        assert!(should_bar_dodge_hide(AutoHideMode::DodgeMaximized, false, true));
+
+        let mut cfg = Config::default();
+        cfg.bar_style = BarStyle::FloatingDock;
+        cfg.theme_mode = crate::config::ThemeMode::Dark;
+        cfg.maximized_bar_style = MaximizedBarStyle::Keep;
+        assert_eq!(compute_effective_bar_for_maximized(&cfg, true), (BarStyle::FloatingDock, 0.0));
+
+        cfg.maximized_bar_style = MaximizedBarStyle::EnhanceBackdrop;
+        assert_eq!(compute_effective_bar_for_maximized(&cfg, false), (BarStyle::FloatingDock, 0.0));
+        let (st, alpha) = compute_effective_bar_for_maximized(&cfg, true);
+        assert_eq!(st, BarStyle::FloatingDock);
+        assert!(alpha >= 0.80);
+
+        cfg.maximized_bar_style = MaximizedBarStyle::SnapToEdge;
+        let (st2, alpha2) = compute_effective_bar_for_maximized(&cfg, true);
+        assert_eq!(st2, BarStyle::Windows11);
+        assert!(alpha2 >= 0.85);
+    }
+
+    #[test]
+    fn vertical_left_right_geometry_clip_autohide_and_thumb_corridor_work() {
+        let mon = MonitorDesc {
+            handle: 11,
+            bounds: RECT { left: 0, top: 0, right: 2560, bottom: 1440 },
+            dpi: 96,
+            is_primary: true,
+            device_name: "DISPLAY1".into(),
+            refresh_hz: 144,
+        };
+
+        let mut cfg = Config::default();
+        cfg.bar_height = 52;
+        cfg.bar_style = BarStyle::Windows11;
+        cfg.bar_edge = BarEdge::Left;
+        let left_w11 = compute_bar_geometry(&mon, &cfg, None, false);
+        assert_eq!(left_w11.bar_x, 0);
+        assert_eq!(left_w11.bar_y, 0);
+        assert_eq!(left_w11.bar_w, 52);
+        assert_eq!(left_w11.bar_h, 1440);
+        assert_eq!(left_w11.ov_x, 0);
+        assert!(left_w11.ov_w >= 52 + 220);
+
+        cfg.bar_edge = BarEdge::Right;
+        let right_w11 = compute_bar_geometry(&mon, &cfg, None, false);
+        assert_eq!(right_w11.bar_x, 2560 - 52);
+        assert_eq!(right_w11.bar_w, 52);
+        assert_eq!(right_w11.bar_h, 1440);
+        assert_eq!(right_w11.ov_x + right_w11.ov_w, 2560);
+
+        cfg.bar_style = BarStyle::FloatingDock;
+        cfg.dock_margin = 12.0;
+        cfg.dock_auto_width = true;
+        cfg.bar_edge = BarEdge::Left;
+        let left_dock = compute_bar_geometry(&mon, &cfg, Some(640.0), false);
+        assert_eq!(left_dock.bar_x, 12);
+        assert_eq!(left_dock.bar_w, 52);
+        assert_eq!(left_dock.bar_h, 640);
+        assert_eq!(left_dock.bar_y, (1440 - 640) / 2);
+
+        let left_clip = compute_overlay_clip_rect(
+            BarStyle::FloatingDock,
+            BarEdge::Left,
+            left_dock.bar_x,
+            left_dock.bar_y,
+            left_dock.bar_w,
+            left_dock.bar_h,
+            left_dock.ov_x,
+            left_dock.ov_y,
+            left_dock.ov_w,
+            left_dock.ov_h,
+            left_dock.scale,
+            false,
+        )
+        .expect("left dock should produce base clip rect");
+        assert_eq!(left_clip.left, 0);
+        assert!(left_clip.right < left_dock.ov_w);
+
+        assert!(!is_cursor_outside_bar_interactive_area(
+            BarEdge::Left,
+            left_w11.bar_x,
+            left_w11.bar_y,
+            left_w11.bar_w,
+            left_w11.bar_h,
+            left_w11.ov_x,
+            left_w11.ov_y,
+            left_w11.scale,
+            &[],
+            POINT { x: 25, y: 400 },
+        ));
+        assert!(is_cursor_outside_bar_interactive_area(
+            BarEdge::Left,
+            left_w11.bar_x,
+            left_w11.bar_y,
+            left_w11.bar_w,
+            left_w11.bar_h,
+            left_w11.ov_x,
+            left_w11.ov_y,
+            left_w11.scale,
+            &[],
+            POINT { x: 200, y: 400 },
+        ));
+
+        assert!(cursor_in_auto_hide_trigger_band(
+            BarEdge::Left,
+            mon.bounds,
+            3,
+            POINT { x: 1, y: 500 },
+        ));
+        assert!(!cursor_in_auto_hide_trigger_band(
+            BarEdge::Left,
+            mon.bounds,
+            3,
+            POINT { x: 20, y: 500 },
+        ));
+        assert!(cursor_in_auto_hide_trigger_band(
+            BarEdge::Right,
+            mon.bounds,
+            3,
+            POINT { x: 2558, y: 500 },
+        ));
+
+        let right_bar_rc = RECT {
+            left: right_w11.bar_x,
+            top: right_w11.bar_y,
+            right: right_w11.bar_x + right_w11.bar_w,
+            bottom: right_w11.bar_y + right_w11.bar_h,
+        };
+        assert!(cursor_in_auto_hide_keep_band_rect(
+            BarEdge::Right,
+            mon.bounds,
+            right_bar_rc,
+            16,
+            POINT { x: right_w11.bar_x - 10, y: 600 },
+        ));
+        assert!(!cursor_in_auto_hide_keep_band_rect(
+            BarEdge::Right,
+            mon.bounds,
+            right_bar_rc,
+            16,
+            POINT { x: right_w11.bar_x - 30, y: 600 },
+        ));
+
+        let left_thumb = RECT { left: 60, top: 300, right: 320, bottom: 480 };
+        assert!(point_in_thumb_aim_corridor(
+            BarEdge::Left,
+            POINT { x: 42, y: 390 },
+            POINT { x: 26, y: 390 },
+            left_thumb,
+            14,
+        ));
+        assert!(!point_in_thumb_aim_corridor(
+            BarEdge::Left,
+            POINT { x: 42, y: 200 },
+            POINT { x: 26, y: 390 },
+            left_thumb,
+            14,
         ));
     }
 }

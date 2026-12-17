@@ -24,9 +24,13 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, OpenMutexW, OpenProcess, SetEvent, WaitForMultipleObjects,
-    WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE,
+    CreateEventW, CreateMutexW, OpenMutexW, OpenProcess, SetEvent, TerminateProcess,
+    WaitForMultipleObjects, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -37,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     QS_ALLINPUT, SMTO_ABORTIFHUNG, SMTO_NORMAL, WM_APP, WM_KEYDOWN, WM_NULL, WM_QUIT,
 };
 
-use config::{BarEdge, BarStyle, Config};
+use config::{BarEdge, BarStyle, Config, NotifFullscreenBehavior};
 use flyouts::calendar::CalendarFlyout;
 use flyouts::context_menu::{
     ContextMenuAction, ContextMenuEntry, ContextMenuRequest, ContextMenuSideEffect, FluentPanel,
@@ -46,6 +50,7 @@ use flyouts::context_menu::{
 use flyouts::ime_switcher::ImeSwitcherFlyout;
 use flyouts::launcher::LauncherFlyout;
 use flyouts::monitor_panel::{MonitorPanelFlyout, MonitorPanelSideEffect};
+use flyouts::notif_banner::{BannerAction, BannerTargetPlan, NotificationBannerHost};
 use flyouts::notifications::{NotifAction, NotificationFlyout};
 use flyouts::quick_settings::{QsPage, QsSideEffect, QsTileOp, QuickSettingsFlyout};
 use flyouts::start_menu::{StartMenuFlyout, StartSideEffect};
@@ -67,9 +72,10 @@ use native::{
 use render::RenderEngine;
 use services::indexer::{scan_start_menu_apps, IndexStore};
 use services::{ServiceCmd, ServiceHub, SystemState};
-use settings_ui::{SettingsEv, SettingsSideEffect, SettingsTab, SettingsWindow};
+use settings_ui::{SettingsEv, SettingsLivePreview, SettingsSideEffect, SettingsTab, SettingsWindow};
 use taskbar::ime::{
-    query_ime_status, request_ime_activate_async, request_ime_toggle_async,
+    query_ime_status, request_ime_activate_async, request_ime_refresh_async,
+    request_ime_toggle_async, restart_ime_profile, restart_windows_text_input_service,
     restore_external_foreground_for_ime_switch, set_ime_profile_enabled, TsfLangBarButton,
     TsfMenuItem, TsfPreparedRightClick, TsfRightClickRequest,
 };
@@ -157,6 +163,9 @@ struct AppRuntime {
     qs: QuickSettingsFlyout,
     calendar: Option<CalendarFlyout>,
     notifications: Option<NotificationFlyout>,
+    notif_banner: Option<Box<NotificationBannerHost>>,
+    seen_banner_notif_ids: HashSet<i64>,
+    banner_seeded: bool,
     start_menu: StartMenuFlyout,
     launcher: Option<LauncherFlyout>,
     task_view: Option<Box<TaskViewFlyout>>,
@@ -166,7 +175,10 @@ struct AppRuntime {
     active_tsf_menu_btn: Option<TsfLangBarButton>,
     last_qs_open_sent: bool,
     settings_win: Option<SettingsWindow>,
+    settings_live_preview: Option<SettingsLivePreview>,
+    watchdog_handle: Option<native::watchdog::WatchdogHandle>,
     shutting_down_for_restart: bool,
+    expected_user_exit: bool,
 }
 
 impl AppRuntime {
@@ -190,6 +202,168 @@ impl AppRuntime {
             self.notifications = Some(flyout);
         }
         self.notifications.as_mut()
+    }
+
+    fn ensure_notif_banner(&mut self) -> Option<&mut Box<NotificationBannerHost>> {
+        if self.notif_banner.is_none() {
+            let host = NotificationBannerHost::new(&self.engine, &self.cfg)
+                .map_err(|err| eprintln!("[Batten] Could not create NotificationBannerHost: {err}"))
+                .ok()?;
+            self.notif_banner = Some(host);
+        }
+        self.notif_banner.as_mut()
+    }
+
+    fn seed_banner_notifications(&mut self, sys: &SystemState) {
+        for item in &sys.notifications {
+            if item.id != 0 {
+                self.seen_banner_notif_ids.insert(item.id);
+            }
+        }
+        self.banner_seeded = true;
+    }
+
+    fn handle_new_notifications_for_banner(&mut self, sys: &SystemState) {
+        if !sys.notifications_ready {
+            return;
+        }
+        if !self.banner_seeded {
+            self.seed_banner_notifications(sys);
+            return;
+        }
+        if !self.cfg.notif_takeover_enabled || self.cfg.dnd_enabled {
+            for item in &sys.notifications {
+                if item.id != 0 {
+                    self.seen_banner_notif_ids.insert(item.id);
+                }
+            }
+            return;
+        }
+
+        let ft = unsafe {
+            windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime()
+        };
+        let now_ft = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+
+        let mut fresh_items = Vec::new();
+        for item in &sys.notifications {
+            if item.id == 0 || self.seen_banner_notif_ids.contains(&item.id) {
+                continue;
+            }
+            self.seen_banner_notif_ids.insert(item.id);
+            if item.read {
+                continue;
+            }
+            let recent = if item.arrival_time > 0 {
+                now_ft.saturating_sub(item.arrival_time as u64) <= 150_000_000
+            } else {
+                true
+            };
+            if recent {
+                fresh_items.push(item.clone());
+            }
+        }
+
+        if self.seen_banner_notif_ids.len() > 2048 {
+            let live_ids: HashSet<i64> = sys.notifications.iter().map(|n| n.id).collect();
+            self.seen_banner_notif_ids.retain(|id| live_ids.contains(id));
+        }
+
+        if fresh_items.is_empty() {
+            return;
+        }
+        services::notif_takeover::sweep_existing_native_toast_windows();
+
+        let cfg = self.cfg.clone();
+        let (target_mon, target_fs) = match self
+            .taskbar
+            .resolve_banner_delivery(cfg.notif_banner_screen, cfg.notif_banner_fullscreen)
+        {
+            BannerTargetPlan::Show {
+                monitor,
+                is_fullscreen,
+                ..
+            } => (monitor, is_fullscreen),
+            BannerTargetPlan::Suppress => return,
+        };
+        let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+        let engine = Arc::clone(&self.engine);
+        let mut pushed_any = false;
+
+        if let Some(banner) = self.ensure_notif_banner() {
+            for item in fresh_items.into_iter().rev() {
+                pushed_any |= banner.push_notification(
+                    item,
+                    None,
+                    &cfg,
+                    &target_mon,
+                    target_fs,
+                    &idx,
+                    &engine,
+                );
+            }
+        }
+
+        if pushed_any {
+            if cfg.notif_takeover_play_sound
+                && services::notif_takeover::active_suppression_engine()
+                    == services::notif_takeover::ActiveSuppressionEngine::FocusAssist
+            {
+                services::notif_takeover::play_notif_sound(
+                    cfg.notif_takeover_sound_preset,
+                    &cfg.notif_takeover_custom_sound_path,
+                );
+            }
+            self.wake_main_loop_if_animating();
+        }
+    }
+
+    fn process_notif_banner_actions(&mut self) {
+        let actions = match self.notif_banner.as_mut() {
+            Some(b) => b.drain_actions(),
+            None => return,
+        };
+        for act in actions {
+            match act {
+                BannerAction::CopyToastFeedback => {}
+                BannerAction::ActivateNotification(item) => {
+                    let tray_icons = self.taskbar.tray_snapshot();
+                    let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+                    services::notifications::activate_notification_item(&item, tray_icons, idx);
+                    if item.id > 0 {
+                        self.hub.dismiss_notification_now(item.id);
+                    }
+                }
+                BannerAction::ActivateToastButton(item, btn) => {
+                    let tray_icons = self.taskbar.tray_snapshot();
+                    let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+                    services::notifications::activate_toast_action(&item, &btn, tray_icons, idx);
+                    if item.id > 0 {
+                        self.hub.dismiss_notification_now(item.id);
+                    }
+                }
+                BannerAction::ActivateImWindow(hw) => {
+                    let _ = force_activate_window(HWND(hw as *mut _));
+                }
+                BannerAction::MuteApp(app_id) => {
+                    let _ = self.commit_persisted_field(|c| {
+                        if !c
+                            .notif_banner_blocked_apps
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&app_id))
+                        {
+                            c.notif_banner_blocked_apps.push(app_id.clone());
+                        }
+                    });
+                    if let Some(banner) = &mut self.notif_banner {
+                        banner.update_config(&self.cfg);
+                    }
+                }
+                BannerAction::OpenNotificationCenter(pt) => {
+                    self.toggle_notif(pt);
+                }
+            }
+        }
     }
 
     fn ensure_launcher(&mut self) -> Option<&mut LauncherFlyout> {
@@ -246,6 +420,7 @@ impl AppRuntime {
             || self.qs.is_animating_with(&self.cfg, &self.last_sys)
             || self.calendar.as_ref().is_some_and(|p| p.is_animating())
             || self.notifications.as_ref().is_some_and(|p| p.is_animating())
+            || self.notif_banner.as_ref().is_some_and(|p| p.is_animating())
             || self.monitor_panel.as_ref().is_some_and(|p| p.is_animating())
             || self.context_menu.is_animating()
             || self.ime_switcher.is_animating()
@@ -273,6 +448,47 @@ impl AppRuntime {
                 any |= p.tick_vsync();
             }
         }
+        let mut relocate_mon: Option<MonitorDesc> = None;
+        let mut hide_banner_for_fs = false;
+        if let Some(banner) = &mut self.notif_banner {
+            if banner.is_visible()
+                && !banner.is_pinned_preview()
+                && matches!(
+                    self.cfg.notif_banner_fullscreen,
+                    NotifFullscreenBehavior::Suppress | NotifFullscreenBehavior::RedirectToOtherScreen
+                )
+                && self.taskbar.is_monitor_fullscreen_cached(banner.canvas_mon_handle())
+            {
+                if self.cfg.notif_banner_fullscreen == NotifFullscreenBehavior::RedirectToOtherScreen {
+                    match self.taskbar.resolve_banner_delivery(
+                        self.cfg.notif_banner_screen,
+                        self.cfg.notif_banner_fullscreen,
+                    ) {
+                        BannerTargetPlan::Show { monitor, .. }
+                            if monitor.handle != banner.canvas_mon_handle() =>
+                        {
+                            relocate_mon = Some(monitor);
+                        }
+                        _ => hide_banner_for_fs = true,
+                    }
+                } else {
+                    hide_banner_for_fs = true;
+                }
+            }
+            if hide_banner_for_fs {
+                banner.hide_and_trim();
+            } else {
+                if let Some(ref next_mon) = relocate_mon {
+                    let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+                    banner.relocate_to_monitor(next_mon, &self.cfg, &idx, &self.engine);
+                }
+                if banner.is_animating() {
+                    let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+                    any |= banner.tick_vsync(&self.engine, &self.cfg, &idx);
+                }
+            }
+        }
+        self.process_notif_banner_actions();
         if let Some(p) = &mut self.monitor_panel {
             any |= p.tick_vsync();
         }
@@ -330,6 +546,11 @@ impl AppRuntime {
             self.notifications = None;
         } else if let Some(p) = &mut self.notifications {
             p.host.invalidate_backdrop();
+        }
+        if self.notif_banner.as_ref().is_some_and(|p| !p.is_visible()) {
+            self.notif_banner = None;
+        } else if let Some(p) = &mut self.notif_banner {
+            p.invalidate_backdrop();
         }
         if self.launcher.as_ref().is_some_and(|p| !p.host.visible) {
             self.launcher = None;
@@ -394,6 +615,10 @@ impl AppRuntime {
     }
 
     fn sync_display_layout(&mut self) {
+        self.taskbar.reconcile_monitors_if_changed();
+        if let Some(banner) = &mut self.notif_banner {
+            banner.sync_display_bounds(&self.cfg);
+        }
         let Some(key) = profiles::topology_key(&enumerate_monitors()) else { return };
         if self.display_topology.as_ref() == Some(&key) { return; }
         if let Some(settings) = &mut self.settings_win {
@@ -417,7 +642,9 @@ impl AppRuntime {
     }
 
     fn effective_hotkeys(&self) -> config::HotkeyConfig {
-        if self.session != TaskbarSession::Replacement {
+        if self.session != TaskbarSession::Replacement
+            || (self.cfg.game_mode_suspend_hooks && self.taskbar.any_fullscreen_hidden())
+        {
             return config::HotkeyConfig::disabled();
         }
         let mut hk = self.cfg.hotkeys.clone();
@@ -434,8 +661,11 @@ impl AppRuntime {
     }
 
     fn wants_win_key_wake(&self) -> bool {
+        if self.cfg.game_mode_suspend_hooks && self.taskbar.any_fullscreen_hidden() {
+            return false;
+        }
         self.session == TaskbarSession::Replacement
-            && ((self.cfg.auto_hide && self.cfg.auto_hide_wake_on_win_key)
+            && ((self.cfg.is_auto_hide_active() && self.cfg.auto_hide_wake_on_win_key)
                 || self.cfg.fullscreen_avoidance)
             && self.taskbar.bars_active()
     }
@@ -470,7 +700,10 @@ impl AppRuntime {
     }
 
     fn handoff_focus_to_summoned_bar_if_needed(&mut self, from_hwnd: HWND, prefer_pt: Option<POINT>) {
-        if let Some(bar_ov) = self.taskbar.fullscreen_summoned_overlay_hwnd(prefer_pt) {
+        if let Some(bar_ov) = self
+            .taskbar
+            .fullscreen_summoned_overlay_hwnd_for_window(from_hwnd, prefer_pt)
+        {
             let fg = unsafe { GetForegroundWindow() };
             if should_handoff_focus_to_bar(
                 fg,
@@ -517,8 +750,33 @@ impl AppRuntime {
     fn update_taskbar_config(&mut self) {
         let eff = self.effective_taskbar_cfg();
         self.taskbar.update_config(&eff);
+        services::notif_takeover::sync_takeover(
+            self.cfg.notif_takeover_enabled,
+            self.cfg.notif_takeover_mode,
+        );
+        if let Some(banner) = &mut self.notif_banner {
+            banner.update_config(&self.cfg);
+        }
+        self.sync_watchdog();
         self.sync_win_key_wake();
         self.sync_telemetry_sampling();
+    }
+
+    fn sync_watchdog(&mut self) {
+        let want = self.effective_hide_native() && self.taskbar.is_native_taken_over();
+        if want {
+            if self.watchdog_handle.is_none() {
+                self.watchdog_handle = native::watchdog::spawn_watchdog();
+            }
+        } else if let Some(mut wh) = self.watchdog_handle.take() {
+            wh.signal_clean_exit();
+        }
+    }
+
+    fn disarm_watchdog_for_clean_exit(&mut self) {
+        if let Some(mut wh) = self.watchdog_handle.take() {
+            wh.signal_clean_exit();
+        }
     }
 
     fn sync_telemetry_sampling(&mut self) {
@@ -670,9 +928,12 @@ impl AppRuntime {
     }
 
     fn request_restore_and_exit(&mut self) {
+        self.disarm_watchdog_for_clean_exit();
         if !self.taskbar.commit_native_takeover(false) {
+            self.sync_watchdog();
             return;
         }
+        self.expected_user_exit = true;
         services::stop_all_service_delivery();
         unsafe { PostQuitMessage(0) };
     }
@@ -691,6 +952,7 @@ impl AppRuntime {
     }
 
     fn handle_handoff_quit(&mut self) {
+        self.disarm_watchdog_for_clean_exit();
         let _ = self.taskbar.release_hosted_windows();
         self.shutting_down_for_restart = true;
         services::stop_all_service_delivery();
@@ -972,6 +1234,7 @@ const MAX_DEFERRED_EVENTS: usize = 256;
 enum PendingModalAction {
     TsfRightClick(TsfRightClickRequest),
     PickLocalUpdate { owner_hwnd: HWND, zh: bool },
+    PickCustomNotifSound { owner_hwnd: HWND, zh: bool },
     EndAppTask(taskbar::EndTaskTarget),
     PickStartShortcut { owner_hwnd: HWND },
 }
@@ -1071,6 +1334,44 @@ unsafe fn drain_pending_modal_actions() {
                     RUNTIME.with(|cell| {
                         if let Some(app) = cell.borrow_mut().as_mut() {
                             app.apply_update_package(&path, None, file_name, is_inst);
+                        }
+                    });
+                }
+            }
+            PendingModalAction::PickCustomNotifSound { owner_hwnd, zh } => {
+                let path = native::pick_notif_sound_wav_file(owner_hwnd, zh);
+                if handle_pending_handoff_quit() {
+                    break;
+                }
+                if let Some(path) = path {
+                    let valid = services::notif_takeover::is_valid_wav_file(&path);
+                    RUNTIME.with(|cell| {
+                        if let Some(app) = cell.borrow_mut().as_mut() {
+                            if valid {
+                                let path_str = path.to_string_lossy().to_string();
+                                if app.commit_persisted_field(|c| {
+                                    c.notif_takeover_sound_preset = config::NotifSoundPreset::Custom;
+                                    c.notif_takeover_custom_sound_path = path_str.clone();
+                                }) {
+                                    if let Some(settings) = &mut app.settings_win {
+                                        settings.sync_external_saved(&app.persisted_cfg);
+                                        settings.set_save_error_and_redraw(None, &app.engine, &app.cfg);
+                                    }
+                                    services::notif_takeover::play_notif_sound(
+                                        config::NotifSoundPreset::Custom,
+                                        &path_str,
+                                    );
+                                }
+                            } else {
+                                let err = if Lang::resolve(app.cfg.language) == Lang::ZhCn {
+                                    "所选文件不是有效的 WAV 音频文件".to_string()
+                                } else {
+                                    "Selected file is not a valid WAV audio file".to_string()
+                                };
+                                if let Some(settings) = &mut app.settings_win {
+                                    settings.set_save_error_and_redraw(Some(err), &app.engine, &app.cfg);
+                                }
+                            }
                         }
                     });
                 }
@@ -1224,6 +1525,25 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
         is_escape && tag == TAG_CTX && app.taskbar.tray_overflow_owns_context_menu(context_hwnd);
     if is_deact {
         let fg = GetForegroundWindow();
+        if let Some(preview_kind) = app.settings_live_preview {
+            if live_preview_matches_tag(preview_kind, tag) {
+                let keep_for_settings = app.settings_win.as_ref().is_some_and(|s| {
+                    s.is_visible()
+                        && !s.is_minimized()
+                        && (fg == s.hwnd
+                            || cursor_inside_hwnd(s.hwnd)
+                            || (!popup_hwnd.0.is_null()
+                                && (fg == popup_hwnd || cursor_inside_hwnd(popup_hwnd))))
+                });
+                if keep_for_settings {
+                    return;
+                }
+                app.settings_live_preview = None;
+                if let Some(settings) = &mut app.settings_win {
+                    settings.sync_live_panel_preview(None, &app.engine, &app.cfg);
+                }
+            }
+        }
         if matches!(tag, TAG_START | TAG_CAL | TAG_NOTIF)
             && (app.context_menu.is_visible() || app.context_menu.owns_hwnd(fg))
         {
@@ -1583,8 +1903,29 @@ unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, ev: PopupEv
 unsafe fn handle_settings_event_inner(app: &mut AppRuntime, ev: SettingsEv) {
     let Some(settings) = &mut app.settings_win else { return };
     let eff = settings.handle_event(ev, &app.engine, &mut app.cfg);
+    let settings_visible = settings.is_visible();
     app.taskbar.set_edge_trigger_preview(settings.active_edge_trigger_preview(&app.cfg));
     apply_settings_side_effect(app, eff);
+    let want_tab_preview = app
+        .settings_win
+        .as_ref()
+        .filter(|s| s.is_visible() && !s.is_minimized())
+        .and_then(SettingsWindow::live_preview_kind_for);
+    if app.settings_live_preview.is_some() && app.settings_live_preview != want_tab_preview {
+        app.close_live_panel_preview();
+        if let Some(s) = &mut app.settings_win {
+            s.sync_live_panel_preview(None, &app.engine, &app.cfg);
+        }
+    }
+    if !settings_visible && app.notif_banner.as_ref().is_some_and(|b| b.is_pinned_preview()) {
+        let target_mon = app.taskbar.resolve_banner_monitor(app.cfg.notif_banner_screen);
+        let idx = app.index.lock().map(|g| g.clone()).unwrap_or_default();
+        let cfg_snap = app.cfg.clone();
+        let engine = Arc::clone(&app.engine);
+        if let Some(banner) = &mut app.notif_banner {
+            banner.set_pinned_preview(false, false, &cfg_snap, &target_mon, &idx, &engine);
+        }
+    }
     app.sync_open_flyouts_to_taskbar();
     app.sync_telemetry_sampling();
 }
@@ -1598,6 +1939,7 @@ pub(crate) fn taskbar_config_changed(
     cur.language != prev.language
         || custom_start_changed
         || cur.ime_order != prev.ime_order
+        || cur.ime_hidden_in_win_space != prev.ime_hidden_in_win_space
         || cur.show_clock_seconds != prev.show_clock_seconds
         || cur.bar_style != prev.bar_style
         || cur.bar_edge != prev.bar_edge
@@ -1639,17 +1981,23 @@ pub(crate) fn taskbar_config_changed(
         || cur.window_anim_style != prev.window_anim_style
         || cur.animations_enabled != prev.animations_enabled
         || cur.notification_icon_effect != prev.notification_icon_effect
+        || cur.taskbar_alert_style != prev.taskbar_alert_style
         || cur.tray_notification_effect != prev.tray_notification_effect
         || cur.launch_bounce != prev.launch_bounce
         || cur.show_thumbnails != prev.show_thumbnails
         || cur.aero_peek_enabled != prev.aero_peek_enabled
         || cur.thumb_hover_delay_ms != prev.thumb_hover_delay_ms
         || cur.taskbar_middle_click != prev.taskbar_middle_click
+        || cur.taskbar_multi_window_click != prev.taskbar_multi_window_click
         || cur.middle_click_thumb_close != prev.middle_click_thumb_close
         || cur.middle_click_qs_mute != prev.middle_click_qs_mute
         || cur.scroll_volume_enabled != prev.scroll_volume_enabled
         || cur.fullscreen_avoidance != prev.fullscreen_avoidance
         || cur.auto_hide != prev.auto_hide
+        || cur.auto_hide_mode != prev.auto_hide_mode
+        || cur.maximized_bar_style != prev.maximized_bar_style
+        || cur.remote_compat_mode != prev.remote_compat_mode
+        || cur.game_mode_suspend_hooks != prev.game_mode_suspend_hooks
         || cur.auto_hide_wake_on_win_key != prev.auto_hide_wake_on_win_key
         || cur.auto_hide_trigger_px != prev.auto_hide_trigger_px
         || cur.auto_hide_show_delay_ms != prev.auto_hide_show_delay_ms
@@ -1674,6 +2022,35 @@ pub(crate) fn taskbar_config_changed(
         || cur.notif_group_by_app != prev.notif_group_by_app
         || cur.notif_expand_groups_default != prev.notif_expand_groups_default
         || cur.notif_show_images != prev.notif_show_images
+        || cur.notif_takeover_enabled != prev.notif_takeover_enabled
+        || cur.notif_takeover_mode != prev.notif_takeover_mode
+        || cur.notif_takeover_play_sound != prev.notif_takeover_play_sound
+        || cur.notif_takeover_sound_preset != prev.notif_takeover_sound_preset
+        || cur.notif_takeover_custom_sound_path != prev.notif_takeover_custom_sound_path
+        || cur.notif_takeover_im_flash != prev.notif_takeover_im_flash
+        || cur.notif_banner_preset != prev.notif_banner_preset
+        || cur.notif_banner_position != prev.notif_banner_position
+        || cur.notif_banner_screen != prev.notif_banner_screen
+        || cur.notif_banner_margin_x != prev.notif_banner_margin_x
+        || cur.notif_banner_margin_y != prev.notif_banner_margin_y
+        || cur.notif_banner_width != prev.notif_banner_width
+        || (cur.notif_banner_radius - prev.notif_banner_radius).abs() > 0.1
+        || cur.notif_banner_squircle != prev.notif_banner_squircle
+        || cur.notif_banner_material != prev.notif_banner_material
+        || cur.notif_banner_color_mode != prev.notif_banner_color_mode
+        || cur.notif_banner_custom_bg_rgb != prev.notif_banner_custom_bg_rgb
+        || cur.notif_banner_custom_accent_rgb != prev.notif_banner_custom_accent_rgb
+        || cur.notif_banner_custom_text_rgb != prev.notif_banner_custom_text_rgb
+        || (cur.notif_banner_opacity - prev.notif_banner_opacity).abs() > 0.005
+        || cur.notif_banner_motion != prev.notif_banner_motion
+        || cur.notif_banner_duration_ms != prev.notif_banner_duration_ms
+        || cur.notif_banner_otp_duration_ms != prev.notif_banner_otp_duration_ms
+        || cur.notif_banner_max_visible != prev.notif_banner_max_visible
+        || cur.notif_banner_show_actions != prev.notif_banner_show_actions
+        || cur.notif_banner_show_images != prev.notif_banner_show_images
+        || cur.notif_banner_otp_detect != prev.notif_banner_otp_detect
+        || cur.notif_banner_fullscreen != prev.notif_banner_fullscreen
+        || cur.notif_banner_blocked_apps != prev.notif_banner_blocked_apps
         || cur.start_all_apps_grid != prev.start_all_apps_grid
         || cur.start_menu_layout != prev.start_menu_layout
         || cur.start_pinned_cols != prev.start_pinned_cols
@@ -1724,7 +2101,7 @@ pub(crate) fn taskbar_config_changed(
 
 #[test]
 fn notification_icon_effect_change_updates_taskbar_config() {
-    use config::{NotificationIconEffect, TrayNotificationEffect};
+    use config::{NotificationIconEffect, TaskbarAlertStyle, TrayNotificationEffect};
 
     let prev = Config {
         notification_icon_effect: NotificationIconEffect::Off,
@@ -1732,10 +2109,70 @@ fn notification_icon_effect_change_updates_taskbar_config() {
         ..Config::default()
     };
     let cur = Config { notification_icon_effect: NotificationIconEffect::Bounce, ..prev.clone() };
+    let cur_style = Config { taskbar_alert_style: TaskbarAlertStyle::Badge, ..prev.clone() };
     let cur_tray = Config { tray_notification_effect: TrayNotificationEffect::Flash, ..prev.clone() };
     assert!(!taskbar_config_changed(&prev, &prev, false, false));
     assert!(taskbar_config_changed(&cur, &prev, false, false));
+    assert!(taskbar_config_changed(&cur_style, &prev, false, false));
     assert!(taskbar_config_changed(&cur_tray, &prev, false, false));
+}
+
+#[test]
+fn live_preview_trigger_matches_only_active_tab_panel_settings() {
+    use config::{CalendarPanelLayout, StartMenuLayout, SysMonitorLayout};
+
+    let base = Config::default();
+    assert_eq!(detect_live_preview_trigger(None, &base, &base), None);
+    assert_eq!(
+        detect_live_preview_trigger(Some(SettingsLivePreview::StartMenu), &base, &base),
+        None
+    );
+
+    let mut cur_start = base.clone();
+    cur_start.start_menu_layout = StartMenuLayout::Compact;
+    assert_eq!(
+        detect_live_preview_trigger(Some(SettingsLivePreview::StartMenu), &cur_start, &base),
+        Some(SettingsLivePreview::StartMenu)
+    );
+    assert_eq!(
+        detect_live_preview_trigger(Some(SettingsLivePreview::Calendar), &cur_start, &base),
+        None
+    );
+
+    let mut cur_cal = base.clone();
+    cur_cal.calendar_panel_layout = CalendarPanelLayout::Expanded;
+    assert_eq!(
+        detect_live_preview_trigger(Some(SettingsLivePreview::Calendar), &cur_cal, &base),
+        Some(SettingsLivePreview::Calendar)
+    );
+
+    let mut cur_notif = base.clone();
+    cur_notif.notif_panel_width = 432;
+    assert_eq!(
+        detect_live_preview_trigger(Some(SettingsLivePreview::Notifications), &cur_notif, &base),
+        Some(SettingsLivePreview::Notifications)
+    );
+
+    let mut cur_qs = base.clone();
+    cur_qs.quick_tiles.pop();
+    assert_eq!(
+        detect_live_preview_trigger(Some(SettingsLivePreview::QuickSettings), &cur_qs, &base),
+        Some(SettingsLivePreview::QuickSettings)
+    );
+
+    let mut cur_mon = base.clone();
+    cur_mon.sys_monitor_layout = SysMonitorLayout::Curves;
+    assert_eq!(
+        detect_live_preview_trigger(Some(SettingsLivePreview::MonitorPanel), &cur_mon, &base),
+        Some(SettingsLivePreview::MonitorPanel)
+    );
+
+    assert!(live_preview_matches_tag(SettingsLivePreview::StartMenu, TAG_START));
+    assert!(live_preview_matches_tag(SettingsLivePreview::QuickSettings, TAG_QS));
+    assert!(live_preview_matches_tag(SettingsLivePreview::Calendar, TAG_CAL));
+    assert!(live_preview_matches_tag(SettingsLivePreview::Notifications, TAG_NOTIF));
+    assert!(live_preview_matches_tag(SettingsLivePreview::MonitorPanel, TAG_MON_PANEL));
+    assert!(!live_preview_matches_tag(SettingsLivePreview::StartMenu, TAG_QS));
 }
 
 unsafe fn apply_settings_side_effect(app: &mut AppRuntime, eff: SettingsSideEffect) {
@@ -1794,7 +2231,8 @@ unsafe fn apply_settings_side_effect(app: &mut AppRuntime, eff: SettingsSideEffe
                     .send(ServiceCmd::SetNotifHistoryLimit(app.persisted_cfg.notif_history_limit));
             }
             let prev = &app.last_applied_cfg;
-            let hotkeys_changed = app.cfg.hotkeys != prev.hotkeys;
+            let hotkeys_changed = app.cfg.hotkeys != prev.hotkeys
+                || app.cfg.game_mode_suspend_hooks != prev.game_mode_suspend_hooks;
             let custom_start_changed = app.cfg.custom_start_menu != prev.custom_start_menu
                 || app.cfg.custom_search != prev.custom_search
                 || app.cfg.custom_task_view != prev.custom_task_view;
@@ -1805,6 +2243,15 @@ unsafe fn apply_settings_side_effect(app: &mut AppRuntime, eff: SettingsSideEffe
             let lang_changed = app.cfg.language != prev.language;
             let taskbar_changed =
                 taskbar_config_changed(&app.cfg, prev, custom_start_changed, hide_native_changed);
+            let start_default_all_apps_changed =
+                app.cfg.start_default_all_apps != prev.start_default_all_apps;
+            let active_tab_preview = app
+                .settings_win
+                .as_ref()
+                .filter(|s| s.is_visible() && !s.is_minimized())
+                .and_then(SettingsWindow::live_preview_kind_for);
+            let live_preview_trigger =
+                detect_live_preview_trigger(active_tab_preview, &app.cfg, prev);
 
             if theme_mode_changed {
                 native::refresh_system_dark_mode();
@@ -1823,7 +2270,7 @@ unsafe fn apply_settings_side_effect(app: &mut AppRuntime, eff: SettingsSideEffe
                         if let Some(settings) = &mut app.settings_win {
                             settings.set_save_error_and_redraw(None, &app.engine, &app.cfg);
                         }
-                        if want && (app.cfg.bar_style == BarStyle::FloatingDock || app.cfg.auto_hide) {
+                        if want && (app.cfg.bar_style == BarStyle::FloatingDock || app.cfg.is_auto_hide_active()) {
                             app.taskbar.schedule_workarea_release_refit();
                         }
                     }
@@ -1854,6 +2301,24 @@ unsafe fn apply_settings_side_effect(app: &mut AppRuntime, eff: SettingsSideEffe
             let sys = app.hub.snapshot_arc();
             if dnd_changed {
                 app.taskbar.sync_dnd_enabled(app.cfg.dnd_enabled);
+                services::notif_takeover::sync_takeover(
+                    app.cfg.notif_takeover_enabled,
+                    app.cfg.notif_takeover_mode,
+                );
+            }
+            services::notif_takeover::sync_takeover(
+                app.cfg.notif_takeover_enabled,
+                app.cfg.notif_takeover_mode,
+            );
+            if let Some(banner) = &mut app.notif_banner {
+                banner.update_config(&app.cfg);
+                if banner.is_pinned_preview() {
+                    let mut preview_cfg = app.cfg.clone();
+                    preview_cfg.notif_takeover_enabled = true;
+                    let target_mon = app.taskbar.resolve_banner_monitor(preview_cfg.notif_banner_screen);
+                    let idx = app.index.lock().map(|g| g.clone()).unwrap_or_default();
+                    banner.refresh_pinned_preview(&preview_cfg, &target_mon, &idx, &app.engine);
+                }
             }
             if let Some(settings) = &mut app.settings_win {
                 settings.set_live_system_state(Arc::clone(&sys));
@@ -1893,12 +2358,22 @@ unsafe fn apply_settings_side_effect(app: &mut AppRuntime, eff: SettingsSideEffe
                 monitor_panel.host.sync_material(&app.cfg);
                 monitor_panel.redraw_if_visible(&app.engine, &app.cfg, &sys);
             }
+            if start_default_all_apps_changed && app.start_menu.host.visible {
+                app.start_menu
+                    .sync_preview_default_view(app.cfg.start_default_all_apps);
+            }
             if app.ime_switcher.host.visible {
                 app.ime_switcher.host.sync_material(&app.cfg);
                 app.ime_switcher.render(&app.engine, &app.cfg);
                 let _ = app.ime_switcher.host.try_present_and_show(false, false);
             }
             app.last_applied_cfg = app.cfg.clone();
+            if let Some(kind) = live_preview_trigger {
+                app.open_or_refresh_live_panel_preview(kind);
+                if let Some(settings) = &mut app.settings_win {
+                    settings.sync_live_panel_preview(Some(kind), &app.engine, &app.cfg);
+                }
+            }
         }
         SettingsSideEffect::ResyncNativeTray => {
             if app.commit_persisted_field(|c| {
@@ -1989,7 +2464,117 @@ unsafe fn apply_settings_side_effect(app: &mut AppRuntime, eff: SettingsSideEffe
         SettingsSideEffect::RestoreAndExit => {
             app.request_restore_and_exit();
         }
+        SettingsSideEffect::TestNotifBanner { otp } => {
+            let mut preview_cfg = app.cfg.clone();
+            preview_cfg.notif_takeover_enabled = true;
+            let target_mon = app.taskbar.resolve_banner_monitor(preview_cfg.notif_banner_screen);
+            let idx = app.index.lock().map(|g| g.clone()).unwrap_or_default();
+            let engine = Arc::clone(&app.engine);
+            if let Some(banner) = app.ensure_notif_banner() {
+                banner.push_test_banner(otp, &preview_cfg, &target_mon, &idx, &engine);
+            }
+            app.wake_main_loop_if_animating();
+        }
+        SettingsSideEffect::PreviewNotifSound => {
+            services::notif_takeover::play_notif_sound(
+                app.cfg.notif_takeover_sound_preset,
+                &app.cfg.notif_takeover_custom_sound_path,
+            );
+        }
+        SettingsSideEffect::PickCustomNotifSound => {
+            if let Some(settings) = &app.settings_win {
+                let owner_hwnd = settings.hwnd;
+                let zh = Lang::resolve(app.cfg.language) == Lang::ZhCn;
+                PENDING_MODAL_ACTIONS.with(|q| {
+                    q.borrow_mut()
+                        .push_back(PendingModalAction::PickCustomNotifSound { owner_hwnd, zh });
+                });
+            }
+        }
+        SettingsSideEffect::SetPinnedNotifPreview { pinned, otp } => {
+            let mut preview_cfg = app.cfg.clone();
+            preview_cfg.notif_takeover_enabled = true;
+            let target_mon = app.taskbar.resolve_banner_monitor(preview_cfg.notif_banner_screen);
+            let idx = app.index.lock().map(|g| g.clone()).unwrap_or_default();
+            let engine = Arc::clone(&app.engine);
+            if pinned {
+                if let Some(banner) = app.ensure_notif_banner() {
+                    banner.set_pinned_preview(true, otp, &preview_cfg, &target_mon, &idx, &engine);
+                }
+            } else if let Some(banner) = &mut app.notif_banner {
+                banner.set_pinned_preview(false, otp, &preview_cfg, &target_mon, &idx, &engine);
+            }
+            app.wake_main_loop_if_animating();
+        }
+        SettingsSideEffect::SetLivePanelPreview(opt) => match opt {
+            Some(kind) => app.open_or_refresh_live_panel_preview(kind),
+            None => app.close_live_panel_preview(),
+        },
     }
+}
+
+fn live_preview_matches_tag(preview: SettingsLivePreview, tag: usize) -> bool {
+    match preview {
+        SettingsLivePreview::StartMenu => tag == TAG_START,
+        SettingsLivePreview::QuickSettings => tag == TAG_QS,
+        SettingsLivePreview::Calendar => tag == TAG_CAL,
+        SettingsLivePreview::Notifications => tag == TAG_NOTIF,
+        SettingsLivePreview::MonitorPanel => tag == TAG_MON_PANEL,
+    }
+}
+
+fn detect_live_preview_trigger(
+    tab_preview: Option<SettingsLivePreview>,
+    cur: &Config,
+    prev: &Config,
+) -> Option<SettingsLivePreview> {
+    let kind = tab_preview?;
+    let changed = match kind {
+        SettingsLivePreview::StartMenu => {
+            cur.start_menu_layout != prev.start_menu_layout
+                || cur.start_pinned_cols != prev.start_pinned_cols
+                || cur.start_pinned_rows != prev.start_pinned_rows
+                || cur.start_default_all_apps != prev.start_default_all_apps
+                || cur.start_all_apps_grid != prev.start_all_apps_grid
+                || cur.start_show_recent != prev.start_show_recent
+                || cur.start_show_recent_files != prev.start_show_recent_files
+                || cur.start_show_footer_folders != prev.start_show_footer_folders
+                || cur.start_show_search_bar != prev.start_show_search_bar
+                || cur.start_show_account_name != prev.start_show_account_name
+                || cur.start_highlight_new_apps != prev.start_highlight_new_apps
+                || cur.start_new_app_days != prev.start_new_app_days
+        }
+        SettingsLivePreview::QuickSettings => {
+            cur.quick_tiles != prev.quick_tiles
+                || cur.show_unsupported_brightness != prev.show_unsupported_brightness
+        }
+        SettingsLivePreview::Calendar => {
+            cur.calendar_panel_layout != prev.calendar_panel_layout
+                || cur.calendar_show_clock_header != prev.calendar_show_clock_header
+                || cur.calendar_show_analog_clock != prev.calendar_show_analog_clock
+                || cur.calendar_week_start != prev.calendar_week_start
+                || cur.calendar_month_mode != prev.calendar_month_mode
+                || cur.calendar_show_week_numbers != prev.calendar_show_week_numbers
+                || cur.calendar_highlight_weekends != prev.calendar_highlight_weekends
+                || cur.calendar_show_holidays != prev.calendar_show_holidays
+                || cur.calendar_show_lunar != prev.calendar_show_lunar
+        }
+        SettingsLivePreview::Notifications => {
+            cur.notif_panel_width != prev.notif_panel_width
+                || cur.notif_group_by_app != prev.notif_group_by_app
+                || cur.notif_expand_groups_default != prev.notif_expand_groups_default
+                || cur.notif_show_images != prev.notif_show_images
+        }
+        SettingsLivePreview::MonitorPanel => {
+            cur.sys_monitor_metrics != prev.sys_monitor_metrics
+                || cur.sys_monitor_layout != prev.sys_monitor_layout
+                || cur.sys_monitor_colored != prev.sys_monitor_colored
+                || cur.sys_monitor_high_alert != prev.sys_monitor_high_alert
+                || cur.sys_monitor_high_threshold != prev.sys_monitor_high_threshold
+                || cur.sys_monitor_net_bits != prev.sys_monitor_net_bits
+        }
+    };
+    changed.then_some(kind)
 }
 
 unsafe fn drain_deferred_events() {
@@ -2088,17 +2673,44 @@ impl AppRuntime {
                 _ => false,
             }
         });
+        let task_view_open = self.task_view.as_ref().is_some_and(|t| t.visible);
+        let flyout_mon_handle = if task_view_open {
+            None
+        } else {
+            let candidates = [
+                self.context_menu.is_visible().then_some(self.context_menu.host.hwnd),
+                self.ime_switcher.host.visible.then_some(self.ime_switcher.host.hwnd),
+                self.start_menu.host.visible.then_some(self.start_menu.host.hwnd),
+                self.launcher.as_ref().filter(|p| p.host.visible).map(|p| p.host.hwnd),
+                qs_open.then_some(self.qs.host.hwnd),
+                cal.then(|| self.calendar.as_ref().map(|p| p.host.hwnd)).flatten(),
+                self.notifications.as_ref().filter(|p| p.host.visible).map(|p| p.host.hwnd),
+                self.monitor_panel.as_ref().filter(|p| p.host.visible).map(|p| p.host.hwnd),
+            ];
+            candidates
+                .into_iter()
+                .flatten()
+                .find(|h| !h.0.is_null())
+                .map(|h| unsafe {
+                    windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                        h,
+                        windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                    )
+                    .0 as isize
+                })
+        };
         self.taskbar.set_open_flyouts(OpenFlyoutFlags {
             clock_second_tick,
             start: self.start_menu.host.visible,
             search: self.launcher.as_ref().is_some_and(|p| p.host.visible),
-            task_view: self.task_view.as_ref().is_some_and(|t| t.visible),
+            task_view: task_view_open,
             qs: qs_open,
             cal,
             notif: self.notifications.as_ref().is_some_and(|p| p.host.visible),
             ctx: self.context_menu.is_visible(),
             ime_switcher: self.ime_switcher.host.visible,
             monitor_panel: self.monitor_panel.as_ref().is_some_and(|p| p.host.visible),
+            monitor_handle: flyout_mon_handle,
         });
         self.wake_main_loop_if_animating();
         self.maybe_trim_shared_app_icons(false);
@@ -2109,6 +2721,15 @@ impl AppRuntime {
     }
 
     fn hide_flyouts(&mut self, keep_tag: usize, keep_tray_overflow: bool) {
+        if self
+            .settings_live_preview
+            .is_some_and(|p| !live_preview_matches_tag(p, keep_tag))
+        {
+            self.settings_live_preview = None;
+            if let Some(settings) = &mut self.settings_win {
+                settings.sync_live_panel_preview(None, &self.engine, &self.cfg);
+            }
+        }
         if self.taskbar.has_fullscreen_summoned_bar() {
             self.taskbar.extend_fullscreen_transition_grace(Duration::from_millis(350));
         }
@@ -2135,7 +2756,7 @@ impl AppRuntime {
                     let _ = self.taskbar.activate_bar_overlay(target_bar);
                 }
             } else if fg_is_flyout_or_popup && self.taskbar.has_fullscreen_summoned_bar() {
-                if let Some(target_bar) = self.taskbar.fullscreen_summoned_overlay_hwnd(None) {
+                if let Some(target_bar) = self.taskbar.fullscreen_summoned_overlay_hwnd_for_window(fg, None) {
                     let _ = self.taskbar.activate_bar_overlay(target_bar);
                 }
             }
@@ -2368,7 +2989,7 @@ impl AppRuntime {
                             if let Some(settings) = &mut self.settings_win {
                                 settings.set_save_error_and_redraw(None, &self.engine, &self.cfg);
                             }
-                            if want && (self.cfg.bar_style == BarStyle::FloatingDock || self.cfg.auto_hide) {
+                            if want && (self.cfg.bar_style == BarStyle::FloatingDock || self.cfg.is_auto_hide_active()) {
                                 self.taskbar.schedule_workarea_release_refit();
                             }
                         }
@@ -2446,6 +3067,37 @@ impl AppRuntime {
                 restore_external_foreground_for_ime_switch(prev_fg);
                 request_ime_activate_async(prof, prev_fg);
                 self.update_taskbar_config();
+            }
+            ContextMenuAction::RestartImeProfile(prof) => {
+                let prev_fg_raw = self
+                    .taskbar
+                    .last_external_fg_hwnd()
+                    .map(|h| h.0 as isize)
+                    .unwrap_or(0);
+                let _ = std::thread::Builder::new()
+                    .name("batten-ime-restart".into())
+                    .spawn(move || {
+                        let fg = (prev_fg_raw != 0).then_some(HWND(prev_fg_raw as *mut _));
+                        if prof.is_active {
+                            restore_external_foreground_for_ime_switch(fg);
+                        }
+                        let _ = restart_ime_profile(&prof);
+                        request_ime_refresh_async(fg);
+                    });
+            }
+            ContextMenuAction::RestartTextInputService => {
+                let prev_fg_raw = self
+                    .taskbar
+                    .last_external_fg_hwnd()
+                    .map(|h| h.0 as isize)
+                    .unwrap_or(0);
+                let _ = std::thread::Builder::new()
+                    .name("batten-ime-restart".into())
+                    .spawn(move || {
+                        let fg = (prev_fg_raw != 0).then_some(HWND(prev_fg_raw as *mut _));
+                        let _ = restart_windows_text_input_service();
+                        request_ime_refresh_async(fg);
+                    });
             }
             ContextMenuAction::ToggleImeProfile {
                 profile,
@@ -2888,20 +3540,22 @@ impl AppRuntime {
             return;
         }
         self.hide_all_flyouts_except(TAG_MON_PANEL);
-        let mon = Self::monitor_for_point(POINT {
-            x: anchor.x,
-            y: if self.cfg.bar_edge == BarEdge::Top {
-                anchor.y + 10
-            } else {
-                anchor.y - 10
-            },
-        });
+        let mon = Self::monitor_for_point(Self::edge_anchor_probe(self.cfg.bar_edge, anchor));
         let sys = self.hub.snapshot_arc();
         if let Some(monitor_panel) = &mut self.monitor_panel {
             monitor_panel.show(&self.engine, &self.cfg, &sys, anchor, &mon);
         }
         self.sync_open_flyouts_to_taskbar();
         self.sync_telemetry_sampling();
+    }
+
+    fn edge_anchor_probe(edge: BarEdge, anchor: POINT) -> POINT {
+        match edge {
+            BarEdge::Top => POINT { x: anchor.x - 10, y: anchor.y + 10 },
+            BarEdge::Bottom => POINT { x: anchor.x - 10, y: anchor.y - 10 },
+            BarEdge::Left => POINT { x: anchor.x + 10, y: anchor.y - 10 },
+            BarEdge::Right => POINT { x: anchor.x - 10, y: anchor.y - 10 },
+        }
     }
 
     fn toggle_qs(&mut self, anchor: POINT) {
@@ -2922,10 +3576,7 @@ impl AppRuntime {
             return;
         }
         self.hide_all_flyouts_except(TAG_QS);
-        let mon = Self::monitor_for_point(POINT {
-            x: anchor.x - 10,
-            y: if self.cfg.bar_edge == BarEdge::Top { anchor.y + 10 } else { anchor.y - 10 },
-        });
+        let mon = Self::monitor_for_point(Self::edge_anchor_probe(self.cfg.bar_edge, anchor));
         let sys = self.hub.snapshot_arc();
         self.qs.show_page(page, &self.engine, &self.cfg, &sys, anchor, &mon);
         self.sync_open_flyouts_to_taskbar();
@@ -2963,10 +3614,7 @@ impl AppRuntime {
             return;
         }
         self.hide_all_flyouts_except(TAG_CAL);
-        let mon = Self::monitor_for_point(POINT {
-            x: anchor.x - 10,
-            y: if self.cfg.bar_edge == BarEdge::Top { anchor.y + 10 } else { anchor.y - 10 },
-        });
+        let mon = Self::monitor_for_point(Self::edge_anchor_probe(self.cfg.bar_edge, anchor));
         if let Some(calendar) = &mut self.calendar {
             calendar.show(&self.engine, &self.cfg, anchor, &mon);
         }
@@ -2990,10 +3638,7 @@ impl AppRuntime {
             return;
         }
         self.hide_all_flyouts_except(TAG_NOTIF);
-        let mon = Self::monitor_for_point(POINT {
-            x: anchor.x - 10,
-            y: if self.cfg.bar_edge == BarEdge::Top { anchor.y + 10 } else { anchor.y - 10 },
-        });
+        let mon = Self::monitor_for_point(Self::edge_anchor_probe(self.cfg.bar_edge, anchor));
         self.hub.send(ServiceCmd::RefreshNotifications);
         let sys = self.hub.snapshot_arc();
         let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
@@ -3026,6 +3671,126 @@ impl AppRuntime {
         let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
         self.start_menu.show(&self.engine, &self.cfg, &idx, &self.taskbar.pinned, anchor, &mon);
         self.sync_open_flyouts_to_taskbar();
+    }
+
+    fn resolve_settings_preview_monitor(&self) -> MonitorDesc {
+        let mons = enumerate_monitors();
+        if let Some(settings) = &self.settings_win {
+            if !settings.hwnd.0.is_null() {
+                let hmon = unsafe {
+                    windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                        settings.hwnd,
+                        windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                    )
+                    .0 as isize
+                };
+                if let Some(m) = mons.iter().find(|m| m.handle == hmon) {
+                    return m.clone();
+                }
+            }
+        }
+        mons.iter()
+            .find(|m| m.is_primary)
+            .cloned()
+            .or_else(|| mons.into_iter().next())
+            .unwrap_or_else(|| Self::monitor_for_point(POINT { x: 0, y: 0 }))
+    }
+
+    fn open_or_refresh_live_panel_preview(&mut self, kind: SettingsLivePreview) {
+        self.settings_live_preview = Some(kind);
+        let mon = self.resolve_settings_preview_monitor();
+        match kind {
+            SettingsLivePreview::StartMenu => {
+                self.hide_all_flyouts_except(TAG_START);
+                services::indexer::IndexStore::maybe_refresh_if_stale(
+                    &self.index,
+                    Some(self.taskbar.main_hwnd),
+                    5,
+                );
+                let anchor = self
+                    .taskbar
+                    .control_anchor_on_monitor(&mon, taskbar::window::BarControlKind::Start);
+                let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+                self.start_menu
+                    .show_preview(&self.engine, &self.cfg, &idx, &self.taskbar.pinned, anchor, &mon);
+            }
+            SettingsLivePreview::QuickSettings => {
+                self.hide_all_flyouts_except(TAG_QS);
+                let anchor = self.taskbar.control_anchor_on_monitor(
+                    &mon,
+                    taskbar::window::BarControlKind::QuickSettings,
+                );
+                let sys = self.hub.snapshot_arc();
+                self.qs
+                    .show_preview(&self.engine, &self.cfg, &sys, anchor, &mon);
+                self.hub.send(ServiceCmd::RefreshAll);
+            }
+            SettingsLivePreview::Calendar => {
+                self.hide_all_flyouts_except(TAG_CAL);
+                self.ensure_calendar();
+                let anchor = self
+                    .taskbar
+                    .control_anchor_on_monitor(&mon, taskbar::window::BarControlKind::Clock);
+                if let Some(calendar) = &mut self.calendar {
+                    calendar.show_preview(&self.engine, &self.cfg, anchor, &mon);
+                }
+            }
+            SettingsLivePreview::Notifications => {
+                self.hide_all_flyouts_except(TAG_NOTIF);
+                self.ensure_notifications();
+                let anchor = self.taskbar.control_anchor_on_monitor(
+                    &mon,
+                    taskbar::window::BarControlKind::Notifications,
+                );
+                self.hub.send(ServiceCmd::RefreshNotifications);
+                let sys = self.hub.snapshot_arc();
+                let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+                if let Some(notifications) = &mut self.notifications {
+                    notifications.show_preview(&self.engine, &self.cfg, &sys, &idx, anchor, &mon);
+                }
+            }
+            SettingsLivePreview::MonitorPanel => {
+                self.hide_all_flyouts_except(TAG_MON_PANEL);
+                self.ensure_monitor_panel();
+                let anchor = self.taskbar.control_anchor_on_monitor(
+                    &mon,
+                    taskbar::window::BarControlKind::SysMonitor,
+                );
+                let sys = self.hub.snapshot_arc();
+                if let Some(monitor_panel) = &mut self.monitor_panel {
+                    monitor_panel.show_preview(&self.engine, &self.cfg, &sys, anchor, &mon);
+                }
+            }
+        }
+        self.sync_open_flyouts_to_taskbar();
+        self.sync_telemetry_sampling();
+    }
+
+    fn close_live_panel_preview(&mut self) {
+        let Some(kind) = self.settings_live_preview.take() else {
+            return;
+        };
+        match kind {
+            SettingsLivePreview::StartMenu => self.start_menu.hide(),
+            SettingsLivePreview::QuickSettings => self.qs.hide(),
+            SettingsLivePreview::Calendar => {
+                if let Some(calendar) = &mut self.calendar {
+                    calendar.host.hide();
+                }
+            }
+            SettingsLivePreview::Notifications => {
+                if let Some(notifications) = &mut self.notifications {
+                    notifications.host.hide();
+                }
+            }
+            SettingsLivePreview::MonitorPanel => {
+                if let Some(monitor_panel) = &mut self.monitor_panel {
+                    monitor_panel.host.hide();
+                }
+            }
+        }
+        self.sync_open_flyouts_to_taskbar();
+        self.sync_telemetry_sampling();
     }
 
     fn toggle_launcher(&mut self, anchor_point: Option<POINT>) {
@@ -3267,15 +4032,26 @@ impl AppRuntime {
                     entry,
                     icon_screen_rect,
                     shift,
+                    ctrl,
                     run_as_admin,
                     previous,
+                    bar_slot,
+                    thumb_was_open,
                 } => {
-                    self.taskbar
-                        .activate_taskbar_entry(&entry, icon_screen_rect, shift, run_as_admin, previous);
+                    self.taskbar.activate_taskbar_entry(
+                        &entry,
+                        icon_screen_rect,
+                        shift,
+                        ctrl,
+                        run_as_admin,
+                        previous,
+                        bar_slot,
+                        thumb_was_open,
+                    );
                 }
                 BarCommand::RefitMaximizedWorkarea => {
                     if self.effective_hide_native() && self.taskbar.is_native_taken_over() {
-                        if self.cfg.bar_style == BarStyle::FloatingDock || self.cfg.auto_hide {
+                        if self.cfg.bar_style == BarStyle::FloatingDock || self.cfg.is_auto_hide_active() {
                             crate::native::ensure_workarea_released_and_refit();
                         } else {
                             crate::native::refit_maximized_windows();
@@ -3322,6 +4098,7 @@ impl AppRuntime {
                 }
                 BarCommand::DwmCompositionChanged => {
                     self.sync_engine_after_taskbar_rebuild();
+                    self.taskbar.refresh_remote_compat_now();
                     self.invalidate_flyout_backdrops();
                     self.taskbar.refresh_popups_theme();
                     self.redraw_visible_flyouts_and_settings();
@@ -3338,6 +4115,7 @@ impl AppRuntime {
                 BarCommand::DisplayTopologyChanged => self.sync_display_layout(),
                 BarCommand::SystemResumed => {
                     self.sync_display_layout();
+                    self.taskbar.refresh_remote_compat_now();
                     let prev_dark = self.cfg.is_dark();
                     native::refresh_system_dark_mode();
                     if let Some(settings) = &mut self.settings_win {
@@ -3358,8 +4136,89 @@ impl AppRuntime {
                         settings.render_and_present(&self.engine, &self.cfg);
                     }
                 }
+                BarCommand::FullscreenHookStateChanged(_) => {
+                    let _ = set_win_key_wake_enabled(self.wants_win_key_wake());
+                    sync_global_hotkey_hook(self.taskbar.main_hwnd, &self.effective_hotkeys());
+                    self.taskbar.sync_ime_watcher_flags();
+                }
+                BarCommand::ImWindowFlashed {
+                    hwnd,
+                    exe_name,
+                    title,
+                } => {
+                    if self.cfg.notif_takeover_enabled
+                        && self.cfg.notif_takeover_im_flash
+                        && !self.cfg.dnd_enabled
+                    {
+                        let lang = Lang::resolve(self.cfg.language);
+                        let app_name = match exe_name.as_str() {
+                            "wechat.exe" | "weixin.exe" => {
+                                if lang == Lang::ZhCn { "微信" } else { "WeChat" }
+                            }
+                            "wxwork.exe" => {
+                                if lang == Lang::ZhCn { "企业微信" } else { "WeCom" }
+                            }
+                            "feishu.exe" | "lark.exe" => {
+                                if lang == Lang::ZhCn { "飞书" } else { "Lark" }
+                            }
+                            "dingtalk.exe" => {
+                                if lang == Lang::ZhCn { "钉钉" } else { "DingTalk" }
+                            }
+                            "qq.exe" => "QQ",
+                            _ => exe_name.as_str(),
+                        }
+                        .to_string();
+                        let card_title = if title.trim().is_empty() {
+                            app_name.clone()
+                        } else {
+                            title
+                        };
+                        let item = services::NotificationItem {
+                            id: 0,
+                            raw_app_id: exe_name,
+                            app_name,
+                            title: card_title,
+                            body: if lang == Lang::ZhCn {
+                                "收到一条新消息".to_string()
+                            } else {
+                                "New message received".to_string()
+                            },
+                            ..Default::default()
+                        };
+                        let cfg = self.cfg.clone();
+                        let pushed = match self.taskbar.resolve_banner_delivery(
+                            cfg.notif_banner_screen,
+                            cfg.notif_banner_fullscreen,
+                        ) {
+                            BannerTargetPlan::Show {
+                                monitor: target_mon,
+                                is_fullscreen: target_fs,
+                                ..
+                            } => {
+                                let idx = self.index.lock().map(|g| g.clone()).unwrap_or_default();
+                                let engine = Arc::clone(&self.engine);
+                                self.ensure_notif_banner().is_some_and(|banner| {
+                                    banner.push_notification(
+                                        item,
+                                        Some(hwnd),
+                                        &cfg,
+                                        &target_mon,
+                                        target_fs,
+                                        &idx,
+                                        &engine,
+                                    )
+                                })
+                            }
+                            BannerTargetPlan::Suppress => false,
+                        };
+                        if pushed {
+                            self.wake_main_loop_if_animating();
+                        }
+                    }
+                }
             }
         }
+        self.process_notif_banner_actions();
         self.sync_telemetry_sampling();
     }
 }
@@ -3700,6 +4559,51 @@ fn should_sleep_after_dwm_flush(
     false
 }
 
+fn is_batten_exe_basename(name: &str) -> bool {
+    let base = name.trim();
+    base.eq_ignore_ascii_case("batten.exe") || base.eq_ignore_ascii_case("fluentbar.exe")
+}
+
+unsafe fn force_terminate_hung_batten_instances() -> bool {
+    let snap = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+        Ok(h) => h,
+        Err(_) => return false,
+    };
+    let self_pid = std::process::id();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut terminated_any = false;
+    let mut ok = Process32FirstW(snap, &mut entry).is_ok();
+    while ok {
+        let pid = entry.th32ProcessID;
+        if pid != 0 && pid != self_pid {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if is_batten_exe_basename(&exe) {
+                if let Ok(hp) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
+                    if TerminateProcess(hp, 1).is_ok() {
+                        terminated_any = true;
+                        let _ = WaitForSingleObject(hp, 1500);
+                    }
+                    let _ = CloseHandle(hp);
+                }
+            }
+        }
+        ok = Process32NextW(snap, &mut entry).is_ok();
+    }
+    let _ = CloseHandle(snap);
+    if terminated_any {
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    terminated_any
+}
+
 #[cfg(test)]
 mod core_wiring_tests {
     use super::*;
@@ -3757,10 +4661,22 @@ mod core_wiring_tests {
         assert!(should_sleep_after_dwm_flush(false, fast, Some(interval), interval, &mut streak));
         assert_eq!(streak, 0);
     }
+
+    #[test]
+    fn batten_exe_basename_matches_case_insensitively() {
+        assert!(is_batten_exe_basename("Batten.exe"));
+        assert!(is_batten_exe_basename("batten.exe"));
+        assert!(is_batten_exe_basename("  FluentBar.exe "));
+        assert!(!is_batten_exe_basename("explorer.exe"));
+        assert!(!is_batten_exe_basename("BattenSetup.exe"));
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--watchdog") {
+        std::process::exit(native::watchdog::run_watchdog_main(&args));
+    }
     if let Some(code) = services::notifications::maybe_run_toast_activator_cli(&args) {
         std::process::exit(code);
     }
@@ -3861,6 +4777,22 @@ fn main() {
                 if let Some(hp) = old_proc {
                     let _ = CloseHandle(hp);
                 }
+                if !confirmed_exit && force_terminate_hung_batten_instances() {
+                    let force_deadline = Instant::now() + Duration::from_millis(800);
+                    while Instant::now() < force_deadline {
+                        let ctrl_up = FindWindowW(PCWSTR(ctrl_cls.as_ptr()), PCWSTR::null())
+                            .map(|h| !h.0.is_null())
+                            .unwrap_or(false);
+                        let ov_up = FindWindowW(PCWSTR(ov_cls.as_ptr()), PCWSTR::null())
+                            .map(|h| !h.0.is_null())
+                            .unwrap_or(false);
+                        if !ctrl_up && !ov_up && !mtx_exists() {
+                            confirmed_exit = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                }
                 restore_confirmed = confirmed_exit;
             }
             if let Some(ev) = restore_ev_h {
@@ -3869,6 +4801,7 @@ fn main() {
         }
         restore_native_taskbar_now();
         let _ = taskbar::tray::TrayProxy::repopulate_native_tray();
+        services::notif_takeover::emergency_restore_notif_takeover();
         unsafe { CoUninitialize() };
         if !restore_confirmed {
             let dir = config::Config::config_dir();
@@ -4206,6 +5139,7 @@ fn main() {
     let force_standard = args.iter().any(|a| a == "--standard-user");
     let session = TaskbarSession::from_args(&args);
     let mut cfg = Config::load();
+    services::notif_takeover::restore_stale_takeover_on_startup(cfg.notif_takeover_enabled);
     if let Ok(actual) = try_is_autostart_enabled() {
         cfg.autostart = actual;
     }
@@ -4302,6 +5236,9 @@ fn main() {
         qs,
         calendar: None,
         notifications: None,
+        notif_banner: None,
+        seen_banner_notif_ids: HashSet::new(),
+        banner_seeded: false,
         start_menu,
         launcher: None,
         task_view: None,
@@ -4311,10 +5248,26 @@ fn main() {
         active_tsf_menu_btn: None,
         last_qs_open_sent: false,
         settings_win: None,
+        settings_live_preview: None,
+        watchdog_handle: None,
         shutting_down_for_restart: false,
+        expected_user_exit: false,
     };
     RUNTIME.with(|cell| {
         *cell.borrow_mut() = Some(app);
+    });
+    if cfg.notif_takeover_enabled {
+        services::notif_takeover::sync_takeover(true, cfg.notif_takeover_mode);
+    }
+    RUNTIME.with(|cell| {
+        let seed_sys = cell.borrow().as_ref().map(|a| Arc::clone(&a.last_sys));
+        if let Some(sys) = seed_sys {
+            if let Some(app) = cell.borrow_mut().as_mut() {
+                if sys.notifications_ready {
+                    app.seed_banner_notifications(&sys);
+                }
+            }
+        }
     });
     // Now that the new engine & replacement bar swapchains are warmed up, cover the taskbar strip FIRST
     // and then signal the old instance to quit seamlessly underneath the cover.
@@ -4360,8 +5313,11 @@ fn main() {
                 if !app.taskbar.commit_native_takeover(true) {
                     app.cfg.hide_native_taskbar = false;
                     app.last_applied_cfg.hide_native_taskbar = false;
-                } else if app.cfg.bar_style == BarStyle::FloatingDock || app.cfg.auto_hide {
-                    app.taskbar.schedule_workarea_release_refit();
+                } else {
+                    app.sync_watchdog();
+                    if app.cfg.bar_style == BarStyle::FloatingDock || app.cfg.is_auto_hide_active() {
+                        app.taskbar.schedule_workarea_release_refit();
+                    }
                 }
             }
             app.sync_display_layout();
@@ -4427,6 +5383,7 @@ fn main() {
         None
     };
 
+    let emergency_msg_exit = Cell::new(false);
     let dispatch_win_msg = |msg: &MSG| unsafe {
         match msg.message {
             WM_APP_STATE_UPDATED => {
@@ -4453,6 +5410,11 @@ fn main() {
                                 let idx = app.index.lock().map(|g| g.clone()).unwrap_or_default();
                                 notifications.redraw_if_visible(&app.engine, &app.cfg, &sys, &idx);
                             }
+                            services::notif_takeover::ensure_takeover_healthy(
+                                app.cfg.notif_takeover_enabled,
+                                app.cfg.notif_takeover_mode,
+                            );
+                            app.handle_new_notifications_for_banner(&sys);
                             if let Some(calendar) = &mut app.calendar {
                                 calendar.tick_clock(&app.engine, &app.cfg);
                             }
@@ -4661,6 +5623,15 @@ fn main() {
                 drain_deferred_events();
             }
             WM_APP_EMERGENCY_RESTORE => {
+                emergency_msg_exit.set(true);
+                crate::native::crash_diag::log_exit_event("wm_app_emergency_restore", 0, 0);
+                RUNTIME.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(app) = guard.as_mut() {
+                            app.disarm_watchdog_for_clean_exit();
+                        }
+                    }
+                });
                 services::stop_all_service_delivery();
                 restore_native_taskbar_now();
                 PostQuitMessage(0);
@@ -4767,12 +5738,19 @@ fn main() {
     };
 
     let mut exit_code: i32 = 0;
+    let mut saw_wm_quit = false;
+    let mut wm_quit_code: u32 = 0;
+    let mut exit_reason: Option<&'static str> = None;
     unsafe {
         let mut msg = MSG::default();
         let mut consecutive_fast_dwm_flush = 0;
         let mut last_vsync_frame_at: Option<Instant> = None;
         'main_loop: loop {
-            if handle_pending_handoff_quit() || native::is_emergency_restore_signaled(restore_ev.0) {
+            if handle_pending_handoff_quit() {
+                break 'main_loop;
+            }
+            if native::is_emergency_restore_signaled(restore_ev.0) {
+                exit_reason = Some("emergency_restore_event");
                 break 'main_loop;
             }
             let is_anim = RUNTIME.with(|cell| {
@@ -4786,10 +5764,16 @@ fn main() {
                 while processed < 64 && PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     processed += 1;
                     if msg.message == WM_QUIT {
+                        saw_wm_quit = true;
+                        wm_quit_code = msg.wParam.0 as u32;
                         break 'main_loop;
                     }
                     dispatch_win_msg(&msg);
-                    if handle_pending_handoff_quit() || native::is_emergency_restore_signaled(restore_ev.0) {
+                    if handle_pending_handoff_quit() {
+                        break 'main_loop;
+                    }
+                    if native::is_emergency_restore_signaled(restore_ev.0) {
+                        exit_reason = Some("emergency_restore_event");
                         break 'main_loop;
                     }
                 }
@@ -4852,21 +5836,31 @@ fn main() {
                     MWMO_INPUTAVAILABLE,
                 );
                 if wr == WAIT_FAILED {
-                    eprintln!("[Batten] MsgWaitForMultipleObjectsEx failed: {:?}", GetLastError());
+                    let err = GetLastError();
+                    eprintln!("[Batten] MsgWaitForMultipleObjectsEx failed: {:?}", err);
                     exit_code = 1;
+                    exit_reason = Some("msg_wait_failed");
+                    crate::native::crash_diag::log_exit_event("msg_wait_failed", 1, err.0);
                     break 'main_loop;
                 }
                 if has_restore && wr == WAIT_OBJECT_0 {
+                    exit_reason = Some("emergency_restore_event");
                     break 'main_loop;
                 }
                 let mut processed = 0u32;
                 while processed < 64 && PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     processed += 1;
                     if msg.message == WM_QUIT {
+                        saw_wm_quit = true;
+                        wm_quit_code = msg.wParam.0 as u32;
                         break 'main_loop;
                     }
                     dispatch_win_msg(&msg);
-                    if handle_pending_handoff_quit() || native::is_emergency_restore_signaled(restore_ev.0) {
+                    if handle_pending_handoff_quit() {
+                        break 'main_loop;
+                    }
+                    if native::is_emergency_restore_signaled(restore_ev.0) {
+                        exit_reason = Some("emergency_restore_event");
                         break 'main_loop;
                     }
                 }
@@ -4886,14 +5880,31 @@ fn main() {
             let _ = CloseHandle(sh);
         }
     }
-    let emergency_exit = native::is_emergency_restore_signaled(restore_ev.0);
-    let clean_handoff_restart = !emergency_exit
-        && RUNTIME.with(|cell| {
-            cell.try_borrow()
-                .ok()
-                .and_then(|g| g.as_ref().map(|a| a.shutting_down_for_restart))
-                .unwrap_or(false)
-        });
+    let emergency_exit = native::is_emergency_restore_signaled(restore_ev.0) || emergency_msg_exit.get();
+    let (clean_handoff_restart, expected_user_exit) = RUNTIME.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| (a.shutting_down_for_restart, a.expected_user_exit)))
+            .unwrap_or((false, false))
+    });
+    let clean_handoff_restart = !emergency_exit && clean_handoff_restart;
+    if exit_reason == Some("emergency_restore_event") {
+        crate::native::crash_diag::log_exit_event("emergency_restore_event", exit_code, 0);
+    } else if exit_reason.is_none()
+        && !clean_handoff_restart
+        && !expected_user_exit
+        && !emergency_exit
+    {
+        crate::native::crash_diag::log_exit_event(
+            if saw_wm_quit {
+                "unexpected_wm_quit"
+            } else {
+                "unexpected_main_loop_break"
+            },
+            exit_code,
+            wm_quit_code,
+        );
+    }
     if clean_handoff_restart {
         _guard.disarm();
     }
@@ -4907,6 +5918,7 @@ fn main() {
     RUNTIME.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
             if let Some(app) = guard.as_mut() {
+                app.disarm_watchdog_for_clean_exit();
                 app.hub.shutdown();
                 if !clean_handoff_restart && app.taskbar.is_native_taken_over() {
                     let _ = app.taskbar.commit_native_takeover(false);
@@ -4922,6 +5934,9 @@ fn main() {
         restore_native_taskbar_now();
     } else if !clean_handoff_restart {
         restore_native_taskbar_if_taken_over();
+    }
+    if !clean_handoff_restart {
+        services::notif_takeover::emergency_restore_notif_takeover();
     }
     crate::native::clear_virtual_desktop_manager_cache();
     crate::render::clear_render_thread_caches();

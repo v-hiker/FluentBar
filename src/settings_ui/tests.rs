@@ -520,9 +520,9 @@
 
     #[test]
     fn navigation_viewport_reaches_window_bottom_in_both_modes() {
-        assert_eq!(SettingsWindow::navigation_viewport(181.0, true), (88.0, 179.0));
-        assert_eq!(SettingsWindow::navigation_viewport(181.0, false), (94.0, 179.0));
-        assert_eq!(SettingsWindow::navigation_viewport(900.0, false), (94.0, 898.0));
+        assert_eq!(SettingsWindow::navigation_viewport(181.0, true), (88.0, 173.0));
+        assert_eq!(SettingsWindow::navigation_viewport(181.0, false), (94.0, 173.0));
+        assert_eq!(SettingsWindow::navigation_viewport(900.0, false), (94.0, 892.0));
     }
 
     #[test]
@@ -623,7 +623,15 @@
 
         assert_eq!(SettingsWindow::compute_responsive_seg_rows(4, 340.0, 400.0), 1);
         assert_eq!(SettingsWindow::compute_responsive_seg_rows(4, 340.0, 260.0), 2);
+        assert_eq!(SettingsWindow::compute_responsive_seg_rows(3, 340.0, 300.0), 2);
         assert_eq!(SettingsWindow::compute_responsive_seg_rows(2, 180.0, 160.0), 1);
+
+        // Fitting 3-option bar stays on 1 row
+        assert_eq!(SettingsWindow::compute_seg_row_plan(&[60.0, 60.0, 60.0], 320.0), vec![0..3]);
+        // Moderately overflowing 3-option bar wraps to 2 rows instead of truncating
+        assert_eq!(SettingsWindow::compute_seg_row_plan(&[90.0, 120.0, 90.0], 260.0), vec![0..2, 2..3]);
+        // Very long 3-option labels stack onto 3 rows cleanly
+        assert_eq!(SettingsWindow::compute_seg_row_plan(&[260.0, 260.0, 260.0], 320.0), vec![0..1, 1..2, 2..3]);
     }
 
     #[test]
@@ -710,6 +718,13 @@
         assert!(!res_en.is_empty());
         assert_eq!(SETTINGS_SEARCH_INDEX[res_en[0]].tab, SettingsTab::Interaction);
 
+        let res_mw_zh = SettingsWindow::search_settings_entries("多窗口", Lang::ZhCn);
+        assert!(!res_mw_zh.is_empty());
+        assert_eq!(SETTINGS_SEARCH_INDEX[res_mw_zh[0]].tab, SettingsTab::Interaction);
+        let res_mw_en = SettingsWindow::search_settings_entries("multi window", Lang::EnUs);
+        assert!(!res_mw_en.is_empty());
+        assert_eq!(SETTINGS_SEARCH_INDEX[res_mw_en[0]].tab, SettingsTab::Interaction);
+
         // Simplified tab name queries
         let res_dh = SettingsWindow::search_settings_entries("动画", Lang::ZhCn);
         assert!(res_dh.iter().any(|&i| SETTINGS_SEARCH_INDEX[i].tab == SettingsTab::Taskbar));
@@ -783,6 +798,20 @@
         task_mod.tray_notification_effect = TrayNotificationEffect::Bounce;
         assert!(SettingsWindow::is_tab_modified(SettingsTab::Taskbar, &task_mod, &def));
 
+        let mut alert_style_mod = def.clone();
+        alert_style_mod.taskbar_alert_style = crate::config::TaskbarAlertStyle::Badge;
+        assert!(SettingsWindow::is_tab_modified(SettingsTab::Taskbar, &alert_style_mod, &def));
+        assert!(
+            SettingsWindow::search_settings_entries("底光", Lang::ZhCn)
+                .iter()
+                .any(|&i| SETTINGS_SEARCH_INDEX[i].tab == SettingsTab::Taskbar)
+        );
+        assert!(
+            SettingsWindow::search_settings_entries("badge", Lang::EnUs)
+                .iter()
+                .any(|&i| SETTINGS_SEARCH_INDEX[i].tab == SettingsTab::Taskbar)
+        );
+
         let mut sec_zoom_mod = def.clone();
         assert!(!SettingsWindow::is_tab_modified(SettingsTab::MultiMonitor, &sec_zoom_mod, &def));
         sec_zoom_mod.secondary_magnification_enabled = false;
@@ -850,4 +879,546 @@
         let _ = anim.step(0.016, false);
         assert!(!anim.is_animating());
         assert!(!anim.step(0.016, false));
+    }
+
+    #[test]
+    fn ui_anim_state_accordion_hover_and_page_enter_behave_smoothly() {
+        let mut anim = UiAnimState::default();
+        let acc_key = UiAnimState::hash_key(&("acc", AccordionId::NotifGeometry));
+        let row_key = UiAnimState::hash_key(&("grp_row", "demo"));
+
+        assert_eq!(anim.accordion_progress(acc_key, false, true), 0.0);
+        assert_eq!(anim.hover_weight(row_key, false, true), 0.0);
+        assert_eq!(anim.page_enter_progress(), 1.0);
+        assert!(!anim.is_animating());
+
+        anim.trigger_page_enter(true);
+        assert_eq!(anim.page_enter_progress(), 0.0);
+        assert!(anim.is_animating());
+
+        let _ = anim.accordion_progress(acc_key, true, true);
+        let _ = anim.hover_weight(row_key, true, true);
+        assert!(anim.step(0.016, true));
+        assert!(anim.page_enter_progress() > 0.0);
+        assert!(anim.accordion_progress(acc_key, true, true) > 0.0);
+        assert!(anim.hover_weight(row_key, true, true) > 0.0);
+
+        for _ in 0..140 {
+            anim.step(0.016, true);
+        }
+        assert!((anim.page_enter_progress() - 1.0).abs() < 0.002);
+        assert!((anim.accordion_progress(acc_key, true, true) - 1.0).abs() < 0.002);
+        assert!((anim.hover_weight(row_key, true, true) - 1.0).abs() < 0.002);
+
+        anim.trigger_page_enter(false);
+        assert_eq!(anim.page_enter_progress(), 1.0);
+    }
+
+    #[test]
+    fn settings_window_autosave_and_undo_stack_work_without_close_prompt() {
+        unsafe fn noop(_: usize, _: SettingsEv) {}
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let engine = RenderEngine::new().unwrap();
+        let mut win = SettingsWindow::new(&engine, 0, noop).unwrap();
+        let mut cfg = Config::default();
+        win.visible = true;
+        win.saved_baseline = Some(cfg.clone());
+        assert!(!win.persist_on_autosave);
+
+        let before = cfg.clone();
+        cfg.notif_takeover_enabled = !before.notif_takeover_enabled;
+        win.push_undo_snapshot(&before);
+        win.schedule_autosave();
+        assert!(win.autosave_pending);
+        assert_eq!(win.undo_stack.len(), 1);
+
+        // AutoSaveTick updates saved_baseline cleanly without touching user config file
+        let eff = win.handle_event(SettingsEv::AutoSaveTick, &engine, &mut cfg);
+        assert!(matches!(eff, SettingsSideEffect::ConfigSaved));
+        assert!(!win.autosave_pending);
+        assert!(!win.is_dirty(&cfg));
+
+        // Close event never blocks on pending_close_confirm and closes cleanly
+        let before2 = cfg.clone();
+        cfg.notif_banner_width = 440;
+        win.push_undo_snapshot(&before2);
+        win.schedule_autosave();
+        let close_eff = win.handle_event(SettingsEv::Close, &engine, &mut cfg);
+        assert!(matches!(close_eff, SettingsSideEffect::ConfigSaved));
+        assert!(!win.pending_close_confirm);
+        assert!(!win.visible);
+    }
+
+    #[test]
+    fn undo_toast_coordinates_with_autosave_expires_and_preserves_ctrl_z() {
+        unsafe fn noop(_: usize, _: SettingsEv) {}
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let engine = RenderEngine::new().unwrap();
+        let mut win = SettingsWindow::new(&engine, 0, noop).unwrap();
+        let mut cfg = Config::default();
+        cfg.animations_enabled = true;
+        win.visible = true;
+        win.saved_baseline = Some(cfg.clone());
+
+        let before = cfg.clone();
+        cfg.notif_takeover_enabled = !before.notif_takeover_enabled;
+        win.push_undo_snapshot(&before);
+        win.schedule_autosave();
+
+        assert!(win.is_undo_toast_visible());
+        assert!((win.undo_toast_progress() - 1.0).abs() < 0.001);
+        assert!(!win.step_undo_toast_dt(1.0));
+        assert!((win.undo_toast_progress() - 1.0).abs() < 0.001);
+
+        win.render(&engine, &cfg);
+        assert!(win.undo_pill_rect.is_some());
+        assert!(win.hits.iter().any(|h| h.act == SettingAct::Undo));
+
+        let eff = win.handle_event(SettingsEv::AutoSaveTick, &engine, &mut cfg);
+        assert!(matches!(eff, SettingsSideEffect::ConfigSaved));
+        assert!(!win.autosave_pending);
+        assert!(win.anim_timer_active);
+
+        assert!(win.step_undo_toast_dt(3.0));
+        assert!((win.undo_toast_progress() - 0.5).abs() < 0.01);
+        assert!(win.is_undo_toast_visible());
+
+        assert!(!win.step_undo_toast_dt(3.5));
+        assert!(!win.is_undo_toast_visible());
+        assert!(win.undo_pill_rect.is_none());
+
+        win.render(&engine, &cfg);
+        assert!(!win.hits.iter().any(|h| h.act == SettingAct::Undo));
+        assert_eq!(win.undo_stack.len(), 1);
+
+        let undo_eff = win.perform_undo(&engine, &mut cfg);
+        assert!(matches!(undo_eff, SettingsSideEffect::ConfigPreview));
+        assert!(cfg.approx_eq(&before));
+        assert!(win.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn undo_toast_pauses_on_capsule_hover_and_detaches_cleanly_on_final_undo() {
+        unsafe fn noop(_: usize, _: SettingsEv) {}
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let engine = RenderEngine::new().unwrap();
+        let mut win = SettingsWindow::new(&engine, 0, noop).unwrap();
+        let mut cfg = Config::default();
+        cfg.animations_enabled = true;
+        win.visible = true;
+        win.saved_baseline = Some(cfg.clone());
+
+        let snap1 = cfg.clone();
+        cfg.notif_banner_width = 430;
+        win.push_undo_snapshot(&snap1);
+
+        let snap2 = cfg.clone();
+        cfg.notif_banner_width = 460;
+        win.push_undo_snapshot(&snap2);
+        win.schedule_autosave();
+        let _ = win.handle_event(SettingsEv::AutoSaveTick, &engine, &mut cfg);
+        win.render(&engine, &cfg);
+
+        let pill = win.undo_pill_rect.expect("compound pill rect should exist");
+        let _ = win.handle_event(SettingsEv::Move(pill.x + 8.0, pill.y + pill.h * 0.5), &engine, &mut cfg);
+        assert!(win.cursor_in_window);
+        assert!(win.undo_toast_paused);
+        assert!(!win.step_undo_toast_dt(5.0));
+        assert!((win.undo_toast_progress() - 1.0).abs() < 0.001);
+
+        let _ = win.handle_event(SettingsEv::Move(10.0, 10.0), &engine, &mut cfg);
+        assert!(!win.undo_toast_paused);
+        assert!(win.step_undo_toast_dt(2.0));
+        assert!((win.undo_toast_remaining_sec - 4.0).abs() < 0.01);
+
+        let undo_rect = win
+            .hits
+            .iter()
+            .find(|h| h.act == SettingAct::Undo)
+            .expect("undo hit should exist")
+            .rect;
+        let _ = win.handle_event(
+            SettingsEv::Move(undo_rect.x + undo_rect.w * 0.5, undo_rect.y + undo_rect.h * 0.5),
+            &engine,
+            &mut cfg,
+        );
+        assert!(win.undo_toast_paused);
+
+        let _ = win.perform_undo(&engine, &mut cfg);
+        assert_eq!(win.undo_stack.len(), 1);
+        assert!(win.is_undo_toast_visible());
+        assert!((win.undo_toast_progress() - 1.0).abs() < 0.001);
+        assert!(win.undo_toast_paused);
+
+        let _ = win.handle_event(SettingsEv::Leave, &engine, &mut cfg);
+        assert!(!win.cursor_in_window);
+        assert!(!win.undo_toast_paused);
+
+        let _ = win.perform_undo(&engine, &mut cfg);
+        assert!(win.undo_stack.is_empty());
+        assert!(!win.is_undo_toast_visible());
+        assert!(win.saved_flash_until.is_some());
+    }
+
+    #[test]
+    fn undo_toast_reduced_motion_expiry_and_error_compact_fallback() {
+        unsafe fn noop(_: usize, _: SettingsEv) {}
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let engine = RenderEngine::new().unwrap();
+        let mut win = SettingsWindow::new(&engine, 0, noop).unwrap();
+        let mut cfg = Config::default();
+        cfg.animations_enabled = false;
+        win.visible = true;
+        win.saved_baseline = Some(cfg.clone());
+
+        let before = cfg.clone();
+        cfg.notif_takeover_enabled = !before.notif_takeover_enabled;
+        win.push_undo_snapshot(&before);
+        win.schedule_autosave();
+        let _ = win.handle_event(SettingsEv::AutoSaveTick, &engine, &mut cfg);
+
+        assert!(!win.anim_timer_active);
+        assert!(win.is_undo_toast_visible());
+
+        win.undo_toast_paused = true;
+        let _ = win.handle_event(SettingsEv::UndoToastExpired, &engine, &mut cfg);
+        assert!(win.is_undo_toast_visible());
+
+        win.undo_toast_paused = false;
+        let _ = win.handle_event(SettingsEv::UndoToastExpired, &engine, &mut cfg);
+        assert!(!win.is_undo_toast_visible());
+        assert_eq!(win.undo_stack.len(), 1);
+
+        win.arm_undo_toast();
+        win.save_error_msg = Some("disk error".to_string());
+        win.render(&engine, &cfg);
+        let compact_pill = win.undo_pill_rect.expect("compact undo pill should render on save error");
+        assert!(compact_pill.w <= 120.0);
+        assert!(win.hits.iter().any(|h| h.act == SettingAct::Undo));
+    }
+
+    #[test]
+    fn seg_anim_key_separates_identical_labels_with_distinct_actions_and_stays_stable_on_toggle() {
+        let opts_tray_a = [
+            ("全部", false, SettingAct::TrayScope(ComponentScope::All)),
+            ("仅主屏", true, SettingAct::TrayScope(ComponentScope::PrimaryOnly)),
+            ("仅副屏", false, SettingAct::TrayScope(ComponentScope::SecondaryOnly)),
+            ("隐藏", false, SettingAct::TrayScope(ComponentScope::Hidden)),
+        ];
+        let opts_tray_b = [
+            ("全部", true, SettingAct::TrayScope(ComponentScope::All)),
+            ("仅主屏", false, SettingAct::TrayScope(ComponentScope::PrimaryOnly)),
+            ("仅副屏", false, SettingAct::TrayScope(ComponentScope::SecondaryOnly)),
+            ("隐藏", false, SettingAct::TrayScope(ComponentScope::Hidden)),
+        ];
+        let opts_sysmon = [
+            ("全部", true, SettingAct::SysMonitorScope(ComponentScope::All)),
+            ("仅主屏", false, SettingAct::SysMonitorScope(ComponentScope::PrimaryOnly)),
+            ("仅副屏", false, SettingAct::SysMonitorScope(ComponentScope::SecondaryOnly)),
+            ("隐藏", false, SettingAct::SysMonitorScope(ComponentScope::Hidden)),
+        ];
+        let opts_clock = [
+            ("全部", true, SettingAct::ClockScope(ComponentScope::All)),
+            ("仅主屏", false, SettingAct::ClockScope(ComponentScope::PrimaryOnly)),
+            ("仅副屏", false, SettingAct::ClockScope(ComponentScope::SecondaryOnly)),
+            ("隐藏", false, SettingAct::ClockScope(ComponentScope::Hidden)),
+        ];
+
+        let k_tray_a = SettingsWindow::seg_anim_key(&opts_tray_a);
+        let k_tray_b = SettingsWindow::seg_anim_key(&opts_tray_b);
+        let k_sysmon = SettingsWindow::seg_anim_key(&opts_sysmon);
+        let k_clock = SettingsWindow::seg_anim_key(&opts_clock);
+
+        assert_eq!(k_tray_a, k_tray_b);
+        assert_ne!(k_tray_a, k_sysmon);
+        assert_ne!(k_tray_a, k_clock);
+        assert_ne!(k_sysmon, k_clock);
+    }
+
+    #[test]
+    fn live_preview_kind_maps_panel_tabs_and_respects_notif_subtab_and_manager() {
+        unsafe fn noop(_: usize, _: SettingsEv) {}
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let engine = RenderEngine::new().unwrap();
+        let mut win = SettingsWindow::new(&engine, 0, noop).unwrap();
+
+        win.tab = SettingsTab::StartMenu;
+        assert_eq!(win.live_preview_kind_for(), Some(SettingsLivePreview::StartMenu));
+        win.tab = SettingsTab::QuickSettings;
+        assert_eq!(win.live_preview_kind_for(), Some(SettingsLivePreview::QuickSettings));
+        win.tab = SettingsTab::Clock;
+        assert_eq!(win.live_preview_kind_for(), Some(SettingsLivePreview::Calendar));
+        win.tab = SettingsTab::Monitor;
+        assert_eq!(win.live_preview_kind_for(), Some(SettingsLivePreview::MonitorPanel));
+
+        win.tab = SettingsTab::Notifications;
+        win.notif_sub_tab = NotifSubTab::Banner;
+        assert_eq!(win.live_preview_kind_for(), None);
+        win.notif_sub_tab = NotifSubTab::Center;
+        assert_eq!(win.live_preview_kind_for(), Some(SettingsLivePreview::Notifications));
+
+        win.tab = SettingsTab::MultiMonitor;
+        assert_eq!(win.live_preview_kind_for(), None);
+        win.tab = SettingsTab::Shape;
+        assert_eq!(win.live_preview_kind_for(), None);
+
+        win.tab = SettingsTab::StartMenu;
+        win.manager_page = Some(ManagerPage::Profiles);
+        assert_eq!(win.live_preview_kind_for(), None);
+    }
+
+    #[test]
+    fn sound_preset_action_and_notifications_reset_update_and_restore_sound_fields() {
+        unsafe fn noop(_: usize, _: SettingsEv) {}
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let engine = RenderEngine::new().unwrap();
+        let mut win = SettingsWindow::new(&engine, 0, noop).unwrap();
+        win.visible = true;
+        win.h_log = 900;
+        win.h_px = 900;
+        let mut cfg = Config::default();
+        win.saved_baseline = Some(cfg.clone());
+
+        assert_eq!(cfg.notif_takeover_sound_preset, NotifSoundPreset::SoftChime);
+        assert!(cfg.notif_takeover_custom_sound_path.is_empty());
+
+        // Banner subtab inspector should stay clean (no takeover controls in inspector)
+        win.tab = SettingsTab::Notifications;
+        win.notif_sub_tab = NotifSubTab::Banner;
+        assert!(win.render_and_present_checked(&engine, &cfg));
+        assert!(!win.hits.iter().any(|h| h.act == SettingAct::ToggleNotifTakeover));
+        assert!(!win.hits.iter().any(|h| h.act == SettingAct::PreviewNotifSound));
+        assert!(win.hits.iter().any(|h| h.act == SettingAct::ToggleNotifBannerSquircle));
+
+        // Center subtab hosts takeover, interception mode, fullscreen policy, and sound preview/custom
+        win.notif_sub_tab = NotifSubTab::Center;
+        assert!(win.render_and_present_checked(&engine, &cfg));
+        let prev_idx = win
+            .hits
+            .iter()
+            .position(|h| h.act == SettingAct::PreviewNotifSound)
+            .expect("PreviewNotifSound should render on Center subtab");
+        assert!(matches!(
+            win.handle_event(SettingsEv::ActivateHit(prev_idx), &engine, &mut cfg),
+            SettingsSideEffect::PreviewNotifSound
+        ));
+
+        cfg.notif_takeover_sound_preset = NotifSoundPreset::Custom;
+        assert!(win.render_and_present_checked(&engine, &cfg));
+        let pick_idx = win
+            .hits
+            .iter()
+            .position(|h| h.act == SettingAct::PickCustomNotifSound)
+            .expect("PickCustomNotifSound should render when preset is Custom");
+        assert!(matches!(
+            win.handle_event(SettingsEv::ActivateHit(pick_idx), &engine, &mut cfg),
+            SettingsSideEffect::PickCustomNotifSound
+        ));
+
+        cfg.notif_takeover_custom_sound_path = r"C:\Sounds\bell.wav".to_string();
+        assert!(SettingsWindow::is_tab_modified(
+            SettingsTab::Notifications,
+            &cfg,
+            &Config::default(),
+        ));
+
+        let reset_idx = win
+            .hits
+            .iter()
+            .position(|h| h.act == SettingAct::ResetPage(SettingsTab::Notifications))
+            .expect("ResetPage(Notifications) should be present");
+        let _ = win.handle_event(SettingsEv::ActivateHit(reset_idx), &engine, &mut cfg);
+        assert_eq!(cfg.notif_takeover_sound_preset, NotifSoundPreset::SoftChime);
+        assert!(cfg.notif_takeover_custom_sound_path.is_empty());
+    }
+
+    #[test]
+    fn preview_demo_triggers_arm_alert_win_anim_notif_motion_and_flyout_loupe() {
+        unsafe fn noop(_: usize, _: SettingsEv) {}
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let engine = RenderEngine::new().unwrap();
+        let mut cfg = Config::default();
+        let mut win = SettingsWindow::new(&engine, 0, noop).unwrap();
+        win.visible = true;
+        win.w_log = 1280;
+        win.w_px = 1280;
+        win.h_log = 1600;
+        win.h_px = 1600;
+        win.saved_baseline = Some(cfg.clone());
+
+        assert_eq!(SettingsWindow::compute_tray_preview_grid(TrayOverflowLayout::FixedColumns, 4, 12), (4, 3));
+        assert_eq!(SettingsWindow::compute_tray_preview_grid(TrayOverflowLayout::FixedRows, 3, 12), (4, 3));
+
+        let activate = |win: &mut SettingsWindow, cfg: &mut Config, act: SettingAct| {
+            if !win.hits.iter().any(|h| h.act == act) {
+                win.inspector_scroll_y = win.inspector_content_h;
+                win.center_scroll_y = win.center_content_h;
+                assert!(win.render_and_present_checked(&engine, cfg));
+            }
+            let idx = win
+                .hits
+                .iter()
+                .position(|h| h.act == act)
+                .unwrap_or_else(|| panic!("missing hit for {act:?}"));
+            let _ = win.handle_event(SettingsEv::ActivateHit(idx), &engine, cfg);
+        };
+
+        win.tab = SettingsTab::Taskbar;
+        assert!(win.render_and_present_checked(&engine, &cfg));
+        activate(&mut win, &mut cfg, SettingAct::ReplayAlertDemo);
+        assert!(win.alert_demo_started.is_some());
+
+        win.alert_demo_started = None;
+        activate(&mut win, &mut cfg, SettingAct::TaskbarAlertStyle(TaskbarAlertStyle::Badge));
+        assert!(win.alert_demo_started.is_some());
+
+        win.alert_demo_started = None;
+        activate(&mut win, &mut cfg, SettingAct::TrayNotificationEffect(TrayNotificationEffect::Bounce));
+        assert!(win.alert_demo_started.is_some());
+
+        win.alert_demo_started = None;
+        activate(&mut win, &mut cfg, SettingAct::TrayNotificationEffect(TrayNotificationEffect::Breathe));
+        assert!(win.alert_demo_started.is_some());
+        assert_eq!(cfg.tray_notification_effect, TrayNotificationEffect::Breathe);
+
+        activate(&mut win, &mut cfg, SettingAct::ToggleCombo(ComboId::WinAnim));
+        activate(&mut win, &mut cfg, SettingAct::WinAnim(WindowAnimStyle::MacGenie));
+        assert_eq!(win.win_anim_demo_t, Some(0.0));
+
+        cfg.hover_bounce_enabled = false;
+        assert!(win.render_and_present_checked(&engine, &cfg));
+        activate(&mut win, &mut cfg, SettingAct::ToggleHoverBounce);
+        assert!(cfg.hover_bounce_enabled && win.hover_bounce_demo_sec > 1.0);
+
+        win.tab = SettingsTab::Notifications;
+        win.notif_sub_tab = NotifSubTab::Banner;
+        assert!(win.render_and_present_checked(&engine, &cfg));
+        let acc_beh = SettingAct::ToggleAccordion(AccordionId::NotifBehavior);
+        if win.hits.iter().any(|h| h.act == acc_beh) && !win.expanded_accordions.contains(&AccordionId::NotifBehavior) {
+            activate(&mut win, &mut cfg, acc_beh);
+        }
+        if win.hits.iter().any(|h| matches!(h.act, SettingAct::ToggleCombo(ComboId::NotifBannerMotion))) {
+            activate(&mut win, &mut cfg, SettingAct::ToggleCombo(ComboId::NotifBannerMotion));
+        }
+        if win.hits.iter().any(|h| h.act == SettingAct::NotifBannerMotion(NotifBannerMotion::Jelly)) {
+            activate(&mut win, &mut cfg, SettingAct::NotifBannerMotion(NotifBannerMotion::Jelly));
+            assert_eq!(win.notif_motion_demo_t, Some(0.0));
+        }
+
+        win.apply_slider(&SettingAct::FlyoutOpacity, 0.5, &mut cfg);
+        assert_eq!(win.detail_zoom, Some(DetailZoomKind::FlyoutClarity));
+        win.apply_slider(&SettingAct::FlyoutGlassBlur, 0.5, &mut cfg);
+        assert_eq!(win.detail_zoom, Some(DetailZoomKind::FlyoutClarity));
+
+        for tab in [
+            SettingsTab::Material,
+            SettingsTab::Shape,
+            SettingsTab::Taskbar,
+            SettingsTab::Tray,
+            SettingsTab::AutoHide,
+            SettingsTab::MultiMonitor,
+        ] {
+            win.tab = tab;
+            assert!(win.render_and_present_checked(&engine, &cfg), "render failed on {tab:?}");
+        }
+        win.tab = SettingsTab::Notifications;
+        win.notif_sub_tab = NotifSubTab::Center;
+        assert!(win.render_and_present_checked(&engine, &cfg));
+    }
+
+    #[test]
+    fn multimonitor_enlarged_preview_renders_mixed_portrait_landscape_across_modes_and_widths() {
+        unsafe fn noop(_: usize, _: SettingsEv) {}
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let engine = RenderEngine::new().expect("render engine");
+        let mut cfg = Config::default();
+        let mut win = SettingsWindow::new(&engine, 0, noop).expect("settings window");
+        win.visible = true;
+        win.saved_baseline = Some(cfg.clone());
+        win.tab = SettingsTab::MultiMonitor;
+        win.monitors_cache = vec![
+            MonitorDesc {
+                handle: 1,
+                bounds: RECT { left: 2160, top: 800, right: 6000, bottom: 2960 },
+                dpi: 192,
+                is_primary: true,
+                device_name: "DISPLAY1".into(),
+                refresh_hz: 120,
+            },
+            MonitorDesc {
+                handle: 2,
+                bounds: RECT { left: 0, top: 0, right: 2160, bottom: 3840 },
+                dpi: 192,
+                is_primary: false,
+                device_name: "DISPLAY2".into(),
+                refresh_hz: 120,
+            },
+        ];
+
+        for (win_w, win_h) in [(1220, 790), (620, 700)] {
+            win.w_log = win_w;
+            win.w_px = win_w;
+            win.h_log = win_h;
+            win.h_px = win_h;
+            for mm_mode in [MultiMonitorMode::AllMonitors, MultiMonitorMode::PrimaryOnly] {
+                cfg.multi_monitor_mode = mm_mode;
+                for scope in [
+                    WindowScope::AllBars,
+                    WindowScope::MainAllSecondaryOwn,
+                    WindowScope::OwnMonitor,
+                ] {
+                    cfg.window_scope = scope;
+                    for ov in [
+                        TaskbarOverflowMode::OverflowMenu,
+                        TaskbarOverflowMode::CompactThenOverflow,
+                    ] {
+                        cfg.overflow_mode = ov;
+                        assert!(
+                            win.render_and_present_checked(&engine, &cfg),
+                            "multimonitor preview failed at {win_w}x{win_h} {mm_mode:?} {scope:?} {ov:?}"
+                        );
+                    }
+                }
+            }
+        }
     }

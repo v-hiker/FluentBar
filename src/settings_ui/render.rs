@@ -1,6 +1,83 @@
 use super::*;
 
 impl SettingsWindow {
+    fn draw_undo_progress_bar(
+        engine: &RenderEngine,
+        dc: &ID2D1DeviceContext,
+        r: HitRect,
+        radius: f32,
+        progress: f32,
+        paused: bool,
+        dark: bool,
+    ) {
+        let frac = progress.clamp(0.0, 1.0);
+        let bar_h = 2.0f32;
+        let bar_y = r.y + r.h - bar_h - 0.5;
+        let track_col = Rgba::new(34, 197, 94, if dark { 0.14 } else { 0.11 });
+        let fill_col = if paused {
+            if dark {
+                Rgba::new(52, 211, 153, 0.94)
+            } else {
+                Rgba::new(22, 163, 74, 0.90)
+            }
+        } else if dark {
+            Rgba::new(34, 197, 94, 0.76)
+        } else {
+            Rgba::new(22, 163, 74, 0.72)
+        };
+        let clip_rc = D2D_RECT_F {
+            left: r.x,
+            top: r.y,
+            right: r.x + r.w,
+            bottom: r.y + r.h,
+        };
+        let layer_pushed = unsafe {
+            if let Some(geo) = crate::render::create_squircle_geometry(
+                &engine.d2d_factory,
+                r.x + 0.75,
+                r.y + 0.75,
+                (r.w - 1.5).max(1.0),
+                (r.h - 1.5).max(1.0),
+                (radius - 0.75).max(1.0),
+            ) {
+                let mut params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: clip_rc,
+                    geometricMask: ManuallyDrop::new(Some(geo.into())),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: windows::Foundation::Numerics::Matrix3x2::identity(),
+                    opacity: 1.0,
+                    opacityBrush: ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                };
+                dc.PushLayer(&params, None);
+                ManuallyDrop::drop(&mut params.geometricMask);
+                true
+            } else {
+                false
+            }
+        };
+        if layer_pushed {
+            fill_rect(dc, r.x, bar_y, r.w, bar_h, track_col);
+            let fw = r.w * frac;
+            if fw > 0.5 {
+                fill_rect(dc, r.x, bar_y, fw, bar_h, fill_col);
+            }
+            unsafe {
+                dc.PopLayer();
+            }
+        } else {
+            let inset = (radius * 0.8).min(r.w * 0.25);
+            let tw = (r.w - inset * 2.0).max(0.0);
+            if tw > 1.0 {
+                fill_round_rect(dc, r.x + inset, bar_y, tw, bar_h, 1.0, track_col);
+                let fw = tw * frac;
+                if fw > 0.5 {
+                    fill_round_rect(dc, r.x + inset, bar_y, fw, bar_h, 1.0, fill_col);
+                }
+            }
+        }
+    }
+
     pub fn render(&mut self, engine: &RenderEngine, cfg: &Config) {
         let req_w = self.w_px.max(1);
         let req_h = self.h_px.max(1);
@@ -20,6 +97,8 @@ impl SettingsWindow {
         let lang = Lang::resolve(cfg.language);
         let s = strings(lang);
         RENDER_LANGUAGE.with(|c| c.set(lang));
+        RENDER_DENSITY.with(|c| c.set(cfg.settings_density));
+        let dm = ui_density();
         let drag_act = self.dragging_slider.clone();
         let hovered = if drag_act.is_some() { None } else { self.hovered };
         let pressed = if drag_act.is_some() { None } else { self.pressed };
@@ -42,10 +121,7 @@ impl SettingsWindow {
         let wf = self.w_log as f32;
         let hf = self.h_log as f32;
 
-        let has_preview = matches!(
-            tab,
-            SettingsTab::Material | SettingsTab::Shape | SettingsTab::Taskbar
-        );
+        let has_preview = self.tab_has_preview(tab);
         let insp_w = Self::compute_inspector_w(wf, has_preview);
         let wide_split = insp_w > 0.0;
         let target_nav_w = self.navigation_layout.width(wf, insp_w);
@@ -71,7 +147,6 @@ impl SettingsWindow {
         let mut next_preview_count = self.preview_icon_count;
 
         self.hits.clear();
-        let dirty = self.is_dirty(cfg);
         let flash_saved = self
             .saved_flash_until
             .map(|u| Instant::now() < u)
@@ -105,20 +180,33 @@ impl SettingsWindow {
         }
         let wp_snap = self.wallpaper_cache.clone();
         self.surface.begin_draw(self.scale);
+        let _factory_guard = D2dFactoryGuard::enter(&engine.d2d_factory);
         let dc = &self.surface.dc;
 
-        // 1. Fluent WinUI 3 Window Surfaces
+        // 1. Clean Native Flush 3-Column SplitView Chrome (Header + Left Nav Rail + Canvas + Right Inspector Rail)
+        fill_rect(dc, 0.0, 0.0, wf, hf, fc.canvas_bg);
         fill_rect(dc, 0.0, 0.0, wf, HEADER_H, fc.header_bg);
         fill_rect(dc, 0.0, HEADER_H - 1.0, wf, 1.0, fc.divider);
-        fill_rect(dc, 0.0, HEADER_H, nav_w, hf - HEADER_H, fc.nav_bg);
-        fill_rect(dc, center_x, HEADER_H, center_w, hf - HEADER_H, fc.canvas_bg);
-        let divider_active = self.nav_divider_hovered || self.navigation_resize.is_some();
-        let divider_color = if divider_active { fc.accent } else { fc.divider };
-        let divider_width = if divider_active { 2.0 } else { 1.0 };
-        fill_rect(dc, nav_w - 1.0, HEADER_H, divider_width, hf - HEADER_H, divider_color);
+
+        let rail_h = (hf - HEADER_H).max(1.0);
+        fill_rect(dc, 0.0, HEADER_H, nav_w, rail_h, fc.nav_bg);
+        fill_rect(dc, (nav_w - 1.0).max(0.0), HEADER_H, 1.0, rail_h, fc.divider);
+        if self.nav_divider_hovered || self.navigation_resize.is_some() {
+            let grab_h = 40.0f32.min(rail_h * 0.5);
+            let grab_y = HEADER_H + (rail_h - grab_h) * 0.5;
+            fill_round_rect(
+                dc,
+                (nav_w - 1.5).max(0.0),
+                grab_y,
+                2.5,
+                grab_h,
+                1.25,
+                fc.accent.with_alpha(0.75),
+            );
+        }
         if wide_split {
-            fill_rect(dc, insp_x, HEADER_H, insp_w, hf - HEADER_H, fc.inspector_bg);
-            fill_rect(dc, insp_x, HEADER_H, 1.0, hf - HEADER_H, fc.divider);
+            fill_rect(dc, insp_x, HEADER_H, insp_w, rail_h, fc.inspector_bg);
+            fill_rect(dc, insp_x, HEADER_H, 1.0, rail_h, fc.divider);
         }
 
         // 2. Title Bar (Nav Toggle + App Icon + Title Left | Draft Actions + Fluent Caption Buttons Right)
@@ -129,13 +217,13 @@ impl SettingsWindow {
             let r_nav_tog = HitRect::new(8.0, 9.0, 32.0, 32.0);
             let st_nt = Self::item_state(self.hits.len(), hovered, pressed, false);
             if st_nt != ControlVisualState::Rest {
-                fill_round_rect(
+                fill_squircle_ctx(
                     dc,
                     r_nav_tog.x,
                     r_nav_tog.y,
                     r_nav_tog.w,
                     r_nav_tog.h,
-                    4.0,
+                    9.0,
                     if st_nt == ControlVisualState::Pressed {
                         fc.ctrl_pressed
                     } else {
@@ -146,7 +234,7 @@ impl SettingsWindow {
             draw_text(
                 dc,
                 "\u{E700}",
-                &engine.fonts.icon_sm,
+                &engine.fonts.icon_md,
                 r_nav_tog.x,
                 r_nav_tog.y,
                 r_nav_tog.w,
@@ -181,13 +269,13 @@ impl SettingsWindow {
                 .clamp(96.0, 248.0);
             if left_btn_edge - ew >= MIN_DRAG_W + 60.0 {
                 let ex = left_btn_edge - ew;
-                fill_round_rect(
+                fill_squircle_ctx(
                     dc,
                     ex,
                     pill_y + 2.0,
                     ew,
                     26.0,
-                    4.0,
+                    9.0,
                     fc.danger.with_alpha(if dark { 0.22 } else { 0.14 }),
                 );
                 draw_text(
@@ -204,9 +292,9 @@ impl SettingsWindow {
                 err_shown_in_header = true;
             }
         }
-        if dirty {
-            let save_w = (engine.measure_text_width(s.draft_save, &engine.fonts.caption_bold_center, 110.0, 24.0) + 28.0)
-                .clamp(68.0, 110.0);
+        if self.save_error_msg.is_some() {
+            let save_w = (engine.measure_text_width(s.btn_retry_save, &engine.fonts.caption_bold_center, 120.0, 24.0) + 28.0)
+                .clamp(76.0, 124.0);
             if left_btn_edge - save_w >= MIN_DRAG_W {
                 let r_save = HitRect::new(left_btn_edge - save_w, pill_y, save_w, pill_h);
                 let st_save = Self::item_state(self.hits.len(), hovered, pressed, false);
@@ -215,10 +303,10 @@ impl SettingsWindow {
                     ControlVisualState::Pressed => Rgba::lerp(fc.accent, Rgba::new(0, 0, 0, 1.0), 0.12),
                     _ => fc.accent,
                 };
-                fill_round_rect(dc, r_save.x, r_save.y, r_save.w, r_save.h, 4.0, save_bg);
+                fill_squircle_ctx(dc, r_save.x, r_save.y, r_save.w, r_save.h, 9.0, save_bg);
                 draw_text(
                     dc,
-                    s.draft_save,
+                    s.btn_retry_save,
                     &engine.fonts.caption_bold_center,
                     r_save.x,
                     r_save.y,
@@ -233,85 +321,243 @@ impl SettingsWindow {
                     is_slider: false,
                 });
                 left_btn_edge = r_save.x - 8.0;
-
-                let rev_w = (engine.measure_text_width(s.draft_revert, &engine.fonts.caption_bold_center, 110.0, 24.0) + 28.0)
-                    .clamp(64.0, 104.0);
-                if left_btn_edge - rev_w >= MIN_DRAG_W {
-                    let r_rev = HitRect::new(left_btn_edge - rev_w, pill_y, rev_w, pill_h);
-                    let st_rev = Self::item_state(self.hits.len(), hovered, pressed, false);
-                    Self::draw_fluent_btn(dc, r_rev, 4.0, &fc, st_rev);
+            }
+        }
+        {
+            self.undo_pill_rect = None;
+            let undo_toast_active = self.is_undo_toast_visible();
+            let undo_progress = self.undo_toast_progress();
+            let mut handled_undo_pill = false;
+            if undo_toast_active && self.save_error_msg.is_none() {
+                let status_txt = s.autosaved_flash;
+                let status_seg_w = (engine.measure_text_width(status_txt, &engine.fonts.caption_left, 160.0, 24.0) + 32.0)
+                    .clamp(76.0, 148.0);
+                let undo_seg_w = (engine.measure_text_width(s.btn_undo, &engine.fonts.caption_bold_left, 100.0, 24.0) + 39.0)
+                    .clamp(58.0, 106.0);
+                let compound_w = status_seg_w + 1.0 + undo_seg_w;
+                if left_btn_edge - compound_w >= 140.0 {
+                    let pill_rect = HitRect::new(left_btn_edge - compound_w, pill_y, compound_w, pill_h);
+                    self.undo_pill_rect = Some(pill_rect);
+                    let undo_btn_rect = HitRect::new(
+                        pill_rect.x + status_seg_w + 3.0,
+                        pill_rect.y + 2.0,
+                        (undo_seg_w - 5.0).max(24.0),
+                        pill_rect.h - 5.0,
+                    );
+                    let st_u = Self::item_state(self.hits.len(), hovered, pressed, false);
+                    fill_squircle_ctx(dc, pill_rect.x, pill_rect.y, pill_rect.w, pill_rect.h, 10.0, fc.ctrl_bg);
+                    fill_squircle_ctx(
+                        dc,
+                        pill_rect.x,
+                        pill_rect.y,
+                        pill_rect.w,
+                        pill_rect.h,
+                        10.0,
+                        Rgba::new(34, 197, 94, if dark { 0.09 } else { 0.065 }),
+                    );
+                    if dark {
+                        fill_squircle_top_sheen_ctx(dc, pill_rect.x, pill_rect.y, pill_rect.w, pill_rect.h, 10.0, 0.06);
+                    }
+                    fill_round_rect(
+                        dc,
+                        pill_rect.x + 10.0,
+                        pill_rect.y + 11.5,
+                        6.0,
+                        6.0,
+                        3.0,
+                        Rgba::new(34, 197, 94, if self.autosave_pending { 0.72 } else { 0.96 }),
+                    );
                     draw_text(
                         dc,
-                        s.draft_revert,
-                        &engine.fonts.caption_bold_center,
-                        r_rev.x,
-                        r_rev.y,
-                        r_rev.w,
-                        r_rev.h,
+                        status_txt,
+                        &engine.fonts.caption_left,
+                        pill_rect.x + 21.0,
+                        pill_rect.y - 0.5,
+                        (status_seg_w - 28.0).max(20.0),
+                        pill_rect.h - 1.0,
+                        if dark {
+                            Rgba::new(134, 239, 172, 0.96)
+                        } else {
+                            Rgba::new(21, 128, 61, 0.96)
+                        },
+                    );
+                    fill_rect(dc, pill_rect.x + status_seg_w, pill_rect.y + 7.5, 1.0, 14.0, fc.divider);
+                    if st_u != ControlVisualState::Rest {
+                        let act_bg = if st_u == ControlVisualState::Pressed {
+                            fc.ctrl_pressed
+                        } else if dark {
+                            Rgba::new(255, 255, 255, 0.10)
+                        } else {
+                            Rgba::new(15, 23, 42, 0.065)
+                        };
+                        fill_squircle_ctx(
+                            dc,
+                            undo_btn_rect.x,
+                            undo_btn_rect.y,
+                            undo_btn_rect.w,
+                            undo_btn_rect.h,
+                            7.0,
+                            act_bg,
+                        );
+                    }
+                    draw_text(
+                        dc,
+                        "\u{E7A7}",
+                        &engine.fonts.icon_xs,
+                        undo_btn_rect.x + 7.0,
+                        pill_rect.y - 0.5,
+                        13.0,
+                        pill_rect.h - 1.0,
                         fc.ink_primary,
                     );
+                    draw_text(
+                        dc,
+                        s.btn_undo,
+                        &engine.fonts.caption_bold_left,
+                        undo_btn_rect.x + 23.0,
+                        pill_rect.y - 0.5,
+                        (undo_btn_rect.w - 28.0).max(20.0),
+                        pill_rect.h - 1.0,
+                        fc.ink_primary,
+                    );
+                    Self::draw_undo_progress_bar(
+                        engine,
+                        dc,
+                        pill_rect,
+                        10.0,
+                        undo_progress,
+                        self.undo_toast_paused,
+                        dark,
+                    );
+                    stroke_squircle_ctx(
+                        dc,
+                        pill_rect.x + 0.5,
+                        pill_rect.y + 0.5,
+                        (pill_rect.w - 1.0).max(1.0),
+                        (pill_rect.h - 1.0).max(1.0),
+                        9.5,
+                        1.0,
+                        if self.undo_toast_paused {
+                            Rgba::new(34, 197, 94, if dark { 0.38 } else { 0.34 })
+                        } else {
+                            fc.ctrl_border
+                        },
+                    );
                     self.hits.push(HitItem {
-                        semantics: None,
-                        rect: r_rev,
-                        act: SettingAct::RevertDraft,
+                        semantics: Some((s.btn_undo.to_owned(), Role::Button)),
+                        rect: undo_btn_rect,
+                        act: SettingAct::Undo,
                         is_slider: false,
                     });
-                    left_btn_edge = r_rev.x - 8.0;
-
-                    let uns_txt = if lang == Lang::ZhCn { "未保存" } else { "Unsaved" };
-                    let uns_w = engine.measure_text_width(uns_txt, &engine.fonts.caption_left, 80.0, 20.0) + 18.0;
-                    let ux = left_btn_edge - uns_w - 2.0;
-                    if ux >= MIN_DRAG_W + 4.0 {
-                        fill_round_rect(dc, ux, pill_y + 11.5, 7.0, 7.0, 3.5, Rgba::new(245, 158, 11, 1.0));
-                        draw_text(
-                            dc,
-                            uns_txt,
-                            &engine.fonts.caption_left,
-                            ux + 11.0,
-                            pill_y,
-                            uns_w - 8.0,
-                            pill_h,
-                            fc.ink_secondary,
-                        );
-                        left_btn_edge = ux - 8.0;
-                    }
+                    left_btn_edge = pill_rect.x - 8.0;
+                    handled_undo_pill = true;
                 }
             }
-        } else {
-            let badge_txt = if flash_saved {
-                format!("{} · {}Hz", s.draft_saved_flash, display_hz)
-            } else {
-                format!("{} · {}Hz", s.live_apply_badge, display_hz)
-            };
-            let badge_w = (engine.measure_text_width(&badge_txt, &engine.fonts.caption_left, 220.0, 24.0) + 28.0)
-                .clamp(116.0, 224.0);
-            if left_btn_edge - badge_w >= 140.0 {
-                let bx = left_btn_edge - badge_w;
-                fill_round_rect(
-                    dc,
-                    bx,
-                    pill_y + 2.0,
-                    badge_w,
-                    26.0,
-                    4.0,
-                    Rgba::new(34, 197, 94, if dark { 0.16 } else { 0.10 }),
-                );
-                fill_round_rect(dc, bx + 9.0, pill_y + 12.0, 6.0, 6.0, 3.0, Rgba::new(34, 197, 94, 1.0));
-                draw_text(
-                    dc,
-                    &badge_txt,
-                    &engine.fonts.caption_left,
-                    bx + 19.0,
-                    pill_y + 2.0,
-                    badge_w - 24.0,
-                    26.0,
-                    if dark {
-                        Rgba::new(134, 239, 172, 0.96)
-                    } else {
-                        Rgba::new(21, 128, 61, 0.96)
-                    },
-                );
-                left_btn_edge = bx - 8.0;
+            if undo_toast_active && !handled_undo_pill {
+                let txt_w = engine.measure_text_width(s.btn_undo, &engine.fonts.caption_bold_left, 100.0, 24.0);
+                let uw = (txt_w + 40.0).clamp(72.0, 118.0);
+                if left_btn_edge - uw >= MIN_DRAG_W {
+                    let r_u = HitRect::new(left_btn_edge - uw, pill_y, uw, pill_h);
+                    self.undo_pill_rect = Some(r_u);
+                    let st_u = Self::item_state(self.hits.len(), hovered, pressed, false);
+                    let bg = match st_u {
+                        ControlVisualState::Hover => fc.ctrl_hover,
+                        ControlVisualState::Pressed | ControlVisualState::Dragging => fc.ctrl_pressed,
+                        _ => fc.ctrl_bg,
+                    };
+                    fill_squircle_ctx(dc, r_u.x, r_u.y, r_u.w, r_u.h, 10.0, bg);
+                    if dark && st_u != ControlVisualState::Pressed {
+                        fill_squircle_top_sheen_ctx(dc, r_u.x, r_u.y, r_u.w, r_u.h, 10.0, 0.08);
+                    }
+                    draw_text(
+                        dc,
+                        "\u{E7A7}",
+                        &engine.fonts.icon_xs,
+                        r_u.x + 11.0,
+                        r_u.y - 0.5,
+                        14.0,
+                        r_u.h - 1.0,
+                        fc.ink_primary,
+                    );
+                    draw_text(
+                        dc,
+                        s.btn_undo,
+                        &engine.fonts.caption_bold_left,
+                        r_u.x + 28.0,
+                        r_u.y - 0.5,
+                        (r_u.w - 36.0).max(20.0),
+                        r_u.h - 1.0,
+                        fc.ink_primary,
+                    );
+                    Self::draw_undo_progress_bar(
+                        engine,
+                        dc,
+                        r_u,
+                        10.0,
+                        undo_progress,
+                        self.undo_toast_paused,
+                        dark,
+                    );
+                    stroke_squircle_ctx(
+                        dc,
+                        r_u.x + 0.5,
+                        r_u.y + 0.5,
+                        (r_u.w - 1.0).max(1.0),
+                        (r_u.h - 1.0).max(1.0),
+                        9.5,
+                        1.0,
+                        if self.undo_toast_paused {
+                            Rgba::new(34, 197, 94, if dark { 0.38 } else { 0.34 })
+                        } else {
+                            fc.ctrl_border
+                        },
+                    );
+                    self.hits.push(HitItem {
+                        semantics: Some((s.btn_undo.to_owned(), Role::Button)),
+                        rect: r_u,
+                        act: SettingAct::Undo,
+                        is_slider: false,
+                    });
+                    left_btn_edge = r_u.x - 8.0;
+                }
+            } else if !undo_toast_active {
+                let badge_txt = if flash_saved {
+                    s.autosaved_flash
+                } else {
+                    s.live_apply_badge
+                };
+                let badge_w = (engine.measure_text_width(badge_txt, &engine.fonts.caption_left, 200.0, 24.0) + 28.0)
+                    .clamp(92.0, 204.0);
+                if left_btn_edge - badge_w >= 140.0 {
+                    let bx = left_btn_edge - badge_w;
+                    if flash_saved {
+                        fill_squircle_ctx(
+                            dc,
+                            bx,
+                            pill_y + 2.0,
+                            badge_w,
+                            26.0,
+                            13.0,
+                            Rgba::new(34, 197, 94, if dark { 0.16 } else { 0.11 }),
+                        );
+                    }
+                    fill_round_rect(dc, bx + 9.0, pill_y + 12.0, 6.0, 6.0, 3.0, Rgba::new(34, 197, 94, 0.95));
+                    draw_text(
+                        dc,
+                        badge_txt,
+                        &engine.fonts.caption_left,
+                        bx + 19.0,
+                        pill_y + 2.0,
+                        badge_w - 24.0,
+                        26.0,
+                        if flash_saved {
+                            if dark { Rgba::new(134, 239, 172, 0.96) } else { Rgba::new(21, 128, 61, 0.96) }
+                        } else {
+                            fc.ink_secondary.with_alpha(if dark { 0.62 } else { 0.56 })
+                        },
+                    );
+                    left_btn_edge = bx - 8.0;
+                }
             }
         }
 
@@ -360,7 +606,15 @@ impl SettingsWindow {
                 } else {
                     fc.nav_hover
                 };
-                fill_rect(dc, btn_rect.x, btn_rect.y, btn_rect.w, btn_rect.h, bg);
+                fill_squircle_ctx(
+                    dc,
+                    btn_rect.x + 3.0,
+                    btn_rect.y + 5.0,
+                    (btn_rect.w - 6.0).max(8.0),
+                    (btn_rect.h - 10.0).max(8.0),
+                    8.0,
+                    bg,
+                );
             }
             let fg = if st_cap != ControlVisualState::Rest && is_close {
                 Rgba::new(255, 255, 255, 0.98)
@@ -413,13 +667,13 @@ impl SettingsWindow {
             self.search_box_rect = Some(r_s);
             let st_s = Self::item_state(self.hits.len(), hovered, pressed, false);
             if st_s != ControlVisualState::Rest {
-                fill_round_rect(
+                fill_squircle_ctx(
                     dc,
                     r_s.x,
                     r_s.y,
                     r_s.w,
                     r_s.h,
-                    4.0,
+                    9.0,
                     if st_s == ControlVisualState::Pressed {
                         fc.ctrl_pressed
                     } else {
@@ -444,34 +698,31 @@ impl SettingsWindow {
                 is_slider: false,
             });
         } else {
-            let r_sb = HitRect::new(10.0, HEADER_H + 6.0, (nav_w - 20.0).max(48.0), 32.0);
+            let r_sb = HitRect::new(12.0, HEADER_H + 10.0, (nav_w - 24.0).max(48.0), 32.0);
             self.search_box_rect = Some(r_sb);
             let st_sb = Self::item_state(self.hits.len(), hovered, pressed, false);
-            let sb_bg = if self.search_focused {
-                fc.card_hover
-            } else if st_sb == ControlVisualState::Hover {
+            let sb_bg = if self.search_focused || st_sb == ControlVisualState::Hover {
                 fc.ctrl_hover
+            } else if fc.dark {
+                Rgba::new(255, 255, 255, 0.07)
             } else {
-                fc.ctrl_bg
+                Rgba::new(255, 255, 255, 0.72)
             };
-            fill_round_rect(dc, r_sb.x, r_sb.y, r_sb.w, r_sb.h, 5.0, sb_bg);
-            stroke_round_rect(
+            fill_squircle_ctx(dc, r_sb.x, r_sb.y, r_sb.w, r_sb.h, 8.0, sb_bg);
+            stroke_squircle_ctx(
                 dc,
                 r_sb.x + 0.5,
                 r_sb.y + 0.5,
                 (r_sb.w - 1.0).max(1.0),
                 (r_sb.h - 1.0).max(1.0),
-                5.0,
-                if self.search_focused { 1.4 } else { 1.0 },
+                7.5,
+                if self.search_focused { 1.5 } else { 1.0 },
                 if self.search_focused {
                     fc.accent
                 } else {
-                    fc.ctrl_border
+                    fc.card_border
                 },
             );
-            if self.search_focused {
-                fill_rect(dc, r_sb.x + 6.0, r_sb.y + r_sb.h - 2.0, (r_sb.w - 12.0).max(4.0), 2.0, fc.accent);
-            }
             draw_text(
                 dc,
                 "\u{E721}",
@@ -565,23 +816,23 @@ impl SettingsWindow {
         let nav_total_h = nav_items
             .iter()
             .enumerate()
-            .fold(12.0f32, |acc, (idx, &(_, _, _, sub))| {
-                let div = if idx == 3 || idx == 10 || idx == 14 { 6.0 } else { 0.0 };
+            .fold(8.0f32, |acc, (idx, &(_, _, _, sub))| {
+                let div = if idx == 3 || idx == 10 || idx == 14 { dm.nav_div_h } else { 0.0 };
                 let hdr_h = if !compact_nav && nav_section_hdr(idx).is_some() {
-                    22.0
+                    dm.nav_hdr_h
                 } else {
                     0.0
                 };
                 let h_item = if compact_nav {
                     26.0
                 } else if sub {
-                    31.0
+                    dm.nav_sub_h
                 } else {
-                    33.0
+                    dm.nav_item_h
                 };
-                acc + div + hdr_h + h_item + 3.0
+                acc + div + hdr_h + h_item + dm.nav_item_gap
             });
-        let nav_view_h = nav_list_bottom - nav_list_top;
+        let nav_view_h = (nav_list_bottom - nav_list_top).max(1.0);
         self.nav_content_h = nav_total_h;
         self.nav_scroll_y = self
             .nav_scroll_y
@@ -603,8 +854,8 @@ impl SettingsWindow {
         for (idx, (tb, icon, label, sub)) in nav_items.into_iter().enumerate() {
             if idx == 3 || idx == 10 || idx == 14 {
                 let pad_d = if compact_nav { 8.0 } else { 14.0 };
-                fill_rect(dc, pad_d, ny + 1.5, (nav_w - pad_d * 2.0).max(8.0), 1.0, fc.divider);
-                ny += 6.0;
+                fill_rect(dc, pad_d, ny + dm.nav_div_h * 0.4, (nav_w - pad_d * 2.0).max(8.0), 1.0, fc.divider);
+                ny += dm.nav_div_h;
             }
             if !compact_nav {
                 if let Some(hdr) = nav_section_hdr(idx) {
@@ -613,52 +864,66 @@ impl SettingsWindow {
                             dc,
                             hdr,
                             &engine.fonts.caption_bold_left,
-                            18.0,
-                            ny + 2.0,
-                            (nav_w - 28.0).max(20.0),
+                            14.0,
+                            ny + (dm.nav_hdr_h - 18.0) * 0.5,
+                            (nav_w - 24.0).max(20.0),
                             18.0,
                             fc.ink_secondary.with_alpha(0.75 * nav_label_alpha),
                         );
                     }
-                    ny += 22.0;
+                    ny += dm.nav_hdr_h;
                 }
             }
             let h_item = if compact_nav {
                 26.0
             } else if sub {
-                31.0
+                dm.nav_sub_h
             } else {
-                33.0
+                dm.nav_item_h
             };
-            let pad_x = if compact_nav { 4.0 } else { 10.0 };
+            let pad_x = if compact_nav { 6.0 } else { 10.0 };
             let r = HitRect::new(pad_x, ny, (nav_w - pad_x * 2.0).max(16.0), h_item);
             let active = tab == tb;
             let st_nav = Self::item_state(self.hits.len(), hovered, pressed, false);
             if active {
                 let bg = if st_nav == ControlVisualState::Hover {
-                    fc.ctrl_hover
+                    fc.card_hover
                 } else {
                     fc.nav_selected
                 };
-                fill_round_rect(dc, r.x, r.y, r.w, r.h, 4.0, bg);
+                fill_squircle_ctx(dc, r.x, r.y, r.w, r.h, 8.0, bg);
+                stroke_squircle_ctx(
+                    dc,
+                    r.x + 0.5,
+                    r.y + 0.5,
+                    (r.w - 1.0).max(1.0),
+                    (r.h - 1.0).max(1.0),
+                    7.5,
+                    1.0,
+                    fc.ctrl_border,
+                );
                 active_nav_rect = Some(r);
             } else if st_nav == ControlVisualState::Hover {
-                fill_round_rect(dc, r.x, r.y, r.w, r.h, 4.0, fc.nav_hover);
+                fill_squircle_ctx(dc, r.x, r.y, r.w, r.h, 8.0, fc.nav_hover);
             } else if st_nav == ControlVisualState::Pressed {
-                fill_round_rect(dc, r.x, r.y, r.w, r.h, 4.0, fc.nav_selected);
+                fill_squircle_ctx(dc, r.x, r.y, r.w, r.h, 8.0, fc.ctrl_pressed);
             }
-            let fg_ic = if active { fc.accent } else { fc.ink_secondary };
+            let fg_ic = if active {
+                fc.accent
+            } else {
+                fc.ink_primary.with_alpha(if fc.dark { 0.78 } else { 0.76 })
+            };
             let show_upd_dot = tb == SettingsTab::Updates && has_update_badge;
             if compact_nav {
-                let ix = r.x + ((r.w - 18.0) * 0.5).max(2.0);
-                draw_text(dc, icon, &engine.fonts.icon_sm, ix, r.y, 18.0, r.h, fg_ic);
+                let ix = r.x + ((r.w - 20.0) * 0.5).max(2.0);
+                draw_text(dc, icon, &engine.fonts.icon_md, ix, r.y, 20.0, r.h, fg_ic);
                 if show_upd_dot {
-                    fill_round_rect(dc, ix + 13.0, r.y + 4.0, 6.0, 6.0, 3.0, Rgba::new(34, 197, 94, 1.0));
+                    fill_round_rect(dc, ix + 15.0, r.y + 4.0, 6.0, 6.0, 3.0, Rgba::new(34, 197, 94, 1.0));
                 }
             } else {
-                let ix = if sub { r.x + 18.0 } else { r.x + 12.0 };
+                let ix = if sub { r.x + 16.0 } else { r.x + 11.0 };
                 let fg_lb = fc.ink_primary.with_alpha(fc.ink_primary.a * nav_label_alpha);
-                draw_text(dc, icon, &engine.fonts.icon_sm, ix, r.y, 18.0, r.h, fg_ic);
+                draw_text(dc, icon, &engine.fonts.icon_md, ix, r.y, 20.0, r.h, fg_ic);
                 if nav_label_alpha > 0.01 {
                     draw_text(
                         dc,
@@ -668,9 +933,9 @@ impl SettingsWindow {
                         } else {
                             &engine.fonts.body_left
                         },
-                        ix + 24.0,
+                        ix + 28.0,
                         r.y,
-                        (r.w - (ix - r.x) - if show_upd_dot { 40.0 } else { 28.0 }).max(12.0),
+                        (r.w - (ix - r.x) - if show_upd_dot { 44.0 } else { 32.0 }).max(12.0),
                         r.h,
                         fg_lb,
                     );
@@ -697,7 +962,7 @@ impl SettingsWindow {
                     is_slider: false,
                 });
             }
-            ny += h_item + 3.0;
+            ny += h_item + dm.nav_item_gap;
         }
         let nav_scroll_dy = self.nav_scroll_y - self.ui_anim.last_nav_scroll_y;
         self.ui_anim.last_nav_scroll_y = self.nav_scroll_y;
@@ -716,13 +981,25 @@ impl SettingsWindow {
                 self.ui_anim.nav_indicator_y.set_target(target_cy);
                 self.ui_anim.nav_indicator_h.set_target(base_ih);
             }
-            let stretch = (self.ui_anim.nav_indicator_y.velocity.abs() * 0.012).min(14.0);
-            let ih = (self.ui_anim.nav_indicator_h.value + stretch).max(8.0);
-            let iy = self.ui_anim.nav_indicator_y.value - ih * 0.5;
-            fill_round_rect(dc, ar.x + 2.0, iy, 3.0, ih, 1.5, fc.accent);
         }
         unsafe {
             dc.PopAxisAlignedClip();
+        }
+        if self.nav_content_h > nav_view_h {
+            let max_s = (self.nav_content_h - nav_view_h).max(1.0);
+            let sb_max = (nav_view_h - 10.0).max(4.0);
+            let sb_h = ((nav_view_h / self.nav_content_h) * nav_view_h).clamp(24.0f32.min(sb_max), sb_max);
+            let sb_y = nav_list_top + (self.nav_scroll_y / max_s) * (nav_view_h - sb_h);
+            let sb_x = (nav_w - 5.5).max(2.0);
+            fill_round_rect(
+                dc,
+                sb_x,
+                sb_y,
+                3.0,
+                sb_h,
+                1.5,
+                fc.pill_bg.with_alpha(fc.pill_bg.a * 0.85),
+            );
         }
 
         // 4. Center Workspace Stage & Page Body
@@ -841,11 +1118,22 @@ impl SettingsWindow {
             None => Self::tab_display_name(tab, s),
         };
 
-        let c_start_y = c_clip_top + if fixed_err_h > 0.0 { 10.0 } else { 22.0 } - self.center_scroll_y;
-        let mut cy = c_start_y;
+        let enter_dy = if cfg.animations_enabled {
+            (1.0 - self.ui_anim.page_enter_progress()) * 10.0
+        } else {
+            0.0
+        };
+        let c_start_y = c_clip_top + if fixed_err_h > 0.0 { 10.0 } else { dm.page_top_pad } - self.center_scroll_y;
+        let mut cy = c_start_y + enter_dy;
         let (stage_x, stage_w) = Self::compute_stage_geom(center_x, center_w, has_preview);
         let c_clip = (c_clip_top, c_clip_bottom);
         let center_hits_start = self.hits.len();
+        let header_preview_kind = if self.manager_page.is_none() && !wide_split {
+            self.live_preview_kind_for()
+        } else {
+            None
+        };
+        let header_preview_active = self.live_panel_preview;
         let ui_anim_guard = UiAnimGuard::enter(&mut self.ui_anim, cfg.animations_enabled);
         if self.manager_page.is_some() {
             let parent = Self::tab_display_name(tab, s);
@@ -853,24 +1141,100 @@ impl SettingsWindow {
                 hovered, pressed, stage_x, &mut cy, stage_w);
         }
 
-        // Header + Page Reset when single-column mode
+        // Header + Live Preview + Page Reset when single-column mode
         let show_page_reset = self.manager_page.is_none() && !wide_split && tab != SettingsTab::About;
+        let preview_active =
+            header_preview_kind.is_some() && header_preview_active == header_preview_kind;
+        let preview_lbl = if preview_active {
+            if lang == Lang::ZhCn { "预览中" } else { "Previewing" }
+        } else if lang == Lang::ZhCn {
+            "实时预览"
+        } else {
+            "Live preview"
+        };
         let rst_w = (engine.measure_text_width(s.btn_reset_page, &engine.fonts.caption_center, 130.0, 28.0) + 24.0)
             .clamp(56.0f32.min(stage_w * 0.45), 132.0f32.min(stage_w * 0.5));
+        let prev_w = if header_preview_kind.is_some() {
+            (engine.measure_text_width(preview_lbl, &engine.fonts.caption_bold_center, 130.0, 28.0) + 38.0)
+                .clamp(84.0f32.min(stage_w * 0.40), 138.0f32.min(stage_w * 0.45))
+        } else {
+            0.0
+        };
+        let header_reserved = if show_page_reset { rst_w + 8.0 } else { 0.0 }
+            + if prev_w > 0.0 { prev_w + 8.0 } else { 0.0 };
         draw_text(
             dc,
             page_title,
             &engine.fonts.title_xl,
             stage_x,
             cy,
-            if !show_page_reset {
-                stage_w
-            } else {
-                (stage_w - rst_w - 8.0).max(40.0)
-            },
+            (stage_w - header_reserved).max(40.0),
             34.0,
             fc.ink_primary,
         );
+        if header_preview_kind.is_some() {
+            let prev_right = if show_page_reset {
+                stage_x + stage_w - rst_w - 8.0
+            } else {
+                stage_x + stage_w
+            };
+            let r_prev = HitRect::new(prev_right - prev_w, cy + 2.0, prev_w, 32.0);
+            let st_prev = Self::item_state(self.hits.len(), hovered, pressed, false);
+            if preview_active {
+                fill_squircle_ctx(dc, r_prev.x, r_prev.y, r_prev.w, r_prev.h, 4.0, fc.card_active);
+                stroke_squircle_ctx(
+                    dc,
+                    r_prev.x + 0.5,
+                    r_prev.y + 0.5,
+                    (r_prev.w - 1.0).max(1.0),
+                    (r_prev.h - 1.0).max(1.0),
+                    3.5,
+                    1.0,
+                    fc.accent.with_alpha(0.55),
+                );
+            } else {
+                Self::draw_fluent_btn(dc, r_prev, 4.0, &fc, st_prev);
+            }
+            let prev_fg = if preview_active {
+                fc.accent
+            } else if st_prev != ControlVisualState::Rest {
+                fc.ink_primary
+            } else {
+                fc.ink_secondary
+            };
+            draw_text(
+                dc,
+                "\u{E890}",
+                &engine.fonts.icon_xs,
+                r_prev.x + 9.0,
+                r_prev.y,
+                14.0,
+                r_prev.h,
+                prev_fg,
+            );
+            draw_text(
+                dc,
+                preview_lbl,
+                if preview_active {
+                    &engine.fonts.caption_bold_center
+                } else {
+                    &engine.fonts.caption_center
+                },
+                r_prev.x + 22.0,
+                r_prev.y,
+                (r_prev.w - 28.0).max(20.0),
+                r_prev.h,
+                prev_fg,
+            );
+            Self::push_named_hit(
+                &mut self.hits,
+                c_clip,
+                r_prev,
+                SettingAct::ToggleLivePanelPreview,
+                preview_lbl,
+                Role::Toggle(preview_active),
+            );
+        }
         if show_page_reset {
             let r_rst = HitRect::new(stage_x + stage_w - rst_w, cy + 2.0, rst_w, 32.0);
             let st_rst = Self::item_state(self.hits.len(), hovered, pressed, false);
@@ -897,14 +1261,14 @@ impl SettingsWindow {
                 } else {
                     format!("Located setting: {loc_title}")
                 };
-                fill_round_rect(dc, stage_x, cy, stage_w, 30.0, 6.0, fc.card_active);
-                stroke_round_rect(
+                fill_squircle_ctx(dc, stage_x, cy, stage_w, 30.0, 10.0, fc.card_active);
+                stroke_squircle_ctx(
                     dc,
                     stage_x + 0.5,
                     cy + 0.5,
                     (stage_w - 1.0).max(1.0),
                     29.0,
-                    6.0,
+                    9.5,
                     1.0,
                     fc.accent.with_alpha(0.45),
                 );
@@ -932,42 +1296,106 @@ impl SettingsWindow {
             }
         }
 
-        if has_preview {
-            let stage_h = Self::compute_hero_stage_h(stage_w, hf);
-            let hero_meta = Self::draw_fluent_hero_stage(
+        let notif_sub_tab = self.notif_sub_tab;
+        let notif_preview_sample = self.notif_preview_sample;
+        let notif_preview_pinned = self.notif_preview_pinned;
+        let hero_demos = HeroPreviewDemos {
+            alert_started: self.alert_demo_started,
+            win_anim_t: self.win_anim_demo_t,
+            lang,
+        };
+        let notif_motion_t = self.notif_motion_demo_t;
+        let expanded_accordions = self.expanded_accordions.clone();
+
+        if tab == SettingsTab::Notifications && self.manager_page.is_none() {
+            Self::draw_pivot_tabs(
                 &mut self.hits,
-                &mut self.icons,
-                &self.preview_apps,
+                c_clip,
                 engine,
                 dc,
-                &pal,
                 &fc,
-                cfg,
-                s,
-                wp_snap.as_ref(),
-                tab,
-                detail_zoom,
-                stage_x,
-                cy,
-                stage_w,
-                stage_h,
-                dark,
                 hovered,
-                display_hz,
-                &preview_scales,
-                &preview_bounces,
-                preview_hover_phase,
-                &preview_hover_int,
-                active_dim_hint,
-                c_clip,
+                pressed,
+                stage_x,
+                &mut cy,
+                stage_w,
+                &[
+                    (
+                        s.notif_subtab_banner,
+                        notif_sub_tab == NotifSubTab::Banner,
+                        SettingAct::NotifSubTab(NotifSubTab::Banner),
+                    ),
+                    (
+                        s.notif_subtab_center,
+                        notif_sub_tab == NotifSubTab::Center,
+                        SettingAct::NotifSubTab(NotifSubTab::Center),
+                    ),
+                ],
             );
-            next_preview_zone = hero_meta.as_ref().map(|m| m.zone);
-            if let Some(m) = hero_meta {
-                next_preview_origin_x = m.origin_x;
-                next_preview_pitch = m.pitch;
-                next_preview_count = m.count;
+        }
+
+        if has_preview {
+            let stage_h = Self::compute_hero_stage_h(stage_w, hf);
+            if tab == SettingsTab::Notifications {
+                let notif_stage_h = (stage_h - 32.0).clamp(210.0, 360.0);
+                Self::draw_notif_hero_stage(
+                    &mut self.hits,
+                    c_clip,
+                    engine,
+                    dc,
+                    &pal,
+                    &fc,
+                    cfg,
+                    s,
+                    lang,
+                    wp_snap.as_ref(),
+                    notif_preview_sample,
+                    notif_preview_pinned,
+                    notif_motion_t,
+                    hovered,
+                    pressed,
+                    stage_x,
+                    &mut cy,
+                    stage_w,
+                    notif_stage_h,
+                );
+            } else {
+                let hero_meta = Self::draw_fluent_hero_stage(
+                    &mut self.hits,
+                    &mut self.icons,
+                    &self.preview_apps,
+                    engine,
+                    dc,
+                    &pal,
+                    &fc,
+                    cfg,
+                    s,
+                    wp_snap.as_ref(),
+                    tab,
+                    detail_zoom,
+                    hero_demos,
+                    stage_x,
+                    cy,
+                    stage_w,
+                    stage_h,
+                    dark,
+                    hovered,
+                    display_hz,
+                    &preview_scales,
+                    &preview_bounces,
+                    preview_hover_phase,
+                    &preview_hover_int,
+                    active_dim_hint,
+                    c_clip,
+                );
+                next_preview_zone = hero_meta.as_ref().map(|m| m.zone);
+                if let Some(m) = hero_meta {
+                    next_preview_origin_x = m.origin_x;
+                    next_preview_pitch = m.pitch;
+                    next_preview_count = m.count;
+                }
+                cy += stage_h + 16.0;
             }
-            cy += stage_h + 16.0;
 
             match tab {
                 SettingsTab::Material => {
@@ -979,6 +1407,7 @@ impl SettingsWindow {
                         &fc,
                         cfg,
                         s,
+                        wp_snap.as_ref(),
                         hovered,
                         pressed,
                         dragging_slider,
@@ -996,6 +1425,7 @@ impl SettingsWindow {
                         &fc,
                         cfg,
                         s,
+                        lang,
                         hovered,
                         pressed,
                         dragging_slider,
@@ -1025,6 +1455,7 @@ impl SettingsWindow {
                     lang,
                     &monitors,
                     &running_exes,
+                    &expanded_accordions,
                     hovered,
                     pressed,
                     dragging_slider,
@@ -1069,8 +1500,10 @@ impl SettingsWindow {
                 &self.ime_profiles_cache,
                 &mut self.ime_icons,
                 self.ime_feedback.as_ref(),
+                self.ime_restarting.load(Ordering::Acquire),
                 reorder_drag.as_ref(),
                 &mut self.reorder_list_meta,
+                &expanded_accordions,
                 hovered,
                 pressed,
                 dragging_slider,
@@ -1121,7 +1554,7 @@ impl SettingsWindow {
             let i_clip_top = HEADER_H;
             let i_clip_bottom = close_layout
                 .map(|l| (l.card.y - 6.0).max(i_clip_top + 1.0))
-                .unwrap_or(hf);
+                .unwrap_or((hf - 6.0).max(i_clip_top + 1.0));
             let i_view_h_pre = (i_clip_bottom - i_clip_top).max(1.0);
             if self.inspector_content_h > 0.0 {
                 self.inspector_scroll_y = self
@@ -1143,15 +1576,16 @@ impl SettingsWindow {
                 );
             }
 
-            let ix = insp_x + 20.0;
-            let iw = insp_w - 40.0;
-            let i_start_y = HEADER_H + 18.0 - self.inspector_scroll_y;
+            let ix = insp_x + dm.insp_pad_x;
+            let iw = (insp_w - dm.insp_pad_x * 2.0).max(120.0);
+            let i_start_y = HEADER_H + dm.insp_pad_x - self.inspector_scroll_y;
             let mut iy = i_start_y;
             let insp_hits_start = self.hits.len();
 
+            let insp_hdr = if lang == Lang::ZhCn { "参数调整" } else { "Inspector" };
             draw_text(
                 dc,
-                page_title,
+                insp_hdr,
                 &engine.fonts.caption_bold_left,
                 ix,
                 iy + 2.0,
@@ -1163,19 +1597,19 @@ impl SettingsWindow {
             let st_rst = Self::item_state(self.hits.len(), hovered, pressed, false);
             let tab_mod = Self::is_tab_modified(tab, cfg, &def_cfg);
             if st_rst != ControlVisualState::Rest || tab_mod {
-                fill_round_rect(
+                fill_squircle_ctx(
                     dc,
                     r_rst.x,
                     r_rst.y,
                     r_rst.w,
                     r_rst.h,
-                    4.0,
+                    9.0,
                     if st_rst == ControlVisualState::Hover {
                         fc.ctrl_hover
                     } else if st_rst == ControlVisualState::Pressed {
                         fc.ctrl_pressed
                     } else {
-                        fc.card_active
+                        fc.seg_track
                     },
                 );
             }
@@ -1187,8 +1621,10 @@ impl SettingsWindow {
                 r_rst.y,
                 r_rst.w,
                 r_rst.h,
-                if tab_mod || st_rst != ControlVisualState::Rest {
+                if st_rst != ControlVisualState::Rest {
                     fc.accent
+                } else if tab_mod {
+                    fc.ink_primary
                 } else {
                     fc.ink_secondary
                 },
@@ -1209,6 +1645,7 @@ impl SettingsWindow {
                 lang,
                 &monitors,
                 &running_exes,
+                &expanded_accordions,
                 hovered,
                 pressed,
                 dragging_slider,
@@ -1236,7 +1673,7 @@ impl SettingsWindow {
                 let sb_max = (i_view_h - 10.0).max(4.0);
                 let sb_h = ((i_view_h / self.inspector_content_h) * i_view_h).clamp(28.0f32.min(sb_max), sb_max);
                 let sb_y = i_clip_top + (self.inspector_scroll_y / max_s) * (i_view_h - sb_h);
-                fill_round_rect(dc, wf - 5.5, sb_y, 3.0, sb_h, 1.5, fc.pill_bg);
+                fill_round_rect(dc, (wf - 5.5).max(insp_x + 2.0), sb_y, 3.0, sb_h, 1.5, fc.pill_bg);
             }
         }
 
@@ -1412,18 +1849,18 @@ impl SettingsWindow {
                 (if fc.dark { 0.85 } else { 0.45 }) * p,
             );
             let menu_bg = if fc.dark {
-                Rgba::new(38, 40, 47, alpha_mul)
+                Rgba::new(36, 38, 46, alpha_mul)
             } else {
                 Rgba::new(255, 255, 255, alpha_mul)
             };
-            fill_round_rect(dc, pop_r.x, vis_y, pop_r.w, vis_h, 8.0, menu_bg);
-            stroke_round_rect(
+            fill_squircle_ctx(dc, pop_r.x, vis_y, pop_r.w, vis_h, 12.0, menu_bg);
+            stroke_squircle_ctx(
                 dc,
                 pop_r.x + 0.5,
                 vis_y + 0.5,
                 pop_r.w - 1.0,
                 (vis_h - 1.0).max(1.0),
-                8.0,
+                11.5,
                 1.0,
                 fc.ctrl_border.with_alpha(fc.ctrl_border.a * alpha_mul),
             );
@@ -1449,11 +1886,11 @@ impl SettingsWindow {
                     ControlVisualState::Rest
                 };
                 if st == ControlVisualState::Hover {
-                    fill_round_rect(dc, row_r.x, row_r.y, row_r.w, row_r.h, 4.0, fc.nav_hover.with_alpha(fc.nav_hover.a * alpha_mul));
+                    fill_squircle_ctx(dc, row_r.x, row_r.y, row_r.w, row_r.h, 8.0, fc.nav_hover.with_alpha(fc.nav_hover.a * alpha_mul));
                 } else if st == ControlVisualState::Pressed {
-                    fill_round_rect(dc, row_r.x, row_r.y, row_r.w, row_r.h, 4.0, fc.ctrl_pressed.with_alpha(fc.ctrl_pressed.a * alpha_mul));
+                    fill_squircle_ctx(dc, row_r.x, row_r.y, row_r.w, row_r.h, 8.0, fc.ctrl_pressed.with_alpha(fc.ctrl_pressed.a * alpha_mul));
                 } else if opt.selected {
-                    fill_round_rect(dc, row_r.x, row_r.y, row_r.w, row_r.h, 4.0, fc.card_active.with_alpha(fc.card_active.a * alpha_mul));
+                    fill_squircle_ctx(dc, row_r.x, row_r.y, row_r.w, row_r.h, 8.0, fc.card_active.with_alpha(fc.card_active.a * alpha_mul));
                 }
                 if opt.selected {
                     let ih = 16.0f32.min((row_r.h - 8.0).max(10.0));

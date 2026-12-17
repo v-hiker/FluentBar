@@ -1150,15 +1150,19 @@ impl TaskViewFlyout {
                     10.0,
                     card_bg,
                 );
-                let rim = if is_sel || is_hov || is_drag_src { pal.accent } else { pal.border };
+                let rim = if is_sel || is_hov || is_drag_src {
+                    pal.accent.with_alpha(0.72)
+                } else {
+                    pal.border
+                };
                 stroke_round_rect(
                     dc,
                     c.card_rect.x + 0.5,
                     c.card_rect.y + 0.5,
                     c.card_rect.w - 1.0,
                     c.card_rect.h - 1.0,
-                    10.0,
-                    if is_sel || is_hov || is_drag_src { 1.8 } else { 1.0 },
+                    crate::flyouts::ui::RADIUS_CARD,
+                    if is_sel || is_hov || is_drag_src { 1.35 } else { 1.0 },
                     rim,
                 );
 

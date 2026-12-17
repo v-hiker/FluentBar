@@ -128,10 +128,20 @@ pub(super) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         icon: "\u{E945}",
         title_zh: "任务栏与托盘消息提醒",
         title_en: "Taskbar & Tray Message Alerts",
-        desc_zh: "分别设置任务栏应用底色高亮/跳动与托盘图标原生闪烁",
-        desc_en: "Configure taskbar app highlight/bounce and tray native blink separately",
-        keywords: "notification attention tray highlight blink bounce 消息 提醒 托盘 底色 高亮 闪烁 跳动",
+        desc_zh: "分别设置任务栏消息提醒动效与风格（底光泛晕 / 柔和底板 / 角标红点）及托盘图标提醒",
+        desc_en: "Configure taskbar alert motion, visual style (Bottom Glow / Soft Plate / Corner Badge), and tray alerts",
+        keywords: "notification attention tray highlight blink breathe breathing bounce glow soft plate badge style 消息 提醒 托盘 底色 高亮 闪烁 呼吸 柔和 跳动 底光 泛晕 底板 角标 红点 风格",
         scroll_bottom: true,
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Interaction,
+        icon: "\u{E7C4}",
+        title_zh: "多窗口应用图标左键行为",
+        title_en: "Multi-Window App Left-Click Behavior",
+        desc_zh: "设置点击含多个窗口的应用图标时的操作（智能切回+缩略图 / 展开缩略图 / 顺序循环）与 Ctrl 循环",
+        desc_en: "Configure grouped multi-window left-click action (smart switch, thumbnails, or cycle)",
+        keywords: "multi window left click lbutton group cycle smart toggle thumbnails ctrl 多窗口 应用 左键 分组 智能切回 循环",
+        scroll_bottom: false,
     },
     SettingsSearchEntry {
         tab: SettingsTab::Interaction,
@@ -216,12 +226,22 @@ pub(super) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Notifications,
         icon: "\u{EA8F}",
-        title_zh: "勿扰模式、通知角标样式、分组与历史保留上限",
-        title_en: "Do Not Disturb, Notification Badge, Grouping & History Limit",
-        desc_zh: "配置任务栏通知角标样式、面板宽度、按应用聚合、预览图片及历史通知保留条数",
-        desc_en: "Configure badge style, panel width, grouping, card images, and history retention limit",
-        keywords: "notification dnd badge dot width group image history limit retention 通知 勿扰 角标 圆点 宽度 分组 聚合 图片 历史 保留 上限 条数",
+        title_zh: "悬浮弹窗主题样式、灵动岛与验证码复制",
+        title_en: "Banner Theme, Dynamic Island & Custom Style",
+        desc_zh: "切换 Fluent 液态玻璃 / 灵动岛 / 极简药丸预设、弹出位置与屏幕、莫奈取色、OTP 验证码复制及桌面试看",
+        desc_en: "Customize Fluent Glass, Dynamic Island or Compact Pill banners, position, Monet colors, OTP copy & live desktop preview",
+        keywords: "notification toast island dynamic banner theme monet color otp copy squircle preview 通知 弹窗 灵动岛 主题 自定义 莫奈 取色 验证码 样式 桌面试看",
         scroll_bottom: false,
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Notifications,
+        icon: "\u{E708}",
+        title_zh: "系统通知接管、拦截方式、提示音预设与通知中心",
+        title_en: "Takeover Interception, Sound Presets, DND & Notification Center",
+        desc_zh: "配置系统弹窗接管、专注助手/高DPI隐藏、全屏副屏避让、内置提示音与自定义 WAV、勿扰、角标及历史条数",
+        desc_en: "Configure toast takeover, Focus Assist / high-DPI hide, fullscreen redirect, sound presets or custom WAV, DND, badge & history",
+        keywords: "notification takeover dnd center badge width group image history sound chime wav custom preset fullscreen redirect other screen hdr 通知 接管 拦截 专注助手 勿扰 角标 提示音 音效 自定义 试听 全屏 副屏 避让 面板 宽度 分组 历史",
+        scroll_bottom: true,
     },
     SettingsSearchEntry {
         tab: SettingsTab::Monitor,
@@ -236,31 +256,31 @@ pub(super) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Ime,
         icon: "\u{E775}",
-        title_zh: "输入法管理、默认输入法与语言栏",
-        title_en: "IME Manager, Default IME & Language Bar",
-        desc_zh: "启用/禁用输入法、一键设置系统默认输入法并显示语言栏",
-        desc_en: "Enable/disable IMEs, set Windows default IME and toggle language bar",
-        keywords: "ime input method default override langbar mrsrf 默认 输入法 语言栏 启用 禁用",
+        title_zh: "输入法管理、重启输入法与语言栏",
+        title_en: "IME Manager, Restart IME & Language Bar",
+        desc_zh: "独立控制启用状态与 Win+Space 显示、重启卡死的输入法/系统输入服务、设置默认输入法",
+        desc_en: "Separate enable vs Win+Space visibility, restart stuck IMEs or ctfmon, and set default IME",
+        keywords: "ime input method default override langbar restart ctfmon win+space hide 默认 输入法 语言栏 启用 禁用 重启 隐藏",
         scroll_bottom: false,
     },
     SettingsSearchEntry {
         tab: SettingsTab::Ime,
         icon: "\u{E8AB}",
-        title_zh: "Win+Space 输入法切换顺序",
-        title_en: "Win+Space Input Method Order",
-        desc_zh: "固定输入法切换面板与菜单排列顺序，支持拖动左侧抓手调整排列顺序",
-        desc_en: "Keep a fixed Win+Space cycle order and drag handles to reorder",
-        keywords: "ime order win space sort sequence drag 输入法 顺序 排序 固定 切换 拖动",
+        title_zh: "Win+Space 输入法切换顺序与显示",
+        title_en: "Win+Space Input Method Order & Visibility",
+        desc_zh: "固定输入法切换顺序，单独控制是否在 Win+Space 切换面板中显示",
+        desc_en: "Keep a fixed Win+Space order and toggle per-IME visibility in Win+Space",
+        keywords: "ime order win space sort sequence drag hide show 输入法 顺序 排序 固定 切换 拖动 隐藏 显示",
         scroll_bottom: true,
     },
     SettingsSearchEntry {
         tab: SettingsTab::AutoHide,
         icon: "\u{E740}",
-        title_zh: "全屏避让、自动隐藏与边缘触发热区",
-        title_en: "Auto-Hide, Fullscreen Avoidance & Hotzone",
-        desc_zh: "配置全屏自动躲避、边缘呼出像素厚度、延迟与排除应用",
-        desc_en: "Fullscreen hide, edge trigger thickness, delays and exclusions",
-        keywords: "autohide auto hide fullscreen edge trigger delay exclude 自动隐藏 全屏 热区 延迟",
+        title_zh: "全屏避让、智能避让、游戏模式与远控兼容",
+        title_en: "Auto-Hide, Smart Dodge, Game Mode & Remote Compat",
+        desc_zh: "配置窗口遮挡智能避让、最大化外观切换、全屏暂停键盘钩子与 RDP/RustDesk/UU 远控兼容",
+        desc_en: "Smart window dodge, maximized bar appearance, fullscreen game hook suspension and remote session fallback",
+        keywords: "autohide auto hide dodge maximized fullscreen game hook remote rdp rustdesk uuremote todesk edge trigger delay exclude 自动隐藏 智能避让 遮挡 最大化 全屏 游戏 钩子 远控 远程",
         scroll_bottom: false,
     },
     SettingsSearchEntry {
@@ -301,6 +321,16 @@ pub(super) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         desc_zh: "切换中文/English、提权、隐藏原生任务栏与开机启动",
         desc_en: "Switch UI language, elevation, hide native bar and autostart",
         keywords: "language chinese english admin uipi autostart hide native 语言 管理员 开机自启 隐藏原生",
+        scroll_bottom: false,
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::System,
+        icon: "\u{E8A1}",
+        title_zh: "界面排布密度与留白",
+        title_en: "Layout Density & Spacing",
+        desc_zh: "切换紧凑、舒适或宽松的设置界面导航与卡片间距",
+        desc_en: "Adjust compact, comfortable or spacious navigation and card spacing",
+        keywords: "layout density spacing compact comfortable spacious 界面排布密度 间距 宽松 紧凑 舒适 布局",
         scroll_bottom: false,
     },
     SettingsSearchEntry {
@@ -534,6 +564,20 @@ impl SettingsWindow {
             self.refresh_ime_profiles_cache(cfg);
             self.ime_feedback = None;
         }
+        if tab == SettingsTab::Notifications {
+            self.notif_sub_tab = if scroll_bottom {
+                NotifSubTab::Center
+            } else {
+                NotifSubTab::Banner
+            };
+        }
+        if self.live_panel_preview != self.live_preview_kind_for() {
+            self.live_panel_preview = None;
+        }
+        self.ui_anim.trigger_page_enter(cfg.animations_enabled);
+        if cfg.animations_enabled {
+            self.ensure_anim_timer();
+        }
         if tab == SettingsTab::Updates {
             self.maybe_auto_check_updates(cfg);
         }
@@ -543,7 +587,7 @@ impl SettingsWindow {
                 let _ = SetTimer(self.hwnd, TIMER_FLASH, 3100, None);
             }
         }
-        self.pending_scroll_bottom = scroll_bottom;
+        self.pending_scroll_bottom = scroll_bottom && tab != SettingsTab::Notifications;
         if self.visible {
             self.render_and_present(engine, cfg);
             if self.pending_scroll_bottom {

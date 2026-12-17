@@ -20,7 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
 
-use crate::config::{BackdropMaterial, BarEdge, Config, NotificationIconEffect};
+use crate::config::{
+    BackdropMaterial, BarEdge, Config, NotificationIconEffect, TaskbarAlertStyle,
+};
 use crate::i18n::Lang;
 use crate::native::{
     enter_wndproc_lock, frame_interval_ms, to_wide, try_enter_wndproc_lock,
@@ -32,7 +34,10 @@ use crate::render::{
     DCompSurface, HitRect, PopupBackdrop, RenderEngine, ThemePalette,
 };
 use crate::taskbar::{IconCache, TaskbarEntry};
-use super::attention::{AttentionFrame, AttentionPulses};
+use super::attention::{
+    draw_taskbar_attention_badge, draw_taskbar_attention_glow_horizontal, AttentionFrame,
+    AttentionPulses,
+};
 use super::tray::HwndGuard;
 
 pub const WM_APP_APP_OVERFLOW_ACTION: u32 = WM_APP + 22;
@@ -52,6 +57,7 @@ pub enum AppOverflowAction {
         entry: TaskbarEntry,
         icon_screen_rect: RECT,
         shift: bool,
+        ctrl: bool,
         run_as_admin: bool,
     },
     LaunchNewInstance(TaskbarEntry),
@@ -79,6 +85,7 @@ pub struct AppOverflowPopup {
     entries: Vec<TaskbarEntry>,
     attention: AttentionPulses,
     attention_effect: NotificationIconEffect,
+    attention_style: TaskbarAlertStyle,
     attention_animations_enabled: bool,
     attention_animating: bool,
     hit_items: Vec<(HitRect, TaskbarEntry)>,
@@ -101,6 +108,7 @@ pub struct AppOverflowPopup {
     glass_highlight: f32,
     lang: Lang,
     pal: ThemePalette,
+    sampled_backdrop_luma: Option<f32>,
     refresh_hz: u32,
     scroll_y: f32,
     max_scroll: f32,
@@ -167,6 +175,7 @@ impl AppOverflowPopup {
                 entries: Vec::new(),
                 attention: AttentionPulses::default(),
                 attention_effect: NotificationIconEffect::Flash,
+                attention_style: TaskbarAlertStyle::Glow,
                 attention_animations_enabled: true,
                 attention_animating: false,
                 hit_items: Vec::new(),
@@ -189,6 +198,7 @@ impl AppOverflowPopup {
                 glass_highlight: 0.80,
                 lang: Lang::ZhCn,
                 pal: ThemePalette::for_mode(true, 0.78, BackdropMaterial::LiquidGlass),
+                sampled_backdrop_luma: None,
                 refresh_hz: 60,
                 scroll_y: 0.0,
                 max_scroll: 0.0,
@@ -245,10 +255,12 @@ impl AppOverflowPopup {
         let dir = match self.edge {
             BarEdge::Top => -1.0,
             BarEdge::Bottom => 1.0,
+            BarEdge::Left | BarEdge::Right => 0.0,
         };
         let py = match self.edge {
             BarEdge::Top => 0.0,
             BarEdge::Bottom => 1.0,
+            BarEdge::Left | BarEdge::Right => 0.5,
         };
         let dy = prog * 5.0 * self.scale * dir;
         self.surface
@@ -320,20 +332,82 @@ impl AppOverflowPopup {
         (w, h, cols, rows, view_h)
     }
 
+    fn compute_popup_pos(&self, w_px: i32, h_px: i32, sc: f32) -> (i32, i32) {
+        let mon_bounds = self.last_mon.as_ref().map(|m| m.work_area()).unwrap_or(RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        });
+        let wa_w_px = (mon_bounds.right - mon_bounds.left).max(0);
+        let wa_h_px = (mon_bounds.bottom - mon_bounds.top).max(0);
+        let pad_x = (((wa_w_px as f32 / 6.0).clamp(0.0, 8.0 * sc)).round() as i32)
+            .min((wa_w_px - w_px).max(0) / 2);
+        let pad_y = (((wa_h_px as f32 / 6.0).clamp(0.0, 8.0 * sc)).round() as i32)
+            .min((wa_h_px - h_px).max(0) / 2);
+        match self.edge {
+            BarEdge::Top => (
+                (self.last_anchor_x - w_px / 2)
+                    .clamp(mon_bounds.left + pad_x, (mon_bounds.right - w_px - pad_x).max(mon_bounds.left + pad_x)),
+                (self.last_anchor_y + pad_y)
+                    .clamp(mon_bounds.top + pad_y, (mon_bounds.bottom - h_px - pad_y).max(mon_bounds.top + pad_y)),
+            ),
+            BarEdge::Bottom => (
+                (self.last_anchor_x - w_px / 2)
+                    .clamp(mon_bounds.left + pad_x, (mon_bounds.right - w_px - pad_x).max(mon_bounds.left + pad_x)),
+                (self.last_anchor_y - h_px - pad_y)
+                    .clamp(mon_bounds.top + pad_y, (mon_bounds.bottom - h_px - pad_y).max(mon_bounds.top + pad_y)),
+            ),
+            BarEdge::Left => (
+                (self.last_anchor_x + pad_x)
+                    .clamp(mon_bounds.left + pad_x, (mon_bounds.right - w_px - pad_x).max(mon_bounds.left + pad_x)),
+                (self.last_anchor_y - h_px / 2)
+                    .clamp(mon_bounds.top + pad_y, (mon_bounds.bottom - h_px - pad_y).max(mon_bounds.top + pad_y)),
+            ),
+            BarEdge::Right => (
+                (self.last_anchor_x - w_px - pad_x)
+                    .clamp(mon_bounds.left + pad_x, (mon_bounds.right - w_px - pad_x).max(mon_bounds.left + pad_x)),
+                (self.last_anchor_y - h_px / 2)
+                    .clamp(mon_bounds.top + pad_y, (mon_bounds.bottom - h_px - pad_y).max(mon_bounds.top + pad_y)),
+            ),
+        }
+    }
+
+    fn apply_adaptive_theme(&mut self, cfg: &Config, sample_if_hidden: bool) {
+        if sample_if_hidden && !self.visible {
+            if matches!(
+                self.material,
+                BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic
+            ) {
+                let (w_log, h_log, _, _, _) = self.grid_dims();
+                let sc = self.scale;
+                let w_px = (w_log as f32 * sc).round() as i32;
+                let h_px = (h_log as f32 * sc).round() as i32;
+                let (px, py) = self.compute_popup_pos(w_px, h_px, sc);
+                self.sampled_backdrop_luma =
+                    crate::render::sample_live_rect_luma(px, py, w_px, h_px);
+            } else {
+                self.sampled_backdrop_luma = None;
+            }
+        }
+        self.dark = crate::render::resolve_flyout_dark_mode(cfg, self.sampled_backdrop_luma);
+        self.pal = ThemePalette::for_flyout_with_dark(cfg, self.dark);
+    }
+
     pub fn invalidate_backdrop(&mut self) {
         let _lock = enter_wndproc_lock(&APP_OVERFLOW_LOCK);
         self.backdrop.invalidate();
     }
 
     pub fn refresh_theme_if_visible(&mut self, cfg: &Config) {
-        self.dark = cfg.is_dark();
         self.opacity = cfg.effective_flyout_glass_opacity();
         self.material = cfg.effective_flyout_material();
         self.glass_blur = cfg.effective_flyout_glass_blur();
         self.liquid_specular = cfg.liquid_specular;
         self.glass_highlight = cfg.dock_highlight_strength;
+        self.attention_style = cfg.taskbar_alert_style;
         self.lang = Lang::resolve(cfg.language);
-        self.pal = ThemePalette::for_flyout(cfg);
+        self.apply_adaptive_theme(cfg, false);
         if self.visible {
             {
                 let _lock = enter_wndproc_lock(&APP_OVERFLOW_LOCK);
@@ -373,14 +447,14 @@ impl AppOverflowPopup {
         self.scale = mon.scale();
         self.refresh_hz = mon.refresh_hz;
         self.edge = cfg.bar_edge;
-        self.dark = cfg.is_dark();
         self.opacity = cfg.effective_flyout_glass_opacity();
         self.material = cfg.effective_flyout_material();
         self.glass_blur = cfg.effective_flyout_glass_blur();
         self.liquid_specular = cfg.liquid_specular;
         self.glass_highlight = cfg.dock_highlight_strength;
+        self.attention_style = cfg.taskbar_alert_style;
         self.lang = Lang::resolve(cfg.language);
-        self.pal = ThemePalette::for_flyout(cfg);
+        self.apply_adaptive_theme(cfg, true);
         self.hovered = None;
         self.pressed = None;
         self.scroll_y = 0.0;
@@ -421,9 +495,11 @@ impl AppOverflowPopup {
         &mut self,
         pulses: &AttentionPulses,
         effect: NotificationIconEffect,
+        style: TaskbarAlertStyle,
         animations_enabled: bool,
     ) -> bool {
         let was_animating = self.attention_animating;
+        let prev_style = self.attention_style;
         let needs_reset = !self.attention.is_empty();
         if !self.visible {
             self.attention.clear();
@@ -431,10 +507,12 @@ impl AppOverflowPopup {
             return false;
         }
         if !needs_reset && pulses.is_empty() {
+            self.attention_style = style;
             self.attention_animating = false;
             return false;
         }
         self.attention_effect = effect;
+        self.attention_style = style;
         self.attention_animations_enabled = animations_enabled;
         self.attention = pulses.for_keys(self.entries.iter().map(|entry| entry.key.as_str()));
         let active = effect != NotificationIconEffect::Off && !self.attention.is_empty();
@@ -450,7 +528,7 @@ impl AppOverflowPopup {
                     .needs_vsync_for_taskbar(&entry.key, effect, animations_enabled, now)
             });
         self.attention_animating = wave_active;
-        if wave_active || was_animating || (needs_reset && !active) {
+        if wave_active || was_animating || (needs_reset && !active) || (style != prev_style && active) {
             let _ = self.redraw(false, false);
         }
         vsync_needed
@@ -546,11 +624,15 @@ impl AppOverflowPopup {
                 let force_highlight = !entry.any_active && entry.any_flashing;
                 let attention = AttentionFrame::for_taskbar(
                     self.attention_effect,
+                    self.attention_style,
                     motion,
                     force_highlight,
                     self.dark,
                     self.attention_animations_enabled,
                 );
+                if let Some(glow) = attention.glow_color {
+                    draw_taskbar_attention_glow_horizontal(dc, ix, iy, CELL_W, CELL_H, 8.0, false, glow);
+                }
                 if attention.plate_fill.a > 0.0 {
                     fill_round_rect(dc, ix, iy, CELL_W, CELL_H, 8.0, attention.plate_fill);
                 }
@@ -582,6 +664,17 @@ impl AppOverflowPopup {
                     draw_bitmap_alpha(dc, &bmp, dst, attention.opacity);
                 } else {
                     fill_round_rect(dc, dst.left, dst.top, isz, isz, 6.0, pal.accent.with_alpha(attention.opacity));
+                }
+                if let Some(badge_col) = attention.badge_color {
+                    draw_taskbar_attention_badge(
+                        dc,
+                        dst.right,
+                        dst.top,
+                        isz,
+                        badge_col,
+                        self.dark,
+                        attention.pulse,
+                    );
                 }
 
                 if entry.is_running() {
@@ -687,30 +780,7 @@ impl AppOverflowPopup {
             self.apply_pop_transform();
             let _ = self.surface.commit_transform();
             self.backdrop.commit_sync();
-            let mon_bounds = self.last_mon.as_ref().map(|m| m.work_area()).unwrap_or(RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            });
-            let wa_w_px = (mon_bounds.right - mon_bounds.left).max(0);
-            let wa_h_px = (mon_bounds.bottom - mon_bounds.top).max(0);
-            let pad_x = (((wa_w_px as f32 / 6.0).clamp(0.0, 8.0 * sc)).round() as i32)
-                .min((wa_w_px - w_px).max(0) / 2);
-            let pad_y = (((wa_h_px as f32 / 6.0).clamp(0.0, 8.0 * sc)).round() as i32)
-                .min((wa_h_px - h_px).max(0) / 2);
-            let px = (self.last_anchor_x - w_px / 2)
-                .clamp(mon_bounds.left + pad_x, (mon_bounds.right - w_px - pad_x).max(mon_bounds.left + pad_x));
-            let py = match self.edge {
-                BarEdge::Top => (self.last_anchor_y + pad_y).clamp(
-                    mon_bounds.top + pad_y,
-                    (mon_bounds.bottom - h_px - pad_y).max(mon_bounds.top + pad_y),
-                ),
-                BarEdge::Bottom => (self.last_anchor_y - h_px - pad_y).clamp(
-                    mon_bounds.top + pad_y,
-                    (mon_bounds.bottom - h_px - pad_y).max(mon_bounds.top + pad_y),
-                ),
-            };
+            let (px, py) = self.compute_popup_pos(w_px, h_px, sc);
             let _lock = enter_wndproc_lock(&APP_OVERFLOW_LOCK);
             unsafe {
                 let _ = SetWindowPos(
@@ -733,6 +803,7 @@ impl AppOverflowPopup {
     pub fn hide(&mut self) {
         self.stop_anim_timer();
         self.tracking_mouse = false;
+        self.sampled_backdrop_luma = None;
         if self.visible {
             self.visible = false;
             self.owner_bar_idx = None;
@@ -927,6 +998,7 @@ unsafe extern "system" fn app_overflow_wndproc(
                         entry,
                         icon_screen_rect,
                         shift,
+                        ctrl,
                         run_as_admin,
                     });
                     return LRESULT(0);

@@ -291,16 +291,38 @@ impl QuickSettingsFlyout {
                 AudioSubChevron => s.audio_outputs_title.into(),
                 AddTileBtn => s.qs_add_tile.into(),
                 FooterFluentSettings => s.open_fluent_settings.into(),
+                FooterPeripherals => tr("外设与电量", "Devices & Battery").into(),
                 FooterResetTiles => s.qs_reset_tiles.into(),
                 FooterDoneEdit => s.qs_done.into(),
                 FooterEditMode => tr("编辑快捷设置", "Edit quick settings").into(),
                 FooterWinSettings => tr("Windows 设置", "Windows Settings").into(),
                 SubBack => tr("返回", "Back").into(),
-                BtRefresh | AudioRefresh => s.refresh.into(),
+                WifiTab(i) => {
+                    let tab = if *i == 0 { WifiSubTab::Available } else { WifiSubTab::Known };
+                    role = Role::Toggle(self.wifi_tab == tab);
+                    match i {
+                        0 => tr("可用网络", "Available").into(),
+                        _ => tr("已知网络", "Known").into(),
+                    }
+                }
+                AudioTab(i) => {
+                    let tab = match i {
+                        0 => AudioSubTab::Output,
+                        1 => AudioSubTab::Input,
+                        _ => AudioSubTab::Apps,
+                    };
+                    role = Role::Toggle(self.audio_tab == tab);
+                    match i {
+                        0 => tr("输出", "Output").into(),
+                        1 => tr("输入", "Input").into(),
+                        _ => tr("应用混音", "Apps").into(),
+                    }
+                }
+                BtRefresh | AudioRefresh | PeripheralsRefresh => s.refresh.into(),
                 WifiScan => s.wifi_scan.into(),
                 WifiMoreSettings => s.open_wifi_settings.into(),
                 AudioMoreSettings => s.audio_more_settings.into(),
-                BtMoreSettings => s.open_bt_settings.into(),
+                BtMoreSettings | PeripheralsMoreSettings => s.open_bt_settings.into(),
                 A11yMoreSettings => s.a11y_more.into(),
                 ProjMoreSettings => s.proj_more_display.into(),
                 ProjOption(i) => {
@@ -536,6 +558,7 @@ mod tests {
             unsafe fn callback(_: usize, _event: PopupEvent) {}
             let mut qs = QuickSettingsFlyout::new(&engine, 0, callback).unwrap();
             qs.page = QsPage::Audio;
+            qs.audio_tab = AudioSubTab::Apps;
             let cfg = Config {
                 language: LanguagePref::ZhCn,
                 ..Default::default()
@@ -584,7 +607,132 @@ mod tests {
                 .ui
                 .hits
                 .iter()
+                .any(|h| matches!(h.id, QsControlId::AudioTab(0))));
+            assert!(qs
+                .ui
+                .hits
+                .iter()
                 .any(|h| matches!(h.id, QsControlId::SavedAppRemove(_))));
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn bluetooth_scan_and_busy_states_do_not_shift_rows_and_wifi_auto_connect_aligns_with_text() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        {
+            use crate::services::{BluetoothDeviceInfo, WifiNetworkInfo};
+
+            let engine = RenderEngine::new().unwrap();
+            unsafe fn callback(_: usize, _event: PopupEvent) {}
+            let mut qs = QuickSettingsFlyout::new(&engine, 0, callback).unwrap();
+            let cfg = Config::default();
+
+            // 1. Bluetooth scan & busy states must keep device row Y and content_h invariant
+            qs.page = QsPage::Bluetooth;
+            let mut sys_bt = SystemState {
+                bt_enabled: true,
+                bt_scanning: false,
+                bt_devices: vec![
+                    BluetoothDeviceInfo {
+                        address: 1,
+                        name: "Headphones".into(),
+                        connected: false,
+                        is_audio: true,
+                        device_class: 0,
+                        battery: Some(80),
+                        busy: false,
+                        container_id: String::new(),
+                        audio_connected: false,
+                        has_music: false,
+                        has_voice: false,
+                        busy_connecting: false,
+                    },
+                    BluetoothDeviceInfo {
+                        address: 2,
+                        name: "Mouse".into(),
+                        connected: true,
+                        is_audio: false,
+                        device_class: 0,
+                        battery: Some(60),
+                        busy: false,
+                        container_id: String::new(),
+                        audio_connected: false,
+                        has_music: false,
+                        has_voice: false,
+                        busy_connecting: false,
+                    },
+                ],
+                ..Default::default()
+            };
+            qs.render(&engine, &cfg, &sys_bt);
+            let y_idle = qs
+                .ui
+                .hits
+                .iter()
+                .find(|h| matches!(h.id, QsControlId::BtDeviceRow(2)))
+                .unwrap()
+                .rect
+                .y;
+            let h_idle = qs.content_h;
+
+            sys_bt.bt_scanning = true;
+            sys_bt.bt_devices[0].busy = true;
+            sys_bt.bt_devices[0].busy_connecting = true;
+            qs.render(&engine, &cfg, &sys_bt);
+            let y_scan = qs
+                .ui
+                .hits
+                .iter()
+                .find(|h| matches!(h.id, QsControlId::BtDeviceRow(2)))
+                .unwrap()
+                .rect
+                .y;
+            let h_scan = qs.content_h;
+
+            assert_eq!(y_idle, y_scan);
+            assert_eq!(h_idle, h_scan);
+
+            // 2. Wi-Fi expanded card's AutoConnect checkbox aligns flush with text column (card.x + 48)
+            qs.page = QsPage::Wifi;
+            qs.wifi_tab = WifiSubTab::Available;
+            qs.wifi_expanded = Some(WifiExpandedTarget::Network("HomeWiFi".into()));
+            let sys_wifi = SystemState {
+                wifi_enabled: true,
+                wifi_networks: vec![WifiNetworkInfo {
+                    ssid: "HomeWiFi".into(),
+                    signal: 90,
+                    secured: true,
+                    connected: false,
+                    is_saved: true,
+                    auto_connect: true,
+                    profile_name: "HomeWiFi".into(),
+                    auth_algo: 0,
+                    cipher_algo: 0,
+                }],
+                ..Default::default()
+            };
+            qs.render(&engine, &cfg, &sys_wifi);
+            let card_rect = qs
+                .ui
+                .hits
+                .iter()
+                .find(|h| matches!(h.id, QsControlId::WifiNetworkRow(ref s) if s == "HomeWiFi"))
+                .unwrap()
+                .rect;
+            let auto_rect = qs
+                .ui
+                .hits
+                .iter()
+                .find(|h| matches!(h.id, QsControlId::WifiNetAutoConnect(ref s) if s == "HomeWiFi"))
+                .unwrap()
+                .rect;
+            assert!((auto_rect.x - (card_rect.x + 48.0)).abs() < 0.01);
+            assert!(((auto_rect.x + auto_rect.w) - (card_rect.x + card_rect.w - 12.0)).abs() < 0.01);
         }
         unsafe {
             CoUninitialize();

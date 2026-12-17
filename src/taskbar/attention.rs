@@ -2,31 +2,56 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
+use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 
-use crate::config::{NotificationIconEffect, TrayNotificationEffect};
-use crate::render::Rgba;
+use crate::config::{NotificationIconEffect, TaskbarAlertStyle, TrayNotificationEffect};
+use crate::render::{
+    fill_circle, fill_horizontal_gradient_round_rect, fill_vertical_gradient_round_rect,
+    stroke_circle, Rgba,
+};
 use crate::services::NotificationItem;
 
 use super::tray::TrayIconEntry;
 use super::{collect_app_match_tokens, pick_notification_tray_match, TaskbarEntry};
 
-const PULSE_DURATION_SECS: f32 = 1.80;
+const BREATHE_CYCLE_SECS: f32 = 2.60;
+const BREATHE_INHALE_END: f32 = 0.85;
+const BREATHE_EXHALE_END: f32 = 2.10;
 const CYCLE_SECS: f32 = 1.50;
 const SETTLE_END: f32 = 0.95;
 
-fn bounce_rest_remaining_ms(started: Instant, now: Instant) -> Option<u32> {
-    let elapsed = now.saturating_duration_since(started).as_secs_f32();
-    if elapsed < PULSE_DURATION_SECS {
-        return None;
+/// C1-smooth asymmetric breathing curve: calm inhale, gentler damped exhale, then rest.
+fn organic_breathe_curve(phase: f32, inhale_end: f32, exhale_end: f32) -> f32 {
+    if phase < inhale_end {
+        let u = (phase / inhale_end).clamp(0.0, 1.0);
+        0.5 - 0.5 * (std::f32::consts::PI * u).cos()
+    } else if phase < exhale_end {
+        let u = ((phase - inhale_end) / (exhale_end - inhale_end)).clamp(0.0, 1.0);
+        let c = (0.5 + 0.5 * (std::f32::consts::PI * u).cos()).clamp(0.0, 1.0);
+        c.powf(1.25)
+    } else {
+        0.0
     }
-    let phase = elapsed % CYCLE_SECS;
-    if phase >= SETTLE_END {
-        let rem_secs = (CYCLE_SECS - phase).max(0.0);
+}
+
+fn rest_window_remaining_ms(started: Instant, now: Instant, cycle_secs: f32, active_end: f32) -> Option<u32> {
+    let elapsed = now.saturating_duration_since(started).as_secs_f32();
+    let phase = elapsed.rem_euclid(cycle_secs);
+    if phase >= active_end {
+        let rem_secs = (cycle_secs - phase).max(0.0);
         Some(((rem_secs * 1000.0).ceil() as u32).clamp(16, 600))
     } else {
         None
     }
+}
+
+fn breathe_rest_remaining_ms(started: Instant, now: Instant) -> Option<u32> {
+    rest_window_remaining_ms(started, now, BREATHE_CYCLE_SECS, BREATHE_EXHALE_END)
+}
+
+fn bounce_rest_remaining_ms(started: Instant, now: Instant) -> Option<u32> {
+    rest_window_remaining_ms(started, now, CYCLE_SECS, SETTLE_END)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -191,9 +216,9 @@ impl AttentionPulses {
             NotificationIconEffect::Off => false,
             NotificationIconEffect::Flash => {
                 animations_enabled
-                    && self.started(key).is_some_and(|s| {
-                        now.saturating_duration_since(s).as_secs_f32() < PULSE_DURATION_SECS + 0.05
-                    })
+                    && self
+                        .started(key)
+                        .is_some_and(|s| breathe_rest_remaining_ms(s, now).is_none())
             }
             NotificationIconEffect::Bounce => {
                 animations_enabled
@@ -211,10 +236,15 @@ impl AttentionPulses {
         animations_enabled: bool,
         now: Instant,
     ) -> Option<u32> {
-        if !animations_enabled || effect != NotificationIconEffect::Bounce {
+        if !animations_enabled {
             return None;
         }
-        bounce_rest_remaining_ms(self.started(key)?, now)
+        let started = self.started(key)?;
+        match effect {
+            NotificationIconEffect::Flash => breathe_rest_remaining_ms(started, now),
+            NotificationIconEffect::Bounce => bounce_rest_remaining_ms(started, now),
+            NotificationIconEffect::Off => None,
+        }
     }
 
     pub fn is_animating_for_tray(
@@ -226,7 +256,7 @@ impl AttentionPulses {
     ) -> bool {
         match effect {
             TrayNotificationEffect::NativeBlink | TrayNotificationEffect::Off => false,
-            TrayNotificationEffect::Flash => {
+            TrayNotificationEffect::Breathe | TrayNotificationEffect::Flash => {
                 animations_enabled && self.motion(key, now).pulse > 0.001
             }
             TrayNotificationEffect::Bounce => {
@@ -244,11 +274,11 @@ impl AttentionPulses {
     ) -> bool {
         match effect {
             TrayNotificationEffect::NativeBlink | TrayNotificationEffect::Off => false,
-            TrayNotificationEffect::Flash => {
+            TrayNotificationEffect::Breathe | TrayNotificationEffect::Flash => {
                 animations_enabled
-                    && self.started(key).is_some_and(|s| {
-                        now.saturating_duration_since(s).as_secs_f32() < PULSE_DURATION_SECS + 0.05
-                    })
+                    && self
+                        .started(key)
+                        .is_some_and(|s| breathe_rest_remaining_ms(s, now).is_none())
             }
             TrayNotificationEffect::Bounce => {
                 animations_enabled
@@ -266,10 +296,17 @@ impl AttentionPulses {
         animations_enabled: bool,
         now: Instant,
     ) -> Option<u32> {
-        if !animations_enabled || effect != TrayNotificationEffect::Bounce {
+        if !animations_enabled {
             return None;
         }
-        bounce_rest_remaining_ms(self.started(key)?, now)
+        let started = self.started(key)?;
+        match effect {
+            TrayNotificationEffect::Breathe | TrayNotificationEffect::Flash => {
+                breathe_rest_remaining_ms(started, now)
+            }
+            TrayNotificationEffect::Bounce => bounce_rest_remaining_ms(started, now),
+            TrayNotificationEffect::NativeBlink | TrayNotificationEffect::Off => None,
+        }
     }
 
     pub fn strongest_motion<'a>(&self, keys: impl Iterator<Item = &'a str>, now: Instant) -> AttentionMotion {
@@ -306,7 +343,7 @@ impl AttentionPulses {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct AttentionMotion {
+pub(crate) struct AttentionMotion {
     pub active: bool,
     pub pulse: f32,
     pub lift: f32,
@@ -316,18 +353,21 @@ pub(super) struct AttentionMotion {
 
 impl AttentionMotion {
     pub fn is_bounce_active(&self) -> bool {
-        self.lift > 0.001 || self.squash.abs() > 0.001 || self.pulse > 0.001
+        self.lift > 0.001 || self.squash.abs() > 0.001 || self.flash > 0.001
     }
 }
 
-pub(super) struct AttentionFrame {
+pub(crate) struct AttentionFrame {
     pub lift: f32,
     pub scale_x: f32,
     pub scale_y: f32,
     pub opacity: f32,
     pub plate_fill: Rgba,
     pub plate_border: Rgba,
+    pub glow_color: Option<Rgba>,
+    pub badge_color: Option<Rgba>,
     pub pill_color: Option<Rgba>,
+    pub pulse: f32,
 }
 
 impl AttentionFrame {
@@ -339,12 +379,16 @@ impl AttentionFrame {
             opacity: 1.0,
             plate_fill: Rgba::new(0, 0, 0, 0.0),
             plate_border: Rgba::new(0, 0, 0, 0.0),
+            glow_color: None,
+            badge_color: None,
             pill_color: None,
+            pulse: 0.0,
         }
     }
 
     pub fn for_taskbar(
         effect: NotificationIconEffect,
+        style: TaskbarAlertStyle,
         motion: AttentionMotion,
         force_highlight: bool,
         dark_backdrop: bool,
@@ -354,19 +398,71 @@ impl AttentionFrame {
         if effect == NotificationIconEffect::Off || !active {
             return Self::neutral();
         }
-        let p = if animations_enabled { motion.pulse } else { 0.0 };
-        let (plate_fill, plate_border, pill_color) = if dark_backdrop {
-            (
-                Rgba::new(255, 112, 92, 0.28 + 0.16 * p),
-                Rgba::new(255, 146, 122, 0.34 + 0.14 * p),
-                Rgba::new(255, 134, 92, 1.0),
-            )
+        let p = if !animations_enabled {
+            0.0
+        } else if effect == NotificationIconEffect::Bounce {
+            motion.flash
         } else {
-            (
-                Rgba::new(226, 76, 74, 0.34 + 0.16 * p),
-                Rgba::new(196, 43, 28, 0.24 + 0.12 * p),
-                Rgba::new(196, 43, 28, 0.96),
-            )
+            motion.pulse
+        };
+        let (plate_fill, plate_border, glow_color, badge_color, pill_color) = match style {
+            TaskbarAlertStyle::Glow => {
+                if dark_backdrop {
+                    (
+                        Rgba::new(0, 0, 0, 0.0),
+                        Rgba::new(0, 0, 0, 0.0),
+                        Some(Rgba::new(255, 134, 86, 0.22 + 0.26 * p)),
+                        None,
+                        Rgba::new(255, 148, 96, 0.72 + 0.28 * p),
+                    )
+                } else {
+                    (
+                        Rgba::new(0, 0, 0, 0.0),
+                        Rgba::new(0, 0, 0, 0.0),
+                        Some(Rgba::new(232, 92, 58, 0.18 + 0.22 * p)),
+                        None,
+                        Rgba::new(214, 68, 36, 0.72 + 0.24 * p),
+                    )
+                }
+            }
+            TaskbarAlertStyle::SoftPlate => {
+                if dark_backdrop {
+                    (
+                        Rgba::new(255, 132, 94, 0.10 + 0.14 * p),
+                        Rgba::new(255, 168, 134, 0.08 + 0.12 * p),
+                        None,
+                        None,
+                        Rgba::new(255, 146, 98, 0.72 + 0.28 * p),
+                    )
+                } else {
+                    (
+                        Rgba::new(224, 82, 62, 0.12 + 0.14 * p),
+                        Rgba::new(196, 54, 36, 0.08 + 0.10 * p),
+                        None,
+                        None,
+                        Rgba::new(204, 52, 32, 0.72 + 0.24 * p),
+                    )
+                }
+            }
+            TaskbarAlertStyle::Badge => {
+                if dark_backdrop {
+                    (
+                        Rgba::new(0, 0, 0, 0.0),
+                        Rgba::new(0, 0, 0, 0.0),
+                        None,
+                        Some(Rgba::new(255, 76, 66, 1.0)),
+                        Rgba::new(255, 132, 96, 0.68 + 0.28 * p),
+                    )
+                } else {
+                    (
+                        Rgba::new(0, 0, 0, 0.0),
+                        Rgba::new(0, 0, 0, 0.0),
+                        None,
+                        Some(Rgba::new(235, 56, 48, 1.0)),
+                        Rgba::new(220, 62, 46, 0.68 + 0.28 * p),
+                    )
+                }
+            }
         };
         match effect {
             NotificationIconEffect::Flash => Self {
@@ -376,7 +472,10 @@ impl AttentionFrame {
                 opacity: 1.0,
                 plate_fill,
                 plate_border,
+                glow_color,
+                badge_color,
                 pill_color: Some(pill_color),
+                pulse: p,
             },
             NotificationIconEffect::Bounce => Self {
                 lift: if animations_enabled { motion.lift } else { 0.0 },
@@ -385,7 +484,10 @@ impl AttentionFrame {
                 opacity: 1.0,
                 plate_fill,
                 plate_border,
+                glow_color,
+                badge_color,
                 pill_color: Some(pill_color),
+                pulse: p,
             },
             NotificationIconEffect::Off => Self::neutral(),
         }
@@ -405,43 +507,193 @@ impl AttentionFrame {
         {
             return Self::neutral();
         }
-        let p = if animations_enabled { motion.pulse } else { 0.0 };
-        let (plate_fill, plate_border) = if dark_backdrop {
-            (
-                Rgba::new(255, 112, 92, 0.28 + 0.16 * p),
-                Rgba::new(255, 146, 122, 0.34 + 0.14 * p),
-            )
+        let p = if !animations_enabled {
+            0.0
+        } else if effect == TrayNotificationEffect::Bounce {
+            motion.flash
         } else {
-            (
-                Rgba::new(226, 76, 74, 0.34 + 0.16 * p),
-                Rgba::new(196, 43, 28, 0.24 + 0.12 * p),
-            )
+            motion.pulse
         };
         match effect {
-            TrayNotificationEffect::Flash => Self {
-                lift: 0.0,
-                scale_x: 1.0,
-                scale_y: 1.0,
-                opacity: 1.0,
-                plate_fill,
-                plate_border,
-                pill_color: None,
-            },
-            TrayNotificationEffect::Bounce => Self {
-                lift: if animations_enabled { motion.lift } else { 0.0 },
-                scale_x: if animations_enabled { 1.0 + 0.075 * motion.squash } else { 1.0 },
-                scale_y: if animations_enabled { 1.0 - 0.085 * motion.squash } else { 1.0 },
-                opacity: 1.0,
-                plate_fill: Rgba { a: 0.18 + 0.12 * p, ..plate_fill },
-                plate_border: Rgba::new(0, 0, 0, 0.0),
-                pill_color: None,
-            },
+            TrayNotificationEffect::Breathe => {
+                let plate_fill = if dark_backdrop {
+                    Rgba::new(255, 138, 92, 0.05 + 0.15 * p)
+                } else {
+                    Rgba::new(228, 88, 56, 0.06 + 0.14 * p)
+                };
+                Self {
+                    lift: 0.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    opacity: if animations_enabled { 1.0 - 0.66 * p } else { 1.0 },
+                    plate_fill,
+                    plate_border: Rgba::new(0, 0, 0, 0.0),
+                    glow_color: None,
+                    badge_color: None,
+                    pill_color: None,
+                    pulse: p,
+                }
+            }
+            TrayNotificationEffect::Flash => {
+                let (plate_fill, plate_border) = if dark_backdrop {
+                    (
+                        Rgba::new(255, 134, 88, 0.11 + 0.17 * p),
+                        Rgba::new(255, 168, 130, 0.08 + 0.12 * p),
+                    )
+                } else {
+                    (
+                        Rgba::new(228, 86, 56, 0.12 + 0.16 * p),
+                        Rgba::new(208, 66, 40, 0.08 + 0.10 * p),
+                    )
+                };
+                Self {
+                    lift: 0.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    opacity: 1.0,
+                    plate_fill,
+                    plate_border,
+                    glow_color: None,
+                    badge_color: None,
+                    pill_color: None,
+                    pulse: p,
+                }
+            }
+            TrayNotificationEffect::Bounce => {
+                let plate_fill = if dark_backdrop {
+                    Rgba::new(255, 134, 88, 0.10 + 0.14 * p)
+                } else {
+                    Rgba::new(228, 86, 56, 0.11 + 0.14 * p)
+                };
+                Self {
+                    lift: if animations_enabled { motion.lift } else { 0.0 },
+                    scale_x: if animations_enabled { 1.0 + 0.075 * motion.squash } else { 1.0 },
+                    scale_y: if animations_enabled { 1.0 - 0.085 * motion.squash } else { 1.0 },
+                    opacity: 1.0,
+                    plate_fill,
+                    plate_border: Rgba::new(0, 0, 0, 0.0),
+                    glow_color: None,
+                    badge_color: None,
+                    pill_color: None,
+                    pulse: p,
+                }
+            }
             TrayNotificationEffect::NativeBlink | TrayNotificationEffect::Off => Self::neutral(),
         }
     }
 }
 
-pub(super) fn attention_motion(started: Option<Instant>, now: Instant) -> AttentionMotion {
+pub(crate) fn draw_taskbar_attention_glow_horizontal(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    expand_downward: bool,
+    glow: Rgba,
+) {
+    if glow.a <= 0.002 || w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    let glow_h = (h * 0.54).clamp(13.0, 23.0).min(h);
+    if expand_downward {
+        fill_vertical_gradient_round_rect(
+            dc,
+            x,
+            y,
+            w,
+            glow_h,
+            r,
+            glow,
+            glow.with_alpha(glow.a * 0.32),
+            glow.with_alpha(0.0),
+        );
+    } else {
+        fill_vertical_gradient_round_rect(
+            dc,
+            x,
+            y + h - glow_h,
+            w,
+            glow_h,
+            r,
+            glow.with_alpha(0.0),
+            glow.with_alpha(glow.a * 0.32),
+            glow,
+        );
+    }
+}
+
+pub(crate) fn draw_taskbar_attention_glow_vertical(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    left_bar: bool,
+    glow: Rgba,
+) {
+    if glow.a <= 0.002 || w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    let glow_w = (w * 0.54).clamp(13.0, 23.0).min(w);
+    if left_bar {
+        fill_horizontal_gradient_round_rect(
+            dc,
+            x,
+            y,
+            glow_w,
+            h,
+            r,
+            glow,
+            glow.with_alpha(glow.a * 0.32),
+            glow.with_alpha(0.0),
+        );
+    } else {
+        fill_horizontal_gradient_round_rect(
+            dc,
+            x + w - glow_w,
+            y,
+            glow_w,
+            h,
+            r,
+            glow.with_alpha(0.0),
+            glow.with_alpha(glow.a * 0.32),
+            glow,
+        );
+    }
+}
+
+pub(crate) fn draw_taskbar_attention_badge(
+    dc: &ID2D1DeviceContext,
+    icon_right: f32,
+    icon_top: f32,
+    icon_sz: f32,
+    badge_col: Rgba,
+    dark_backdrop: bool,
+    pulse: f32,
+) {
+    let p = pulse.clamp(0.0, 1.0);
+    let r = (icon_sz * 0.145).clamp(3.2, 4.6) * (1.0 + 0.08 * p);
+    let bx = icon_right - r * 0.22;
+    let by = icon_top + r * 0.22;
+    if p > 0.01 {
+        let aura_r = r + 1.8 + 2.8 * p;
+        let aura_a = (if dark_backdrop { 0.34 } else { 0.28 }) * p;
+        fill_circle(dc, bx, by, aura_r, badge_col.with_alpha(aura_a));
+    }
+    let halo = if dark_backdrop {
+        Rgba::new(16, 18, 24, 0.76)
+    } else {
+        Rgba::new(255, 255, 255, 0.90)
+    };
+    fill_circle(dc, bx, by, r + 1.35, halo);
+    fill_circle(dc, bx, by, r, badge_col);
+    stroke_circle(dc, bx, by, (r - 0.35).max(1.0), 0.7, Rgba::new(255, 255, 255, 0.28));
+}
+
+pub(crate) fn attention_motion(started: Option<Instant>, now: Instant) -> AttentionMotion {
     let Some(started) = started else {
         return AttentionMotion::default();
     };
@@ -451,20 +703,14 @@ pub(super) fn attention_motion(started: Option<Instant>, now: Instant) -> Attent
     const HOP2_END: f32 = 0.81;
 
     let elapsed = now.saturating_duration_since(started).as_secs_f32();
-    let pulse = if elapsed < PULSE_DURATION_SECS {
-        let s = (3.0 * std::f32::consts::PI * (elapsed / PULSE_DURATION_SECS)).sin();
-        s * s
-    } else {
-        0.0
-    };
+    let pulse = organic_breathe_curve(
+        elapsed.rem_euclid(BREATHE_CYCLE_SECS),
+        BREATHE_INHALE_END,
+        BREATHE_EXHALE_END,
+    );
 
     let t = elapsed % CYCLE_SECS;
-    let flash = if t < SETTLE_END {
-        let s = (std::f32::consts::PI * (t / SETTLE_END)).sin();
-        s * s
-    } else {
-        0.0
-    };
+    let flash = organic_breathe_curve(t, 0.34, SETTLE_END);
 
     let (lift, squash) = if t < PREP_END {
         let u = (t / PREP_END).clamp(0.0, 1.0);
@@ -630,15 +876,16 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn message_icon_effect_defaults_to_native_highlight_and_each_mode_is_exclusive() {
+    fn message_icon_effect_defaults_to_breathe_highlight_and_each_mode_is_exclusive() {
         let mut cfg: Config = toml::from_str("").unwrap();
         assert_eq!(
             cfg.effective_notification_icon_effect(),
             NotificationIconEffect::Flash
         );
+        assert_eq!(cfg.taskbar_alert_style, TaskbarAlertStyle::Glow);
         assert_eq!(
             cfg.effective_tray_notification_effect(),
-            TrayNotificationEffect::NativeBlink
+            TrayNotificationEffect::Breathe
         );
         let sample_motion = AttentionMotion {
             active: true,
@@ -647,22 +894,58 @@ mod tests {
             squash: 0.4,
             flash: 0.8,
         };
-        let flash = AttentionFrame::for_taskbar(
+        let flash_glow = AttentionFrame::for_taskbar(
             cfg.effective_notification_icon_effect(),
+            TaskbarAlertStyle::Glow,
             sample_motion,
             false,
             false,
             true,
         );
-        assert_eq!(flash.lift, 0.0);
-        assert_eq!((flash.scale_x, flash.scale_y), (1.0, 1.0));
-        assert_eq!(flash.opacity, 1.0);
-        assert!(flash.plate_fill.a > 0.3 && flash.plate_border.a > 0.2);
-        assert!(flash.pill_color.is_some());
+        assert_eq!(flash_glow.lift, 0.0);
+        assert_eq!((flash_glow.scale_x, flash_glow.scale_y), (1.0, 1.0));
+        assert_eq!(flash_glow.opacity, 1.0);
+        assert_eq!(flash_glow.plate_fill.a, 0.0);
+        assert!(flash_glow.glow_color.is_some_and(|c| c.a > 0.25));
+        assert!(flash_glow.badge_color.is_none());
+        assert!(flash_glow.pill_color.is_some());
+
+        let soft = AttentionFrame::for_taskbar(
+            cfg.effective_notification_icon_effect(),
+            TaskbarAlertStyle::SoftPlate,
+            sample_motion,
+            false,
+            true,
+            true,
+        );
+        assert!(soft.plate_fill.a > 0.14 && soft.plate_fill.a < 0.30);
+        assert!(soft.plate_border.a > 0.10 && soft.plate_border.a < 0.25);
+        assert!(soft.glow_color.is_none() && soft.badge_color.is_none());
+
+        let badge = AttentionFrame::for_taskbar(
+            cfg.effective_notification_icon_effect(),
+            TaskbarAlertStyle::Badge,
+            sample_motion,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(badge.plate_fill.a, 0.0);
+        assert_eq!(badge.plate_border.a, 0.0);
+        assert!(badge.glow_color.is_none());
+        assert!(badge.badge_color.is_some_and(|c| c.a > 0.9));
+        assert!(badge.pill_color.is_some());
+
+        let breathe_tray = AttentionFrame::for_tray(TrayNotificationEffect::Breathe, sample_motion, true, true);
+        assert!(breathe_tray.opacity < 0.65 && breathe_tray.opacity > 0.35);
+        assert!(breathe_tray.plate_fill.a > 0.10 && breathe_tray.plate_fill.a < 0.25);
+        assert_eq!(breathe_tray.plate_border.a, 0.0);
+        assert_eq!(breathe_tray.pulse, 0.75);
 
         cfg = toml::from_str("notification_icon_effect = 'bounce'").unwrap();
         let bounce = AttentionFrame::for_taskbar(
             cfg.effective_notification_icon_effect(),
+            cfg.taskbar_alert_style,
             sample_motion,
             false,
             true,
@@ -671,7 +954,7 @@ mod tests {
         assert_eq!(bounce.lift, 0.8);
         assert!(bounce.scale_x > 1.0 && bounce.scale_y < 1.0);
         assert_eq!(bounce.opacity, 1.0);
-        assert!(bounce.plate_fill.a > 0.2 && bounce.pill_color.is_some());
+        assert!(bounce.glow_color.is_some() && bounce.pill_color.is_some());
 
         assert_eq!(
             AttentionFrame::for_tray(TrayNotificationEffect::NativeBlink, sample_motion, false, true).plate_fill.a,
@@ -681,17 +964,18 @@ mod tests {
         cfg.notification_icon_effect = NotificationIconEffect::Off;
         let off = AttentionFrame::for_taskbar(
             cfg.effective_notification_icon_effect(),
+            cfg.taskbar_alert_style,
             sample_motion,
             true,
             false,
             true,
         );
         assert_eq!((off.lift, off.scale_x, off.scale_y, off.opacity, off.plate_fill.a), (0.0, 1.0, 1.0, 1.0, 0.0));
-        assert!(off.pill_color.is_none());
+        assert!(off.glow_color.is_none() && off.badge_color.is_none() && off.pill_color.is_none());
     }
 
     #[test]
-    fn attention_pulses_persist_until_acknowledged_and_settle_flash_pulse() {
+    fn attention_pulses_breathe_continuously_with_rest_wake_and_settle_cleanly() {
         let start = Instant::now();
         let mut pulses = AttentionPulses::default();
         assert!(pulses.record_persistent("app", start));
@@ -701,20 +985,42 @@ mod tests {
         assert!((pulses.wave("app", first_peak) - 1.0).abs() < 1e-4);
         assert_eq!(pulses.wave("other", first_peak), 0.0);
 
-        // Flash mode pulses during first 1.8s, then becomes steady highlight with 0 GPU wakeup
-        assert!(pulses.needs_vsync_for_taskbar("app", NotificationIconEffect::Flash, true, first_peak));
-        assert!(pulses.is_animating_for_taskbar("app", NotificationIconEffect::Flash, true, first_peak));
-        let settled_t = start + Duration::from_millis(1900);
-        assert!(!pulses.needs_vsync_for_taskbar("app", NotificationIconEffect::Flash, true, settled_t));
-        assert!(!pulses.is_animating_for_taskbar("app", NotificationIconEffect::Flash, true, settled_t));
-        let settled_frame = AttentionFrame::for_taskbar(
+        // Organic breathing curve peaks smoothly at 850ms, fades gently, and rests in [2100..2600)
+        let breathe_peak = start + Duration::from_millis(850);
+        let peak_motion = pulses.motion("app", breathe_peak);
+        assert!((peak_motion.pulse - 1.0).abs() < 1e-4);
+        assert!(pulses.needs_vsync_for_taskbar("app", NotificationIconEffect::Flash, true, breathe_peak));
+        assert!(pulses.is_animating_for_taskbar("app", NotificationIconEffect::Flash, true, breathe_peak));
+        assert!(pulses.needs_vsync_for_tray("app", TrayNotificationEffect::Breathe, true, breathe_peak));
+        assert!(pulses.is_animating_for_tray("app", TrayNotificationEffect::Breathe, true, breathe_peak));
+
+        let breathe_rest = start + Duration::from_millis(2300);
+        assert_eq!(pulses.motion("app", breathe_rest).pulse, 0.0);
+        assert!(!pulses.needs_vsync_for_taskbar("app", NotificationIconEffect::Flash, true, breathe_rest));
+        assert!(!pulses.is_animating_for_taskbar("app", NotificationIconEffect::Flash, true, breathe_rest));
+        assert!(!pulses.needs_vsync_for_tray("app", TrayNotificationEffect::Breathe, true, breathe_rest));
+        let breathe_wake = pulses
+            .next_wake_delay_ms_for_tray("app", TrayNotificationEffect::Breathe, true, breathe_rest)
+            .expect("breathe rest window schedules wake timer");
+        assert!((250..=350).contains(&breathe_wake));
+        let flash_wake = pulses
+            .next_wake_delay_ms_for_taskbar("app", NotificationIconEffect::Flash, true, breathe_rest)
+            .expect("flash rest window schedules wake timer");
+        assert!((250..=350).contains(&flash_wake));
+
+        // Continues breathing smoothly past 78s without settling flat
+        let breathe_78s_peak = start + Duration::from_millis(30 * 2600 + 850);
+        assert!((pulses.motion("app", breathe_78s_peak).pulse - 1.0).abs() < 1e-3);
+        assert!(pulses.needs_vsync_for_taskbar("app", NotificationIconEffect::Flash, true, breathe_78s_peak));
+        let rest_frame = AttentionFrame::for_taskbar(
             NotificationIconEffect::Flash,
-            pulses.motion("app", settled_t),
+            TaskbarAlertStyle::Glow,
+            pulses.motion("app", breathe_rest),
             false,
             false,
             true,
         );
-        assert!(settled_frame.plate_fill.a > 0.3);
+        assert!(rest_frame.glow_color.is_some_and(|c| c.a >= 0.17));
 
         // Landing squash at 490ms and secondary hop peak at 670ms
         let squash_mid = pulses.motion("app", start + Duration::from_millis(490));
@@ -723,12 +1029,10 @@ mod tests {
         let hop2_peak = pulses.motion("app", start + Duration::from_millis(670));
         assert!((hop2_peak.lift - 0.48).abs() < 1e-3);
 
-        // Bounce continues looping past 72s, pausing VSync during the static rest window [0.95..1.50).
+        // Bounce continues looping past 72s, pausing VSync during its static rest window [0.95..1.50).
         let loop_72s = start + Duration::from_millis(48 * 1500 + 260);
         assert!((pulses.wave("app", loop_72s) - 1.0).abs() < 1e-4);
         assert!(pulses.needs_vsync_for_taskbar("app", NotificationIconEffect::Bounce, true, loop_72s));
-        let first_cycle_rest_during_pulse = start + Duration::from_millis(1200);
-        assert!(pulses.needs_vsync_for_taskbar("app", NotificationIconEffect::Bounce, true, first_cycle_rest_during_pulse));
         let loop_72s_rest = start + Duration::from_millis(48 * 1500 + 1200);
         assert!(!pulses.needs_vsync_for_taskbar("app", NotificationIconEffect::Bounce, true, loop_72s_rest));
         let wake_ms = pulses

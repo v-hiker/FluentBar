@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::os::windows::io::AsRawHandle;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::PCWSTR;
@@ -34,7 +35,7 @@ use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPA
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1DeviceContext, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS1_NONE,
-    D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT,
+    D2D1_LAYER_PARAMETERS1,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, GetUpdateRect, MonitorFromRect, MonitorFromWindow,
@@ -66,12 +67,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    BackdropMaterial, BarEdge, BarStyle, CalendarMonthMode, CalendarPanelLayout, ComponentScope,
-    Config, DockAnimPreset, GlassTintPreset, HotkeyBinding, HotkeyConfig, IconAlign, LanguagePref,
-    MiddleClickAction, MultiMonitorMode, NotifBadgeStyle, NotificationIconEffect, QuickTileKind,
-    SolidColorPreset, StartMenuLayout, SysMonitorLayout, SysMonitorMetric, TaskbarOverflowMode,
-    ThemeMode, TrayNotificationEffect, TrayOverflowLayout, UpdateChannel, UpdateRoute,
-    WindowAnimStyle, WindowScope,
+    AutoHideMode, BackdropMaterial, BarEdge, BarStyle, CalendarMonthMode, CalendarPanelLayout,
+    ComponentScope, Config, DockAnimPreset, GlassTintPreset, HotkeyBinding, HotkeyConfig,
+    IconAlign, LanguagePref, MaximizedBarStyle, MiddleClickAction, MultiMonitorMode,
+    MultiWindowClickAction, NotifBadgeStyle, NotifBannerColorMode, NotifBannerMaterial,
+    NotifBannerMotion, NotifBannerPosition, NotifBannerPreset, NotifBannerScreen,
+    NotifFullscreenBehavior, NotifSoundPreset, NotifTakeoverMode, NotificationIconEffect,
+    QuickTileKind, TaskbarAlertStyle,
+    RemoteCompatMode, SettingsLayoutDensity, SolidColorPreset, StartMenuLayout, SysMonitorLayout,
+    SysMonitorMetric, TaskbarOverflowMode, ThemeMode, TrayNotificationEffect, TrayOverflowLayout,
+    UpdateChannel, UpdateRoute, WindowAnimStyle, WindowScope,
 };
 use crate::flyouts::calendar::draw_analog_clock;
 use crate::i18n::{strings, Lang, Strings};
@@ -79,7 +84,7 @@ use crate::native::{
     apply_window_material, copy_text_to_clipboard, enumerate_monitors, frame_interval_ms,
     is_current_process_elevated, max_display_refresh_hz, os_capabilities, read_text_from_clipboard,
     set_autostart_registry, shell_open_folder, shell_open_uri_deelevated, to_wide, MonitorDesc,
-    WM_APP_UPDATE_READY,
+    WM_APP_IME_RESTART_READY, WM_APP_UPDATE_READY,
 };
 use crate::services::indexer::pinyin_initial;
 use crate::services::install::{current_install_status, InstallKind, PathSecurity};
@@ -93,20 +98,24 @@ use crate::services::updates::{
 use crate::services::SystemState;
 use crate::taskbar::ime::{
     activate_ime_profile_by_ref, clear_default_ime_override,
-    enumerate_all_installed_ime_profiles_ordered, ime_lang_badge, ime_lang_label,
-    reorder_ime_profile_in_order, set_default_ime_profile, set_ime_profile_enabled, ImeIconCache,
-    ImeProfileInfo,
+    enumerate_all_installed_ime_profiles_ordered, format_ime_restart_feedback,
+    format_text_input_service_restart_feedback, ime_lang_badge, ime_lang_label,
+    is_ime_hidden_in_win_space, reorder_ime_profile_in_order, restart_ime_profile,
+    restart_windows_text_input_service, set_default_ime_profile, set_ime_hidden_in_win_space,
+    set_ime_profile_enabled, ImeIconCache, ImeProfileInfo,
 };
 use crate::taskbar::plugins::TaskbarDrawingStatus;
 use crate::render::motion::{sample_spring_curve, Spring};
 use crate::render::{
-    create_batten_app_hicon, draw_animated_chevron, draw_bitmap, draw_dnd_bell_zz, draw_drag_grip,
-    draw_fluent_nav_indicator, draw_fluent_slider_animated, draw_fluent_toggle, draw_glass_surface,
-    draw_polyline, draw_soft_shadow, draw_text, draw_wallpaper_cover, draw_wallpaper_crop_rounded,
-    draw_win11_search_icon, draw_win11_start_emblem, fill_circle, fill_rect, fill_round_rect,
-    load_wallpaper_d2d_bitmap, load_wallpaper_preview_triple, query_monitor_wallpaper_info,
-    stroke_circle, stroke_round_rect, ControlVisualState, DCompSurface, HitRect, RenderEngine,
-    Rgba, ThemePalette, WallpaperSnapshot, WallpaperSource,
+    create_batten_app_hicon, draw_animated_chevron, draw_bitmap,
+    draw_dnd_bell_zz, draw_drag_grip, draw_fluent_nav_indicator, draw_fluent_slider_animated,
+    draw_fluent_toggle, draw_glass_surface, draw_polyline, draw_soft_shadow, draw_text,
+    draw_wallpaper_cover, draw_wallpaper_crop_rounded, draw_win11_search_icon,
+    draw_win11_start_emblem, fill_circle, fill_rect, fill_round_rect, fill_squircle_ctx,
+    fill_squircle_top_sheen_ctx, load_wallpaper_d2d_bitmap, load_wallpaper_preview_triple,
+    query_monitor_wallpaper_info, stroke_circle, stroke_round_rect, stroke_squircle_ctx,
+    ControlVisualState, D2dFactoryGuard, DCompSurface, HitRect, RenderEngine, Rgba, ThemePalette,
+    WallpaperSnapshot, WallpaperSource,
 };
 use crate::taskbar::monitor::{
     compute_monitor_width, draw_monitor_strip_fitted, metric_chip_label, metric_live_short,
@@ -121,6 +130,9 @@ use crate::taskbar::{
 const TIMER_ANIM: usize = 1;
 const TIMER_FLASH: usize = 2;
 const TIMER_WALLPAPER_RETRY: usize = 3;
+const TIMER_AUTOSAVE: usize = 4;
+const TIMER_UNDO_TOAST: usize = 5;
+pub(super) const UNDO_TOAST_DURATION_SEC: f32 = 6.0;
 const PREVIEW_ICON_COUNT: usize = 6;
 const HEADER_H: f32 = 50.0;
 const NAV_W: f32 = 216.0;
@@ -164,27 +176,51 @@ pub enum SettingsTab {
     About,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsLivePreview {
+    StartMenu,
+    QuickSettings,
+    Calendar,
+    Notifications,
+    MonitorPanel,
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ComboId {
-    Language,
     Material,
-    DockPreset,
-    WinAnim,
-    NotificationIconEffect,
-    TrayNotificationEffect,
-    MiddleClickAction,
     FlyoutMaterial,
+    WinAnim,
     ClockTimeFmt,
     ClockDateFmt,
     CalendarWeekStart,
-    CalendarMonthMode,
-    WinScope,
-    OverflowMode,
-    MonitorInterval,
-    UpdateChannel,
-    UpdateRoute,
-    UpdateProxy,
     NotifHistoryLimit,
+    NotifTakeoverMode,
+    NotifSoundPreset,
+    NotifBannerMaterial,
+    NotifBannerMotion,
+    UpdateProxy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NotifSubTab {
+    Banner,
+    Center,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NotifPreviewSample {
+    Standard,
+    Otp,
+    Stacked,
+    Hovered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum AccordionId {
+    NotifGeometry,
+    NotifBehavior,
+    AutoHideDelays,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,10 +246,18 @@ enum RecordTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DetailZoomKind {
     SurfaceClarity,
+    FlyoutClarity,
     EdgeHighlight,
     OuterShadow,
     CornerRadius,
     EndPadding,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HeroPreviewDemos {
+    pub alert_started: Option<Instant>,
+    pub win_anim_t: Option<f32>,
+    pub lang: Lang,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -236,6 +280,7 @@ enum SettingAct {
     PreviewIcon(usize),
     ReplayCurve,
     DemoPopup,
+    ReplayAlertDemo,
     ToggleRunAsAdmin,
     BarStyle(BarStyle),
     BarEdge(BarEdge),
@@ -275,17 +320,23 @@ enum SettingAct {
     HoverBounceHeight,
     WinAnim(WindowAnimStyle),
     NotificationIconEffect(NotificationIconEffect),
+    TaskbarAlertStyle(TaskbarAlertStyle),
     TrayNotificationEffect(TrayNotificationEffect),
     ToggleAnimations,
     ToggleBounce,
     ToggleThumbs,
     ToggleAeroPeek,
     MiddleClickApp(MiddleClickAction),
+    MultiWindowClickApp(MultiWindowClickAction),
     ToggleMiddleClickThumbClose,
     ToggleMiddleClickQsMute,
     ThumbDelay,
     ToggleFullscreenAvoid,
     ToggleAutoHide,
+    AutoHideMode(AutoHideMode),
+    MaximizedBarStyle(MaximizedBarStyle),
+    RemoteCompatMode(RemoteCompatMode),
+    ToggleGameModeSuspendHooks,
     ToggleAutoHideWakeOnWinKey,
     AutoHideTriggerPx,
     AutoHideShowDelay,
@@ -313,6 +364,51 @@ enum SettingAct {
     ToggleNotifExpandGroupsDefault,
     ToggleNotifShowImages,
     NotifHistoryLimit(usize),
+    ToggleNotifTakeover,
+    NotifTakeoverMode(NotifTakeoverMode),
+    ToggleNotifTakeoverSound,
+    NotifSoundPreset(NotifSoundPreset),
+    PreviewNotifSound,
+    PickCustomNotifSound,
+    ToggleNotifTakeoverImFlash,
+    NotifBannerPreset(NotifBannerPreset),
+    NotifBannerPosition(NotifBannerPosition),
+    NotifBannerScreen(NotifBannerScreen),
+    NotifBannerMaterial(NotifBannerMaterial),
+    NotifBannerColorMode(NotifBannerColorMode),
+    NotifBannerMotion(NotifBannerMotion),
+    NotifBannerFullscreen(NotifFullscreenBehavior),
+    NotifBannerCustomBgRgb([u8; 3]),
+    NotifBannerCustomAccentRgb([u8; 3]),
+    NotifBannerCustomTextRgb([u8; 3]),
+    ToggleNotifBannerSquircle,
+    NotifBannerWidth,
+    ResetNotifBannerWidth,
+    NotifBannerRadius,
+    ResetNotifBannerRadius,
+    NotifBannerOpacity,
+    ResetNotifBannerOpacity,
+    NotifBannerDuration,
+    ResetNotifBannerDuration,
+    NotifBannerOtpDuration,
+    ResetNotifBannerOtpDuration,
+    NotifBannerMaxVisible,
+    ResetNotifBannerMaxVisible,
+    NotifBannerMarginX,
+    ResetNotifBannerMarginX,
+    NotifBannerMarginY,
+    ResetNotifBannerMarginY,
+    ToggleNotifBannerOtpDetect,
+    ToggleNotifBannerShowActions,
+    ToggleNotifBannerShowImages,
+    RemoveNotifBlockedApp(String),
+    TestNotifBanner { otp: bool },
+    Undo,
+    NotifSubTab(NotifSubTab),
+    NotifPreviewSample(NotifPreviewSample),
+    TogglePinNotifPreview,
+    ToggleLivePanelPreview,
+    ToggleAccordion(AccordionId),
     ToggleClockShowDate,
     ToggleClockSingleLine,
     CalendarPanelLayoutMode(CalendarPanelLayout),
@@ -365,6 +461,7 @@ enum SettingAct {
     ToggleTrayOverflowScroll,
     ToggleTile(QuickTileKind),
     Language(LanguagePref),
+    SettingsDensity(SettingsLayoutDensity),
     ToggleAutostart,
     ToggleHideNative,
     ToggleWinA,
@@ -377,7 +474,10 @@ enum SettingAct {
     RefreshImeProfiles,
     ActivateImeProfile(usize),
     ToggleImeProfileEnabled(usize),
+    ToggleImeProfileWinSpace(usize),
     ToggleImeProfileDefault(usize),
+    RestartImeProfile(usize),
+    RestartTextInputService,
     DragReorder(ReorderListKind, usize),
     OpenSystemUri(&'static str),
     RecordHotkey(RecordTarget),
@@ -464,10 +564,13 @@ pub enum SettingsEv {
     KeyDown(u16),
     Char(char),
     UpdateStatusReady,
+    ImeRestartReady,
     Paint,
     AnimTick,
     FlashExpired,
+    UndoToastExpired,
     WallpaperRetry,
+    AutoSaveTick,
 }
 
 pub enum SettingsSideEffect {
@@ -485,6 +588,11 @@ pub enum SettingsSideEffect {
     PickAndInstallLocalUpdate,
     RestartApp,
     RestoreAndExit,
+    TestNotifBanner { otp: bool },
+    PreviewNotifSound,
+    PickCustomNotifSound,
+    SetPinnedNotifPreview { pinned: bool, otp: bool },
+    SetLivePanelPreview(Option<SettingsLivePreview>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -513,6 +621,11 @@ struct FluentColors {
     ctrl_hover: Rgba,
     ctrl_pressed: Rgba,
     ctrl_border: Rgba,
+    seg_track: Rgba,
+    seg_thumb: Rgba,
+    seg_thumb_border: Rgba,
+    specular_rim: Rgba,
+    island_border: Rgba,
     ink_primary: Rgba,
     ink_secondary: Rgba,
     accent: Rgba,
@@ -526,52 +639,62 @@ impl FluentColors {
         if dark {
             Self {
                 dark: true,
-                header_bg: Rgba::new(32, 32, 32, 0.88),
-                nav_bg: Rgba::new(32, 32, 32, 0.62),
-                inspector_bg: Rgba::new(40, 40, 40, 0.92),
-                divider: Rgba::new(255, 255, 255, 0.08),
-                nav_hover: Rgba::new(255, 255, 255, 0.055),
-                nav_selected: Rgba::new(255, 255, 255, 0.075),
-                canvas_bg: Rgba::new(32, 32, 32, 0.96),
-                card_bg: Rgba::new(255, 255, 255, 0.055),
-                card_hover: Rgba::new(255, 255, 255, 0.085),
+                header_bg: Rgba::new(14, 16, 20, 1.0),
+                nav_bg: Rgba::new(14, 16, 20, 1.0),
+                inspector_bg: Rgba::new(14, 16, 20, 1.0),
+                divider: Rgba::new(255, 255, 255, 0.115),
+                nav_hover: Rgba::new(255, 255, 255, 0.08),
+                nav_selected: Rgba::new(34, 38, 50, 1.0),
+                canvas_bg: Rgba::new(21, 24, 31, 1.0),
+                card_bg: Rgba::new(31, 35, 45, 1.0),
+                card_hover: Rgba::new(38, 43, 55, 1.0),
                 card_active: pal.accent.with_alpha(0.18),
-                card_border: Rgba::new(255, 255, 255, 0.075),
-                ctrl_bg: Rgba::new(255, 255, 255, 0.065),
-                ctrl_hover: Rgba::new(255, 255, 255, 0.095),
-                ctrl_pressed: Rgba::new(255, 255, 255, 0.045),
-                ctrl_border: Rgba::new(255, 255, 255, 0.095),
-                ink_primary: Rgba::new(255, 255, 255, 0.94),
-                ink_secondary: Rgba::new(196, 198, 204, 0.78),
+                card_border: Rgba::new(255, 255, 255, 0.13),
+                ctrl_bg: Rgba::new(36, 40, 52, 1.0),
+                ctrl_hover: Rgba::new(46, 52, 66, 1.0),
+                ctrl_pressed: Rgba::new(26, 29, 38, 1.0),
+                ctrl_border: Rgba::new(255, 255, 255, 0.16),
+                seg_track: Rgba::new(255, 255, 255, 0.095),
+                seg_thumb: Rgba::new(50, 56, 72, 1.0),
+                seg_thumb_border: Rgba::new(255, 255, 255, 0.17),
+                specular_rim: Rgba::new(255, 255, 255, 0.12),
+                island_border: Rgba::new(255, 255, 255, 0.088),
+                ink_primary: Rgba::new(246, 247, 250, 0.98),
+                ink_secondary: Rgba::new(226, 232, 244, 0.68),
                 accent: pal.accent,
                 accent_text: pal.accent_text,
-                pill_bg: Rgba::new(255, 255, 255, 0.14),
+                pill_bg: Rgba::new(255, 255, 255, 0.22),
                 danger: Rgba::new(255, 92, 82, 1.0),
             }
         } else {
             Self {
                 dark: false,
-                header_bg: Rgba::new(241, 247, 255, 0.90),
-                nav_bg: Rgba::new(229, 240, 255, 0.72),
-                inspector_bg: Rgba::new(244, 249, 255, 0.94),
-                divider: Rgba::new(0, 0, 0, 0.065),
-                nav_hover: Rgba::new(0, 0, 0, 0.04),
-                nav_selected: pal.accent.with_alpha(0.12),
-                canvas_bg: Rgba::new(248, 251, 255, 0.98),
-                card_bg: Rgba::new(255, 255, 255, 0.78),
-                card_hover: Rgba::new(246, 246, 246, 0.96),
-                card_active: pal.accent.with_alpha(0.11),
-                card_border: Rgba::new(0, 0, 0, 0.065),
-                ctrl_bg: Rgba::new(255, 255, 255, 0.85),
-                ctrl_hover: Rgba::new(245, 245, 245, 0.96),
-                ctrl_pressed: Rgba::new(236, 236, 236, 0.96),
-                ctrl_border: Rgba::new(0, 0, 0, 0.095),
-                ink_primary: Rgba::new(26, 26, 26, 0.92),
-                ink_secondary: Rgba::new(96, 96, 96, 0.86),
+                header_bg: Rgba::new(233, 236, 241, 1.0),
+                nav_bg: Rgba::new(233, 236, 241, 1.0),
+                inspector_bg: Rgba::new(233, 236, 241, 1.0),
+                divider: Rgba::new(15, 23, 42, 0.115),
+                nav_hover: Rgba::new(15, 23, 42, 0.068),
+                nav_selected: Rgba::new(255, 255, 255, 1.0),
+                canvas_bg: Rgba::new(243, 244, 247, 1.0),
+                card_bg: Rgba::new(255, 255, 255, 1.0),
+                card_hover: Rgba::new(249, 250, 252, 1.0),
+                card_active: pal.accent.with_alpha(0.10),
+                card_border: Rgba::new(15, 23, 42, 0.125),
+                ctrl_bg: Rgba::new(255, 255, 255, 1.0),
+                ctrl_hover: Rgba::new(244, 246, 250, 1.0),
+                ctrl_pressed: Rgba::new(233, 236, 242, 1.0),
+                ctrl_border: Rgba::new(15, 23, 42, 0.165),
+                seg_track: Rgba::new(15, 23, 42, 0.09),
+                seg_thumb: Rgba::new(255, 255, 255, 1.0),
+                seg_thumb_border: Rgba::new(15, 23, 42, 0.135),
+                specular_rim: Rgba::new(255, 255, 255, 0.92),
+                island_border: Rgba::new(15, 23, 42, 0.068),
+                ink_primary: Rgba::new(15, 17, 21, 0.96),
+                ink_secondary: Rgba::new(15, 23, 42, 0.64),
                 accent: pal.accent,
                 accent_text: pal.accent_text,
-                pill_bg: Rgba::new(0, 0, 0, 0.12),
-                danger: Rgba::new(196, 43, 28, 1.0),
+                pill_bg: Rgba::new(15, 23, 42, 0.18),
+                danger: Rgba::new(220, 38, 38, 1.0),
             }
         }
     }
@@ -773,6 +896,10 @@ pub struct SettingsWindow {
     popup_demo_spring: Spring,
     popup_demo_active: bool,
     popup_demo_hold: f32,
+    alert_demo_started: Option<Instant>,
+    win_anim_demo_t: Option<f32>,
+    hover_bounce_demo_sec: f32,
+    notif_motion_demo_t: Option<f32>,
     active_dim_hint: Option<&'static str>,
     anim_timer_active: bool,
     vsync_driven: bool,
@@ -782,6 +909,20 @@ pub struct SettingsWindow {
     saved_flash_until: Option<Instant>,
     save_error_msg: Option<String>,
     pending_close_confirm: bool,
+    undo_stack: Vec<Config>,
+    undo_toast_remaining_sec: f32,
+    undo_toast_paused: bool,
+    undo_toast_last_tick: Option<Instant>,
+    undo_pill_rect: Option<HitRect>,
+    cursor_in_window: bool,
+    autosave_pending: bool,
+    persist_on_autosave: bool,
+    slider_drag_snapshot: Option<Config>,
+    notif_sub_tab: NotifSubTab,
+    notif_preview_sample: NotifPreviewSample,
+    notif_preview_pinned: bool,
+    live_panel_preview: Option<SettingsLivePreview>,
+    expanded_accordions: std::collections::HashSet<AccordionId>,
     last_close_bar_reserved: f32,
     last_err_bar_reserved: f32,
     last_mat_sig: std::cell::Cell<Option<(bool, bool)>>,
@@ -819,6 +960,8 @@ pub struct SettingsWindow {
     ime_profiles_cache: Vec<ImeProfileInfo>,
     ime_icons: ImeIconCache,
     ime_feedback: Option<(String, bool)>,
+    ime_restarting: Arc<AtomicBool>,
+    ime_restart_result: Arc<Mutex<Option<(String, bool)>>>,
     reorder_drag: Option<ReorderDragState>,
     reorder_list_meta: Option<ReorderListMeta>,
     default_cfg: Config,
@@ -980,6 +1123,10 @@ impl SettingsWindow {
                 popup_demo_spring: Spring::pop(0.0),
                 popup_demo_active: false,
                 popup_demo_hold: 0.0,
+                alert_demo_started: None,
+                win_anim_demo_t: None,
+                hover_bounce_demo_sec: 0.0,
+                notif_motion_demo_t: None,
                 active_dim_hint: None,
                 anim_timer_active: false,
                 vsync_driven: false,
@@ -991,6 +1138,20 @@ impl SettingsWindow {
                 saved_flash_until: None,
                 save_error_msg: None,
                 pending_close_confirm: false,
+                undo_stack: Vec::new(),
+                undo_toast_remaining_sec: 0.0,
+                undo_toast_paused: false,
+                undo_toast_last_tick: None,
+                undo_pill_rect: None,
+                cursor_in_window: false,
+                autosave_pending: false,
+                persist_on_autosave: !cfg!(test),
+                slider_drag_snapshot: None,
+                notif_sub_tab: NotifSubTab::Banner,
+                notif_preview_sample: NotifPreviewSample::Standard,
+                notif_preview_pinned: false,
+                live_panel_preview: None,
+                expanded_accordions: std::collections::HashSet::new(),
                 last_close_bar_reserved: 0.0,
                 last_err_bar_reserved: 0.0,
                 last_mat_sig: std::cell::Cell::new(None),
@@ -1026,6 +1187,8 @@ impl SettingsWindow {
                 ime_profiles_cache: Vec::new(),
                 ime_icons: ImeIconCache::new(),
                 ime_feedback: None,
+                ime_restarting: Arc::new(AtomicBool::new(false)),
+                ime_restart_result: Arc::new(Mutex::new(None)),
                 reorder_drag: None,
                 reorder_list_meta: None,
                 default_cfg: Config::default_for_current_system(),
@@ -1108,6 +1271,8 @@ impl SettingsWindow {
             base.sys_monitor_metrics = saved.sys_monitor_metrics.clone();
             base.sys_monitor_layout = saved.sys_monitor_layout;
             base.hide_native_taskbar = saved.hide_native_taskbar;
+            base.notif_takeover_sound_preset = saved.notif_takeover_sound_preset;
+            base.notif_takeover_custom_sound_path = saved.notif_takeover_custom_sound_path.clone();
         }
     }
 
@@ -1123,6 +1288,44 @@ impl SettingsWindow {
 
     pub fn is_minimized(&self) -> bool {
         unsafe { IsIconic(self.hwnd).as_bool() }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    pub fn live_preview_kind_for(&self) -> Option<SettingsLivePreview> {
+        if self.manager_page.is_some() {
+            return None;
+        }
+        match self.tab {
+            SettingsTab::StartMenu => Some(SettingsLivePreview::StartMenu),
+            SettingsTab::QuickSettings => Some(SettingsLivePreview::QuickSettings),
+            SettingsTab::Clock => Some(SettingsLivePreview::Calendar),
+            SettingsTab::Notifications if self.notif_sub_tab == NotifSubTab::Center => {
+                Some(SettingsLivePreview::Notifications)
+            }
+            SettingsTab::Monitor => Some(SettingsLivePreview::MonitorPanel),
+            _ => None,
+        }
+    }
+
+    pub fn live_panel_preview(&self) -> Option<SettingsLivePreview> {
+        self.live_panel_preview
+    }
+
+    pub fn sync_live_panel_preview(
+        &mut self,
+        active: Option<SettingsLivePreview>,
+        engine: &RenderEngine,
+        cfg: &Config,
+    ) {
+        if self.live_panel_preview != active {
+            self.live_panel_preview = active;
+            if self.visible && !self.is_minimized() {
+                self.render_and_present(engine, cfg);
+            }
+        }
     }
 
     pub fn active_edge_trigger_preview(&self, cfg: &Config) -> Option<i32> {
@@ -1304,12 +1507,20 @@ impl SettingsWindow {
             CommitOutcome::FullSaved => {
                 if close_on_full {
                     self.hide();
-                } else if self.visible {
-                    self.render_and_present(engine, cfg);
+                } else {
+                    let cur = self.cursor_in_window.then_some(self.last_cursor);
+                    self.refresh_undo_toast_pause(cur, cfg.animations_enabled);
+                    self.sync_undo_toast_timer(cfg.animations_enabled);
+                    if self.visible {
+                        self.render_and_present(engine, cfg);
+                    }
                 }
                 SettingsSideEffect::ConfigSaved
             }
             CommitOutcome::PartialAutostartFailed => {
+                let cur = self.cursor_in_window.then_some(self.last_cursor);
+                self.refresh_undo_toast_pause(cur, cfg.animations_enabled);
+                self.sync_undo_toast_timer(cfg.animations_enabled);
                 if self.visible {
                     self.render_and_present(engine, cfg);
                 }
@@ -1319,6 +1530,9 @@ impl SettingsWindow {
                     .unwrap_or(SettingsSideEffect::None)
             }
             CommitOutcome::Failed => {
+                let cur = self.cursor_in_window.then_some(self.last_cursor);
+                self.refresh_undo_toast_pause(cur, cfg.animations_enabled);
+                self.sync_undo_toast_timer(cfg.animations_enabled);
                 if self.visible {
                     self.render_and_present(engine, cfg);
                 }
@@ -1332,6 +1546,218 @@ impl SettingsWindow {
             .as_ref()
             .map(|b| !b.approx_eq(cfg))
             .unwrap_or(false)
+    }
+
+    pub(super) fn tab_has_preview(&self, tab: SettingsTab) -> bool {
+        matches!(
+            tab,
+            SettingsTab::Material | SettingsTab::Shape | SettingsTab::Taskbar
+        ) || (tab == SettingsTab::Notifications && self.notif_sub_tab == NotifSubTab::Banner)
+    }
+
+    pub(super) fn is_undo_toast_visible(&self) -> bool {
+        !self.undo_stack.is_empty() && self.undo_toast_remaining_sec > 0.0
+    }
+
+    pub(super) fn undo_toast_progress(&self) -> f32 {
+        (self.undo_toast_remaining_sec / UNDO_TOAST_DURATION_SEC).clamp(0.0, 1.0)
+    }
+
+    pub(super) fn is_undo_focused(&self) -> bool {
+        !self.hwnd.0.is_null()
+            && crate::accessibility::focused_key(self.hwnd).as_deref() == Some("Undo#0")
+    }
+
+    fn adjust_hover_for_undo_visibility(&mut self, became_visible: bool) {
+        if became_visible {
+            if self.hits.iter().all(|h| h.act != SettingAct::Undo) {
+                if let Some(min_idx) = self
+                    .hits
+                    .iter()
+                    .position(|h| matches!(h.act, SettingAct::Minimize))
+                {
+                    if let Some(h) = self.hovered {
+                        if h >= min_idx {
+                            self.hovered = Some(h + 1);
+                        }
+                    }
+                    if let Some(p) = self.pressed {
+                        if p >= min_idx {
+                            self.pressed = Some(p + 1);
+                        }
+                    }
+                }
+            }
+        } else if let Some(undo_idx) = self.hits.iter().position(|h| h.act == SettingAct::Undo) {
+            self.hovered = match self.hovered {
+                Some(h) if h == undo_idx => None,
+                Some(h) if h > undo_idx => Some(h - 1),
+                other => other,
+            };
+            self.pressed = match self.pressed {
+                Some(p) if p == undo_idx => None,
+                Some(p) if p > undo_idx => Some(p - 1),
+                other => other,
+            };
+        }
+    }
+
+    pub(super) fn arm_undo_toast(&mut self) {
+        let was_visible = self.is_undo_toast_visible();
+        self.undo_toast_remaining_sec = UNDO_TOAST_DURATION_SEC;
+        self.undo_toast_last_tick = Some(Instant::now());
+        if !was_visible && self.is_undo_toast_visible() {
+            self.adjust_hover_for_undo_visibility(true);
+        }
+    }
+
+    pub(super) fn dismiss_undo_toast(&mut self) {
+        let was_visible = self.is_undo_toast_visible();
+        self.undo_toast_remaining_sec = 0.0;
+        self.undo_toast_paused = false;
+        self.undo_toast_last_tick = None;
+        self.undo_pill_rect = None;
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_UNDO_TOAST);
+            }
+        }
+        if was_visible {
+            self.adjust_hover_for_undo_visibility(false);
+        }
+    }
+
+    pub(super) fn step_undo_toast_dt(&mut self, dt: f32) -> bool {
+        if !self.is_undo_toast_visible() {
+            self.undo_toast_remaining_sec = 0.0;
+            self.undo_toast_paused = false;
+            self.undo_toast_last_tick = None;
+            return false;
+        }
+        if self.autosave_pending || self.undo_toast_paused {
+            self.undo_toast_last_tick = Some(Instant::now());
+            return false;
+        }
+        let next = (self.undo_toast_remaining_sec - dt.max(0.0)).max(0.0);
+        if next <= 0.0 {
+            self.dismiss_undo_toast();
+            return false;
+        }
+        self.undo_toast_remaining_sec = next;
+        self.undo_toast_last_tick = Some(Instant::now());
+        true
+    }
+
+    pub(super) fn sync_undo_toast_timer(&mut self, animations_enabled: bool) {
+        if !self.is_undo_toast_visible()
+            || self.undo_toast_paused
+            || self.autosave_pending
+            || !self.visible
+            || self.is_minimized()
+        {
+            if !self.hwnd.0.is_null() {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_UNDO_TOAST);
+                }
+            }
+            return;
+        }
+        self.undo_toast_last_tick = Some(Instant::now());
+        if animations_enabled {
+            if !self.hwnd.0.is_null() {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_UNDO_TOAST);
+                }
+            }
+            self.ensure_anim_timer();
+        } else if !self.hwnd.0.is_null() {
+            let ms = (self.undo_toast_remaining_sec * 1000.0)
+                .ceil()
+                .clamp(50.0, 60_000.0) as u32;
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_UNDO_TOAST, ms, None);
+            }
+        }
+    }
+
+    pub(super) fn refresh_undo_toast_pause(
+        &mut self,
+        cursor: Option<(f32, f32)>,
+        animations_enabled: bool,
+    ) -> bool {
+        if !self.is_undo_toast_visible() {
+            let changed = self.undo_toast_paused;
+            self.undo_toast_paused = false;
+            return changed;
+        }
+        let cursor_on_pill = cursor.is_some_and(|(x, y)| {
+            self.info_modal.is_none()
+                && !self.search_popup_rect.is_some_and(|r| r.contains(x, y))
+                && !self.open_combo_popup_rect.is_some_and(|r| r.contains(x, y))
+                && self.undo_pill_rect.is_some_and(|r| r.contains(x, y))
+        });
+        let want_paused = cursor_on_pill || self.is_undo_focused();
+        if want_paused == self.undo_toast_paused {
+            return false;
+        }
+        if !animations_enabled && !self.undo_toast_paused && !self.autosave_pending {
+            if let Some(prev) = self.undo_toast_last_tick {
+                let elapsed = Instant::now().saturating_duration_since(prev).as_secs_f32();
+                if !self.step_undo_toast_dt(elapsed) {
+                    return true;
+                }
+            }
+        }
+        self.undo_toast_paused = want_paused;
+        self.sync_undo_toast_timer(animations_enabled);
+        true
+    }
+
+    pub(super) fn push_undo_snapshot(&mut self, prev: &Config) {
+        if self.undo_stack.last().is_some_and(|last| last.approx_eq(prev)) {
+            return;
+        }
+        if self.undo_stack.len() >= 24 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(prev.clone());
+        self.arm_undo_toast();
+    }
+
+    pub(super) fn schedule_autosave(&mut self) {
+        self.autosave_pending = true;
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_AUTOSAVE, 320, None);
+        }
+    }
+
+    pub(super) fn flush_autosave(
+        &mut self,
+        engine: &RenderEngine,
+        cfg: &mut Config,
+        close_on_full: bool,
+    ) -> SettingsSideEffect {
+        self.autosave_pending = false;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_AUTOSAVE);
+        }
+        if !self.persist_on_autosave {
+            self.saved_baseline = Some(cfg.clone());
+            self.save_error_msg = None;
+            self.saved_flash_until = Some(Instant::now() + std::time::Duration::from_secs(2));
+            if close_on_full {
+                self.hide();
+            } else {
+                let cur = self.cursor_in_window.then_some(self.last_cursor);
+                self.refresh_undo_toast_pause(cur, cfg.animations_enabled);
+                self.sync_undo_toast_timer(cfg.animations_enabled);
+                if self.visible {
+                    self.render_and_present(engine, cfg);
+                }
+            }
+            return SettingsSideEffect::ConfigSaved;
+        }
+        self.apply_commit_outcome(engine, cfg, close_on_full)
     }
 
     pub fn set_preview_apps(&mut self, apps: Vec<(String, String, isize)>) {
@@ -1417,6 +1843,11 @@ impl SettingsWindow {
         if !self.visible {
             self.saved_baseline = Some(cfg.clone());
             self.pending_close_confirm = false;
+            self.undo_stack.clear();
+            self.dismiss_undo_toast();
+            self.cursor_in_window = false;
+            self.autosave_pending = false;
+            self.slider_drag_snapshot = None;
         }
         self.monitors_cache = enumerate_monitors();
         self.running_exes = crate::native::list_running_app_exes();
@@ -1578,6 +2009,13 @@ impl SettingsWindow {
 
     pub fn hide(&mut self) {
         self.keyboard_popup = Default::default();
+        self.notif_preview_pinned = false;
+        self.live_panel_preview = None;
+        self.autosave_pending = false;
+        self.slider_drag_snapshot = None;
+        self.dismiss_undo_toast();
+        self.saved_flash_until = None;
+        self.cursor_in_window = false;
         crate::accessibility::clear_focus(self.hwnd);
         self.leave_manager();
         if self.visible {
@@ -1604,7 +2042,9 @@ impl SettingsWindow {
             self.ui_anim.clear_page_controls();
             self.stop_anim_timer();
             unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_FLASH);
                 let _ = KillTimer(self.hwnd, TIMER_WALLPAPER_RETRY);
+                let _ = KillTimer(self.hwnd, TIMER_AUTOSAVE);
                 let _ = ReleaseCapture();
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
@@ -1664,10 +2104,7 @@ impl SettingsWindow {
     }
 
     fn inspector_width(&self) -> f32 {
-        let has_preview = matches!(
-            self.tab,
-            SettingsTab::Material | SettingsTab::Shape | SettingsTab::Taskbar
-        );
+        let has_preview = self.tab_has_preview(self.tab);
         Self::compute_inspector_w(self.w_log as f32, has_preview)
     }
 
@@ -1677,7 +2114,7 @@ impl SettingsWindow {
 
     fn navigation_viewport(height: f32, compact: bool) -> (f32, f32) {
         let search_height = if compact { 38.0 } else { 44.0 };
-        let bottom = (height - 2.0).max(1.0);
+        let bottom = (height - 8.0).max(1.0);
         let top = (HEADER_H + search_height).min(bottom - 1.0);
         (top, bottom)
     }
@@ -1731,9 +2168,9 @@ impl SettingsWindow {
     }
 
     fn compute_hero_stage_h(stage_w: f32, hf: f32) -> f32 {
-        (stage_w * 0.46)
-            .clamp(184.0, 480.0)
-            .min((hf - HEADER_H - 160.0).max(168.0))
+        (stage_w * 0.56)
+            .clamp(220.0, 480.0)
+            .min((hf - HEADER_H - 188.0).max(200.0))
     }
 
     fn compute_adaptive_grid_cols(
@@ -1749,23 +2186,66 @@ impl SettingsWindow {
         fit.clamp(1, max_cols)
     }
 
+    #[cfg(test)]
     fn compute_responsive_seg_rows(opt_count: usize, needed_w: f32, avail_w: f32) -> usize {
-        if opt_count >= 4 && needed_w > avail_w * 0.94 {
+        if opt_count >= 3 && needed_w > avail_w * 0.96 {
             2
         } else {
             1
         }
     }
 
+    pub(super) fn compute_seg_row_plan(
+        measured: &[f32],
+        avail_w: f32,
+    ) -> Vec<std::ops::Range<usize>> {
+        fn slice_needed_w(slice: &[f32]) -> f32 {
+            slice
+                .iter()
+                .enumerate()
+                .map(|(idx, &mw)| mw + 26.0 + if idx > 0 { 2.0 } else { 0.0 })
+                .sum()
+        }
+        let n = measured.len();
+        if n <= 1 || slice_needed_w(measured) <= avail_w * 0.98 {
+            return vec![0..n];
+        }
+        if n == 2 {
+            return if slice_needed_w(measured) > avail_w * 1.05 {
+                vec![0..1, 1..2]
+            } else {
+                vec![0..2]
+            };
+        }
+        let preferred_mid = (n + 1) / 2;
+        let mut best_mid = preferred_mid;
+        let mut best_max = f32::INFINITY;
+        for mid in 1..n {
+            let max_row = slice_needed_w(&measured[..mid]).max(slice_needed_w(&measured[mid..]));
+            let tie_better = (max_row - best_max).abs() < 0.5
+                && mid.abs_diff(preferred_mid) < best_mid.abs_diff(preferred_mid);
+            if max_row + 0.5 < best_max || tie_better {
+                best_max = max_row;
+                best_mid = mid;
+            }
+        }
+        if n == 3 && best_max > avail_w * 1.02 {
+            vec![0..1, 1..2, 2..3]
+        } else {
+            vec![0..best_mid, best_mid..n]
+        }
+    }
+
     fn compute_stage_geom(center_x: f32, center_w: f32, has_preview: bool) -> (f32, f32) {
+        let extra = if center_w >= 540.0 { ui_density().stage_pad_add } else { 0.0 };
         let c_pad_x = if center_w < 360.0 {
             10.0
         } else if center_w < 540.0 {
             16.0
         } else if center_w < 960.0 {
-            28.0
+            28.0 + extra
         } else {
-            40.0
+            40.0 + extra
         };
         let stage_max_w = if has_preview { 1080.0 } else { 940.0 };
         let stage_w = (center_w - c_pad_x * 2.0)

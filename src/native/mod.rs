@@ -1,7 +1,9 @@
 pub mod compat;
+pub mod crash_diag;
 pub mod displays;
 pub mod power;
 pub(crate) mod text_input;
+pub mod watchdog;
 pub use compat::{
     allow_uipi_window_message, current_session_id, enter_wndproc_lock, is_dwm_composition_enabled,
     os_capabilities, register_wts_session_notification, try_enter_wndproc_lock,
@@ -68,7 +70,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{
     IShellDispatch2, IShellFolderViewDual, IShellWindows, SHAppBarMessage, ShellExecuteW,
-    ShellWindows, Shell_NotifyIconW, ABE_BOTTOM, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS,
+    ShellWindows, Shell_NotifyIconW, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE,
+    ABM_NEW, ABM_QUERYPOS,
     ABM_REMOVE, ABM_SETSTATE, ABM_SETPOS, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA, NIF_ICON,
     NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
     NOTIFYICONDATAW, NOTIFYICON_VERSION_4, SID_STopLevelBrowser,
@@ -79,8 +82,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, EnumWindows, FindWindowExW,
     FindWindowW, GetAncestor, GetClassNameW, GetDesktopWindow, GetForegroundWindow,
     GetLastActivePopup, GetMessageW, GetParent, GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    MsgWaitForMultipleObjectsEx, PeekMessageW,
+    GetWindowThreadProcessId, IsChild, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, MsgWaitForMultipleObjectsEx, PeekMessageW,
     PostMessageW, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW,
     SendNotifyMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
     ShowWindowAsync, SwitchToThisWindow, UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW,
@@ -123,6 +126,7 @@ pub const WM_APP_IME_SWITCH_STEP: u32 = WM_APP + 44;
 pub const WM_APP_IME_SWITCH_COMMIT: u32 = WM_APP + 45;
 pub const WM_APP_IME_SWITCH_CANCEL: u32 = WM_APP + 46;
 pub const WM_APP_IME_UPDATED: u32 = WM_APP + 47;
+pub const WM_APP_IME_RESTART_READY: u32 = WM_APP + 48;
 pub const WM_APP_START_PINS_UPDATED: u32 = WM_APP + 50;
 pub const WM_APP_FOCUS_TASKBAR: u32 = WM_APP + 0x628;
 
@@ -442,7 +446,7 @@ pub fn is_global_hotkey_hook_active() -> bool {
     HOOK_THREAD_ACTIVE.load(Ordering::Acquire)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MonitorDesc {
     pub handle: isize,
     pub bounds: RECT,
@@ -857,6 +861,10 @@ fn is_our_window(hwnd: HWND) -> bool {
     }
 }
 
+unsafe fn is_our_chrome_window(hwnd: HWND) -> bool {
+    is_our_window(hwnd) && win_class_str(hwnd) != "FluentBarSettingsV3"
+}
+
 pub fn find_our_shell_tray() -> Option<HWND> {
     unsafe {
         let cls = to_wide("Shell_TrayWnd");
@@ -1158,9 +1166,14 @@ pub fn set_native_taskbar_autohide(enable: bool) -> bool {
     if enable {
         let mut recorded_prev = false;
         let prev_val = if NATIVE_PREV_STATE.load(Ordering::SeqCst) == -1 {
-            let Some(cur) = query_explorer_autohide_state(tray) else {
-                set_last_takeover_error(Some("query_explorer_autohide_state_failed".to_string()));
-                return false;
+            let cur = if let Some(journal) = watchdog::read_recovery_journal() {
+                journal.prev_autohide_state
+            } else {
+                let Some(q) = query_explorer_autohide_state(tray) else {
+                    set_last_takeover_error(Some("query_explorer_autohide_state_failed".to_string()));
+                    return false;
+                };
+                q
             };
             NATIVE_PREV_STATE.store(cur, Ordering::SeqCst);
             recorded_prev = true;
@@ -1263,10 +1276,16 @@ pub fn probe_and_cache_native_reserved_workarea() -> Option<(BarEdge, i32)> {
     }
     let b_gap = mi.rcMonitor.bottom - mi.rcWork.bottom;
     let t_gap = mi.rcWork.top - mi.rcMonitor.top;
-    let detected = if (24..=160).contains(&b_gap) && t_gap == 0 {
+    let l_gap = mi.rcWork.left - mi.rcMonitor.left;
+    let r_gap = mi.rcMonitor.right - mi.rcWork.right;
+    let detected = if (24..=160).contains(&b_gap) && t_gap == 0 && l_gap == 0 && r_gap == 0 {
         Some((BarEdge::Bottom, b_gap))
-    } else if (24..=160).contains(&t_gap) && b_gap == 0 {
+    } else if (24..=160).contains(&t_gap) && b_gap == 0 && l_gap == 0 && r_gap == 0 {
         Some((BarEdge::Top, t_gap))
+    } else if (24..=240).contains(&l_gap) && r_gap == 0 && t_gap == 0 && b_gap == 0 {
+        Some((BarEdge::Left, l_gap))
+    } else if (24..=240).contains(&r_gap) && l_gap == 0 && t_gap == 0 && b_gap == 0 {
+        Some((BarEdge::Right, r_gap))
     } else {
         None
     };
@@ -1327,6 +1346,23 @@ pub fn set_native_taskbar_visible_ex(visible: bool, enable_autohide: bool) -> bo
         }
     } else if NATIVE_PREV_STATE.load(Ordering::SeqCst) >= 0 {
         let _ = set_native_taskbar_autohide(false);
+    }
+    #[cfg(not(test))]
+    {
+        let journal_state = if enable_autohide {
+            let s = NATIVE_PREV_STATE.load(Ordering::SeqCst);
+            if s >= 0 { s } else { ABS_ALWAYSONTOP as i32 }
+        } else {
+            ABS_ALWAYSONTOP as i32
+        };
+        let had_vis = snap.iter().any(|&(_, v)| v);
+        if !watchdog::write_recovery_journal(journal_state, had_vis) {
+            set_last_takeover_error(Some("recovery_journal_write_failed".to_string()));
+            if enable_autohide {
+                let _ = set_native_taskbar_autohide(false);
+            }
+            return false;
+        }
     }
     // Record snapshot and install watcher BEFORE dispatching SW_HIDE, and avoid blocking
     // the UI thread with synchronous sleep/IsWindowVisible polling (which deadlocks
@@ -1518,6 +1554,11 @@ fn restore_native_taskbar_inner_ex(
         if let Ok(mut g) = NATIVE_ORIG_RESERVED.lock() {
             *g = None;
         }
+    }
+
+    if all_bars_ok && auto_ok {
+        #[cfg(not(test))]
+        watchdog::clear_recovery_journal();
     }
 
     all_bars_ok && auto_ok
@@ -1756,11 +1797,16 @@ pub fn minimize_task_window(hwnd: HWND) -> bool {
     }
 }
 
+pub(crate) fn should_attach_thread_input(cur_tid: u32, other_tid: u32, other_hung: bool) -> bool {
+    other_tid != 0 && other_tid != cur_tid && !other_hung
+}
+
 pub fn force_activate_window(hwnd: HWND) -> bool {
     unsafe {
         if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
             return false;
         }
+        let _diag = crash_diag::enter_diag_op(crash_diag::DiagOp::ForceActivateWindow, 0);
         let popup = GetLastActivePopup(hwnd);
         let popup_enabled = !popup.0.is_null()
             && IsWindowVisible(popup).as_bool()
@@ -1770,6 +1816,8 @@ pub fn force_activate_window(hwnd: HWND) -> bool {
         } else {
             hwnd
         };
+        let target_hung = IsHungAppWindow(target).as_bool()
+            || (target != hwnd && IsHungAppWindow(hwnd).as_bool());
         let was_iconic = IsIconic(hwnd).as_bool();
         let mut restore_ok = true;
         if was_iconic {
@@ -1801,25 +1849,31 @@ pub fn force_activate_window(hwnd: HWND) -> bool {
             } else {
                 0
             };
-            let attach_fg = fg_tid != 0 && fg_tid != cur_tid;
-            let attach_target = target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid;
+            let fg_hung = !fg_hwnd.0.is_null() && IsHungAppWindow(fg_hwnd).as_bool();
+            let attach_fg = should_attach_thread_input(cur_tid, fg_tid, fg_hung);
+            let attach_target =
+                fg_tid != target_tid && should_attach_thread_input(cur_tid, target_tid, target_hung);
             let attached_fg = attach_fg && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
             let attached_target =
                 attach_target && AttachThreadInput(cur_tid, target_tid, true).as_bool();
 
-            if !was_iconic {
+            if !was_iconic && !target_hung {
                 let _ = BringWindowToTop(target);
             }
             if !IsWindowVisible(target).as_bool() {
-                let _ = SetWindowPos(
-                    target,
-                    HWND_TOP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
+                if !target_hung {
+                    let _ = SetWindowPos(
+                        target,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+                    );
+                } else {
+                    let _ = ShowWindowAsync(target, SW_SHOW);
+                }
             }
             fg_ok = SetForegroundWindow(target).as_bool() || fg_ok;
 
@@ -1833,12 +1887,12 @@ pub fn force_activate_window(hwnd: HWND) -> bool {
 
         if !fg_ok && !is_target_or_same_app_fg() {
             send_dummy_mask_key();
-            if !was_iconic {
+            if !was_iconic && !target_hung {
                 let _ = BringWindowToTop(target);
             }
             fg_ok = SetForegroundWindow(target).as_bool() || fg_ok;
         }
-        if !fg_ok && !is_target_or_same_app_fg() {
+        if !fg_ok && !is_target_or_same_app_fg() && !target_hung {
             SwitchToThisWindow(target, true);
         }
         restore_ok && (fg_ok || is_target_or_same_app_fg())
@@ -2101,7 +2155,11 @@ pub fn invalidate_appbar_registration() {
 }
 
 pub fn appbar_workarea_intact(edge: BarEdge, rect: RECT) -> bool {
-    let thickness = (rect.bottom - rect.top).max(1);
+    let thickness = if edge.is_vertical() {
+        (rect.right - rect.left).max(1)
+    } else {
+        (rect.bottom - rect.top).max(1)
+    };
     let hmon = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -2113,6 +2171,8 @@ pub fn appbar_workarea_intact(edge: BarEdge, rect: RECT) -> bool {
     match edge {
         BarEdge::Bottom => (mi.rcMonitor.bottom - mi.rcWork.bottom - thickness).abs() <= 2,
         BarEdge::Top => (mi.rcWork.top - mi.rcMonitor.top - thickness).abs() <= 2,
+        BarEdge::Left => (mi.rcWork.left - mi.rcMonitor.left - thickness).abs() <= 2,
+        BarEdge::Right => (mi.rcMonitor.right - mi.rcWork.right - thickness).abs() <= 2,
     }
 }
 
@@ -2130,7 +2190,11 @@ pub fn register_appbar(hwnd: HWND, edge: BarEdge, rect: RECT) -> bool {
     let prev = APPBAR_HWND.load(Ordering::SeqCst);
     let prev_pid = APPBAR_EXPLORER_PID.load(Ordering::SeqCst);
     let explorer_restarted = prev_pid != 0 && explorer_pid != 0 && prev_pid != explorer_pid;
-    let thickness = (rect.bottom - rect.top).max(1);
+    let thickness = if edge.is_vertical() {
+        (rect.right - rect.left).max(1)
+    } else {
+        (rect.bottom - rect.top).max(1)
+    };
     let hmon = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -2150,6 +2214,18 @@ pub fn register_appbar(hwnd: HWND, edge: BarEdge, rect: RECT) -> bool {
                 top: mi.rcMonitor.top,
                 right: mi.rcMonitor.right,
                 bottom: mi.rcMonitor.top + thickness,
+            },
+            BarEdge::Left => RECT {
+                left: mi.rcMonitor.left,
+                top: mi.rcMonitor.top,
+                right: mi.rcMonitor.left + thickness,
+                bottom: mi.rcMonitor.bottom,
+            },
+            BarEdge::Right => RECT {
+                left: mi.rcMonitor.right - thickness,
+                top: mi.rcMonitor.top,
+                right: mi.rcMonitor.right,
+                bottom: mi.rcMonitor.bottom,
             },
         }
     } else {
@@ -2185,6 +2261,8 @@ pub fn register_appbar(hwnd: HWND, edge: BarEdge, rect: RECT) -> bool {
             let u_edge = match edge {
                 BarEdge::Bottom => ABE_BOTTOM,
                 BarEdge::Top => ABE_TOP,
+                BarEdge::Left => ABE_LEFT,
+                BarEdge::Right => ABE_RIGHT,
             };
             let mut abd = APPBARDATA {
                 cbSize: std::mem::size_of::<APPBARDATA>() as u32,
@@ -2216,8 +2294,13 @@ pub fn register_appbar(hwnd: HWND, edge: BarEdge, rect: RECT) -> bool {
             }
             SHAppBarMessage(ABM_QUERYPOS, &mut abd);
             if has_mon {
-                abd.rc.left = monitor_rect.left;
-                abd.rc.right = monitor_rect.right;
+                if edge.is_vertical() {
+                    abd.rc.top = monitor_rect.top;
+                    abd.rc.bottom = monitor_rect.bottom;
+                } else {
+                    abd.rc.left = monitor_rect.left;
+                    abd.rc.right = monitor_rect.right;
+                }
             }
             match edge {
                 BarEdge::Bottom => {
@@ -2231,6 +2314,18 @@ pub fn register_appbar(hwnd: HWND, edge: BarEdge, rect: RECT) -> bool {
                         abd.rc.top = monitor_rect.top;
                     }
                     abd.rc.bottom = abd.rc.top + thickness;
+                }
+                BarEdge::Left => {
+                    if has_mon {
+                        abd.rc.left = monitor_rect.left;
+                    }
+                    abd.rc.right = abd.rc.left + thickness;
+                }
+                BarEdge::Right => {
+                    if has_mon {
+                        abd.rc.right = monitor_rect.right;
+                    }
+                    abd.rc.left = abd.rc.right - thickness;
                 }
             }
             if !has_reachable_explorer_shell_tray() {
@@ -2307,7 +2402,15 @@ pub fn broadcast_taskbar_created() {
     }
 }
 
+pub fn restore_explorer_state_from_watchdog(prev_state: Option<i32>) {
+    let sanitized = watchdog::sanitize_autohide_state(
+        prev_state.unwrap_or(ABS_ALWAYSONTOP as i32),
+    );
+    let _ = NATIVE_PREV_STATE.compare_exchange(-1, sanitized, Ordering::SeqCst, Ordering::SeqCst);
+}
+
 pub fn restore_native_taskbar_now() {
+    crate::services::notif_takeover::emergency_restore_notif_takeover();
     let _ = unregister_appbar();
     let _ = restore_native_taskbar_inner(true);
 }
@@ -2341,7 +2444,7 @@ impl Drop for NativeTaskbarGuard {
     }
 }
 
-unsafe extern "system" fn seh_restore_taskbar_filter(_info: *const std::ffi::c_void) -> i32 {
+unsafe extern "system" fn seh_restore_taskbar_filter(info: *const std::ffi::c_void) -> i32 {
     for slot in &TRACKED_NATIVE_TASKBARS {
         let raw = slot.load(Ordering::Relaxed);
         if raw != 0 {
@@ -2352,13 +2455,16 @@ unsafe extern "system" fn seh_restore_taskbar_filter(_info: *const std::ffi::c_v
     if last_tray != 0 {
         let _ = ShowWindowAsync(HWND(last_tray as *mut _), SW_SHOW);
     }
+    crash_diag::log_seh_exception_no_alloc(info);
     0 // EXCEPTION_CONTINUE_SEARCH
 }
 
 pub fn install_panic_restore_hook() {
+    crash_diag::init_crash_log_path();
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_native_taskbar_now();
+        crash_diag::log_panic_info(info);
         prev(info);
     }));
     unsafe {
@@ -2699,10 +2805,37 @@ pub fn is_excluded_fullscreen_window(exe_lower: Option<&str>, class_name: &str, 
     if is_screenshot_tool_window(exe_lower, class_name) {
         return true;
     }
-    if exe_lower == Some("batten.exe") {
+    if exe_lower == Some("batten.exe") && class_name != "FluentBarSettingsV3" {
         return true;
     }
     false
+}
+
+pub fn is_shell_taskbar_summon_foreground(exe_lower: Option<&str>, class_name: &str, _ex_style: u32) -> bool {
+    if matches!(class_name, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        return true;
+    }
+    if matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "MultitaskingViewFrame"
+            | "TaskSwitcherWnd"
+            | "XamlExplorerHostIslandWindow"
+            | "ApplicationFrameInputSinkWindow"
+    ) || is_screenshot_tool_window(exe_lower, class_name)
+    {
+        return false;
+    }
+    matches!(
+        exe_lower,
+        Some(
+            "startmenuexperiencehost.exe"
+                | "searchhost.exe"
+                | "searchapp.exe"
+                | "shellexperiencehost.exe"
+        )
+    )
 }
 
 fn is_maximized_framed_window(maximized: bool, style: u32) -> bool {
@@ -2782,9 +2915,32 @@ unsafe fn is_window_covering_its_monitor(hwnd: HWND) -> bool {
     rect_covers_monitor_bounds(rc, mi.rcMonitor)
 }
 
+unsafe fn is_desktop_shell_host(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() || is_window_cloaked_native(hwnd) {
+        return false;
+    }
+    let mut cls = [0u16; 32];
+    let len = GetClassNameW(hwnd, &mut cls);
+    if len != 7 {
+        return false;
+    }
+    const PROGMAN: [u16; 7] = [0x0050, 0x0072, 0x006F, 0x0067, 0x006D, 0x0061, 0x006E];
+    const WORKERW: [u16; 7] = [0x0057, 0x006F, 0x0072, 0x006B, 0x0065, 0x0072, 0x0057];
+    if cls[..7] != PROGMAN && cls[..7] != WORKERW {
+        return false;
+    }
+    FindWindowExW(
+        hwnd,
+        HWND::default(),
+        windows::core::w!("SHELLDLL_DefView"),
+        PCWSTR::null(),
+    )
+    .is_ok_and(|child| !child.0.is_null())
+}
+
 unsafe fn window_class_and_exe_if_fullscreen_candidate(hwnd: HWND) -> Option<(u32, u32, RECT)> {
     if hwnd.0.is_null()
-        || is_our_window(hwnd)
+        || is_our_chrome_window(hwnd)
         || !IsWindow(hwnd).as_bool()
         || !IsWindowVisible(hwnd).as_bool()
         || IsIconic(hwnd).as_bool()
@@ -2881,8 +3037,10 @@ pub fn active_fullscreen_hwnd_on_monitor_ex(
             return Some(fg);
         }
         if !fg.0.is_null()
-            && !is_our_window(fg)
+            && !is_our_chrome_window(fg)
             && IsWindowVisible(fg).as_bool()
+            && !IsIconic(fg).as_bool()
+            && !is_window_cloaked_native(fg)
             && MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST).0 as isize == mon.handle
         {
             let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
@@ -2923,9 +3081,22 @@ pub fn active_fullscreen_hwnd_on_monitor_ex(
                         && rect_intersects_monitor_meaningfully(rc_pre, mon.bounds)
                     {
                         inspected_visible += 1;
+                        if is_desktop_shell_host(cur) {
+                            // Desktop sits at HWND_BOTTOM behind normal/fullscreen windows unless Win+D raised it.
+                            break;
+                        }
                         if let Some((style, ex_style, rc)) = window_class_and_exe_if_fullscreen_candidate(cur) {
                             if rect_intersects_monitor_meaningfully(rc, mon.bounds) {
                                 let covers_mon = rect_covers_monitor_bounds(rc, mon.bounds);
+                                if !covers_mon
+                                    && !rect_intersects_monitor_meaningfully(
+                                        window_visible_bounds(cur, rc),
+                                        mon.bounds,
+                                    )
+                                {
+                                    cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+                                    continue;
+                                }
                                 let maximized = IsZoomed(cur).as_bool();
                                 let is_max_non_fs = if covers_mon && is_maximized_framed_window(maximized, style) {
                                     let visible_rc = window_visible_bounds(cur, rc);
@@ -2969,6 +3140,165 @@ pub fn is_fullscreen_active_on_monitor(mon: &MonitorDesc) -> bool {
     active_fullscreen_hwnd_on_monitor(mon).is_some()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MonitorWindowOccupancy {
+    pub has_maximized: bool,
+    pub overlaps_bar: bool,
+}
+
+pub(crate) fn classify_window_occupancy(
+    win_rc: RECT,
+    bar_rc: RECT,
+    mon_bounds: RECT,
+    mon_work: RECT,
+    is_zoomed: bool,
+) -> (bool, bool) {
+    let inter_w = win_rc.right.min(bar_rc.right) - win_rc.left.max(bar_rc.left);
+    let inter_h = win_rc.bottom.min(bar_rc.bottom) - win_rc.top.max(bar_rc.top);
+    let overlaps_bar = inter_w >= 2 && inter_h >= 2;
+    let win_w = (win_rc.right - win_rc.left).max(0);
+    let win_h = (win_rc.bottom - win_rc.top).max(0);
+    let work_w = (mon_work.right - mon_work.left).max(1);
+    let work_h = (mon_work.bottom - mon_work.top).max(1);
+    let fills_work = win_w >= (work_w * 96) / 100
+        && win_h >= (work_h * 92) / 100
+        && rect_intersects_monitor_meaningfully(win_rc, mon_bounds);
+    (is_zoomed || fills_work, overlaps_bar)
+}
+
+pub fn query_monitor_window_occupancy(mon: &MonitorDesc, bar_rc: RECT) -> MonitorWindowOccupancy {
+    use windows::Win32::UI::WindowsAndMessaging::{GetLayeredWindowAttributes, LWA_ALPHA};
+    let mut out = MonitorWindowOccupancy::default();
+    let mon_work = mon.work_area();
+    unsafe {
+        let mut cur = GetTopWindow(None).unwrap_or_default();
+        let mut checked = 0usize;
+        while !cur.0.is_null() && checked < 128 {
+            let next = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+            checked += 1;
+            let hwnd = cur;
+            cur = next;
+            if is_our_chrome_window(hwnd)
+                || !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || is_window_cloaked_native(hwnd)
+            {
+                continue;
+            }
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
+                continue;
+            }
+            if (ex & WS_EX_LAYERED.0) != 0 {
+                let mut alpha = 255u8;
+                let mut flags = windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+                    && (flags.0 & LWA_ALPHA.0) != 0
+                    && alpha == 0
+                {
+                    continue;
+                }
+            }
+            let cname = win_class_str(hwnd);
+            if matches!(
+                cname.as_str(),
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Progman"
+                    | "WorkerW"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "ApplicationManager_ImmersiveShellWindow"
+                    | "ApplicationManager_DesktopShellWindow"
+                    | "EdgeUiInputTopWndClass"
+                    | "EdgeUiInputWndClass"
+                    | "NativeHWNDHost"
+                    | "ForegroundStaging"
+            ) {
+                continue;
+            }
+            let mut rc = RECT::default();
+            let got_dwm = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rc as *mut _ as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok();
+            if !got_dwm && GetWindowRect(hwnd, &mut rc).is_err() {
+                continue;
+            }
+            if (rc.right - rc.left) < 80 || (rc.bottom - rc.top) < 60 {
+                continue;
+            }
+            if !rect_intersects_monitor_meaningfully(rc, mon.bounds) {
+                continue;
+            }
+            let same_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize == mon.handle;
+            let zoomed = same_mon && IsZoomed(hwnd).as_bool();
+            let (is_max, overlaps) = classify_window_occupancy(rc, bar_rc, mon.bounds, mon_work, zoomed);
+            out.has_maximized |= is_max;
+            out.overlaps_bar |= overlaps;
+            if out.has_maximized && out.overlaps_bar {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn is_remote_control_exe(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "rustdesk.exe"
+            | "uuremote.exe"
+            | "todesk.exe"
+            | "sunloginclient.exe"
+            | "parsec.exe"
+            | "parsecd.exe"
+            | "teamviewer.exe"
+            | "anydesk.exe"
+            | "moonlight.exe"
+    )
+}
+
+pub fn is_remote_control_session_active() -> bool {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+    unsafe {
+        if GetSystemMetrics(SM_REMOTESESSION) != 0 {
+            return true;
+        }
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return false;
+        };
+        if snap.is_invalid() {
+            return false;
+        }
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = false;
+        if Process32FirstW(snap, &mut pe).is_ok() {
+            loop {
+                let len = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                let name = String::from_utf16_lossy(&pe.szExeFile[..len]).to_ascii_lowercase();
+                if is_remote_control_exe(&name) {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
 pub fn is_hwnd_still_fullscreen_on_monitor(hwnd: HWND, mon: &MonitorDesc) -> bool {
     unsafe { hwnd_looks_fullscreen_on_monitor(hwnd, mon) }
 }
@@ -2976,7 +3306,7 @@ pub fn is_hwnd_still_fullscreen_on_monitor(hwnd: HWND, mon: &MonitorDesc) -> boo
 pub fn is_summoned_fullscreen_hwnd_alive_on_monitor(hwnd: HWND, mon: &MonitorDesc) -> bool {
     unsafe {
         if hwnd.0.is_null()
-            || is_our_window(hwnd)
+            || is_our_chrome_window(hwnd)
             || !IsWindow(hwnd).as_bool()
             || !IsWindowVisible(hwnd).as_bool()
             || IsIconic(hwnd).as_bool()
@@ -3250,6 +3580,41 @@ pub fn pick_update_exe_file(owner: HWND, zh: bool) -> Option<PathBuf> {
         "选择 Batten 更新安装包 (.exe)"
     } else {
         "Select Batten Update Executable (.exe)"
+    });
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut ofn).as_bool() } {
+        let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let path = String::from_utf16_lossy(&file_buf[..len]);
+        if !path.trim().is_empty() {
+            return Some(PathBuf::from(path));
+        }
+    }
+    None
+}
+
+pub fn pick_notif_sound_wav_file(owner: HWND, zh: bool) -> Option<PathBuf> {
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut file_buf = [0u16; 520];
+    let filter = to_wide(if zh {
+        "WAV 音频文件 (*.wav)\0*.wav\0所有文件 (*.*)\0*.*\0\0"
+    } else {
+        "WAV Audio (*.wav)\0*.wav\0All Files (*.*)\0*.*\0\0"
+    });
+    let title = to_wide(if zh {
+        "选择自定义提示音 (.wav)"
+    } else {
+        "Select Custom Notification Sound (.wav)"
     });
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -3943,7 +4308,26 @@ pub fn shell_open_deelevated_in_dir(
     args: Option<&str>,
     working_dir: Option<&str>,
 ) -> bool {
-    if args.is_none() && is_file_explorer_shortcut_path(target) {
+    shell_open_deelevated_in_dir_with_show(target, args, working_dir, false)
+}
+
+/// Launches `target` hidden (`SW_HIDE`) in an optional `working_dir` at Medium IL via Explorer when elevated,
+/// falling back to `ShellExecuteW`. Intended for background helper daemons (e.g. IME watchdogs/servers).
+pub fn shell_open_deelevated_hidden(
+    target: &str,
+    args: Option<&str>,
+    working_dir: Option<&str>,
+) -> bool {
+    shell_open_deelevated_in_dir_with_show(target, args, working_dir, true)
+}
+
+fn shell_open_deelevated_in_dir_with_show(
+    target: &str,
+    args: Option<&str>,
+    working_dir: Option<&str>,
+    hidden: bool,
+) -> bool {
+    if !hidden && args.is_none() && is_file_explorer_shortcut_path(target) {
         return open_default_file_manager();
     }
     let resolved_dir = working_dir
@@ -3958,11 +4342,21 @@ pub fn shell_open_deelevated_in_dir(
         });
     let lower = target.to_ascii_lowercase();
     if is_current_process_elevated() && !target.contains("://") && !lower.starts_with("ms-") {
-        if shell_exec_via_explorer(target, args, resolved_dir.as_deref(), None) {
+        let ok = if hidden {
+            shell_exec_via_explorer_hidden(target, args, resolved_dir.as_deref(), None)
+        } else {
+            shell_exec_via_explorer(target, args, resolved_dir.as_deref(), None)
+        };
+        if ok {
             return true;
         }
     }
-    try_shell_open_raw_in_dir(target, args, resolved_dir.as_deref())
+    try_shell_open_raw_in_dir_with_show(
+        target,
+        args,
+        resolved_dir.as_deref(),
+        if hidden { SW_HIDE } else { SW_SHOWNORMAL },
+    )
 }
 
 fn try_shell_open_raw(target: &str, args: Option<&str>) -> bool {
@@ -3978,6 +4372,15 @@ fn try_shell_open_raw_in_dir(
     args: Option<&str>,
     working_dir: Option<&str>,
 ) -> bool {
+    try_shell_open_raw_in_dir_with_show(target, args, working_dir, SW_SHOWNORMAL)
+}
+
+fn try_shell_open_raw_in_dir_with_show(
+    target: &str,
+    args: Option<&str>,
+    working_dir: Option<&str>,
+    show_cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
+) -> bool {
     let op = to_wide("open");
     let file = to_wide(target);
     let params = args.map(to_wide);
@@ -3986,14 +4389,16 @@ fn try_shell_open_raw_in_dir(
         .filter(|d| !d.is_empty() && Path::new(d).is_dir())
         .map(to_wide);
     unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if show_cmd != SW_HIDE {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
         let res = ShellExecuteW(
             HWND::default(),
             PCWSTR(op.as_ptr()),
             PCWSTR(file.as_ptr()),
             params.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
             dir.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
-            SW_SHOWNORMAL,
+            show_cmd,
         );
         (res.0 as isize) > 32
     }
@@ -6230,8 +6635,34 @@ mod tests {
         assert!(is_excluded_fullscreen_window(Some("pixpin.exe"), "Qt672QWindowToolSaveBits", 0));
         assert!(is_excluded_fullscreen_window(Some("screenclippinghost.exe"), "ScreenClippingWindow", 0));
         assert!(is_excluded_fullscreen_window(None, "CustomOverlayWnd", WS_EX_TOOLWINDOW.0));
+        assert!(is_excluded_fullscreen_window(Some("batten.exe"), "BattenOverlay", 0));
+        assert!(!is_excluded_fullscreen_window(Some("batten.exe"), "FluentBarSettingsV3", 0));
         assert!(!is_excluded_fullscreen_window(Some("chrome.exe"), "Chrome_WidgetWin_1", 0));
         assert!(!is_excluded_fullscreen_window(None, "UnrealWindow", WS_EX_APPWINDOW.0));
+    }
+
+    #[test]
+    fn shell_taskbar_summon_foreground_excludes_desktop_toolwindows_and_switchers() {
+        assert!(!is_shell_taskbar_summon_foreground(Some("explorer.exe"), "Progman", 0));
+        assert!(!is_shell_taskbar_summon_foreground(Some("explorer.exe"), "WorkerW", 0));
+        assert!(!is_shell_taskbar_summon_foreground(Some("explorer.exe"), "Xaml_WindowedPopupClass", 0));
+        assert!(!is_shell_taskbar_summon_foreground(None, "#32768", WS_EX_TOOLWINDOW.0));
+        assert!(!is_shell_taskbar_summon_foreground(Some("pixpin.exe"), "Qt672QWindowToolSaveBits", 0));
+        assert!(!is_shell_taskbar_summon_foreground(Some("screenclippinghost.exe"), "ScreenClippingWindow", 0));
+        assert!(!is_shell_taskbar_summon_foreground(Some("textinputhost.exe"), "Windows.UI.Core.CoreWindow", 0));
+        assert!(!is_shell_taskbar_summon_foreground(Some("explorer.exe"), "XamlExplorerHostIslandWindow", 0));
+        assert!(!is_shell_taskbar_summon_foreground(Some("explorer.exe"), "MultitaskingViewFrame", 0));
+        assert!(!is_shell_taskbar_summon_foreground(Some("explorer.exe"), "TaskSwitcherWnd", 0));
+        assert!(!is_shell_taskbar_summon_foreground(Some("batten.exe"), "FluentBarSettingsV3", 0));
+        assert!(!is_shell_taskbar_summon_foreground(Some("chrome.exe"), "Chrome_WidgetWin_1", 0));
+        assert!(!is_shell_taskbar_summon_foreground(Some("code.exe"), "Chrome_WidgetWin_1", 0));
+
+        assert!(is_shell_taskbar_summon_foreground(Some("explorer.exe"), "Shell_TrayWnd", 0));
+        assert!(is_shell_taskbar_summon_foreground(Some("explorer.exe"), "Shell_SecondaryTrayWnd", 0));
+        assert!(is_shell_taskbar_summon_foreground(Some("startmenuexperiencehost.exe"), "Windows.UI.Core.CoreWindow", 0));
+        assert!(is_shell_taskbar_summon_foreground(Some("searchhost.exe"), "Windows.UI.Core.CoreWindow", 0));
+        assert!(is_shell_taskbar_summon_foreground(Some("searchapp.exe"), "Windows.UI.Core.CoreWindow", 0));
+        assert!(is_shell_taskbar_summon_foreground(Some("shellexperiencehost.exe"), "Windows.UI.Core.CoreWindow", 0));
     }
 
     #[test]
@@ -6582,5 +7013,35 @@ mod tests {
             true,
             true,
         ));
+    }
+
+    #[test]
+    fn should_attach_thread_input_skips_hung_or_same_or_zero_thread() {
+        assert!(!should_attach_thread_input(100, 0, false));
+        assert!(!should_attach_thread_input(100, 100, false));
+        assert!(!should_attach_thread_input(100, 200, true));
+        assert!(should_attach_thread_input(100, 200, false));
+    }
+
+    #[test]
+    fn occupancy_classifier_and_remote_exe_detection() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let bar = RECT { left: 460, top: 1020, right: 1460, bottom: 1068 };
+
+        let small_far = RECT { left: 100, top: 100, right: 800, bottom: 700 };
+        assert_eq!(classify_window_occupancy(small_far, bar, mon, work, false), (false, false));
+
+        let overlapping = RECT { left: 400, top: 200, right: 1200, bottom: 1040 };
+        assert_eq!(classify_window_occupancy(overlapping, bar, mon, work, false), (false, true));
+
+        let max_win = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert_eq!(classify_window_occupancy(max_win, bar, mon, work, true), (true, true));
+        assert_eq!(classify_window_occupancy(max_win, bar, mon, work, false), (true, true));
+
+        assert!(is_remote_control_exe("rustdesk.exe"));
+        assert!(is_remote_control_exe("uuremote.exe"));
+        assert!(is_remote_control_exe("todesk.exe"));
+        assert!(!is_remote_control_exe("notepad.exe"));
     }
 }

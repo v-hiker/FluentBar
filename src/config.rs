@@ -13,6 +13,15 @@ pub enum LanguagePref {
     EnUs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsLayoutDensity {
+    Compact,
+    #[default]
+    Comfortable,
+    Spacious,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BarStyle {
@@ -25,6 +34,15 @@ pub enum BarStyle {
 pub enum BarEdge {
     Bottom,
     Top,
+    Left,
+    Right,
+}
+
+impl BarEdge {
+    #[inline]
+    pub const fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,8 +208,18 @@ pub enum NotificationIconEffect {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TaskbarAlertStyle {
+    #[default]
+    Glow,
+    SoftPlate,
+    Badge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TrayNotificationEffect {
     #[default]
+    Breathe,
     NativeBlink,
     Bounce,
     Flash,
@@ -478,7 +506,9 @@ impl NativeTaskbarPrefs {
             Some(bytes) if bytes.len() >= 13 => {
                 let auto_hide = Some((bytes[8] & 0x01) != 0);
                 let bar_edge = match bytes[12] {
+                    0 => Some(BarEdge::Left),
                     1 => Some(BarEdge::Top),
+                    2 => Some(BarEdge::Right),
                     3 => Some(BarEdge::Bottom),
                     _ => None,
                 };
@@ -534,8 +564,179 @@ pub enum MiddleClickAction {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiWindowClickAction {
+    #[default]
+    SmartToggle,
+    ShowThumbnails,
+    CycleWindows,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifTakeoverMode {
+    #[default]
+    Auto,
+    FocusAssist,
+    WindowHide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifBannerPreset {
+    #[default]
+    FluentGlass,
+    DynamicIsland,
+    CompactPill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifBannerPosition {
+    #[default]
+    TopRight,
+    TopCenter,
+    TopLeft,
+    BottomRight,
+    BottomLeft,
+    FollowTaskbar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifBannerScreen {
+    #[default]
+    Primary,
+    Cursor,
+    FollowTaskbar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifBannerMaterial {
+    #[default]
+    FollowFlyout,
+    FollowTaskbar,
+    LiquidGlass,
+    Acrylic,
+    SmokedCrystal,
+    Solid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifSoundPreset {
+    #[default]
+    SoftChime,
+    Crystal,
+    Marimba,
+    DoubleBell,
+    WaterDrop,
+    SystemDefault,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifBannerColorMode {
+    #[default]
+    FollowSystem,
+    DynamicIcon,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifFullscreenBehavior {
+    #[default]
+    Suppress,
+    RedirectToOtherScreen,
+    CompactPill,
+    ShowNormal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifBannerMotion {
+    #[default]
+    FollowTaskbar,
+    Jelly,
+    Smooth,
+    Snappy,
+    Reduced,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoHideMode {
+    #[default]
+    Never,
+    Always,
+    DodgeWindows,
+    DodgeMaximized,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaximizedBarStyle {
+    #[default]
+    Keep,
+    EnhanceBackdrop,
+    SnapToEdge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteCompatMode {
+    #[default]
+    Auto,
+    Always,
+    Off,
+}
+
 fn default_true() -> bool {
     true
+}
+
+fn default_notif_banner_margin() -> i32 {
+    16
+}
+
+fn default_notif_banner_width() -> i32 {
+    384
+}
+
+fn default_notif_banner_radius() -> f32 {
+    18.0
+}
+
+fn default_notif_banner_custom_bg_rgb() -> [u8; 3] {
+    [22, 24, 30]
+}
+
+fn default_notif_banner_custom_accent_rgb() -> [u8; 3] {
+    [96, 165, 250]
+}
+
+fn default_notif_banner_custom_text_rgb() -> [u8; 3] {
+    [245, 247, 250]
+}
+
+fn default_notif_banner_opacity() -> f32 {
+    0.86
+}
+
+fn default_notif_banner_duration_ms() -> u32 {
+    5000
+}
+
+fn default_notif_banner_otp_duration_ms() -> u32 {
+    8000
+}
+
+fn default_notif_banner_max_visible() -> u8 {
+    3
 }
 
 fn default_sys_monitor_high_threshold() -> u8 {
@@ -562,6 +763,7 @@ pub const MAX_NOTIF_HISTORY_LIMIT: usize = 10_000;
 #[serde(default)]
 pub struct Config {
     pub language: LanguagePref,
+    pub settings_density: SettingsLayoutDensity,
     pub bar_style: BarStyle,
     pub bar_edge: BarEdge,
     pub icon_align: IconAlign,
@@ -596,12 +798,22 @@ pub struct Config {
     pub window_anim_style: WindowAnimStyle,
     pub launch_bounce: bool,
     pub notification_icon_effect: NotificationIconEffect,
+    #[serde(default)]
+    pub taskbar_alert_style: TaskbarAlertStyle,
     pub tray_notification_effect: TrayNotificationEffect,
     pub animations_enabled: bool,
     pub show_thumbnails: bool,
     pub aero_peek_enabled: bool,
     pub fullscreen_avoidance: bool,
     pub auto_hide: bool,
+    #[serde(default)]
+    pub auto_hide_mode: AutoHideMode,
+    #[serde(default)]
+    pub maximized_bar_style: MaximizedBarStyle,
+    #[serde(default)]
+    pub remote_compat_mode: RemoteCompatMode,
+    #[serde(default)]
+    pub game_mode_suspend_hooks: bool,
     pub hide_native_taskbar: bool,
     pub custom_start_menu: bool,
     pub custom_search: bool,
@@ -667,6 +879,8 @@ pub struct Config {
     pub thumb_hover_delay_ms: u32,
     #[serde(default)]
     pub taskbar_middle_click: MiddleClickAction,
+    #[serde(default)]
+    pub taskbar_multi_window_click: MultiWindowClickAction,
     #[serde(default = "default_true")]
     pub middle_click_thumb_close: bool,
     #[serde(default = "default_true")]
@@ -690,6 +904,8 @@ pub struct Config {
     pub show_disabled_imes: bool,
     #[serde(default)]
     pub ime_order: Vec<String>,
+    #[serde(default)]
+    pub ime_hidden_in_win_space: Vec<String>,
     pub run_as_admin: bool,
     pub show_sys_monitor: bool,
     pub sys_monitor_scope: ComponentScope,
@@ -728,12 +944,71 @@ pub struct Config {
     #[serde(default = "default_update_proxy")]
     pub update_proxy: String,
     pub github_repo: String,
+    #[serde(default)]
+    pub notif_takeover_enabled: bool,
+    #[serde(default)]
+    pub notif_takeover_mode: NotifTakeoverMode,
+    #[serde(default = "default_true")]
+    pub notif_takeover_play_sound: bool,
+    #[serde(default)]
+    pub notif_takeover_sound_preset: NotifSoundPreset,
+    #[serde(default)]
+    pub notif_takeover_custom_sound_path: String,
+    #[serde(default)]
+    pub notif_takeover_im_flash: bool,
+    #[serde(default)]
+    pub notif_banner_preset: NotifBannerPreset,
+    #[serde(default)]
+    pub notif_banner_position: NotifBannerPosition,
+    #[serde(default)]
+    pub notif_banner_screen: NotifBannerScreen,
+    #[serde(default = "default_notif_banner_margin")]
+    pub notif_banner_margin_x: i32,
+    #[serde(default = "default_notif_banner_margin")]
+    pub notif_banner_margin_y: i32,
+    #[serde(default = "default_notif_banner_width")]
+    pub notif_banner_width: i32,
+    #[serde(default = "default_notif_banner_radius")]
+    pub notif_banner_radius: f32,
+    #[serde(default = "default_true")]
+    pub notif_banner_squircle: bool,
+    #[serde(default)]
+    pub notif_banner_material: NotifBannerMaterial,
+    #[serde(default)]
+    pub notif_banner_color_mode: NotifBannerColorMode,
+    #[serde(default = "default_notif_banner_custom_bg_rgb")]
+    pub notif_banner_custom_bg_rgb: [u8; 3],
+    #[serde(default = "default_notif_banner_custom_accent_rgb")]
+    pub notif_banner_custom_accent_rgb: [u8; 3],
+    #[serde(default = "default_notif_banner_custom_text_rgb")]
+    pub notif_banner_custom_text_rgb: [u8; 3],
+    #[serde(default = "default_notif_banner_opacity")]
+    pub notif_banner_opacity: f32,
+    #[serde(default)]
+    pub notif_banner_motion: NotifBannerMotion,
+    #[serde(default = "default_notif_banner_duration_ms")]
+    pub notif_banner_duration_ms: u32,
+    #[serde(default = "default_notif_banner_otp_duration_ms")]
+    pub notif_banner_otp_duration_ms: u32,
+    #[serde(default = "default_notif_banner_max_visible")]
+    pub notif_banner_max_visible: u8,
+    #[serde(default = "default_true")]
+    pub notif_banner_show_actions: bool,
+    #[serde(default = "default_true")]
+    pub notif_banner_show_images: bool,
+    #[serde(default = "default_true")]
+    pub notif_banner_otp_detect: bool,
+    #[serde(default)]
+    pub notif_banner_fullscreen: NotifFullscreenBehavior,
+    #[serde(default)]
+    pub notif_banner_blocked_apps: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             language: LanguagePref::Auto,
+            settings_density: SettingsLayoutDensity::Comfortable,
             bar_style: BarStyle::Windows11,
             bar_edge: BarEdge::Bottom,
             icon_align: IconAlign::Center,
@@ -768,12 +1043,17 @@ impl Default for Config {
             window_anim_style: WindowAnimStyle::Native,
             launch_bounce: true,
             notification_icon_effect: NotificationIconEffect::Flash,
-            tray_notification_effect: TrayNotificationEffect::NativeBlink,
+            taskbar_alert_style: TaskbarAlertStyle::Glow,
+            tray_notification_effect: TrayNotificationEffect::Breathe,
             animations_enabled: true,
             show_thumbnails: true,
             aero_peek_enabled: true,
             fullscreen_avoidance: true,
             auto_hide: false,
+            auto_hide_mode: AutoHideMode::Never,
+            maximized_bar_style: MaximizedBarStyle::Keep,
+            remote_compat_mode: RemoteCompatMode::Auto,
+            game_mode_suspend_hooks: false,
             hide_native_taskbar: true,
             custom_start_menu: true,
             custom_search: true,
@@ -838,6 +1118,7 @@ impl Default for Config {
             show_desktop_scope: ComponentScope::PrimaryOnly,
             thumb_hover_delay_ms: 400,
             taskbar_middle_click: MiddleClickAction::LaunchNew,
+            taskbar_multi_window_click: MultiWindowClickAction::SmartToggle,
             middle_click_thumb_close: true,
             middle_click_qs_mute: true,
             scroll_volume_enabled: true,
@@ -857,6 +1138,7 @@ impl Default for Config {
             auto_hide_excluded_apps: Vec::new(),
             show_disabled_imes: false,
             ime_order: Vec::new(),
+            ime_hidden_in_win_space: Vec::new(),
             run_as_admin: true,
             show_sys_monitor: false,
             sys_monitor_scope: ComponentScope::PrimaryOnly,
@@ -886,6 +1168,35 @@ impl Default for Config {
             update_route: UpdateRoute::Auto,
             update_proxy: default_update_proxy(),
             github_repo: String::new(),
+            notif_takeover_enabled: false,
+            notif_takeover_mode: NotifTakeoverMode::Auto,
+            notif_takeover_play_sound: true,
+            notif_takeover_sound_preset: NotifSoundPreset::SoftChime,
+            notif_takeover_custom_sound_path: String::new(),
+            notif_takeover_im_flash: false,
+            notif_banner_preset: NotifBannerPreset::FluentGlass,
+            notif_banner_position: NotifBannerPosition::TopRight,
+            notif_banner_screen: NotifBannerScreen::Primary,
+            notif_banner_margin_x: default_notif_banner_margin(),
+            notif_banner_margin_y: default_notif_banner_margin(),
+            notif_banner_width: default_notif_banner_width(),
+            notif_banner_radius: default_notif_banner_radius(),
+            notif_banner_squircle: true,
+            notif_banner_material: NotifBannerMaterial::FollowFlyout,
+            notif_banner_color_mode: NotifBannerColorMode::FollowSystem,
+            notif_banner_custom_bg_rgb: default_notif_banner_custom_bg_rgb(),
+            notif_banner_custom_accent_rgb: default_notif_banner_custom_accent_rgb(),
+            notif_banner_custom_text_rgb: default_notif_banner_custom_text_rgb(),
+            notif_banner_opacity: default_notif_banner_opacity(),
+            notif_banner_motion: NotifBannerMotion::FollowTaskbar,
+            notif_banner_duration_ms: default_notif_banner_duration_ms(),
+            notif_banner_otp_duration_ms: default_notif_banner_otp_duration_ms(),
+            notif_banner_max_visible: default_notif_banner_max_visible(),
+            notif_banner_show_actions: true,
+            notif_banner_show_images: true,
+            notif_banner_otp_detect: true,
+            notif_banner_fullscreen: NotifFullscreenBehavior::Suppress,
+            notif_banner_blocked_apps: Vec::new(),
         }
     }
 }
@@ -909,6 +1220,8 @@ impl Config {
 
     pub(crate) fn effective_tray_notification_effect(&self) -> TrayNotificationEffect {
         match self.tray_notification_effect {
+            TrayNotificationEffect::Breathe if self.animations_enabled => TrayNotificationEffect::Breathe,
+            TrayNotificationEffect::Breathe => TrayNotificationEffect::Flash,
             TrayNotificationEffect::Bounce if self.animations_enabled => TrayNotificationEffect::Bounce,
             TrayNotificationEffect::Bounce => TrayNotificationEffect::Flash,
             other => other,
@@ -918,12 +1231,39 @@ impl Config {
     pub(crate) fn tray_replaces_native_blink(&self) -> bool {
         matches!(
             self.effective_tray_notification_effect(),
-            TrayNotificationEffect::Bounce | TrayNotificationEffect::Flash
+            TrayNotificationEffect::Breathe
+                | TrayNotificationEffect::Bounce
+                | TrayNotificationEffect::Flash
         )
     }
 
     pub fn effective_magnification_enabled(&self, is_primary: bool) -> bool {
         self.magnification_enabled && (is_primary || self.secondary_magnification_enabled)
+    }
+
+    pub fn effective_auto_hide_mode(&self) -> AutoHideMode {
+        match (self.auto_hide, self.auto_hide_mode) {
+            (true, AutoHideMode::Never) => AutoHideMode::Always,
+            (false, AutoHideMode::Always) => AutoHideMode::Never,
+            (_, mode) => mode,
+        }
+    }
+
+    pub fn is_auto_hide_active(&self) -> bool {
+        self.effective_auto_hide_mode() != AutoHideMode::Never
+    }
+
+    pub fn set_auto_hide_mode(&mut self, mode: AutoHideMode) {
+        self.auto_hide_mode = mode;
+        self.auto_hide = mode != AutoHideMode::Never;
+    }
+
+    pub fn resolve_remote_compat_active(mode: RemoteCompatMode, detected: bool) -> bool {
+        match mode {
+            RemoteCompatMode::Auto => detected,
+            RemoteCompatMode::Always => true,
+            RemoteCompatMode::Off => false,
+        }
     }
 
     pub fn apply_native_taskbar_prefs(&mut self, prefs: &NativeTaskbarPrefs) {
@@ -943,7 +1283,11 @@ impl Config {
             self.window_scope = scope;
         }
         if let Some(auto_hide) = prefs.auto_hide {
-            self.auto_hide = auto_hide;
+            self.set_auto_hide_mode(if auto_hide {
+                AutoHideMode::Always
+            } else {
+                AutoHideMode::Never
+            });
         }
         if let Some(edge) = prefs.bar_edge {
             self.bar_edge = edge;
@@ -1247,6 +1591,8 @@ impl Config {
         self.auto_hide_trigger_px = self.auto_hide_trigger_px.clamp(1, 12);
         self.auto_hide_show_delay_ms = self.auto_hide_show_delay_ms.clamp(0, 500);
         self.auto_hide_hide_delay_ms = self.auto_hide_hide_delay_ms.clamp(150, 1500);
+        let eff_hide = self.effective_auto_hide_mode();
+        self.set_auto_hide_mode(eff_hide);
         self.sys_monitor_interval_ms = self.sys_monitor_interval_ms.clamp(500, 5000);
         self.sys_monitor_high_threshold = self.sys_monitor_high_threshold.clamp(60, 95);
         let mut seen_mon = std::collections::HashSet::new();
@@ -1257,6 +1603,13 @@ impl Config {
             .drain(..)
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty() && seen_excl.insert(s.clone()))
+            .collect();
+        let mut seen_hidden_ime = std::collections::HashSet::new();
+        self.ime_hidden_in_win_space = self
+            .ime_hidden_in_win_space
+            .drain(..)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && seen_hidden_ime.insert(s.to_ascii_lowercase()))
             .collect();
         self.max_zoom_scale = cf(self.max_zoom_scale, def.max_zoom_scale, 1.05, 2.20);
         self.zoom_radius = cf(self.zoom_radius, def.zoom_radius, 60.0, 240.0);
@@ -1277,6 +1630,19 @@ impl Config {
                 .notif_history_limit
                 .clamp(MIN_NOTIF_HISTORY_LIMIT, MAX_NOTIF_HISTORY_LIMIT);
         }
+        self.notif_banner_margin_x = self.notif_banner_margin_x.clamp(0, 160);
+        self.notif_banner_margin_y = self.notif_banner_margin_y.clamp(0, 160);
+        self.notif_banner_width = if self.notif_banner_width <= 0 {
+            def.notif_banner_width
+        } else {
+            self.notif_banner_width.clamp(280, 520)
+        };
+        self.notif_banner_radius = cf(self.notif_banner_radius, def.notif_banner_radius, 4.0, 32.0);
+        self.notif_banner_opacity = cf(self.notif_banner_opacity, def.notif_banner_opacity, 0.35, 1.0);
+        self.notif_banner_duration_ms = self.notif_banner_duration_ms.clamp(2000, 15000);
+        self.notif_banner_otp_duration_ms = self.notif_banner_otp_duration_ms.clamp(3000, 20000);
+        self.notif_banner_max_visible = self.notif_banner_max_visible.clamp(1, 5);
+        self.notif_banner_blocked_apps.retain(|s| !s.trim().is_empty());
         self.calendar_week_start %= 7;
         self.host_third_party_plugins = true;
         if self.clock_time_format.trim().is_empty() {
@@ -1404,16 +1770,22 @@ impl Config {
             && self.window_anim_style == other.window_anim_style
             && self.launch_bounce == other.launch_bounce
             && self.notification_icon_effect == other.notification_icon_effect
+            && self.taskbar_alert_style == other.taskbar_alert_style
             && self.tray_notification_effect == other.tray_notification_effect
             && self.animations_enabled == other.animations_enabled
             && self.show_thumbnails == other.show_thumbnails
             && self.aero_peek_enabled == other.aero_peek_enabled
             && self.taskbar_middle_click == other.taskbar_middle_click
+            && self.taskbar_multi_window_click == other.taskbar_multi_window_click
             && self.middle_click_thumb_close == other.middle_click_thumb_close
             && self.middle_click_qs_mute == other.middle_click_qs_mute
             && self.scroll_volume_enabled == other.scroll_volume_enabled
             && self.fullscreen_avoidance == other.fullscreen_avoidance
             && self.auto_hide == other.auto_hide
+            && self.auto_hide_mode == other.auto_hide_mode
+            && self.maximized_bar_style == other.maximized_bar_style
+            && self.remote_compat_mode == other.remote_compat_mode
+            && self.game_mode_suspend_hooks == other.game_mode_suspend_hooks
             && self.hide_native_taskbar == other.hide_native_taskbar
             && self.custom_start_menu == other.custom_start_menu
             && self.custom_search == other.custom_search
@@ -1493,6 +1865,7 @@ impl Config {
             && self.auto_hide_excluded_apps == other.auto_hide_excluded_apps
             && self.show_disabled_imes == other.show_disabled_imes
             && self.ime_order == other.ime_order
+            && self.ime_hidden_in_win_space == other.ime_hidden_in_win_space
             && self.run_as_admin == other.run_as_admin
             && self.show_sys_monitor == other.show_sys_monitor
             && self.sys_monitor_scope == other.sys_monitor_scope
@@ -1522,6 +1895,35 @@ impl Config {
             && self.update_route == other.update_route
             && self.update_proxy == other.update_proxy
             && self.github_repo == other.github_repo
+            && self.notif_takeover_enabled == other.notif_takeover_enabled
+            && self.notif_takeover_mode == other.notif_takeover_mode
+            && self.notif_takeover_play_sound == other.notif_takeover_play_sound
+            && self.notif_takeover_sound_preset == other.notif_takeover_sound_preset
+            && self.notif_takeover_custom_sound_path == other.notif_takeover_custom_sound_path
+            && self.notif_takeover_im_flash == other.notif_takeover_im_flash
+            && self.notif_banner_preset == other.notif_banner_preset
+            && self.notif_banner_position == other.notif_banner_position
+            && self.notif_banner_screen == other.notif_banner_screen
+            && self.notif_banner_margin_x == other.notif_banner_margin_x
+            && self.notif_banner_margin_y == other.notif_banner_margin_y
+            && self.notif_banner_width == other.notif_banner_width
+            && eqf(self.notif_banner_radius, other.notif_banner_radius)
+            && self.notif_banner_squircle == other.notif_banner_squircle
+            && self.notif_banner_material == other.notif_banner_material
+            && self.notif_banner_color_mode == other.notif_banner_color_mode
+            && self.notif_banner_custom_bg_rgb == other.notif_banner_custom_bg_rgb
+            && self.notif_banner_custom_accent_rgb == other.notif_banner_custom_accent_rgb
+            && self.notif_banner_custom_text_rgb == other.notif_banner_custom_text_rgb
+            && eqf(self.notif_banner_opacity, other.notif_banner_opacity)
+            && self.notif_banner_motion == other.notif_banner_motion
+            && self.notif_banner_duration_ms == other.notif_banner_duration_ms
+            && self.notif_banner_otp_duration_ms == other.notif_banner_otp_duration_ms
+            && self.notif_banner_max_visible == other.notif_banner_max_visible
+            && self.notif_banner_show_actions == other.notif_banner_show_actions
+            && self.notif_banner_show_images == other.notif_banner_show_images
+            && self.notif_banner_otp_detect == other.notif_banner_otp_detect
+            && self.notif_banner_fullscreen == other.notif_banner_fullscreen
+            && self.notif_banner_blocked_apps == other.notif_banner_blocked_apps
     }
 }
 
@@ -1981,6 +2383,40 @@ mod tests {
     }
 
     #[test]
+    fn multi_window_click_settings_roundtrip_and_default_safely() {
+        let def = Config::default();
+        assert_eq!(def.taskbar_multi_window_click, MultiWindowClickAction::SmartToggle);
+
+        for variant in [
+            MultiWindowClickAction::SmartToggle,
+            MultiWindowClickAction::ShowThumbnails,
+            MultiWindowClickAction::CycleWindows,
+        ] {
+            let mut custom = def.clone();
+            custom.taskbar_multi_window_click = variant;
+            if variant == MultiWindowClickAction::SmartToggle {
+                assert!(def.approx_eq(&custom));
+            } else {
+                assert!(!def.approx_eq(&custom));
+            }
+            let toml_str = toml::to_string_pretty(&custom).expect("serialize multi-window click cfg");
+            let parsed: Config =
+                toml::from_str(&toml_str).expect("deserialize multi-window click cfg");
+            assert_eq!(parsed.taskbar_multi_window_click, variant);
+        }
+
+        let stripped = r#"
+            theme_mode = "system"
+        "#;
+        let parsed_default: Config =
+            toml::from_str(stripped).expect("deserialize config without multi-window click field");
+        assert_eq!(
+            parsed_default.taskbar_multi_window_click,
+            MultiWindowClickAction::SmartToggle
+        );
+    }
+
+    #[test]
     fn scroll_volume_setting_defaults_true_and_roundtrips() {
         let def = Config::default();
         assert!(def.scroll_volume_enabled);
@@ -2016,6 +2452,26 @@ mod tests {
     }
 
     #[test]
+    fn ime_hidden_in_win_space_defaults_empty_sanitizes_and_roundtrips() {
+        let def = Config::default();
+        assert!(def.ime_hidden_in_win_space.is_empty());
+
+        let mut custom = def.clone();
+        custom.ime_hidden_in_win_space = vec![
+            " tip:0804:{9D2B2E2B-3C93-4D2F-9D35-6EEB85F0D2B0}{2B4D4B3A-4D4F-4C0A-8E66-7F771A2B9C10} ".to_string(),
+            "TIP:0804:{9D2B2E2B-3C93-4D2F-9D35-6EEB85F0D2B0}{2B4D4B3A-4D4F-4C0A-8E66-7F771A2B9C10}".to_string(),
+            "".to_string(),
+        ];
+        custom = custom.sanitized();
+        assert_eq!(custom.ime_hidden_in_win_space.len(), 1);
+        assert!(!def.approx_eq(&custom));
+
+        let toml_str = toml::to_string_pretty(&custom).expect("serialize ime_hidden_in_win_space cfg");
+        let parsed: Config = toml::from_str(&toml_str).expect("deserialize ime_hidden_in_win_space cfg");
+        assert_eq!(parsed.ime_hidden_in_win_space, custom.ime_hidden_in_win_space);
+    }
+
+    #[test]
     fn flyout_material_defaults_follow_taskbar_and_independent_override_sanitizes() {
         let mut cfg = Config::default();
         cfg.apply_material_preset(BackdropMaterial::LiquidGlass);
@@ -2040,18 +2496,37 @@ mod tests {
     }
 
     #[test]
-    fn taskbar_and_tray_notification_effects_default_to_native_and_degrade_when_animations_off() {
+    fn taskbar_and_tray_notification_effects_default_to_breathe_and_degrade_when_animations_off() {
         let def = Config::default();
         assert_eq!(def.notification_icon_effect, NotificationIconEffect::Flash);
-        assert_eq!(def.tray_notification_effect, TrayNotificationEffect::NativeBlink);
-        assert!(!def.tray_replaces_native_blink());
+        assert_eq!(def.taskbar_alert_style, TaskbarAlertStyle::Glow);
+        assert_eq!(def.tray_notification_effect, TrayNotificationEffect::Breathe);
+        assert!(def.tray_replaces_native_blink());
+
+        let parsed_breathe: Config =
+            toml::from_str("tray_notification_effect = 'breathe'").expect("parse breathe effect");
+        assert_eq!(parsed_breathe.tray_notification_effect, TrayNotificationEffect::Breathe);
+        assert!(parsed_breathe.tray_replaces_native_blink());
+
+        let parsed_native: Config =
+            toml::from_str("tray_notification_effect = 'native_blink'").expect("parse native_blink effect");
+        assert_eq!(parsed_native.tray_notification_effect, TrayNotificationEffect::NativeBlink);
+        assert!(!parsed_native.tray_replaces_native_blink());
 
         let parsed: Config =
             toml::from_str("notification_icon_effect = 'highlight'\ntray_notification_effect = 'bounce'")
                 .expect("parse notification alert fields");
         assert_eq!(parsed.notification_icon_effect, NotificationIconEffect::Flash);
+        assert_eq!(parsed.taskbar_alert_style, TaskbarAlertStyle::Glow);
         assert_eq!(parsed.tray_notification_effect, TrayNotificationEffect::Bounce);
         assert!(parsed.tray_replaces_native_blink());
+
+        let soft: Config =
+            toml::from_str("taskbar_alert_style = 'soft_plate'").expect("parse soft_plate alert style");
+        assert_eq!(soft.taskbar_alert_style, TaskbarAlertStyle::SoftPlate);
+        let badge: Config =
+            toml::from_str("taskbar_alert_style = 'badge'").expect("parse badge alert style");
+        assert_eq!(badge.taskbar_alert_style, TaskbarAlertStyle::Badge);
 
         let mut static_cfg = parsed.clone();
         static_cfg.notification_icon_effect = NotificationIconEffect::Bounce;
@@ -2060,9 +2535,17 @@ mod tests {
         assert_eq!(static_cfg.effective_tray_notification_effect(), TrayNotificationEffect::Flash);
         assert!(static_cfg.tray_replaces_native_blink());
 
+        let mut breathe_off = def.clone();
+        breathe_off.animations_enabled = false;
+        assert_eq!(breathe_off.effective_tray_notification_effect(), TrayNotificationEffect::Flash);
+        assert!(breathe_off.tray_replaces_native_blink());
+
         let mut changed = def.clone();
         changed.tray_notification_effect = TrayNotificationEffect::Flash;
         assert!(!def.approx_eq(&changed));
+        let mut style_changed = def.clone();
+        style_changed.taskbar_alert_style = TaskbarAlertStyle::Badge;
+        assert!(!def.approx_eq(&style_changed));
     }
 
     #[test]
@@ -2149,11 +2632,11 @@ mod tests {
         assert_eq!(prefs2.auto_hide, Some(false));
         assert_eq!(prefs2.bar_edge, Some(BarEdge::Bottom));
 
-        // Unknown values and truncated/unsupported edge values are ignored cleanly
+        // Left / Right edges parse cleanly; unknown values and truncated buffers are ignored cleanly
         let mut stuck_left_side = [0u8; 48];
         stuck_left_side[8] = 0x00;
-        stuck_left_side[12] = 0; // Left edge (not supported by Batten)
-        let ignored_edge = NativeTaskbarPrefs::from_raw(
+        stuck_left_side[12] = 0; // Left edge
+        let parsed_left = NativeTaskbarPrefs::from_raw(
             Some(9),
             None,
             None,
@@ -2161,12 +2644,106 @@ mod tests {
             Some(99),
             Some(&stuck_left_side),
         );
-        assert_eq!(ignored_edge.icon_align, None);
-        assert_eq!(ignored_edge.window_scope, None);
-        assert_eq!(ignored_edge.auto_hide, Some(false));
-        assert_eq!(ignored_edge.bar_edge, None);
+        assert_eq!(parsed_left.icon_align, None);
+        assert_eq!(parsed_left.window_scope, None);
+        assert_eq!(parsed_left.auto_hide, Some(false));
+        assert_eq!(parsed_left.bar_edge, Some(BarEdge::Left));
+
+        let mut stuck_right_side = [0u8; 48];
+        stuck_right_side[8] = 0x00;
+        stuck_right_side[12] = 2; // Right edge
+        assert_eq!(
+            NativeTaskbarPrefs::from_raw(None, None, None, None, None, Some(&stuck_right_side)).bar_edge,
+            Some(BarEdge::Right)
+        );
+
+        let mut stuck_unknown_edge = [0u8; 48];
+        stuck_unknown_edge[12] = 9;
+        assert_eq!(
+            NativeTaskbarPrefs::from_raw(None, None, None, None, None, Some(&stuck_unknown_edge)).bar_edge,
+            None
+        );
 
         let truncated = NativeTaskbarPrefs::from_raw(None, None, None, None, None, Some(&[0u8; 12]));
         assert_eq!(truncated, NativeTaskbarPrefs::default());
+    }
+
+    #[test]
+    fn notif_takeover_and_banner_theme_deserialize_with_backward_compat_and_clamp() {
+        let legacy_toml = r#"
+            bar_height = 44
+            dnd_enabled = true
+        "#;
+        let loaded: Config = toml::from_str(legacy_toml).expect("legacy config should parse");
+        assert!(!loaded.notif_takeover_enabled);
+        assert_eq!(loaded.notif_takeover_mode, NotifTakeoverMode::Auto);
+        assert_eq!(loaded.notif_takeover_sound_preset, NotifSoundPreset::SoftChime);
+        assert!(loaded.notif_takeover_custom_sound_path.is_empty());
+        assert_eq!(loaded.notif_banner_preset, NotifBannerPreset::FluentGlass);
+        assert_eq!(loaded.notif_banner_width, 384);
+        assert_eq!(loaded.notif_banner_max_visible, 3);
+        assert!(loaded.notif_banner_squircle);
+        assert!(loaded.notif_banner_otp_detect);
+
+        let mut dirty = Config::default();
+        dirty.notif_banner_width = 999;
+        dirty.notif_banner_radius = 100.0;
+        dirty.notif_banner_opacity = 0.05;
+        dirty.notif_banner_max_visible = 99;
+        dirty.notif_banner_duration_ms = 200;
+        dirty.notif_banner_otp_duration_ms = 99999;
+        dirty.notif_banner_blocked_apps = vec!["".into(), "  ".into(), "demo.app".into()];
+        let clean = dirty.sanitized();
+        assert_eq!(clean.notif_banner_width, 520);
+        assert!((clean.notif_banner_radius - 32.0).abs() < 1e-3);
+        assert!((clean.notif_banner_opacity - 0.35).abs() < 1e-3);
+        assert_eq!(clean.notif_banner_max_visible, 5);
+        assert_eq!(clean.notif_banner_duration_ms, 2000);
+        assert_eq!(clean.notif_banner_otp_duration_ms, 20000);
+        assert_eq!(clean.notif_banner_blocked_apps, vec!["demo.app"]);
+    }
+
+    #[test]
+    fn smart_dodge_maximized_remote_and_game_mode_config_compat() {
+        let legacy_ah: Config = toml::from_str("auto_hide = true").unwrap();
+        assert_eq!(legacy_ah.effective_auto_hide_mode(), AutoHideMode::Always);
+        assert!(legacy_ah.is_auto_hide_active());
+
+        let dodge: Config = toml::from_str(r#"auto_hide_mode = "dodge_windows""#).unwrap();
+        assert_eq!(dodge.effective_auto_hide_mode(), AutoHideMode::DodgeWindows);
+        assert!(dodge.is_auto_hide_active());
+        let cleaned = dodge.clone().sanitized();
+        assert!(cleaned.auto_hide);
+
+        let mut mod_cfg = Config::default();
+        mod_cfg.maximized_bar_style = MaximizedBarStyle::SnapToEdge;
+        assert!(!Config::default().approx_eq(&mod_cfg));
+
+        mod_cfg = Config::default();
+        mod_cfg.remote_compat_mode = RemoteCompatMode::Always;
+        assert!(!Config::default().approx_eq(&mod_cfg));
+
+        mod_cfg = Config::default();
+        mod_cfg.game_mode_suspend_hooks = true;
+        assert!(!Config::default().approx_eq(&mod_cfg));
+
+        assert!(!Config::resolve_remote_compat_active(RemoteCompatMode::Auto, false));
+        assert!(Config::resolve_remote_compat_active(RemoteCompatMode::Auto, true));
+        assert!(Config::resolve_remote_compat_active(RemoteCompatMode::Always, false));
+        assert!(!Config::resolve_remote_compat_active(RemoteCompatMode::Off, true));
+    }
+
+    #[test]
+    fn notif_sound_preset_and_custom_path_roundtrip_and_compare() {
+        let mut cfg = Config::default();
+        cfg.notif_takeover_sound_preset = NotifSoundPreset::Custom;
+        cfg.notif_takeover_custom_sound_path = r"C:\Sounds\chime.wav".to_string();
+        assert!(!Config::default().approx_eq(&cfg));
+
+        let serialized = toml::to_string(&cfg).expect("serialize sound config");
+        let parsed: Config = toml::from_str(&serialized).expect("deserialize sound config");
+        assert_eq!(parsed.notif_takeover_sound_preset, NotifSoundPreset::Custom);
+        assert_eq!(parsed.notif_takeover_custom_sound_path, r"C:\Sounds\chime.wav");
+        assert!(cfg.approx_eq(&parsed));
     }
 }

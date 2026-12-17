@@ -365,12 +365,13 @@ impl TaskbarManager {
                     self.render_bar(idx);
                 }
                 Action::Invoke if !bar.drag_active && !bar.tray_drag_active => {
-                    let y = if self.cfg.bar_edge == BarEdge::Top {
-                        bar.bar_y + bar.bar_h
-                    } else {
-                        bar.bar_y
+                    let edge_coord = match self.cfg.bar_edge {
+                        BarEdge::Top => bar.bar_y + bar.bar_h,
+                        BarEdge::Bottom => bar.bar_y,
+                        BarEdge::Left => bar.bar_x + bar.bar_w,
+                        BarEdge::Right => bar.bar_x,
                     };
-                    self.activate_target(idx, Some(target), y, self.last_external_fg);
+                    self.activate_target(idx, Some(target), edge_coord, self.last_external_fg, None);
                 }
                 _ => {}
             }

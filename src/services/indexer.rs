@@ -19,6 +19,7 @@ pub enum EntryKind {
     App,
     File,
     Folder,
+    Setting,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,24 +45,28 @@ pub struct RecentEntry {
 pub struct IndexStore {
     pub apps: Arc<[SearchEntry]>,
     pub files: Arc<[SearchEntry]>,
+    pub settings: Arc<[SearchEntry]>,
     pub recent: Arc<[RecentEntry]>,
     pub generation: u64,
 }
 
-/// Maps the first character of an application name to an A–Z / # index letter,
-/// supporting full GB2312 Level-1 Chinese Pinyin initials via Windows CP936.
-pub fn pinyin_initial(name: &str) -> char {
-    let Some(ch) = name.trim().chars().next() else {
-        return '#';
-    };
-    if ch.is_ascii_alphabetic() {
-        return ch.to_ascii_uppercase();
+impl IndexStore {
+    #[allow(dead_code)]
+    pub fn with_builtin_settings() -> Self {
+        Self {
+            settings: builtin_windows_settings().into(),
+            ..Default::default()
+        }
     }
-    if ch.is_ascii_digit() {
-        return '#';
+}
+
+/// Maps a single character to its uppercase A–Z Pinyin/ASCII initial, if alphabetic or CJK.
+pub fn pinyin_char_initial(ch: char) -> Option<char> {
+    if ch.is_ascii_alphabetic() {
+        return Some(ch.to_ascii_uppercase());
     }
     if !('\u{4E00}'..='\u{9FFF}').contains(&ch) {
-        return '#';
+        return None;
     }
 
     // Convert single UTF-16 char to CP936 (GBK/GB2312) using Windows kernel32
@@ -105,10 +110,52 @@ pub fn pinyin_initial(name: &str) -> char {
                     break;
                 }
             }
-            return matched;
+            return Some(matched);
         }
     }
-    '#'
+    None
+}
+
+/// Maps the first character of an application name to an A–Z / # index letter,
+/// supporting full GB2312 Level-1 Chinese Pinyin initials via Windows CP936.
+pub fn pinyin_initial(name: &str) -> char {
+    let Some(ch) = name.trim().chars().next() else {
+        return '#';
+    };
+    pinyin_char_initial(ch).unwrap_or('#')
+}
+
+/// Produces lowercase `(acronyms_only, mixed_cjk_initials_and_ascii)` representations
+/// so queries like `"wx"`, `"txqq"`, `"vsc"`, or `"wyyyy"` match CJK and multi-word targets.
+pub fn pinyin_initials_variants(text: &str) -> (String, String) {
+    let mut acronyms = String::new();
+    let mut mixed = String::new();
+    let mut prev_sep = true;
+    let mut prev_lower = false;
+    for ch in text.chars() {
+        if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+            if let Some(init) = pinyin_char_initial(ch) {
+                let lo = init.to_ascii_lowercase();
+                acronyms.push(lo);
+                mixed.push(lo);
+            }
+            prev_sep = true;
+            prev_lower = false;
+        } else if ch.is_ascii_alphanumeric() {
+            let lo = ch.to_ascii_lowercase();
+            let is_boundary = prev_sep || (prev_lower && ch.is_ascii_uppercase());
+            if is_boundary {
+                acronyms.push(lo);
+            }
+            mixed.push(lo);
+            prev_sep = false;
+            prev_lower = ch.is_ascii_lowercase();
+        } else {
+            prev_sep = true;
+            prev_lower = false;
+        }
+    }
+    (acronyms, mixed)
 }
 
 pub fn current_unix_secs() -> u64 {
@@ -274,7 +321,7 @@ impl IndexStore {
     }
 
     pub fn start_background(notify_hwnd: Option<HWND>) -> Arc<Mutex<Self>> {
-        let store = Arc::new(Mutex::new(Self::default()));
+        let store = Arc::new(Mutex::new(Self::with_builtin_settings()));
         let bg = Arc::clone(&store);
         let watcher_store = Arc::clone(&store);
         let raw = notify_hwnd.map(|h| h.0 as isize).unwrap_or(0);
@@ -397,9 +444,28 @@ impl IndexStore {
             return self.apps.iter().take(max_results).cloned().collect();
         }
         let mut scored = Vec::new();
-        for (position, entry) in self.apps.iter().chain(self.files.iter()).enumerate() {
-            if let Some(s) = fuzzy_score(&entry.name, &q) {
-                let bonus = if entry.kind == EntryKind::App { 25 } else { 0 };
+        for (position, entry) in self
+            .apps
+            .iter()
+            .chain(self.settings.iter())
+            .chain(self.files.iter())
+            .enumerate()
+        {
+            let name_score = fuzzy_score(&entry.name, &q);
+            let sub_score = if entry.kind == EntryKind::Setting {
+                score_setting_keywords(&entry.subtitle, &q).map(|s| s - 20)
+            } else {
+                None
+            };
+            if let Some(s) = match (name_score, sub_score) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            } {
+                let bonus = match entry.kind {
+                    EntryKind::App => 25,
+                    EntryKind::Setting => 15,
+                    EntryKind::File | EntryKind::Folder => 0,
+                };
                 scored.push((s + bonus, entry.name.len(), position, entry));
             }
         }
@@ -413,6 +479,100 @@ impl IndexStore {
         scored.sort_unstable_by(rank);
         scored.into_iter().map(|(_, _, _, entry)| entry.clone()).collect()
     }
+
+    pub fn search_with_live_sources(&self, query: &str, max_results: usize) -> Vec<SearchEntry> {
+        if max_results == 0 {
+            return Vec::new();
+        }
+        let q = query.trim();
+        let mut results = self.search(q, max_results);
+        if cfg!(test) || q.chars().count() < 2 {
+            return results;
+        }
+        let live_files = query_everything_ipc(q, max_results);
+        if live_files.is_empty() {
+            return results;
+        }
+        let mut seen: HashSet<String> = results
+            .iter()
+            .map(|e| e.path.to_string_lossy().to_ascii_lowercase())
+            .collect();
+        // Keep high-priority Apps and Settings first, then interleave Everything files ahead of deep shallow misses.
+        let mut merged: Vec<SearchEntry> = results
+            .drain(..)
+            .filter(|e| matches!(e.kind, EntryKind::App | EntryKind::Setting))
+            .collect();
+        for item in live_files {
+            if merged.len() >= max_results {
+                break;
+            }
+            let key = item.path.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) {
+                merged.push(item);
+            }
+        }
+        if merged.len() < max_results {
+            // Re-run local search to append shallow files if Everything returned fewer than remaining budget.
+            for item in self.search(q, max_results) {
+                if merged.len() >= max_results {
+                    break;
+                }
+                if matches!(item.kind, EntryKind::File | EntryKind::Folder) {
+                    let key = item.path.to_string_lossy().to_ascii_lowercase();
+                    if seen.insert(key) {
+                        merged.push(item);
+                    }
+                }
+            }
+        }
+        merged.truncate(max_results);
+        merged
+    }
+}
+
+pub fn builtin_windows_settings() -> Vec<SearchEntry> {
+    const ITEMS: &[(&str, &str, &str)] = &[
+        ("显示设置 · Display", "屏幕 分辨率 缩放 刷新率 HDR 亮度 resolution scale", "ms-settings:display"),
+        ("蓝牙与设备 · Bluetooth & Devices", "蓝牙 鼠标 键盘 手柄 外设 bluetooth mouse keyboard", "ms-settings:bluetooth"),
+        ("声音 · Sound", "音频 音量 扬声器 麦克风 混音器 audio speaker mic", "ms-settings:sound"),
+        ("网络与 Internet · Network & Wi-Fi", "网络 wifi wlan 以太网 ethernet internet", "ms-settings:network-wifi"),
+        ("代理 · Proxy", "代理 服务器 proxy vpn", "ms-settings:network-proxy"),
+        ("电源与电池 · Power & Battery", "电源 电池 睡眠 性能 模式 power battery sleep", "ms-settings:powersleep"),
+        ("存储 · Storage", "磁盘 空间 清理 存储 disk cleanup", "ms-settings:storage"),
+        ("已安装的应用 · Installed Apps", "卸载 应用 程序 列表 uninstall apps programs", "ms-settings:appsfeatures"),
+        ("默认应用 · Default Apps", "默认 浏览器 打开方式 default browser", "ms-settings:defaultapps"),
+        ("启动应用 · Startup Apps", "开机 自启 启动项 startup autostart", "ms-settings:startupapps"),
+        ("个性化 · Personalization", "壁纸 主题 背景 wallpaper theme", "ms-settings:personalization"),
+        ("颜色与深浅模式 · Colors", "深色 浅色 透明 强调色 dark light accent", "ms-settings:colors"),
+        ("任务栏 · Taskbar", "系统 任务栏 设置 win taskbar", "ms-settings:taskbar"),
+        ("日期和时间 · Date & Time", "时钟 时区 同步 时间 clock timezone", "ms-settings:dateandtime"),
+        ("语言与输入法 · Language & IME", "输入法 键盘 地区 中文 language keyboard ime", "ms-settings:regionlanguage"),
+        ("通知 · Notifications", "通知 勿扰 提醒 notifications dnd focus", "ms-settings:notifications"),
+        ("辅助功能 · Accessibility", "无障碍 放大镜 讲述人 字幕 magnifier narrator", "ms-settings:easeofaccess"),
+        ("Windows 更新 · Windows Update", "系统 更新 检查 补丁 windows update", "ms-settings:windowsupdate"),
+        ("Windows 安全中心 · Security", "杀毒 防火墙 Defender 安全 defender firewall", "ms-settings:windowsdefender"),
+        ("系统信息 · About", "关于 电脑 配置 规格 序列号 about system specs", "ms-settings:about"),
+        ("剪贴板 · Clipboard", "剪贴板 历史 同步 clipboard history", "ms-settings:clipboard"),
+        ("多任务 · Multitasking", "贴靠 虚拟桌面 alt tab snap desktop", "ms-settings:multitasking"),
+        ("游戏模式 · Game Mode", "游戏 优化 录制 game mode", "ms-settings:gaming-gamemode"),
+        ("鼠标与光标 · Mouse", "鼠标 灵敏度 滚轮 指针 mouse pointer", "ms-settings:mousetouchpad"),
+        ("打印机和扫描仪 · Printers", "打印机 扫描仪 printer scanner", "ms-settings:printers"),
+        ("账户 · Account", "微软 账户 登录 用户 account user", "ms-settings:yourinfo"),
+        ("远程桌面 · Remote Desktop", "远程桌面 rdp remote desktop", "ms-settings:remotedesktop"),
+        ("开发者选项 · Developers", "开发者 调试 模式 developer mode", "ms-settings:developers"),
+        ("隐私和安全性 · Privacy", "权限 相机 麦克风 位置 隐私 privacy permissions", "ms-settings:privacy"),
+    ];
+    ITEMS
+        .iter()
+        .map(|&(name, keywords, uri)| SearchEntry {
+            name: name.to_string(),
+            subtitle: format!("Windows 设置 · {keywords}"),
+            path: PathBuf::from(uri),
+            kind: EntryKind::Setting,
+            initial: pinyin_initial(name),
+            installed_secs: 0,
+        })
+        .collect()
 }
 
 pub fn scan_start_menu_apps() -> Vec<SearchEntry> {
@@ -861,20 +1021,22 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<SearchEntry>, depth: usize,
     }
 }
 
-pub fn fuzzy_score(target: &str, query_lower: &str) -> Option<i32> {
-    let t = target.to_lowercase();
-    if t == query_lower {
-        return Some(200);
+fn score_candidate(candidate_lower: &str, query_lower: &str, exact: i32, prefix: i32, sub_base: i32, subseq_base: i32) -> Option<i32> {
+    if candidate_lower.is_empty() || query_lower.is_empty() {
+        return None;
     }
-    if t.starts_with(query_lower) {
-        return Some(150);
+    if candidate_lower == query_lower {
+        return Some(exact);
     }
-    if let Some(pos) = t.find(query_lower) {
-        return Some(110 - (pos as i32).min(40));
+    if candidate_lower.starts_with(query_lower) {
+        return Some(prefix);
+    }
+    if let Some(pos) = candidate_lower.find(query_lower) {
+        return Some(sub_base - (pos as i32).min(40));
     }
     let mut qi = query_lower.chars().peekable();
     let mut matched = 0i32;
-    for ch in t.chars() {
+    for ch in candidate_lower.chars() {
         if let Some(&qch) = qi.peek() {
             if ch == qch {
                 qi.next();
@@ -883,19 +1045,87 @@ pub fn fuzzy_score(target: &str, query_lower: &str) -> Option<i32> {
         }
     }
     if qi.peek().is_none() && matched > 0 {
-        Some(40 + matched)
+        Some(subseq_base + matched)
     } else {
         None
     }
 }
 
+fn score_setting_keywords(subtitle: &str, query_lower: &str) -> Option<i32> {
+    if query_lower.is_empty() {
+        return None;
+    }
+    let mut best: Option<i32> = None;
+    for tok in subtitle
+        .split(|c: char| c.is_whitespace() || c == '·')
+        .filter(|t| !t.is_empty())
+    {
+        if let Some(s) = fuzzy_score(tok, query_lower) {
+            best = Some(best.map_or(s, |cur| cur.max(s)));
+        }
+    }
+    best
+}
+
+pub fn fuzzy_score(target: &str, query_lower: &str) -> Option<i32> {
+    let t = target.to_lowercase();
+    let mut best = score_candidate(&t, query_lower, 200, 150, 110, 40);
+    if query_lower.is_ascii()
+        && !query_lower.is_empty()
+        && query_lower.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        let (acronyms, mixed) = pinyin_initials_variants(target);
+        if let Some(s) = score_candidate(&acronyms, query_lower, 165, 135, 105, 55) {
+            best = Some(best.map_or(s, |cur| cur.max(s)));
+        }
+        if mixed != acronyms {
+            if let Some(s) = score_candidate(&mixed, query_lower, 165, 135, 105, 55) {
+                best = Some(best.map_or(s, |cur| cur.max(s)));
+            }
+        }
+    }
+    best
+}
+
+pub fn format_calc_number(val: f64) -> String {
+    if !val.is_finite() {
+        return String::new();
+    }
+    if val.abs() < 1e-10 {
+        return "0".to_string();
+    }
+    let rounded = (val * 1_000_000.0).round() / 1_000_000.0;
+    if (rounded - rounded.round()).abs() < 1e-9 && rounded.abs() < 1e15 {
+        return format!("{:.0}", rounded.round());
+    }
+    let mut s = format!("{rounded:.6}");
+    while s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    s
+}
+
 pub fn eval_math(expr: &str) -> Option<f64> {
-    let clean: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    let clean: String = expr
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '×' => '*',
+            '÷' => '/',
+            '（' => '(',
+            '）' => ')',
+            '－' => '-',
+            _ => c,
+        })
+        .collect();
     if clean.is_empty()
-        || !clean.chars().any(|c| matches!(c, '+' | '-' | '*' | '/'))
+        || !clean.chars().any(|c| matches!(c, '+' | '-' | '*' | '/' | '%' | '^'))
         || !clean
             .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | '*' | '/' | '(' | ')'))
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | '*' | '/' | '%' | '^' | '(' | ')'))
     {
         return None;
     }
@@ -928,25 +1158,47 @@ fn parse_expr(b: &[u8], pos: &mut usize) -> Option<f64> {
 }
 
 fn parse_term(b: &[u8], pos: &mut usize) -> Option<f64> {
-    let mut left = parse_factor(b, pos)?;
+    let mut left = parse_power(b, pos)?;
     while *pos < b.len() {
         match b[*pos] {
             b'*' => {
                 *pos += 1;
-                left *= parse_factor(b, pos)?;
+                left *= parse_power(b, pos)?;
             }
             b'/' => {
                 *pos += 1;
-                let rhs = parse_factor(b, pos)?;
+                let rhs = parse_power(b, pos)?;
                 if rhs.abs() < f64::EPSILON {
                     return None;
                 }
                 left /= rhs;
             }
+            b'%' => {
+                *pos += 1;
+                let rhs = parse_power(b, pos)?;
+                if rhs.abs() < f64::EPSILON {
+                    return None;
+                }
+                left %= rhs;
+            }
             _ => break,
         }
     }
     Some(left)
+}
+
+fn parse_power(b: &[u8], pos: &mut usize) -> Option<f64> {
+    let base = parse_factor(b, pos)?;
+    if *pos < b.len() && b[*pos] == b'^' {
+        *pos += 1;
+        let exp = parse_power(b, pos)?;
+        let out = base.powf(exp);
+        if out.is_finite() {
+            return Some(out);
+        }
+        return None;
+    }
+    Some(base)
 }
 
 fn parse_factor(b: &[u8], pos: &mut usize) -> Option<f64> {
@@ -956,6 +1208,10 @@ fn parse_factor(b: &[u8], pos: &mut usize) -> Option<f64> {
     if b[*pos] == b'-' {
         *pos += 1;
         return Some(-parse_factor(b, pos)?);
+    }
+    if b[*pos] == b'+' {
+        *pos += 1;
+        return parse_factor(b, pos);
     }
     if b[*pos] == b'(' {
         *pos += 1;
@@ -974,6 +1230,403 @@ fn parse_factor(b: &[u8], pos: &mut usize) -> Option<f64> {
         return None;
     }
     std::str::from_utf8(&b[start..*pos]).ok()?.parse::<f64>().ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnitFamily {
+    Length,
+    Mass,
+    Data,
+    Temp,
+    Area,
+    Volume,
+    Time,
+    Speed,
+}
+
+#[derive(Clone, Copy)]
+struct UnitSpec {
+    family: UnitFamily,
+    factor_to_base: f64,
+    label: &'static str,
+}
+
+fn lookup_unit(raw: &str) -> Option<UnitSpec> {
+    let u = raw.trim().to_ascii_lowercase();
+    let spec = match u.as_str() {
+        // Length (base: meter)
+        "mm" | "毫米" => (UnitFamily::Length, 0.001, "mm"),
+        "cm" | "厘米" => (UnitFamily::Length, 0.01, "cm"),
+        "dm" | "分米" => (UnitFamily::Length, 0.1, "dm"),
+        "m" | "meter" | "meters" | "米" => (UnitFamily::Length, 1.0, "m"),
+        "km" | "公里" | "千米" => (UnitFamily::Length, 1000.0, "km"),
+        "in" | "inch" | "inches" | "英寸" => (UnitFamily::Length, 0.0254, "in"),
+        "ft" | "foot" | "feet" | "英尺" => (UnitFamily::Length, 0.3048, "ft"),
+        "yd" | "yard" | "yards" | "码" => (UnitFamily::Length, 0.9144, "yd"),
+        "mi" | "mile" | "miles" | "英里" => (UnitFamily::Length, 1609.344, "mi"),
+        // Mass (base: kilogram)
+        "mg" | "毫克" => (UnitFamily::Mass, 0.000001, "mg"),
+        "g" | "gram" | "grams" | "克" => (UnitFamily::Mass, 0.001, "g"),
+        "kg" | "千克" | "公斤" => (UnitFamily::Mass, 1.0, "kg"),
+        "jin" | "斤" | "市斤" => (UnitFamily::Mass, 0.5, "斤"),
+        "liang" | "两" => (UnitFamily::Mass, 0.05, "两"),
+        "t" | "ton" | "tons" | "tonne" | "吨" => (UnitFamily::Mass, 1000.0, "t"),
+        "oz" | "ounce" | "ounces" | "盎司" => (UnitFamily::Mass, 0.028349523125, "oz"),
+        "lb" | "lbs" | "pound" | "pounds" | "磅" => (UnitFamily::Mass, 0.45359237, "lb"),
+        // Data (base: Byte, 1024 steps standard on Windows)
+        "b" | "byte" | "bytes" | "字节" => (UnitFamily::Data, 1.0, "B"),
+        "kb" | "kib" => (UnitFamily::Data, 1024.0, "KB"),
+        "mb" | "mib" => (UnitFamily::Data, 1024.0 * 1024.0, "MB"),
+        "gb" | "gib" => (UnitFamily::Data, 1024.0 * 1024.0 * 1024.0, "GB"),
+        "tb" | "tib" => (UnitFamily::Data, 1024.0 * 1024.0 * 1024.0 * 1024.0, "TB"),
+        "pb" | "pib" => (UnitFamily::Data, 1024.0_f64.powi(5), "PB"),
+        // Temperature
+        "c" | "°c" | "℃" | "celsius" | "摄氏度" => (UnitFamily::Temp, 0.0, "°C"),
+        "f" | "°f" | "℉" | "fahrenheit" | "华氏度" => (UnitFamily::Temp, 1.0, "°F"),
+        "k" | "kelvin" | "开尔文" => (UnitFamily::Temp, 2.0, "K"),
+        // Area (base: m^2)
+        "m2" | "sqm" | "㎡" | "平米" | "平方米" => (UnitFamily::Area, 1.0, "m²"),
+        "km2" | "sqkm" | "平方公里" | "平方千米" => (UnitFamily::Area, 1_000_000.0, "km²"),
+        "ft2" | "sqft" | "平方英尺" => (UnitFamily::Area, 0.09290304, "ft²"),
+        "ha" | "公顷" => (UnitFamily::Area, 10_000.0, "ha"),
+        "mu" | "亩" => (UnitFamily::Area, 2000.0 / 3.0, "亩"),
+        "acre" | "acres" | "英亩" => (UnitFamily::Area, 4046.8564224, "acre"),
+        // Volume (base: liter)
+        "ml" | "毫升" => (UnitFamily::Volume, 0.001, "mL"),
+        "l" | "liter" | "liters" | "升" => (UnitFamily::Volume, 1.0, "L"),
+        "gal" | "gallon" | "gallons" | "加仑" => (UnitFamily::Volume, 3.785411784, "gal"),
+        // Time (base: second)
+        "ms" | "毫秒" => (UnitFamily::Time, 0.001, "ms"),
+        "s" | "sec" | "secs" | "second" | "seconds" | "秒" => (UnitFamily::Time, 1.0, "s"),
+        "min" | "mins" | "minute" | "minutes" | "分" | "分钟" => (UnitFamily::Time, 60.0, "min"),
+        "h" | "hr" | "hrs" | "hour" | "hours" | "小时" => (UnitFamily::Time, 3600.0, "h"),
+        "d" | "day" | "days" | "天" => (UnitFamily::Time, 86400.0, "d"),
+        "w" | "week" | "weeks" | "周" => (UnitFamily::Time, 604800.0, "w"),
+        // Speed (base: m/s)
+        "m/s" | "mps" => (UnitFamily::Speed, 1.0, "m/s"),
+        "km/h" | "kmh" | "kph" => (UnitFamily::Speed, 1.0 / 3.6, "km/h"),
+        "mph" => (UnitFamily::Speed, 0.44704, "mph"),
+        "knot" | "knots" | "kt" | "节" => (UnitFamily::Speed, 0.5144444444, "kt"),
+        _ => return None,
+    };
+    Some(UnitSpec {
+        family: spec.0,
+        factor_to_base: spec.1,
+        label: spec.2,
+    })
+}
+
+pub fn eval_unit_conversion(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut num_end = 0usize;
+    if num_end < bytes.len() && matches!(bytes[num_end], b'+' | b'-') {
+        num_end += 1;
+    }
+    let mut seen_digit = false;
+    while num_end < bytes.len() && (bytes[num_end].is_ascii_digit() || bytes[num_end] == b'.') {
+        if bytes[num_end].is_ascii_digit() {
+            seen_digit = true;
+        }
+        num_end += 1;
+    }
+    if !seen_digit {
+        return None;
+    }
+    let val: f64 = trimmed[..num_end].parse().ok()?;
+    let rest = trimmed[num_end..].trim();
+    if rest.is_empty() {
+        return None;
+    }
+
+    let (from_raw, to_raw) = if let Some((a, b)) = ["->", "=>", "换算成", "换算为", "换算", "转换成", "转换为", "等于", "转", "换", "="]
+        .iter()
+        .find_map(|sep| rest.split_once(sep))
+    {
+        (a.trim(), b.trim())
+    } else {
+        let lower = rest.to_ascii_lowercase();
+        if let Some((idx, sep_len)) = [" to ", " in ", " as "]
+            .iter()
+            .filter_map(|sep| lower.find(sep).map(|i| (i, sep.len())))
+            .min_by_key(|&(i, _)| i)
+        {
+            (rest[..idx].trim(), rest[idx + sep_len..].trim())
+        } else if let Some((a, b)) = rest.split_once(char::is_whitespace) {
+            (a.trim(), b.trim())
+        } else {
+            return None;
+        }
+    };
+
+    let from = lookup_unit(from_raw)?;
+    let to = lookup_unit(to_raw)?;
+    if from.family != to.family {
+        return None;
+    }
+    let converted = if from.family == UnitFamily::Temp {
+        let celsius = match from.factor_to_base as u8 {
+            0 => val,
+            1 => (val - 32.0) * 5.0 / 9.0,
+            _ => val - 273.15,
+        };
+        match to.factor_to_base as u8 {
+            0 => celsius,
+            1 => celsius * 9.0 / 5.0 + 32.0,
+            _ => celsius + 273.15,
+        }
+    } else {
+        (val * from.factor_to_base) / to.factor_to_base
+    };
+    if !converted.is_finite() {
+        return None;
+    }
+    Some(format!("{} {}", format_calc_number(converted), to.label))
+}
+
+pub fn eval_calc_or_unit(query: &str) -> Option<String> {
+    eval_unit_conversion(query).or_else(|| eval_math(query).map(format_calc_number))
+}
+
+const EVERYTHING_IPC_COPYDATA_QUERY2W: usize = 18;
+const EVERYTHING_IPC_QUERY2_REQUEST_FULL_PATH_AND_NAME: u32 = 0x0000_0004;
+const EVERYTHING_IPC_SORT_NAME_ASCENDING: u32 = 1;
+const EVERYTHING_IPC_FOLDER: u32 = 0x0000_0001;
+const EVERYTHING_IPC_REPLY_MSG_ID: usize = 0x4254_4556;
+
+thread_local! {
+    static EVERYTHING_REPLY_PAYLOAD: std::cell::RefCell<Option<(usize, Vec<u8>)>> =
+        const { std::cell::RefCell::new(None) };
+    static EVERYTHING_REPLY_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+unsafe extern "system" fn everything_ipc_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_COPYDATA};
+    if msg == WM_COPYDATA && lparam.0 != 0 {
+        let cds = &*(lparam.0 as *const COPYDATASTRUCT);
+        if !cds.lpData.is_null() && cds.cbData > 0 && cds.cbData <= 4 * 1024 * 1024 {
+            let slice = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+            EVERYTHING_REPLY_PAYLOAD.with(|slot| {
+                *slot.borrow_mut() = Some((cds.dwData, slice.to_vec()));
+            });
+            return windows::Win32::Foundation::LRESULT(1);
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn ensure_everything_reply_hwnd() -> Option<HWND> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ChangeWindowMessageFilterEx, CreateWindowExW, RegisterClassW, HWND_MESSAGE,
+        MSGFLT_ALLOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASSW,
+    };
+    let existing = EVERYTHING_REPLY_HWND.with(|c| c.get());
+    if existing != 0 {
+        return Some(HWND(existing as *mut _));
+    }
+    let cls_w = to_wide("BattenEverythingIpcReply");
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(everything_ipc_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(cls_w.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(cls_w.as_ptr()),
+            PCWSTR(cls_w.as_ptr()),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            None,
+            hinst,
+            None,
+        )
+        .ok()?;
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+        EVERYTHING_REPLY_HWND.with(|c| c.set(hwnd.0 as isize));
+        Some(hwnd)
+    }
+}
+
+pub fn parse_everything_list2_payload(bytes: &[u8]) -> Vec<SearchEntry> {
+    if bytes.len() < 20 {
+        return Vec::new();
+    }
+    let num_items = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let request_flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    if (request_flags & EVERYTHING_IPC_QUERY2_REQUEST_FULL_PATH_AND_NAME) == 0 || num_items == 0 {
+        return Vec::new();
+    }
+    let items_end = match 20usize.checked_add(num_items.saturating_mul(8)) {
+        Some(end) if end <= bytes.len() => end,
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::with_capacity(num_items.min(64));
+    for i in 0..num_items {
+        let off = 20 + i * 8;
+        let flags = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let data_offset = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        if data_offset < items_end || data_offset + 4 > bytes.len() {
+            continue;
+        }
+        let char_len = u32::from_le_bytes(bytes[data_offset..data_offset + 4].try_into().unwrap()) as usize;
+        let str_start = data_offset + 4;
+        let Some(byte_len) = char_len.checked_mul(2) else {
+            continue;
+        };
+        let Some(str_end) = str_start.checked_add(byte_len) else {
+            continue;
+        };
+        if str_end > bytes.len() || char_len == 0 {
+            continue;
+        }
+        let utf16: Vec<u16> = bytes[str_start..str_end]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let full = String::from_utf16_lossy(&utf16);
+        let p = PathBuf::from(&full);
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| full.clone());
+        let parent = p
+            .parent()
+            .map(|par| par.display().to_string())
+            .unwrap_or_default();
+        let is_dir = (flags & EVERYTHING_IPC_FOLDER) != 0;
+        let initial = pinyin_initial(&name);
+        out.push(SearchEntry {
+            name,
+            subtitle: if parent.is_empty() {
+                "Everything".to_string()
+            } else {
+                format!("Everything · {parent}")
+            },
+            path: p,
+            kind: if is_dir { EntryKind::Folder } else { EntryKind::File },
+            initial,
+            installed_secs: 0,
+        });
+    }
+    out
+}
+
+pub fn query_everything_ipc(query: &str, max_results: usize) -> Vec<SearchEntry> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, FindWindowW, PeekMessageW, SendMessageTimeoutW, TranslateMessage,
+        MSG, PM_REMOVE, SMTO_ABORTIFHUNG, SMTO_NORMAL, WM_COPYDATA,
+    };
+    let trimmed = query.trim();
+    if trimmed.is_empty() || max_results == 0 {
+        return Vec::new();
+    }
+    let everything_hwnd = unsafe {
+        let cls1 = to_wide("EVERYTHING_TASKBAR_NOTIFICATION");
+        let h = FindWindowW(PCWSTR(cls1.as_ptr()), PCWSTR::null()).unwrap_or_default();
+        if !h.0.is_null() {
+            h
+        } else {
+            let cls2 = to_wide("EVERYTHING_TASKBAR_NOTIFICATION_(1.5a)");
+            FindWindowW(PCWSTR(cls2.as_ptr()), PCWSTR::null()).unwrap_or_default()
+        }
+    };
+    if everything_hwnd.0.is_null() {
+        return Vec::new();
+    }
+    let Some(reply_hwnd) = ensure_everything_reply_hwnd() else {
+        return Vec::new();
+    };
+    EVERYTHING_REPLY_PAYLOAD.with(|slot| *slot.borrow_mut() = None);
+
+    let mut payload = Vec::with_capacity(28 + (trimmed.len() + 1) * 2);
+    let fields: [u32; 7] = [
+        reply_hwnd.0 as usize as u32,
+        EVERYTHING_IPC_REPLY_MSG_ID as u32,
+        0,
+        0,
+        (max_results.clamp(1, 32)) as u32,
+        EVERYTHING_IPC_QUERY2_REQUEST_FULL_PATH_AND_NAME,
+        EVERYTHING_IPC_SORT_NAME_ASCENDING,
+    ];
+    for f in fields {
+        payload.extend_from_slice(&f.to_le_bytes());
+    }
+    for u in trimmed.encode_utf16().chain(std::iter::once(0u16)) {
+        payload.extend_from_slice(&u.to_le_bytes());
+    }
+    let cds = COPYDATASTRUCT {
+        dwData: EVERYTHING_IPC_COPYDATA_QUERY2W,
+        cbData: payload.len() as u32,
+        lpData: payload.as_mut_ptr().cast(),
+    };
+    let mut send_res = 0usize;
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            everything_hwnd,
+            WM_COPYDATA,
+            WPARAM(reply_hwnd.0 as usize),
+            LPARAM(&cds as *const _ as isize),
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            90,
+            Some(&mut send_res),
+        )
+    };
+    if sent.0 == 0 || send_res == 0 {
+        return Vec::new();
+    }
+    let mut raw_reply = EVERYTHING_REPLY_PAYLOAD.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .filter(|(tag, _)| *tag == EVERYTHING_IPC_REPLY_MSG_ID)
+            .map(|(_, data)| data)
+    });
+    if raw_reply.is_none() {
+        let deadline = std::time::Instant::now() + Duration::from_millis(45);
+        while std::time::Instant::now() < deadline {
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut msg, reply_hwnd, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            raw_reply = EVERYTHING_REPLY_PAYLOAD.with(|slot| {
+                slot.borrow_mut()
+                    .take()
+                    .filter(|(tag, _)| *tag == EVERYTHING_IPC_REPLY_MSG_ID)
+                    .map(|(_, data)| data)
+            });
+            if raw_reply.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    raw_reply
+        .map(|bytes| parse_everything_list2_payload(&bytes))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1119,5 +1772,93 @@ mod tests {
         assert!(store.update_apps_and_recent(vec![make_app("Alpha", 20)], vec![make_recent("Notes")]));
         assert_eq!(store.generation, gen_after_files + 1);
         assert_ne!(Arc::as_ptr(&store.apps), apps_ptr);
+    }
+
+    #[test]
+    fn pinyin_initials_and_word_acronyms_match_queries() {
+        let app = |name: &str| SearchEntry {
+            name: name.into(),
+            subtitle: "App".into(),
+            path: PathBuf::from(format!("{name}.lnk")),
+            kind: EntryKind::App,
+            initial: pinyin_initial(name),
+            installed_secs: 0,
+        };
+        let index = IndexStore {
+            apps: vec![
+                app("微信"),
+                app("网易云音乐"),
+                app("腾讯QQ"),
+                app("Visual Studio Code"),
+            ]
+            .into(),
+            ..IndexStore::with_builtin_settings()
+        };
+        assert_eq!(index.search("wx", 5)[0].name, "微信");
+        assert_eq!(index.search("wyyyl", 5)[0].name, "网易云音乐");
+        assert_eq!(index.search("wyy", 5)[0].name, "网易云音乐");
+        assert_eq!(index.search("txqq", 5)[0].name, "腾讯QQ");
+        assert_eq!(index.search("vsc", 5)[0].name, "Visual Studio Code");
+    }
+
+    #[test]
+    fn builtin_windows_settings_and_keyword_lookup_work() {
+        let index = IndexStore::with_builtin_settings();
+        assert!(index.settings.len() >= 25);
+        let disp = index.search("fbl", 5);
+        assert!(disp.iter().any(|e| e.kind == EntryKind::Setting && e.path == Path::new("ms-settings:display")));
+        let bt = index.search("蓝牙", 5);
+        assert!(bt.iter().any(|e| e.path == Path::new("ms-settings:bluetooth")));
+        let proxy = index.search("proxy", 5);
+        assert!(proxy.iter().any(|e| e.path == Path::new("ms-settings:network-proxy")));
+    }
+
+    #[test]
+    fn calc_formatting_and_unit_conversions_work() {
+        assert_eq!(eval_calc_or_unit("0.1 + 0.2").as_deref(), Some("0.3"));
+        assert_eq!(eval_calc_or_unit("128 × 1.15").as_deref(), Some("147.2"));
+        assert_eq!(eval_calc_or_unit("2^10").as_deref(), Some("1024"));
+        assert_eq!(eval_calc_or_unit("3斤转kg").as_deref(), Some("1.5 kg"));
+        assert_eq!(eval_calc_or_unit("2.5GB to MB").as_deref(), Some("2560 MB"));
+        assert_eq!(eval_calc_or_unit("37c to f").as_deref(), Some("98.6 °F"));
+        assert_eq!(eval_calc_or_unit("100 km -> mi").as_deref(), Some("62.137119 mi"));
+        assert_eq!(eval_calc_or_unit("120分钟 换 小时").as_deref(), Some("2 h"));
+        assert!(eval_calc_or_unit("10 kg to mb").is_none());
+    }
+
+    #[test]
+    fn everything_list2_payload_parser_handles_valid_and_truncated_buffers() {
+        let mut buf = Vec::new();
+        let file_u16: Vec<u16> = r"D:\Work\report.pdf".encode_utf16().collect();
+        let dir_u16: Vec<u16> = r"D:\Projects".encode_utf16().collect();
+        let header_size = 20 + 2 * 8;
+        let off0 = header_size as u32;
+        let off1 = off0 + 4 + (file_u16.len() as u32) * 2;
+        for w in [2u32, 2, 0, EVERYTHING_IPC_QUERY2_REQUEST_FULL_PATH_AND_NAME, EVERYTHING_IPC_SORT_NAME_ASCENDING] {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&off0.to_le_bytes());
+        buf.extend_from_slice(&EVERYTHING_IPC_FOLDER.to_le_bytes());
+        buf.extend_from_slice(&off1.to_le_bytes());
+
+        buf.extend_from_slice(&(file_u16.len() as u32).to_le_bytes());
+        for u in &file_u16 {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        buf.extend_from_slice(&(dir_u16.len() as u32).to_le_bytes());
+        for u in &dir_u16 {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+
+        let parsed = parse_everything_list2_payload(&buf);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "report.pdf");
+        assert_eq!(parsed[0].kind, EntryKind::File);
+        assert_eq!(parsed[1].name, "Projects");
+        assert_eq!(parsed[1].kind, EntryKind::Folder);
+
+        assert!(parse_everything_list2_payload(&buf[..10]).is_empty());
+        assert!(parse_everything_list2_payload(&buf[..buf.len() - 4]).len() <= 1);
     }
 }

@@ -1,5 +1,5 @@
 pub mod app_overflow;
-mod attention;
+pub(crate) mod attention;
 mod argus_popup;
 pub mod ime;
 pub mod jumplist;
@@ -2984,6 +2984,21 @@ pub fn extract_d2d_icon(dc: &ID2D1DeviceContext, source_path: &str, hwnd: isize)
     }
     extract_d2d_icon_pixels(source_path, hwnd)
         .and_then(|(w, h, px)| bgra_to_d2d_bitmap(dc, w, h, &px, None))
+}
+
+pub fn extract_d2d_icon_adapted(
+    dc: &ID2D1DeviceContext,
+    source_path: &str,
+    hwnd: isize,
+    dark: bool,
+) -> Option<ID2D1Bitmap> {
+    if !source_path.starts_with("appsfolder:") && (is_batten_icon_source(source_path) || is_own_icon_window(hwnd)) {
+        if let Some(bitmap) = crate::render::create_batten_app_bitmap(dc) {
+            return Some(bitmap);
+        }
+    }
+    extract_d2d_icon_pixels(source_path, hwnd)
+        .and_then(|(w, h, px)| bgra_to_d2d_bitmap(dc, w, h, &px, Some(dark)))
 }
 
 fn is_batten_icon_source(source_path: &str) -> bool {

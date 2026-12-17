@@ -294,6 +294,19 @@ pub(crate) fn compute_overlay_clip_rect(
     }
     if bar_style == BarStyle::FloatingDock {
         let sh_pad = (DOCK_SHADOW_PAD_LOG * scale.max(1.0)).round() as i32;
+        if bar_edge.is_vertical() {
+            let (left, right) = if bar_edge == BarEdge::Left {
+                (0, (bar_x - ov_x + bar_w + sh_pad).min(ov_w))
+            } else {
+                ((bar_x - ov_x - sh_pad).max(0), ov_w)
+            };
+            return Some(RECT {
+                left,
+                top: 0,
+                right: right.max(left + 1),
+                bottom: ov_h,
+            });
+        }
         let (top, bottom) = if bar_edge == BarEdge::Top {
             (0, (bar_y - ov_y + bar_h + sh_pad).min(ov_h))
         } else {
@@ -352,9 +365,17 @@ pub(crate) fn compute_magnified_app_menu_y(
     }
 }
 
+pub(super) fn effective_bar_style_for_bar(bar: &BarViewState, cfg: &Config) -> BarStyle {
+    if bar.dynamic_maximized_snapped {
+        BarStyle::Windows11
+    } else {
+        cfg.bar_style
+    }
+}
+
 pub(super) fn compute_overlay_base_clip_rect(bar: &BarViewState, cfg: &Config) -> Option<RECT> {
     compute_overlay_clip_rect(
-        cfg.bar_style,
+        effective_bar_style_for_bar(bar, cfg),
         cfg.bar_edge,
         bar.bar_x,
         bar.bar_y,
@@ -511,11 +532,23 @@ pub(crate) fn is_cursor_outside_bar_interactive_area(
     slots: &[IconSlotLayout],
     pt: POINT,
 ) -> bool {
-    let in_bar_x = pt.x >= bar_x - 2 && pt.x <= bar_x + bar_w + 2;
-    let in_bar_y = if bar_edge == BarEdge::Top {
-        pt.y >= bar_y - 4 && pt.y <= bar_y + bar_h
-    } else {
-        pt.y >= bar_y && pt.y <= bar_y + bar_h + 4
+    let (in_bar_x, in_bar_y) = match bar_edge {
+        BarEdge::Top => (
+            pt.x >= bar_x - 2 && pt.x <= bar_x + bar_w + 2,
+            pt.y >= bar_y - 4 && pt.y <= bar_y + bar_h,
+        ),
+        BarEdge::Bottom => (
+            pt.x >= bar_x - 2 && pt.x <= bar_x + bar_w + 2,
+            pt.y >= bar_y && pt.y <= bar_y + bar_h + 4,
+        ),
+        BarEdge::Left => (
+            pt.x >= bar_x - 4 && pt.x <= bar_x + bar_w,
+            pt.y >= bar_y - 2 && pt.y <= bar_y + bar_h + 2,
+        ),
+        BarEdge::Right => (
+            pt.x >= bar_x && pt.x <= bar_x + bar_w + 4,
+            pt.y >= bar_y - 2 && pt.y <= bar_y + bar_h + 2,
+        ),
     };
     if in_bar_x && in_bar_y {
         return false;
@@ -552,6 +585,29 @@ pub(crate) fn compute_hover_headroom_envelope(
 ) -> Option<RECT> {
     if ov_w <= 0 || ov_h <= 0 {
         return None;
+    }
+    if bar_edge.is_vertical() {
+        let (mut top, mut bottom) = lane_px.unwrap_or((base_rc.top, base_rc.bottom));
+        for rc in icon_protrusions {
+            top = top.min(rc.top);
+            bottom = bottom.max(rc.bottom);
+        }
+        top = top.clamp(0, ov_h);
+        bottom = bottom.clamp(0, ov_h);
+        let (left, right) = if bar_edge == BarEdge::Left {
+            (base_rc.left.clamp(0, ov_w), ov_w)
+        } else {
+            (0, base_rc.right.clamp(0, ov_w))
+        };
+        if right <= left || bottom <= top {
+            return None;
+        }
+        return Some(RECT {
+            left,
+            top,
+            right,
+            bottom,
+        });
     }
     let (mut left, mut right) = lane_px.unwrap_or((base_rc.left, base_rc.right));
     for rc in icon_protrusions {
@@ -907,9 +963,82 @@ pub(super) fn compute_bar_geometry(
 ) -> BarGeom {
     let layout_bounds = if keep_native_preview { native_taskbar_preview_area(mon) } else { mon.bounds };
     let width = layout_bounds.right - layout_bounds.left;
+    let height = layout_bounds.bottom - layout_bounds.top;
     let scale = mon.scale();
-    let bar_h = ((cfg.bar_height as f32) * scale).round() as i32;
     let overflow = (overflow_pad_for_bar(cfg, mon.is_primary) as f32 * scale).round() as i32;
+
+    if cfg.bar_edge.is_vertical() {
+        let overflow = overflow.max((220.0 * scale).round() as i32);
+        let bar_w = ((cfg.bar_height.max(44) as f32) * scale).round() as i32;
+        if cfg.bar_style == BarStyle::FloatingDock {
+            let sh_pad = (DOCK_SHADOW_PAD_LOG * scale).round() as i32;
+            let min_margin = if keep_native_preview { sh_pad } else { 0 };
+            let margin_x = ((cfg.dock_margin * scale).round() as i32).max(min_margin);
+            let margin_y = ((cfg.dock_margin * scale).round() as i32).max(min_margin);
+            let min_h = (280.0 * scale).round() as i32;
+            let max_h = (height - margin_y * 2).max(if keep_native_preview { 1 } else { min_h });
+            let min_h = min_h.min(max_h);
+            let bar_h = if cfg.dock_auto_width {
+                if let Some(ah) = auto_w_log {
+                    ((ah * scale).round() as i32).clamp(min_h, max_h)
+                } else {
+                    max_h
+                }
+            } else {
+                max_h
+            };
+            let bar_y = layout_bounds.top + (height - bar_h) / 2;
+            let bar_x = match cfg.bar_edge {
+                BarEdge::Left => layout_bounds.left + margin_x,
+                BarEdge::Right => layout_bounds.right - bar_w - margin_x,
+                _ => unreachable!(),
+            };
+            let left_pad = if cfg.bar_edge == BarEdge::Right { overflow.max(sh_pad) } else { sh_pad };
+            let right_pad = if cfg.bar_edge == BarEdge::Left { overflow.max(sh_pad) } else { sh_pad };
+            let ov_w = bar_w + left_pad + right_pad;
+            let ov_x = bar_x - left_pad;
+            let ov_y = bar_y - sh_pad;
+            let ov_h = bar_h + sh_pad * 2;
+            return BarGeom {
+                layout_bounds,
+                bar_x,
+                bar_y,
+                bar_w,
+                bar_h,
+                ov_x,
+                ov_y,
+                ov_w,
+                ov_h,
+                scale,
+            };
+        } else {
+            let bar_x = match cfg.bar_edge {
+                BarEdge::Left => layout_bounds.left,
+                BarEdge::Right => layout_bounds.right - bar_w,
+                _ => unreachable!(),
+            };
+            let ov_w = bar_w + overflow;
+            let ov_x = match cfg.bar_edge {
+                BarEdge::Left => bar_x,
+                BarEdge::Right => bar_x - overflow,
+                _ => unreachable!(),
+            };
+            return BarGeom {
+                layout_bounds,
+                bar_x,
+                bar_y: layout_bounds.top,
+                bar_w,
+                bar_h: height,
+                ov_x,
+                ov_y: layout_bounds.top,
+                ov_w,
+                ov_h: height,
+                scale,
+            };
+        }
+    }
+
+    let bar_h = ((cfg.bar_height as f32) * scale).round() as i32;
 
     if cfg.bar_style == BarStyle::FloatingDock {
         let sh_pad = (DOCK_SHADOW_PAD_LOG * scale).round() as i32;
@@ -932,6 +1061,7 @@ pub(super) fn compute_bar_geometry(
         let bar_y = match cfg.bar_edge {
             BarEdge::Top => layout_bounds.top + margin_y,
             BarEdge::Bottom => layout_bounds.bottom - bar_h - margin_y,
+            BarEdge::Left | BarEdge::Right => unreachable!(),
         };
         let ov_x = bar_x - sh_pad;
         let ov_w = bar_w + sh_pad * 2;
@@ -955,11 +1085,13 @@ pub(super) fn compute_bar_geometry(
         let y = match cfg.bar_edge {
             BarEdge::Top => layout_bounds.top,
             BarEdge::Bottom => layout_bounds.bottom - bar_h,
+            BarEdge::Left | BarEdge::Right => unreachable!(),
         };
         let ov_h = bar_h + overflow;
         let ov_y = match cfg.bar_edge {
             BarEdge::Top => y,
             BarEdge::Bottom => y - overflow,
+            BarEdge::Left | BarEdge::Right => unreachable!(),
         };
         BarGeom {
             layout_bounds,
@@ -1224,6 +1356,19 @@ pub(super) fn release_ctx_slot_lock(
     let had_cursor = ctx_locked_cursor_x.take().is_some();
     let had_slot_key = ctx_locked_slot_key.take().is_some();
     had_cursor || had_slot_key
+}
+
+pub(super) fn monitors_layout_differs(expected: &[MonitorDesc], current: &[MonitorDesc]) -> bool {
+    if expected.len() != current.len() {
+        return true;
+    }
+    expected.iter().zip(current).any(|(m, c)| {
+        m.handle != c.handle
+            || m.bounds != c.bounds
+            || m.dpi != c.dpi
+            || m.is_primary != c.is_primary
+            || m.device_name != c.device_name
+    })
 }
 
 pub(super) fn should_expire_ctx_lock(

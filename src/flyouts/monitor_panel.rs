@@ -7,7 +7,7 @@ use crate::i18n::{strings, Lang};
 use crate::native::MonitorDesc;
 use crate::render::{
     draw_text, fill_circle, fill_rect, fill_round_rect, stroke_circle, stroke_round_rect,
-    HitRect, RenderEngine, Rgba, ThemePalette,
+    HitRect, RenderEngine, Rgba,
 };
 use crate::services::SystemState;
 use crate::taskbar::monitor::{
@@ -112,18 +112,54 @@ impl MonitorPanelFlyout {
         anchor: POINT,
         mon: &MonitorDesc,
     ) {
-        self.host.begin_show_round();
-        self.hovered = None;
-        self.pressed = None;
+        self.show_inner(engine, cfg, sys, anchor, mon, true, cfg.animations_enabled);
+    }
+
+    pub fn show_preview(
+        &mut self,
+        engine: &RenderEngine,
+        cfg: &Config,
+        sys: &SystemState,
+        anchor: POINT,
+        mon: &MonitorDesc,
+    ) {
+        let was_visible = self.host.visible;
+        self.show_inner(
+            engine,
+            cfg,
+            sys,
+            anchor,
+            mon,
+            false,
+            !was_visible && cfg.animations_enabled,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_inner(
+        &mut self,
+        engine: &RenderEngine,
+        cfg: &Config,
+        sys: &SystemState,
+        anchor: POINT,
+        mon: &MonitorDesc,
+        activate: bool,
+        animate_open: bool,
+    ) {
+        if !self.host.visible {
+            self.host.begin_show_round();
+            self.hovered = None;
+            self.pressed = None;
+        }
         self.last_mon = Some(mon.clone());
         let lang = Lang::resolve(cfg.language);
         let panel_h = Self::compute_panel_height(engine, lang);
         let (vw, vh) = PopupHost::compute_clamped_viewport(PANEL_W, panel_h, mon);
         self.host.set_size_and_place(vw, vh, anchor, mon, true, cfg);
         self.render(engine, cfg, sys);
-        if !self.host.try_present_and_show(true, cfg.animations_enabled) {
+        if !self.host.try_present_and_show(activate, animate_open) {
             self.render(engine, cfg, sys);
-            if !self.host.try_present_and_show(true, cfg.animations_enabled) {
+            if !self.host.try_present_and_show(activate, animate_open) {
                 self.host.schedule_recover_retry();
             }
         }
@@ -148,8 +184,8 @@ impl MonitorPanelFlyout {
         }
         self.hits.clear();
 
-        let pal = ThemePalette::for_flyout(cfg);
-        let dark = cfg.is_dark();
+        let pal = self.host.flyout_palette(cfg);
+        let dark = self.host.effective_dark(cfg);
         let lang = Lang::resolve(cfg.language);
         let s = strings(lang);
         let zh = lang == Lang::ZhCn;
@@ -212,53 +248,23 @@ impl MonitorPanelFlyout {
             let prs = self.pressed == Some(hit_idx);
             let active = cfg.sys_monitor_layout == *style;
 
-            let bg = if active {
-                pal.accent.with_alpha(if dark {
-                    if prs { 0.22 } else if hov { 0.18 } else { 0.14 }
-                } else if prs {
-                    0.14
-                } else if hov {
-                    0.11
-                } else {
-                    0.08
-                })
-            } else if dark {
-                if prs {
-                    Rgba::new(255, 255, 255, 0.04)
-                } else if hov {
-                    Rgba::new(255, 255, 255, 0.095)
-                } else {
-                    Rgba::new(255, 255, 255, 0.055)
-                }
-            } else if prs {
-                Rgba::new(0, 0, 0, 0.04)
-            } else if hov {
-                Rgba::new(255, 255, 255, 0.94)
+            let (bg, border) = if active {
+                crate::flyouts::ui::selection_surface(&pal, dark, hov || prs)
             } else {
-                Rgba::new(255, 255, 255, 0.72)
+                (
+                    crate::flyouts::ui::card_fill(&pal, dark, hov, prs),
+                    crate::flyouts::ui::card_border(&pal, dark, hov),
+                )
             };
-            let border = if active {
-                pal.accent
-            } else if dark {
-                if hov {
-                    Rgba::new(255, 255, 255, 0.16)
-                } else {
-                    Rgba::new(255, 255, 255, 0.09)
-                }
-            } else if hov {
-                Rgba::new(0, 0, 0, 0.15)
-            } else {
-                Rgba::new(0, 0, 0, 0.085)
-            };
-            fill_round_rect(dc, cx, cy, card_w, card_h, 8.0, bg);
+            fill_round_rect(dc, cx, cy, card_w, card_h, crate::flyouts::ui::RADIUS_CARD, bg);
             stroke_round_rect(
                 dc,
                 cx + 0.5,
                 cy + 0.5,
                 card_w - 1.0,
                 card_h - 1.0,
-                8.0,
-                if active { 1.5 } else { 1.0 },
+                crate::flyouts::ui::RADIUS_CARD,
+                if active { 1.25 } else { 1.0 },
                 border,
             );
 
@@ -277,8 +283,8 @@ impl MonitorPanelFlyout {
             } else {
                 Rgba::new(0, 0, 0, 0.05)
             };
-            fill_round_rect(dc, pv_x, pv_y, pv_w, pv_h, 5.0, pv_bg);
-            stroke_round_rect(dc, pv_x + 0.5, pv_y + 0.5, pv_w - 1.0, pv_h - 1.0, 5.0, 1.0, pv_border);
+            fill_round_rect(dc, pv_x, pv_y, pv_w, pv_h, crate::flyouts::ui::RADIUS_INNER, pv_bg);
+            stroke_round_rect(dc, pv_x + 0.5, pv_y + 0.5, pv_w - 1.0, pv_h - 1.0, crate::flyouts::ui::RADIUS_INNER, 1.0, pv_border);
             preview_cfg.sys_monitor_layout = *style;
             draw_monitor_strip_fitted(
                 dc,
@@ -435,7 +441,7 @@ impl MonitorPanelFlyout {
                     dc,
                     lbl,
                     if on {
-                        &engine.fonts.caption_bold
+                        &engine.fonts.caption_bold_center
                     } else {
                         &engine.fonts.caption_center
                     },

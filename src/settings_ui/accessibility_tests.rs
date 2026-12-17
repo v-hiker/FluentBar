@@ -206,41 +206,47 @@ fn settings_keyboard_pages_and_activates_controls_in_a_hidden_window() {
 
 #[test]
 fn settings_keyboard_returns_focus_after_a_dropdown_or_draft_confirmation() {
-    let mut session = Session::new(760);
-    let trigger = SettingAct::ToggleCombo(ComboId::Material);
+    let mut session = Session::new(960);
+    session.window.tab = SettingsTab::Taskbar;
+    assert!(session.window.render_and_present_checked(&session.engine, &session.cfg));
+    let trigger = SettingAct::ToggleCombo(ComboId::WinAnim);
     let key = session.focus(trigger.clone());
     session.key(VK_RETURN);
-    assert_eq!(session.window.open_combo, Some(ComboId::Material));
+    assert_eq!(session.window.open_combo, Some(ComboId::WinAnim));
     assert!(matches!(
         session.focused_act(),
-        Some(SettingAct::Material(_))
+        Some(SettingAct::WinAnim(_))
     ));
     assert!(session.controls().iter().all(|(i, c)| matches!(
         session.window.hits[*i].act,
-        SettingAct::Material(_)
+        SettingAct::WinAnim(_)
     ) && !c.name.is_empty()));
     session.key(VK_DOWN);
     session.key(VK_ESCAPE);
     assert_eq!(session.window.open_combo, None);
     assert_eq!(focused_key(session.window.hwnd), Some(key.clone()));
 
+    let orig_anim = session.cfg.window_anim_style;
     session.key(VK_RETURN);
     session.key(VK_DOWN);
-    let Some(SettingAct::Material(selected)) = session.focused_act() else {
-        panic!("no material selected");
+    let Some(SettingAct::WinAnim(selected)) = session.focused_act() else {
+        panic!("no window animation selected");
     };
     session.key(VK_RETURN);
-    assert_eq!(session.cfg.material, selected);
+    assert_eq!(session.cfg.window_anim_style, selected);
     assert_eq!(session.window.open_combo, None);
-    assert_eq!(focused_key(session.window.hwnd), Some(key.clone()));
-    session.key(VK_ESCAPE);
-    assert!(session.window.pending_close_confirm);
-    assert_eq!(session.controls().len(), 3);
-    assert_eq!(session.focused_act(), Some(SettingAct::CancelCloseConfirm));
+    assert_eq!(focused_key(session.window.hwnd), Some(key));
+    assert!(!session.window.undo_stack.is_empty());
+
+    // Undo button restores the previous window animation cleanly and stays on page
+    session.focus(SettingAct::Undo);
+    session.key(VK_RETURN);
+    assert_eq!(session.cfg.window_anim_style, orig_anim);
+
+    // Escape flushes pending autosave and closes cleanly with zero confirmation modal
     session.key(VK_ESCAPE);
     assert!(!session.window.pending_close_confirm);
-    assert_eq!(focused_key(session.window.hwnd), Some(key));
-    assert!(session.window.visible);
+    assert!(!session.window.visible);
     assert!(!unsafe { IsWindowVisible(session.window.hwnd) }.as_bool());
 }
 
@@ -258,7 +264,7 @@ fn settings_keyboard_exposes_localized_actions_and_changes_slider_values() {
         (SettingsTab::Tray, SettingAct::ManageComponents),
         (SettingsTab::AutoHide, SettingAct::ToggleAutoHide),
         (SettingsTab::MultiMonitor, SettingAct::ManageProfiles),
-        (SettingsTab::Notifications, SettingAct::NotifPanelWidth),
+        (SettingsTab::Notifications, SettingAct::ToggleNotifBannerSquircle),
     ] {
         session.cfg.language = LanguagePref::ZhCn;
         let zh = session.find_on_page(tab, &act);
@@ -269,6 +275,15 @@ fn settings_keyboard_exposes_localized_actions_and_changes_slider_values() {
         assert!(!zh.name.is_empty() && !en.name.is_empty());
         assert_ne!(zh.name, en.name, "{act:?}");
     }
+    session.window.notif_sub_tab = NotifSubTab::Center;
+    session.cfg.language = LanguagePref::ZhCn;
+    let zh_to = session.find_on_page(SettingsTab::Notifications, &SettingAct::ToggleNotifTakeover);
+    let zh_pw = session.find_on_page(SettingsTab::Notifications, &SettingAct::NotifPanelWidth);
+    session.cfg.language = LanguagePref::EnUs;
+    let en_to = session.find_on_page(SettingsTab::Notifications, &SettingAct::ToggleNotifTakeover);
+    let en_pw = session.find_on_page(SettingsTab::Notifications, &SettingAct::NotifPanelWidth);
+    assert_ne!(zh_to.name, en_to.name);
+    assert_ne!(zh_pw.name, en_pw.name);
     session.focus(SettingAct::NotifPanelWidth);
     for (key, expected) in [(VK_HOME, 340), (VK_RIGHT, 341), (VK_END, 520)] {
         session.key(key);

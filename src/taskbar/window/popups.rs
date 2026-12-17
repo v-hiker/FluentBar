@@ -390,11 +390,15 @@ impl TaskbarManager {
                                 let _ = GetCursorPos(&mut pt_now);
                             }
                             if now <= until
-                                && point_in_vertical_aim_corridor(
+                                && point_in_thumb_aim_corridor(
+                                    if from_overflow && self.cfg.bar_edge.is_vertical() {
+                                        if prefer_above { BarEdge::Bottom } else { BarEdge::Top }
+                                    } else {
+                                        self.cfg.bar_edge
+                                    },
                                     pt_now,
                                     anchor,
                                     prc,
-                                    sess.prefer_above,
                                     14,
                                 )
                             {

@@ -5,14 +5,17 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, FILETIME, HMODULE, HWND, LPARAM, RECT, SYSTEMTIME};
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, FILETIME, HMODULE, HWND, LPARAM, RECT, SYSTEMTIME,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD,
-    REG_OPTION_NON_VOLATILE,
+    RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD,
+    REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
@@ -30,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::i18n::{strings, Lang};
 use crate::native::to_wide;
-use crate::services::{NotificationItem, SystemState};
+use crate::services::{NotificationItem, ServiceCmd, SystemState, ToastAction};
 
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
@@ -414,6 +417,8 @@ pub fn merge_notification_history_with_state(
             cur.logo_circle = item.logo_circle;
             cur.hero_image = item.hero_image.clone();
             cur.inline_image = item.inline_image.clone();
+            cur.actions = item.actions.clone();
+            cur.otp_code = item.otp_code.clone();
             cur.read = is_read || cur.read;
         } else {
             if (item.id != 0 && dismissed.deleted_history_ids.contains(&item.id))
@@ -624,7 +629,16 @@ fn notif_runtime() -> &'static Mutex<NotificationRuntime> {
             .and_then(|s| toml::from_str::<NotificationHistoryFile>(&s).ok())
             .map(|f| f.items)
             .unwrap_or_default();
-        let migrated = sanitize_legacy_cdata_history(&mut history);
+        let mut migrated = sanitize_legacy_cdata_history(&mut history);
+        for item in &mut history {
+            if item.app_name.trim().is_empty() || looks_like_guid(&item.app_name) {
+                let resolved = resolve_app_display_name(&item.raw_app_id);
+                if !resolved.is_empty() && resolved != item.app_name {
+                    item.app_name = resolved;
+                    migrated = true;
+                }
+            }
+        }
         sort_notification_history(&mut history);
         if migrated {
             save_notification_history(&history);
@@ -824,16 +838,24 @@ fn refresh_cache_is_current(meta_key: &WpnDbMetaKey, gen: u64, state_ptr: usize)
 }
 
 fn read_windows_notifications_with_meta() -> Option<(Vec<NotificationItem>, Option<WpnDbMetaKey>)> {
+    read_windows_notifications_with_meta_inner(false)
+}
+
+fn read_windows_notifications_with_meta_inner(
+    force_read: bool,
+) -> Option<(Vec<NotificationItem>, Option<WpnDbMetaKey>)> {
     let Some(db_src) = wpn_db_path() else {
         return Some((Vec::new(), None));
     };
     let meta_now = read_wpn_meta_key(&db_src);
-    if let Some(ref k) = meta_now {
-        let cache = WPN_DB_CACHE.get_or_init(|| Mutex::new(None));
-        if let Ok(guard) = cache.lock() {
-            if let Some((ref prev_k, ref cached_items)) = *guard {
-                if prev_k == k {
-                    return Some((cached_items.clone(), Some(k.clone())));
+    if !force_read {
+        if let Some(ref k) = meta_now {
+            let cache = WPN_DB_CACHE.get_or_init(|| Mutex::new(None));
+            if let Ok(guard) = cache.lock() {
+                if let Some((ref prev_k, ref cached_items)) = *guard {
+                    if prev_k == k {
+                        return Some((cached_items.clone(), Some(k.clone())));
+                    }
                 }
             }
         }
@@ -893,6 +915,7 @@ fn read_windows_notifications_with_meta() -> Option<(Vec<NotificationItem>, Opti
                     let xml = String::from_utf8_lossy(bytes);
                     let parsed = parse_toast_payload(&xml);
                     if !parsed.title.is_empty() || !parsed.body.is_empty() {
+                        let otp_code = extract_otp_code(&parsed.title, &parsed.body);
                         items.push(NotificationItem {
                             id,
                             raw_app_id: app_raw.clone(),
@@ -912,6 +935,8 @@ fn read_windows_notifications_with_meta() -> Option<(Vec<NotificationItem>, Opti
                             logo_circle: parsed.logo_circle,
                             hero_image: parsed.hero_image,
                             inline_image: parsed.inline_image,
+                            actions: parsed.actions,
+                            otp_code,
                         });
                     }
                 }
@@ -944,14 +969,24 @@ pub fn refresh(state: &Arc<Mutex<SystemState>>) {
 }
 
 pub(super) fn refresh_changed(state: &Arc<Mutex<SystemState>>) -> bool {
+    refresh_changed_inner(state, false)
+}
+
+pub(super) fn refresh_changed_forced(state: &Arc<Mutex<SystemState>>) -> bool {
+    refresh_changed_inner(state, true)
+}
+
+fn refresh_changed_inner(state: &Arc<Mutex<SystemState>>, force_read: bool) -> bool {
     let state_ptr = Arc::as_ptr(state) as usize;
     let gen_before = NOTIF_MUTATION_GEN.load(Ordering::Acquire);
-    if let Some(meta_now) = wpn_db_path().and_then(|db_src| read_wpn_meta_key(&db_src)) {
-        if refresh_cache_is_current(&meta_now, gen_before, state_ptr) {
-            return false;
+    if !force_read {
+        if let Some(meta_now) = wpn_db_path().and_then(|db_src| read_wpn_meta_key(&db_src)) {
+            if refresh_cache_is_current(&meta_now, gen_before, state_ptr) {
+                return false;
+            }
         }
     }
-    let Some((raw, loaded_meta_key)) = read_windows_notifications_with_meta() else {
+    let Some((raw, loaded_meta_key)) = read_windows_notifications_with_meta_inner(force_read) else {
         return false;
     };
     let (filtered, hist_snapshot, dismissed_snapshot, history_changed) =
@@ -983,6 +1018,7 @@ pub(super) fn refresh_changed(state: &Arc<Mutex<SystemState>>) -> bool {
         g.unread_notifications = filtered.len();
         g.notifications = filtered;
         g.notification_history = hist_snapshot.clone();
+        g.notifications_ready = true;
         true
     });
     if applied {
@@ -1431,6 +1467,312 @@ fn apps_display_cache() -> &'static Mutex<HashMap<String, String>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn aumid_icon_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn looks_like_guid(s: &str) -> bool {
+    let t = s.trim();
+    let b = t.as_bytes();
+    if b.len() != 38 || b[0] != b'{' || b[37] != b'}' {
+        return false;
+    }
+    for (idx, &ch) in b[1..37].iter().enumerate() {
+        let is_dash = matches!(idx, 8 | 13 | 18 | 23);
+        if is_dash {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn expand_env_percent_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var = &after[..end];
+            if !var.is_empty() {
+                if let Ok(val) = std::env::var(var) {
+                    out.push_str(&val);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('%');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn extract_exe_from_command(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(after_q) = trimmed.strip_prefix('"') {
+        after_q.split('"').next().unwrap_or("").trim()
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(pos) = lower.find(".exe") {
+            let end = pos + 4;
+            let rest_ok = trimmed[end..]
+                .chars()
+                .next()
+                .map(|c| c.is_whitespace() || c == ',' || c == '"')
+                .unwrap_or(true);
+            if rest_ok {
+                trimmed[..end].trim()
+            } else {
+                trimmed.split_whitespace().next().unwrap_or("")
+            }
+        } else {
+            trimmed.split_whitespace().next().unwrap_or("")
+        }
+    };
+    let expanded = expand_env_percent_vars(candidate).trim().to_string();
+    if expanded.is_empty() {
+        None
+    } else {
+        Some(expanded)
+    }
+}
+
+fn normalize_icon_file_path(raw: &str) -> Option<String> {
+    let cleaned = expand_env_percent_vars(raw.trim().trim_matches('"'));
+    if cleaned.is_empty() {
+        return None;
+    }
+    let path_candidate = if Path::new(&cleaned).exists() {
+        cleaned
+    } else if let Some((head, _)) = cleaned.rsplit_once(',') {
+        let head = head.trim().trim_matches('"').to_string();
+        if Path::new(&head).exists() {
+            head
+        } else {
+            return extract_exe_from_command(&cleaned).filter(|p| Path::new(p).exists());
+        }
+    } else {
+        return extract_exe_from_command(&cleaned).filter(|p| Path::new(p).exists());
+    };
+    Some(path_candidate)
+}
+
+fn read_reg_string(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+    unsafe {
+        let sub_w = to_wide(subkey);
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let val_w = value_name.map(to_wide);
+        let val_ptr = val_w
+            .as_ref()
+            .map(|w| PCWSTR(w.as_ptr()))
+            .unwrap_or(PCWSTR::null());
+        let mut ty = REG_VALUE_TYPE::default();
+        let mut bytes: u32 = 0;
+        let query_ok =
+            RegQueryValueExW(hkey, val_ptr, None, Some(&mut ty), None, Some(&mut bytes)).is_ok();
+        if !query_ok || bytes == 0 || (ty != REG_SZ && ty != REG_EXPAND_SZ) {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let cap_u16 = ((bytes as usize) / 2).clamp(1, 2048);
+        let mut buf = vec![0u16; cap_u16 + 1];
+        let mut actual = (cap_u16 * 2) as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            val_ptr,
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut actual),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !ok || actual < 2 {
+            return None;
+        }
+        let n = (actual as usize / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..n])
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        if s.is_empty() {
+            None
+        } else if ty == REG_EXPAND_SZ {
+            Some(expand_env_percent_vars(&s))
+        } else {
+            Some(s)
+        }
+    }
+}
+
+fn load_indirect_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.starts_with('@') {
+        return Some(trimmed.to_string());
+    }
+    type FnShLoadIndirectString =
+        unsafe extern "system" fn(PCWSTR, *mut u16, u32, *mut *mut c_void) -> windows::core::HRESULT;
+    static FN: OnceLock<Option<FnShLoadIndirectString>> = OnceLock::new();
+    let func = (*FN.get_or_init(|| unsafe {
+        let hmod: HMODULE = LoadLibraryExW(
+            windows::core::w!("shlwapi.dll"),
+            None,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .ok()?;
+        let p = GetProcAddress(hmod, windows::core::s!("SHLoadIndirectString"))?;
+        Some(std::mem::transmute::<_, FnShLoadIndirectString>(p))
+    }))?;
+    unsafe {
+        let src = to_wide(trimmed);
+        let mut out = [0u16; 512];
+        let hr = func(
+            PCWSTR(src.as_ptr()),
+            out.as_mut_ptr(),
+            out.len() as u32,
+            std::ptr::null_mut(),
+        );
+        if hr.is_ok() {
+            let end = out.iter().position(|&c| c == 0).unwrap_or(out.len());
+            let resolved = String::from_utf16_lossy(&out[..end]).trim().to_string();
+            if !resolved.is_empty() {
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
+fn stem_display_name_from_path(path: &str) -> Option<String> {
+    let stem = Path::new(path).file_stem()?.to_string_lossy().trim().to_string();
+    if stem.is_empty() || looks_like_guid(&stem) {
+        return None;
+    }
+    let mut chars = stem.chars();
+    Some(match chars.next() {
+        Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+        None => stem,
+    })
+}
+
+fn resolve_aumid_registry_info(raw: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    let mut name: Option<String> = None;
+    let mut icon_or_exe: Option<String> = None;
+
+    for (root, prefix) in [
+        (HKEY_CURRENT_USER, "Software\\Classes\\AppUserModelId\\"),
+        (HKEY_LOCAL_MACHINE, "SOFTWARE\\Classes\\AppUserModelId\\"),
+        (HKEY_CLASSES_ROOT, "AppUserModelId\\"),
+    ] {
+        let sub = format!("{prefix}{trimmed}");
+        if name.is_none() {
+            if let Some(dn) = read_reg_string(root, &sub, Some("DisplayName")) {
+                let resolved = load_indirect_string(&dn).unwrap_or(dn);
+                if !resolved.is_empty() && !looks_like_guid(&resolved) {
+                    name = Some(resolved);
+                }
+            }
+        }
+        if icon_or_exe.is_none() {
+            if let Some(icon) = read_reg_string(root, &sub, Some("IconUri")) {
+                if let Some(norm) = normalize_icon_file_path(&icon) {
+                    icon_or_exe = Some(norm);
+                }
+            }
+        }
+        if name.is_some() && icon_or_exe.is_some() {
+            break;
+        }
+    }
+
+    let first_seg = trimmed.split(['\\', '/', '!']).next().unwrap_or("").trim();
+    if looks_like_guid(first_seg) {
+        for (root, prefix) in [
+            (HKEY_CURRENT_USER, "Software\\Classes\\CLSID\\"),
+            (HKEY_LOCAL_MACHINE, "SOFTWARE\\Classes\\CLSID\\"),
+            (HKEY_CLASSES_ROOT, "CLSID\\"),
+        ] {
+            let sub = format!("{prefix}{first_seg}");
+            if icon_or_exe.is_none() {
+                for server in ["LocalServer32", "InprocServer32"] {
+                    let srv_sub = format!("{sub}\\{server}");
+                    if let Some(cmd) = read_reg_string(root, &srv_sub, None) {
+                        if let Some(exe) = extract_exe_from_command(&cmd) {
+                            if Path::new(&exe).exists() {
+                                icon_or_exe = Some(exe);
+                                break;
+                            } else if icon_or_exe.is_none() {
+                                icon_or_exe = Some(exe);
+                            }
+                        }
+                    }
+                }
+            }
+            if name.is_none() {
+                if let Some(def_val) = read_reg_string(root, &sub, None) {
+                    let low = def_val.to_ascii_lowercase();
+                    if !looks_like_guid(&def_val)
+                        && !low.contains("toastactivator")
+                        && !low.contains("notificationactivator")
+                    {
+                        name = Some(def_val);
+                    }
+                }
+            }
+            if name.is_some() && icon_or_exe.is_some() {
+                break;
+            }
+        }
+    }
+
+    if name.is_none() {
+        if let Some(ref path) = icon_or_exe {
+            name = stem_display_name_from_path(path);
+        }
+    }
+    (name, icon_or_exe)
+}
+
+pub fn resolve_aumid_icon_source(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    if let Ok(g) = aumid_icon_cache().lock() {
+        if let Some(hit) = g.get(raw) {
+            return hit.clone();
+        }
+    }
+    let (_, icon) = resolve_aumid_registry_info(raw);
+    let usable = icon.filter(|p| Path::new(p).exists());
+    if let Ok(mut g) = aumid_icon_cache().lock() {
+        if g.len() > 256 {
+            g.clear();
+        }
+        g.insert(raw.to_string(), usable.clone());
+    }
+    usable
+}
+
 pub fn resolve_app_display_name(raw: &str) -> String {
     if raw.is_empty() {
         return "Windows".to_string();
@@ -1452,12 +1794,16 @@ pub fn resolve_app_display_name(raw: &str) -> String {
                 if let Ok(pw) = item.GetDisplayName(SIGDN_NORMALDISPLAY) {
                     let s = pw.to_string().unwrap_or_default().trim().to_string();
                     CoTaskMemFree(Some(pw.0 as *const _));
-                    if !s.is_empty() {
+                    if !s.is_empty() && !looks_like_guid(&s) {
                         resolved = Some(s);
                     }
                 }
             }
         }
+    }
+    if resolved.is_none() {
+        let (reg_name, _) = resolve_aumid_registry_info(raw);
+        resolved = reg_name;
     }
     let final_name = resolved.unwrap_or_else(|| clean_app_id(raw));
     if let Ok(mut g) = apps_display_cache().lock() {
@@ -1902,7 +2248,7 @@ pub fn clean_app_id(raw: &str) -> String {
     } else {
         last
     };
-    if last.is_empty() {
+    if last.is_empty() || looks_like_guid(last) {
         "Windows".to_string()
     } else {
         let mut chars = last.chars();
@@ -1924,6 +2270,7 @@ pub struct ParsedToast {
     pub logo_circle: bool,
     pub hero_image: String,
     pub inline_image: String,
+    pub actions: Vec<ToastAction>,
 }
 
 pub fn normalize_toast_image_src(raw: &str) -> String {
@@ -2222,6 +2569,97 @@ fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
     None
 }
 
+fn extract_toast_actions(xml: &str) -> Vec<ToastAction> {
+    let mut actions = Vec::new();
+    for attrs in find_opening_tag_attrs(xml, "action") {
+        let content = extract_xml_attr(attrs, "content")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if content.is_empty() {
+            continue;
+        }
+        let arguments = extract_xml_attr(attrs, "arguments")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if is_dismiss_toast_action(&content, &arguments) {
+            continue;
+        }
+        let activation_type = extract_xml_attr(attrs, "activationType")
+            .unwrap_or_else(|| "foreground".to_string())
+            .trim()
+            .to_ascii_lowercase();
+        if activation_type == "system" && arguments.eq_ignore_ascii_case("dismiss") {
+            continue;
+        }
+        actions.push(ToastAction {
+            content,
+            arguments,
+            activation_type,
+        });
+        if actions.len() >= 3 {
+            break;
+        }
+    }
+    actions
+}
+
+/// Extracts a 4–8 character verification/OTP code when explicit OTP context keywords appear nearby.
+pub fn extract_otp_code(title: &str, body: &str) -> Option<String> {
+    let combined = format!("{title}\n{body}");
+    let lower = combined.to_ascii_lowercase();
+    let has_context = [
+        "验证码", "校验码", "动态码", "安全码", "登录码", "短信码", "确认码", "取件码",
+        "code", "otp", "verification", "passcode", "verify", "pin",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw) || combined.contains(kw));
+    if !has_context {
+        return None;
+    }
+
+    let bytes = combined.as_bytes();
+    let mut best: Option<(i32, String)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let token = &combined[start..i];
+            let len = token.len();
+            if (4..=8).contains(&len) {
+                let digit_count = token.bytes().filter(|b| b.is_ascii_digit()).count();
+                let all_digits = digit_count == len;
+                let has_digit = digit_count >= 2;
+                let prev_ch = combined[..start].chars().next_back();
+                let next_ch = combined[i..].chars().next();
+                let boundary_ok = !matches!(prev_ch, Some('.' | '/' | '-'))
+                    && !matches!(next_ch, Some('.' | '/' | '%'));
+                // Reject obvious calendar years / phone fragments / timestamps
+                let is_year_like = len == 4 && (token.starts_with("19") || token.starts_with("20"))
+                    && matches!(next_ch, Some('年' | '-' | '/'));
+                if boundary_ok && (all_digits || (has_digit && token.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))) && !is_year_like {
+                    let score = if all_digits {
+                        if (5..=6).contains(&len) { 40 } else { 25 }
+                    } else {
+                        15
+                    };
+                    if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                        best = Some((score, token.to_string()));
+                    }
+                }
+            }
+        } else {
+            let ch = combined[i..].chars().next().unwrap_or('\0');
+            i += ch.len_utf8().max(1);
+        }
+    }
+    best.map(|(_, code)| code)
+}
+
 pub fn parse_toast_payload(xml: &str) -> ParsedToast {
     let mut launch = String::new();
     let mut activation_type = String::new();
@@ -2243,6 +2681,7 @@ pub fn parse_toast_payload(xml: &str) -> ParsedToast {
         String::new()
     };
     let action_uri = extract_toast_primary_action_uri(xml);
+    let actions = extract_toast_actions(xml);
     let mut logo_image = String::new();
     let mut logo_circle = false;
     let mut hero_image = String::new();
@@ -2280,6 +2719,7 @@ pub fn parse_toast_payload(xml: &str) -> ParsedToast {
         logo_circle,
         hero_image,
         inline_image,
+        actions,
     }
 }
 
@@ -4207,6 +4647,196 @@ pub fn activate_notification_item(
         });
 }
 
+/// Invokes a specific `<action>` button from a toast notification.
+pub fn activate_toast_action(
+    item: &NotificationItem,
+    action: &ToastAction,
+    tray_icons: Vec<crate::taskbar::tray::TrayIconEntry>,
+    index: crate::services::indexer::IndexStore,
+) {
+    if action.activation_type == "protocol" && is_safe_protocol_uri(&action.arguments) {
+        allow_foreground_for_notification_app(item, &tray_icons);
+        let uri = action.arguments.clone();
+        let _ = std::thread::Builder::new()
+            .name("batten-toast-btn".into())
+            .spawn(move || {
+                let _ = crate::native::shell_open_uri_deelevated(&uri);
+            });
+        return;
+    }
+
+    if !action.arguments.trim().is_empty() {
+        let mut custom = item.clone();
+        custom.launch = action.arguments.clone();
+        if action.activation_type == "protocol" {
+            custom.activation_type = "protocol".to_string();
+        }
+        activate_notification_item(&custom, tray_icons, index);
+    } else {
+        activate_notification_item(item, tray_icons, index);
+    }
+}
+
+pub(super) struct WpnDbWatcher {
+    shutdown_ev: usize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for WpnDbWatcher {
+    fn drop(&mut self) {
+        if self.shutdown_ev != 0 {
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetEvent(
+                    windows::Win32::Foundation::HANDLE(self.shutdown_ev as *mut _),
+                );
+            }
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+        if self.shutdown_ev != 0 {
+            unsafe {
+                let _ = CloseHandle(windows::Win32::Foundation::HANDLE(
+                    self.shutdown_ev as *mut _,
+                ));
+            }
+            self.shutdown_ev = 0;
+        }
+    }
+}
+
+pub(super) fn start_wpndb_watcher(
+    tx: std::sync::mpsc::Sender<ServiceCmd>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+) -> Option<WpnDbWatcher> {
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
+        FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+        FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+        FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForMultipleObjects};
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+    let db_path = wpn_db_path()?;
+    let dir = db_path.parent()?.to_path_buf();
+    let dir_w = to_wide(&dir.to_string_lossy());
+    let shutdown_ev = unsafe { CreateEventW(None, true, false, None).ok()? };
+    let shutdown_raw = shutdown_ev.0 as usize;
+
+    let thread = std::thread::Builder::new()
+        .name("batten-wpndb-watch".into())
+        .spawn(move || unsafe {
+            let dir_handle = match CreateFileW(
+                PCWSTR(dir_w.as_ptr()),
+                FILE_LIST_DIRECTORY.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED | FILE_ATTRIBUTE_NORMAL,
+                None,
+            ) {
+                Ok(h) => h,
+                Err(_) => return,
+            };
+            let Ok(io_ev) = CreateEventW(None, true, false, None) else {
+                let _ = CloseHandle(dir_handle);
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let sh_handle = windows::Win32::Foundation::HANDLE(shutdown_raw as *mut _);
+            let mut pending_debounce = false;
+
+            while !shutdown.load(Ordering::Acquire) {
+                let _ = ResetEvent(io_ev);
+                let mut ov = OVERLAPPED {
+                    hEvent: io_ev,
+                    ..Default::default()
+                };
+                let issued = ReadDirectoryChangesW(
+                    dir_handle,
+                    buf.as_mut_ptr() as *mut _,
+                    buf.len() as u32,
+                    false,
+                    FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+                    None,
+                    Some(&mut ov),
+                    None,
+                )
+                .is_ok();
+                if !issued {
+                    break;
+                }
+
+                loop {
+                    let wait_ms = if pending_debounce { 65 } else { u32::MAX };
+                    let handles = [sh_handle, io_ev];
+                    let res = WaitForMultipleObjects(&handles, false, wait_ms);
+                    if res == WAIT_OBJECT_0 || shutdown.load(Ordering::Acquire) {
+                        let _ = CancelIoEx(dir_handle, Some(&ov));
+                        let _ = CloseHandle(io_ev);
+                        let _ = CloseHandle(dir_handle);
+                        return;
+                    }
+                    if res == WAIT_TIMEOUT {
+                        if pending_debounce {
+                            pending_debounce = false;
+                            let _ = tx.send(ServiceCmd::RefreshNotifications);
+                        }
+                        continue;
+                    }
+                    if res.0 == WAIT_OBJECT_0.0 + 1 {
+                        let mut bytes_tx = 0u32;
+                        if GetOverlappedResult(dir_handle, &ov, &mut bytes_tx, false).is_ok()
+                            && bytes_tx > 0
+                        {
+                            let mut off = 0usize;
+                            let mut wpn_hit = false;
+                            while off + std::mem::size_of::<FILE_NOTIFY_INFORMATION>()
+                                <= bytes_tx as usize
+                            {
+                                let info = &*(buf.as_ptr().add(off)
+                                    as *const FILE_NOTIFY_INFORMATION);
+                                let name_len = (info.FileNameLength as usize) / 2;
+                                let name_slice = std::slice::from_raw_parts(
+                                    info.FileName.as_ptr(),
+                                    name_len,
+                                );
+                                let name = String::from_utf16_lossy(name_slice)
+                                    .to_ascii_lowercase();
+                                if (info.Action == FILE_ACTION_MODIFIED
+                                    || info.Action == FILE_ACTION_ADDED)
+                                    && name.starts_with("wpndatabase.db")
+                                {
+                                    wpn_hit = true;
+                                }
+                                if info.NextEntryOffset == 0 {
+                                    break;
+                                }
+                                off += info.NextEntryOffset as usize;
+                            }
+                            if wpn_hit {
+                                pending_debounce = true;
+                            }
+                        }
+                        break;
+                    }
+                    break;
+                }
+            }
+            let _ = CloseHandle(io_ev);
+            let _ = CloseHandle(dir_handle);
+        })
+        .ok();
+
+    Some(WpnDbWatcher {
+        shutdown_ev: shutdown_raw,
+        thread,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4859,5 +5489,65 @@ mod tests {
         assert_eq!(items[1].title, "fix <![CDATA[foo]]> bug");
         assert_eq!(items[1].body, "a · b · plain");
         assert!(!super::sanitize_legacy_cdata_history(&mut items));
+    }
+
+    #[test]
+    fn extract_otp_code_detects_codes_with_context_and_rejects_noise() {
+        assert_eq!(
+            extract_otp_code("安全登录", "您的验证码是 482916，5分钟内有效"),
+            Some("482916".to_string())
+        );
+        assert_eq!(
+            extract_otp_code("GitHub", "Your verification code: 739104"),
+            Some("739104".to_string())
+        );
+        assert_eq!(
+            extract_otp_code("登录提醒", "动态码 A7B92C 请勿泄露"),
+            Some("A7B92C".to_string())
+        );
+        // Reject year / non-OTP numbers / unrelated messages
+        assert_eq!(
+            extract_otp_code("账单通知", "2026年12月消费 1280 元"),
+            None
+        );
+        assert_eq!(
+            extract_otp_code("会议提醒", "会议室 402 将在 15:30 开始"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_toast_payload_extracts_non_dismiss_actions() {
+        let xml = r#"<toast><visual><binding template="ToastGeneric"><text>Mail</text><text>Your OTP code is 918273</text></binding></visual><actions><action content="复制" activationType="foreground" arguments="copy:918273"/><action content="标为已读" activationType="background" arguments="mark_read"/><action content="忽略" activationType="system" arguments="dismiss"/></actions></toast>"#;
+        let parsed = parse_toast_payload(xml);
+        assert_eq!(parsed.actions.len(), 2);
+        assert_eq!(parsed.actions[0].content, "复制");
+        assert_eq!(parsed.actions[1].content, "标为已读");
+        assert_eq!(extract_otp_code(&parsed.title, &parsed.body), Some("918273".to_string()));
+    }
+
+    #[test]
+    fn guid_detection_and_command_exe_extraction_clean_raw_aumids() {
+        assert!(looks_like_guid("{4A4C582C-CABC-4774-AD57-644E12345678}"));
+        assert!(!looks_like_guid("Microsoft.Windows.Explorer"));
+        assert!(!looks_like_guid("{not-a-valid-guid}"));
+
+        assert_eq!(
+            clean_app_id("{4A4C582C-CABC-4774-AD57-644E12345678}"),
+            "Windows"
+        );
+        assert_eq!(
+            clean_app_id("{6D809377-6AF0-444B-8957-A3773F02200E}\\Vendor\\HIDMaestro.exe"),
+            "HIDMaestro"
+        );
+
+        assert_eq!(
+            extract_exe_from_command(r#""C:\Program Files\HIDMaestro\HIDMaestro.exe" --toast"#),
+            Some(r"C:\Program Files\HIDMaestro\HIDMaestro.exe".to_string())
+        );
+        assert_eq!(
+            extract_exe_from_command(r"C:\Tools\Agent.exe /background"),
+            Some(r"C:\Tools\Agent.exe".to_string())
+        );
     }
 }

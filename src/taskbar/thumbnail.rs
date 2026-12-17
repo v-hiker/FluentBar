@@ -18,20 +18,23 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_EXTENDED_FRAME_BOUNDS, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
     DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
 };
-use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW, GetProcAddress};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, IsWindow,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetCursorPos, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
     KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SetCursor, SetTimer, SetWindowPos,
-    ShowWindow, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    ShowWindow, GWL_EXSTYLE, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SET_WINDOW_POS_FLAGS,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WINDOWPLACEMENT, WM_APP,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WPF_RESTORETOMAXIMIZED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{BackdropMaterial, BarEdge};
@@ -53,7 +56,50 @@ pub const WM_APP_THUMB_ACTIVATE_WIN: u32 = WM_APP + 71;
 fn can_peek_live_window(hwnd: HWND) -> bool {
     unsafe {
         IsWindow(hwnd).as_bool()
-            && !windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !crate::native::is_window_cloaked_native(hwnd)
+            && !IsHungAppWindow(hwnd).as_bool()
+    }
+}
+
+/// Finds the bottom-most visible topmost window (excluding `target`) so DWM inserts
+/// the live-preview layer right behind all topmost UI (taskbar, backdrop, and thumbnails).
+fn lowest_visible_topmost_hwnd(target: HWND, fallback: HWND) -> HWND {
+    struct Ctx {
+        target: HWND,
+        lowest: HWND,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOPMOST.0) == 0 {
+            return BOOL(0);
+        }
+        if hwnd == ctx.target {
+            return BOOL(1);
+        }
+        if IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && !crate::native::is_window_cloaked_native(hwnd)
+        {
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok() && rc.right > rc.left && rc.bottom > rc.top {
+                ctx.lowest = hwnd;
+            }
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        target,
+        lowest: HWND::default(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    if !ctx.lowest.0.is_null() {
+        ctx.lowest
+    } else {
+        fallback
     }
 }
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -78,7 +124,17 @@ fn call_dwmp_live_preview(activate: bool, target: HWND, topmost: HWND, peek_type
     let Some(f) = dwmp_activate_live_preview_fn() else {
         return -1;
     };
-    unsafe {
+    let is_iconic = !target.0.is_null() && unsafe { IsIconic(target).as_bool() };
+    let op = if activate {
+        crate::native::crash_diag::DiagOp::DwmpLivePreviewEnter
+    } else {
+        crate::native::crash_diag::DiagOp::DwmpLivePreviewExit
+    };
+    let _diag = crate::native::crash_diag::enter_diag_op(
+        op,
+        (u64::from(peek_type) << 1) | u64::from(is_iconic),
+    );
+    let hr = unsafe {
         f(
             BOOL::from(activate),
             target,
@@ -86,7 +142,9 @@ fn call_dwmp_live_preview(activate: bool, target: HWND, topmost: HWND, peek_type
             peek_type,
             std::ptr::null(),
         )
-    }
+    };
+    crate::native::crash_diag::record_dwm_peek_event(activate, peek_type, is_iconic, hr);
+    hr
 }
 
 /// Computes trimmed `rcSource` rectangle stripping invisible DWM shadow/resize frame borders.
@@ -142,12 +200,53 @@ struct ThumbLayoutResult {
     list_mode: bool,
 }
 
+fn compute_iconic_window_aspect(
+    rc_normal: RECT,
+    restore_to_maximized: bool,
+    monitor_work_area: Option<RECT>,
+) -> Option<f32> {
+    let primary = if restore_to_maximized {
+        monitor_work_area.unwrap_or(rc_normal)
+    } else {
+        rc_normal
+    };
+    for rc in [primary, rc_normal] {
+        let w = (rc.right - rc.left) as f32;
+        let h = (rc.bottom - rc.top) as f32;
+        if w > 32.0 && h > 32.0 {
+            return Some((w / h).clamp(0.72, 2.05));
+        }
+    }
+    None
+}
+
 fn query_window_aspect(hwnd: isize) -> f32 {
     if hwnd == 0 {
         return 16.0 / 9.0;
     }
     unsafe {
         let target = HWND(hwnd as *mut _);
+        if IsIconic(target).as_bool() {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(target, &mut wp).is_ok() {
+                let hmon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let work_area = GetMonitorInfoW(hmon, &mut mi).as_bool().then_some(mi.rcWork);
+                let restore_max = (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0;
+                if let Some(aspect) =
+                    compute_iconic_window_aspect(wp.rcNormalPosition, restore_max, work_area)
+                {
+                    return aspect;
+                }
+            }
+            return 16.0 / 9.0;
+        }
         let mut rc = RECT::default();
         let ok = DwmGetWindowAttribute(
             target,
@@ -462,7 +561,7 @@ impl ThumbnailPopup {
                 aero_peek_enabled: true,
                 middle_click_close: true,
                 peek_active_hwnd: None,
-                peek_active_type: 1,
+                peek_active_type: 3,
                 peek_pending_hwnd: None,
                 peek_gen: 0,
                 pending_rclick: None,
@@ -484,9 +583,9 @@ impl ThumbnailPopup {
 
     fn end_peek_now(&mut self) {
         self.cancel_peek_timer();
-        if let Some(prev) = self.peek_active_hwnd.take() {
+        if self.peek_active_hwnd.take().is_some() {
             let pt = self.peek_active_type;
-            let _ = call_dwmp_live_preview(false, HWND(prev as *mut _), self.hwnd, pt);
+            let _ = call_dwmp_live_preview(false, HWND::default(), HWND::default(), pt);
         }
     }
 
@@ -531,22 +630,23 @@ impl ThumbnailPopup {
             return;
         }
         let target_h = HWND(target as *mut _);
-        if let Some(prev) = self.peek_active_hwnd.take() {
-            if prev != target {
-                let _ = call_dwmp_live_preview(
-                    false,
-                    HWND(prev as *mut _),
-                    self.hwnd,
-                    self.peek_active_type,
-                );
-            }
-        }
-        for pt in [1u32, 3u32] {
-            let hr = call_dwmp_live_preview(true, target_h, self.hwnd, pt);
+        let topmost = lowest_visible_topmost_hwnd(target_h, self.hwnd);
+        for pt in [3u32, 1u32] {
+            let hr = call_dwmp_live_preview(true, target_h, topmost, pt);
             if hr >= 0 {
                 self.peek_active_hwnd = Some(target);
                 self.peek_active_type = pt;
                 return;
+            }
+        }
+        if let Some(prev) = self.peek_active_hwnd.take() {
+            if prev != target {
+                let _ = call_dwmp_live_preview(
+                    false,
+                    HWND::default(),
+                    HWND::default(),
+                    self.peek_active_type,
+                );
             }
         }
     }
@@ -893,15 +993,34 @@ impl ThumbnailPopup {
         let wa_h_px = (screen_bounds.bottom - screen_bounds.top).max(0);
         let pad_x = (pad_x_log * scale).round() as i32;
         let pad_y = ((pad_y_log * scale).round() as i32).min((wa_h_px - total_h).max(0) / 2);
-        let px = clamp_thumb_x(anchor_cx - total_w / 2, total_w, screen_bounds, pad_x);
-        let py = match edge {
-            BarEdge::Top => (anchor_edge_y + pad_y).clamp(
-                screen_bounds.top + pad_y,
-                (screen_bounds.bottom - total_h - pad_y).max(screen_bounds.top + pad_y),
+        let (px, py) = match edge {
+            BarEdge::Top => (
+                clamp_thumb_x(anchor_cx - total_w / 2, total_w, screen_bounds, pad_x),
+                (anchor_edge_y + pad_y).clamp(
+                    screen_bounds.top + pad_y,
+                    (screen_bounds.bottom - total_h - pad_y).max(screen_bounds.top + pad_y),
+                ),
             ),
-            BarEdge::Bottom => (anchor_edge_y - total_h - pad_y).clamp(
-                screen_bounds.top + pad_y,
-                (screen_bounds.bottom - total_h - pad_y).max(screen_bounds.top + pad_y),
+            BarEdge::Bottom => (
+                clamp_thumb_x(anchor_cx - total_w / 2, total_w, screen_bounds, pad_x),
+                (anchor_edge_y - total_h - pad_y).clamp(
+                    screen_bounds.top + pad_y,
+                    (screen_bounds.bottom - total_h - pad_y).max(screen_bounds.top + pad_y),
+                ),
+            ),
+            BarEdge::Left => (
+                clamp_thumb_x(anchor_cx + pad_x, total_w, screen_bounds, pad_x),
+                (anchor_edge_y - total_h / 2).clamp(
+                    screen_bounds.top + pad_y,
+                    (screen_bounds.bottom - total_h - pad_y).max(screen_bounds.top + pad_y),
+                ),
+            ),
+            BarEdge::Right => (
+                clamp_thumb_x(anchor_cx - total_w - pad_x, total_w, screen_bounds, pad_x),
+                (anchor_edge_y - total_h / 2).clamp(
+                    screen_bounds.top + pad_y,
+                    (screen_bounds.bottom - total_h - pad_y).max(screen_bounds.top + pad_y),
+                ),
             ),
         };
 
@@ -1138,19 +1257,21 @@ impl ThumbnailPopup {
                 Some(cached) => cached,
                 None => {
                     let target = HWND(slot.hwnd as *mut _);
-                    let mut win_rc = RECT::default();
                     let mut computed = None;
-                    if GetWindowRect(target, &mut win_rc).is_ok() {
-                        let mut ext_rc = win_rc;
-                        if DwmGetWindowAttribute(
-                            target,
-                            DWMWA_EXTENDED_FRAME_BOUNDS,
-                            &mut ext_rc as *mut _ as *mut _,
-                            std::mem::size_of::<RECT>() as u32,
-                        )
-                        .is_ok()
-                        {
-                            computed = compute_thumbnail_source_crop(win_rc, ext_rc, src_sz);
+                    if !IsIconic(target).as_bool() {
+                        let mut win_rc = RECT::default();
+                        if GetWindowRect(target, &mut win_rc).is_ok() {
+                            let mut ext_rc = win_rc;
+                            if DwmGetWindowAttribute(
+                                target,
+                                DWMWA_EXTENDED_FRAME_BOUNDS,
+                                &mut ext_rc as *mut _ as *mut _,
+                                std::mem::size_of::<RECT>() as u32,
+                            )
+                            .is_ok()
+                            {
+                                computed = compute_thumbnail_source_crop(win_rc, ext_rc, src_sz);
+                            }
                         }
                     }
                     slot.src_crop = Some(computed);
@@ -1795,6 +1916,31 @@ mod tests {
         assert!(!res1.list_mode);
         assert!(res1.total_h <= 40.01);
         assert_eq!(geoms1.len(), 1);
+    }
+
+    #[test]
+    fn compute_iconic_window_aspect_handles_normal_and_maximized_restores() {
+        let rc_normal = RECT {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 900,
+        };
+        let work_area = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2112,
+        };
+        let normal_aspect = compute_iconic_window_aspect(rc_normal, false, Some(work_area)).unwrap();
+        assert!((normal_aspect - 1.0).abs() < 0.01);
+
+        let max_aspect = compute_iconic_window_aspect(rc_normal, true, Some(work_area)).unwrap();
+        assert!((max_aspect - (3840.0 / 2112.0)).abs() < 0.01);
+
+        let empty = RECT::default();
+        assert!(compute_iconic_window_aspect(empty, false, None).is_none());
+        assert!(compute_iconic_window_aspect(rc_normal, true, Some(empty)).is_some());
     }
 }
 

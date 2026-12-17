@@ -184,196 +184,6 @@ impl SettingsWindow {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_monitor_topology_card(
-        _hits: &mut Vec<HitItem>,
-        _clip: (f32, f32),
-        engine: &RenderEngine,
-        dc: &ID2D1DeviceContext,
-        fc: &FluentColors,
-        cfg: &Config,
-        s: &Strings,
-        lang: Lang,
-        monitors: &[MonitorDesc],
-        _hovered: Option<usize>,
-        _pressed: Option<usize>,
-        _dragging_slider: Option<&SettingAct>,
-        x: f32,
-        y: &mut f32,
-        w: f32,
-    ) {
-        let card_h = 218.0;
-        Self::draw_fluent_card(dc, x, *y, w, card_h, fc);
-
-        let primary = monitors.first();
-        let px_w = primary.map(|m| m.width_px()).unwrap_or(1920);
-        let sc = primary.map(|m| m.scale()).unwrap_or(1.0);
-        let log_w = (px_w as f32 / sc).round() as i32;
-
-        let area_x = x + 16.0;
-        let area_y = *y + 50.0;
-        let area_w = w - 32.0;
-        let area_h = 152.0;
-        let rects = Self::compute_topology_monitor_rects(monitors, area_x, area_y, area_w, area_h);
-        let ext_badges: Vec<(usize, f32, f32, f32, f32, bool)> = monitors
-            .iter()
-            .zip(rects.iter())
-            .enumerate()
-            .filter_map(|(mi, (m, &(rx, ry, rw, rh)))| {
-                (rw < 16.0 || rh < 16.0).then_some((mi, rx, ry, rw, rh, m.is_primary))
-            })
-            .collect();
-        let (placed_badges, badge_overflow) = if ext_badges.is_empty() {
-            (Vec::new(), 0)
-        } else {
-            Self::compute_topology_external_badges(&ext_badges, &rects, (area_x, area_y, area_w, area_h))
-        };
-
-        let mut hdr = if lang == Lang::ZhCn {
-            format!(
-                "已连接 {} 台显示器 · 主屏逻辑宽 {} DIP",
-                monitors.len().max(1),
-                log_w
-            )
-        } else {
-            format!(
-                "{} display(s) · Primary {} DIP",
-                monitors.len().max(1),
-                log_w
-            )
-        };
-        if badge_overflow > 0 {
-            hdr.push_str(&format!(" · +{badge_overflow}"));
-        }
-        draw_text(
-            dc,
-            &hdr,
-            &engine.fonts.body_bold_left,
-            x + 16.0,
-            *y + 13.0,
-            w - 32.0,
-            24.0,
-            fc.ink_primary,
-        );
-
-        fill_round_rect(dc, area_x, area_y, area_w, area_h, 6.0, fc.ctrl_bg);
-
-        for (mi, (m, &(rx, ry, rw, rh))) in monitors.iter().zip(rects.iter()).enumerate() {
-            let active = m.is_primary || cfg.multi_monitor_mode == MultiMonitorMode::AllMonitors;
-            fill_round_rect(
-                dc,
-                rx,
-                ry,
-                rw,
-                rh,
-                4.0,
-                if active { fc.card_active } else { fc.card_bg },
-            );
-            stroke_round_rect(
-                dc,
-                rx + 0.5,
-                ry + 0.5,
-                rw - 1.0,
-                rh - 1.0,
-                4.0,
-                1.0,
-                if m.is_primary { fc.accent } else { fc.ctrl_border },
-            );
-            if rw < 16.0 || rh < 16.0 {
-                continue;
-            }
-            unsafe {
-                dc.PushAxisAlignedClip(
-                    &D2D_RECT_F {
-                        left: rx + 2.0,
-                        top: ry + 2.0,
-                        right: rx + rw - 2.0,
-                        bottom: ry + rh - 2.0,
-                    },
-                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                );
-            }
-            let badge = if m.is_primary {
-                format!("{} {}", mi + 1, s.primary_badge)
-            } else {
-                format!("{} {}", mi + 1, s.secondary_badge)
-            };
-            let cy_mid = ry + rh * 0.5;
-            if rh < 42.0 || rw < 64.0 {
-                let short_badge = format!("{}", mi + 1);
-                draw_text(
-                    dc,
-                    &short_badge,
-                    &engine.fonts.caption_bold_center,
-                    rx + 2.0,
-                    ry + (rh - 18.0) * 0.5,
-                    (rw - 4.0).max(8.0),
-                    18.0,
-                    if m.is_primary { fc.accent } else { fc.ink_primary },
-                );
-            } else {
-                draw_text(
-                    dc,
-                    &badge,
-                    &engine.fonts.caption_bold_center,
-                    rx + 4.0,
-                    (cy_mid - 19.0).max(ry + 4.0),
-                    (rw - 8.0).max(12.0),
-                    18.0,
-                    if m.is_primary { fc.accent } else { fc.ink_primary },
-                );
-                let spec = if rw >= 112.0 {
-                    format!("{}×{} @{}Hz", m.width_px(), m.height_px(), m.refresh_hz)
-                } else {
-                    format!("{}×{}", m.width_px(), m.height_px())
-                };
-                draw_text(
-                    dc,
-                    &spec,
-                    &engine.fonts.caption_center,
-                    rx + 4.0,
-                    (cy_mid + 1.0).max(ry + 22.0),
-                    (rw - 8.0).max(12.0),
-                    18.0,
-                    fc.ink_secondary,
-                );
-            }
-            unsafe {
-                dc.PopAxisAlignedClip();
-            }
-        }
-        if !placed_badges.is_empty() {
-            for (mi, bx, by, bw, bh, is_pri) in placed_badges {
-                unsafe {
-                    dc.PushAxisAlignedClip(
-                        &D2D_RECT_F {
-                            left: bx,
-                            top: by,
-                            right: bx + bw,
-                            bottom: by + bh,
-                        },
-                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    );
-                }
-                let lbl = format!("{}", mi + 1);
-                draw_text(
-                    dc,
-                    &lbl,
-                    &engine.fonts.caption_bold_center,
-                    bx,
-                    by,
-                    bw,
-                    bh,
-                    if is_pri { fc.accent } else { fc.ink_primary },
-                );
-                unsafe {
-                    dc.PopAxisAlignedClip();
-                }
-            }
-        }
-        *y += card_h + 10.0;
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_fluent_hero_stage(
         hits: &mut Vec<HitItem>,
         icons: &mut IconCache,
@@ -385,8 +195,9 @@ impl SettingsWindow {
         cfg: &Config,
         s: &Strings,
         wp: Option<&WallpaperSnapshot>,
-        _tab: SettingsTab,
+        tab: SettingsTab,
         detail_zoom: Option<DetailZoomKind>,
+        demos: HeroPreviewDemos,
         x: f32,
         y: f32,
         w: f32,
@@ -405,7 +216,7 @@ impl SettingsWindow {
             .map(|w| w.fallback_color)
             .unwrap_or_else(|| if dark { Rgba::new(26, 30, 42, 1.0) } else { Rgba::new(224, 232, 242, 1.0) });
 
-        // Clip cleanly to 8 DIP Fluent rounded container using geometry layer
+        // Clip cleanly to 12 DIP continuous squircle container using geometry layer
         let stage_rc = D2D_RECT_F {
             left: x,
             top: y,
@@ -413,11 +224,7 @@ impl SettingsWindow {
             bottom: y + h,
         };
         let layer_pushed = unsafe {
-            if let Ok(geo) = engine.d2d_factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
-                rect: stage_rc,
-                radiusX: 8.0,
-                radiusY: 8.0,
-            }) {
+            if let Some(geo) = crate::render::create_squircle_geometry(&engine.d2d_factory, x, y, w, h, 12.0) {
                 let mut params = D2D1_LAYER_PARAMETERS1 {
                     contentBounds: stage_rc,
                     geometricMask: ManuallyDrop::new(Some(geo.into())),
@@ -444,36 +251,51 @@ impl SettingsWindow {
 
         let is_dock = cfg.bar_style == BarStyle::FloatingDock;
         let is_top = cfg.bar_edge == BarEdge::Top;
+        let is_vertical = cfg.bar_edge.is_vertical();
 
-        // Compact readout badge (placed at bottom-right when bar is anchored to Top so it never overlaps top bar)
+        // Compact readout badge (placed away from the anchored edge so it never overlaps)
         let readout = match active_dim_hint {
             Some(hint) => format!("{hint} · {}Hz", display_hz),
             None => format!(
-                "{} px · {} px · {}Hz",
+                "{} px · {} px",
                 cfg.bar_height,
-                cfg.icon_size.round() as i32,
-                display_hz
+                cfg.icon_size.round() as i32
             ),
         };
-        let rw = (engine.measure_text_width(&readout, &engine.fonts.clock_date, 240.0, 22.0) + 20.0)
-            .clamp(110.0, 250.0);
-        let badge_y = if is_top { y + h - 34.0 } else { y + 12.0 };
-        fill_round_rect(
+        let rw = (engine.measure_text_width(&readout, &engine.fonts.clock_date, 240.0, 22.0) + 18.0)
+            .clamp(84.0, 240.0);
+        let badge_y = if is_top { y + h - 30.0 } else { y + 8.0 };
+        let badge_x = if cfg.bar_edge == BarEdge::Right {
+            x + 8.0
+        } else {
+            x + w - rw - 8.0
+        };
+        fill_squircle_ctx(
             dc,
-            x + w - rw - 12.0,
+            badge_x,
             badge_y,
             rw,
             22.0,
-            4.0,
-            Rgba::new(0, 0, 0, 0.42),
+            7.0,
+            Rgba::new(14, 18, 28, 0.46),
+        );
+        stroke_squircle_ctx(
+            dc,
+            badge_x + 0.5,
+            badge_y + 0.5,
+            (rw - 1.0).max(1.0),
+            21.0,
+            6.5,
+            1.0,
+            Rgba::new(255, 255, 255, 0.22),
         );
         draw_text(
             dc,
             &readout,
             &engine.fonts.clock_date,
-            x + w - rw - 8.0,
+            badge_x + 8.0,
             badge_y,
-            rw - 8.0,
+            (rw - 16.0).max(20.0),
             22.0,
             Rgba::new(255, 255, 255, 0.94),
         );
@@ -500,6 +322,7 @@ impl SettingsWindow {
         let mut controls_w = control_count as f32 * (icon_sz_vis + icon_gap_vis);
         let mut icons_w = icon_count as f32 * icon_sz_vis + (icon_count - 1) as f32 * icon_gap_vis;
         let tray_w = 104.0
+            + if tab == SettingsTab::Taskbar { 22.0 } else { 0.0 }
             + if show_p_ime { 16.0 } else { 0.0 }
             + if show_p_notif { 14.0 } else { 0.0 };
         let (bar_x, bar_w, bar_r) = if is_dock {
@@ -529,6 +352,36 @@ impl SettingsWindow {
         } else {
             // Non-Dock Windows 11 mode: strictly flush edge-to-edge (0 inset, 0 radius)
             (x, w, 0.0)
+        };
+        let (bar_x, bar_y, bar_w, bar_h_vis, bar_r) = if is_vertical {
+            let bw_vis = (cfg.bar_height as f32 * 0.72).clamp(32.0, 46.0);
+            let m_vis = if is_dock {
+                (cfg.dock_margin * 0.72).clamp(6.0, 18.0)
+            } else {
+                0.0
+            };
+            let bx = if cfg.bar_edge == BarEdge::Left {
+                x + m_vis
+            } else {
+                x + w - bw_vis - m_vis
+            };
+            let (by, bh, br) = if is_dock {
+                let bh = if cfg.dock_auto_width {
+                    (h - 32.0).clamp(120.0, h - 16.0)
+                } else {
+                    (h - 20.0).clamp(120.0, h - 12.0)
+                };
+                (
+                    y + (h - bh) * 0.5,
+                    bh,
+                    (cfg.dock_corner_radius * 0.85).clamp(4.0, bw_vis * 0.5),
+                )
+            } else {
+                (y, h, 0.0)
+            };
+            (bx, by, bw_vis, bh, br)
+        } else {
+            (bar_x, bar_y, bar_w, bar_h_vis, bar_r)
         };
 
         let hero_mica = matches!(cfg.material, BackdropMaterial::Mica | BackdropMaterial::MicaAlt).then(|| {
@@ -611,6 +464,7 @@ impl SettingsWindow {
             );
         }
 
+        let pitch = icon_sz_vis + icon_gap_vis;
         let cluster_w = controls_w + icons_w;
         let cluster_x = if is_dock {
             let side_pad_vis = crate::taskbar::window::compute_dock_side_padding(
@@ -627,158 +481,614 @@ impl SettingsWindow {
                     .clamp(bar_x + 16.0, (bar_x + bar_w - tray_w - 16.0 - cluster_w).max(bar_x + 16.0)),
             }
         };
-        let bar_cy = bar_y + bar_h_vis * 0.5;
-        draw_win11_start_emblem(
-            dc,
-            cluster_x + icon_sz_vis * 0.5,
-            bar_cy,
-            icon_sz_vis * 0.80,
-            dark,
-            false,
-            false,
-        );
-        if show_p_search {
-            draw_win11_search_icon(
+        let origin_x = cluster_x + controls_w;
+        let mut demo_target_pos = (origin_x + icon_sz_vis * 1.5, bar_y + bar_h_vis * 0.5);
+        if is_vertical {
+            let v_cx = bar_x + bar_w * 0.5;
+            let v_icon = (cfg.icon_size * 0.72).clamp(14.0, (bar_w - 8.0).max(14.0));
+            let v_gap = (cfg.icon_gap * 0.65).clamp(2.5, 10.0);
+            let mut top_y = bar_y + if is_dock { 12.0 } else { 10.0 };
+            draw_win11_start_emblem(dc, v_cx, top_y + v_icon * 0.42, v_icon * 0.78, dark, false, false);
+            top_y += v_icon + 4.0;
+            if show_p_search {
+                draw_win11_search_icon(dc, v_cx, top_y + v_icon * 0.42, v_icon * 0.68, pal.text_primary);
+                top_y += v_icon + 4.0;
+            }
+            let lane_top = top_y + 4.0;
+            let lane_bot = (bar_y + bar_h_vis - 40.0).max(lane_top + v_icon);
+            let max_slots = (((lane_bot - lane_top + v_gap) / (v_icon + v_gap)).floor() as usize).clamp(1, 4);
+            let used_h = max_slots as f32 * v_icon + (max_slots.saturating_sub(1)) as f32 * v_gap;
+            let mut vy = match cfg.icon_align {
+                IconAlign::Left => lane_top,
+                IconAlign::Center => lane_top + (lane_bot - lane_top - used_h).max(0.0) * 0.5,
+                IconAlign::Right => (lane_bot - used_h).max(lane_top),
+            };
+            let left_bar = cfg.bar_edge == BarEdge::Left;
+            let v_plate_style = crate::taskbar::window::compute_control_plate_style(
+                cfg.bar_style,
+                cfg.material,
+                dark,
+                None,
+            );
+            let v_colors = [
+                Rgba::new(56, 146, 232, 1.0),
+                Rgba::new(224, 118, 72, 1.0),
+                Rgba::new(42, 168, 124, 1.0),
+                Rgba::new(168, 85, 247, 1.0),
+            ];
+            let now_instant = Instant::now();
+            let v_motion = if let Some(started) = demos.alert_started {
+                crate::taskbar::attention::attention_motion(Some(started), now_instant)
+            } else {
+                crate::taskbar::attention::AttentionMotion {
+                    active: true,
+                    ..Default::default()
+                }
+            };
+            for vi in 0..max_slots {
+                let slot_cy = vy + v_icon * 0.5;
+                if vi == 1 {
+                    demo_target_pos = (v_cx, slot_cy);
+                }
+                let plate_w = (bar_w - 6.0).max(v_icon + 4.0);
+                let plate_h = v_icon + 6.0;
+                let plate_x = v_cx - plate_w * 0.5;
+                let plate_y = slot_cy - plate_h * 0.5;
+                let is_alert = tab == SettingsTab::Taskbar && vi == 2;
+                let attn = if is_alert {
+                    crate::taskbar::attention::AttentionFrame::for_taskbar(
+                        cfg.effective_notification_icon_effect(),
+                        cfg.taskbar_alert_style,
+                        v_motion,
+                        true,
+                        dark,
+                        cfg.animations_enabled,
+                    )
+                } else {
+                    crate::taskbar::attention::AttentionFrame::neutral()
+                };
+                if vi == 0 {
+                    fill_round_rect(dc, plate_x, plate_y, plate_w, plate_h, 6.0, v_plate_style.active_fill);
+                    if v_plate_style.active_border.a > 0.005 {
+                        stroke_round_rect(
+                            dc,
+                            plate_x + 0.5,
+                            plate_y + 0.5,
+                            plate_w - 1.0,
+                            plate_h - 1.0,
+                            6.0,
+                            1.0,
+                            v_plate_style.active_border,
+                        );
+                    }
+                }
+                if is_alert {
+                    if let Some(glow) = attn.glow_color {
+                        crate::taskbar::attention::draw_taskbar_attention_glow_vertical(
+                            dc, plate_x, plate_y, plate_w, plate_h, 6.0, left_bar, glow,
+                        );
+                    }
+                    if attn.plate_fill.a > 0.0 {
+                        fill_round_rect(dc, plate_x, plate_y, plate_w, plate_h, 6.0, attn.plate_fill);
+                    }
+                    if attn.plate_border.a > 0.0 {
+                        stroke_round_rect(
+                            dc,
+                            plate_x + 0.5,
+                            plate_y + 0.5,
+                            plate_w - 1.0,
+                            plate_h - 1.0,
+                            6.0,
+                            1.0,
+                            attn.plate_border,
+                        );
+                    }
+                }
+                let lift_dir = if left_bar { 1.0 } else { -1.0 };
+                let icx = v_cx + if is_alert { 4.5 * attn.lift * lift_dir } else { 0.0 };
+                let iw = v_icon * attn.scale_x;
+                let ih = v_icon * attn.scale_y;
+                let ix = icx - iw * 0.5;
+                let iy = slot_cy - ih * 0.5;
+                if let Some(bmp) = preview_apps
+                    .get(vi)
+                    .and_then(|(key, path, hwnd)| icons.get_or_extract(dc, key, path, *hwnd))
+                {
+                    draw_bitmap(
+                        dc,
+                        &bmp,
+                        D2D_RECT_F {
+                            left: ix,
+                            top: iy,
+                            right: ix + iw,
+                            bottom: iy + ih,
+                        },
+                    );
+                } else {
+                    fill_round_rect(dc, ix, iy, iw, ih, 5.0, v_colors[vi % v_colors.len()]);
+                }
+                if let Some(badge_col) = attn.badge_color {
+                    crate::taskbar::attention::draw_taskbar_attention_badge(
+                        dc,
+                        ix + iw,
+                        iy,
+                        v_icon,
+                        badge_col,
+                        dark,
+                        attn.pulse,
+                    );
+                }
+                if vi == 0 || is_alert || vi == 1 {
+                    let pill_col = if let Some(pc) = attn.pill_color {
+                        pc
+                    } else if vi == 0 {
+                        fc.accent
+                    } else {
+                        pal.text_secondary.with_alpha(0.65)
+                    };
+                    let pill_h = if vi == 0 || attn.pill_color.is_some() {
+                        (v_icon * 0.52).clamp(8.0, 14.0)
+                    } else {
+                        5.0
+                    };
+                    let pill_x = if left_bar {
+                        plate_x + 1.5
+                    } else {
+                        plate_x + plate_w - 4.0
+                    };
+                    fill_round_rect(dc, pill_x, slot_cy - pill_h * 0.5, 2.5, pill_h, 1.25, pill_col);
+                }
+                vy += v_icon + v_gap;
+            }
+            draw_text(
                 dc,
-                cluster_x + icon_sz_vis + icon_gap_vis + icon_sz_vis * 0.5,
-                bar_cy,
-                icon_sz_vis * 0.68,
+                "16:40",
+                &engine.fonts.clock_date,
+                bar_x + 2.0,
+                bar_y + bar_h_vis - 28.0,
+                (bar_w - 4.0).max(16.0),
+                14.0,
                 pal.text_primary,
             );
-        }
-        let pitch = icon_sz_vis + icon_gap_vis;
-        if show_p_task_view {
-            let offset = (1 + u32::from(show_p_search)) as f32 * pitch;
-            crate::render::draw_win11_task_view_icon(
+            if show_p_notif {
+                draw_text(
+                    dc,
+                    "\u{EA8F}",
+                    &engine.fonts.icon_xs,
+                    bar_x + 2.0,
+                    bar_y + bar_h_vis - 14.0,
+                    (bar_w - 4.0).max(12.0),
+                    12.0,
+                    pal.text_secondary,
+                );
+            }
+        } else {
+            let bar_cy = bar_y + bar_h_vis * 0.5;
+            draw_win11_start_emblem(
                 dc,
-                cluster_x + offset + icon_sz_vis * 0.5,
+                cluster_x + icon_sz_vis * 0.5,
                 bar_cy,
-                icon_sz_vis * 0.78,
+                icon_sz_vis * 0.80,
                 dark,
                 false,
                 false,
             );
-        }
-        let origin_x = cluster_x + controls_w;
-        let mut eff_bounces = vec![0.0f32; icon_count];
-        for i in 0..icon_count {
-            let click_b = preview_bounces.get(i).copied().unwrap_or(0.0);
-            let hb_inten = preview_hover_int.get(i).copied().unwrap_or(0.0);
-            let (hb_lift, _) = eval_hover_bounce_wave(preview_hover_phase, hb_inten, cfg.hover_bounce_height);
-            eff_bounces[i] = click_b + hb_lift;
-        }
-        let mut slots = compute_dock_slots(
-            &preview_scales[..icon_count.min(preview_scales.len())],
-            &eff_bounces,
-            icon_sz_vis,
-            icon_gap_vis,
-            origin_x,
-            bar_y,
-            bar_h_vis,
-            0.0,
-            is_top,
-        );
-        let clip_right = (bar_x + bar_w - tray_w - 8.0).max(origin_x + 40.0).min(x + w - 4.0);
-        let left_limit = origin_x.max(bar_x + 6.0);
-        Self::constrain_preview_slots(&mut slots, left_limit, clip_right);
-        unsafe {
-            dc.PushAxisAlignedClip(
-                &D2D_RECT_F {
-                    left: bar_x.max(x),
-                    top: y,
-                    right: clip_right,
-                    bottom: y + h,
-                },
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            );
-        }
-        Self::draw_specimen_icons(
-            hits,
-            icons,
-            preview_apps,
-            dc,
-            &slots,
-            hovered,
-            is_top,
-            is_dock,
-            bar_y,
-            bar_h_vis,
-            dark,
-            fc.accent,
-            c_clip,
-        );
-        unsafe {
-            dc.PopAxisAlignedClip();
-        }
-        if is_dock {
-            let sep_x = bar_x + bar_w - tray_w - 8.0;
-            if sep_x > origin_x + 20.0 {
-                let sep_h = (bar_h_vis * 0.46).max(12.0);
-                let sep_y = bar_y + (bar_h_vis - sep_h) * 0.5;
-                let sep_col = if dark {
-                    Rgba::new(255, 255, 255, 0.26)
-                } else {
-                    Rgba::new(0, 0, 0, 0.14)
-                };
-                fill_rect(dc, sep_x, sep_y, 1.0, sep_h, sep_col);
+            if show_p_search {
+                draw_win11_search_icon(
+                    dc,
+                    cluster_x + icon_sz_vis + icon_gap_vis + icon_sz_vis * 0.5,
+                    bar_cy,
+                    icon_sz_vis * 0.68,
+                    pal.text_primary,
+                );
             }
-        }
-
-        let mut dot_x = bar_x + bar_w - tray_w;
-        if show_p_ime {
-            draw_text(
-                dc,
-                "中",
-                &engine.fonts.clock_date,
-                dot_x,
+            if show_p_task_view {
+                let offset = (1 + u32::from(show_p_search)) as f32 * pitch;
+                crate::render::draw_win11_task_view_icon(
+                    dc,
+                    cluster_x + offset + icon_sz_vis * 0.5,
+                    bar_cy,
+                    icon_sz_vis * 0.78,
+                    dark,
+                    false,
+                    false,
+                );
+            }
+            let mut eff_bounces = vec![0.0f32; icon_count];
+            for i in 0..icon_count {
+                let click_b = preview_bounces.get(i).copied().unwrap_or(0.0);
+                let hb_inten = preview_hover_int.get(i).copied().unwrap_or(0.0);
+                let (hb_lift, _) = eval_hover_bounce_wave(preview_hover_phase, hb_inten, cfg.hover_bounce_height);
+                eff_bounces[i] = click_b + hb_lift;
+            }
+            let mut slots = compute_dock_slots(
+                &preview_scales[..icon_count.min(preview_scales.len())],
+                &eff_bounces,
+                icon_sz_vis,
+                icon_gap_vis,
+                origin_x,
                 bar_y,
-                14.0,
                 bar_h_vis,
-                pal.text_secondary,
+                0.0,
+                is_top,
             );
-            dot_x += 15.0;
-        }
-        for (show, glyph) in [
-            (cfg.show_bar_wifi, "\u{E701}"),
-            (cfg.show_bar_volume, crate::render::volume_level_glyph(0.85, false)),
-            (cfg.show_bar_battery, crate::render::battery_level_glyph(85, false)),
-        ] {
-            if show {
+            if let Some(sl1) = slots.get(1) {
+                demo_target_pos = (sl1.center_x, sl1.center_y);
+            }
+            let clip_right = (bar_x + bar_w - tray_w - 8.0).max(origin_x + 40.0).min(x + w - 4.0);
+            let left_limit = origin_x.max(bar_x + 6.0);
+            Self::constrain_preview_slots(&mut slots, left_limit, clip_right);
+            unsafe {
+                dc.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: bar_x.max(x),
+                        top: y,
+                        right: clip_right,
+                        bottom: y + h,
+                    },
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+            }
+            Self::draw_specimen_icons(
+                hits,
+                icons,
+                preview_apps,
+                dc,
+                cfg,
+                tab,
+                demos,
+                &slots,
+                hovered,
+                is_top,
+                is_dock,
+                bar_y,
+                bar_h_vis,
+                icon_sz_vis,
+                icon_gap_vis,
+                dark,
+                fc.accent,
+                c_clip,
+            );
+            unsafe {
+                dc.PopAxisAlignedClip();
+            }
+            if is_dock {
+                let sep_x = bar_x + bar_w - tray_w - 8.0;
+                if sep_x > origin_x + 20.0 {
+                    let sep_h = (bar_h_vis * 0.46).max(12.0);
+                    let sep_y = bar_y + (bar_h_vis - sep_h) * 0.5;
+                    let sep_col = if dark {
+                        Rgba::new(255, 255, 255, 0.26)
+                    } else {
+                        Rgba::new(0, 0, 0, 0.14)
+                    };
+                    fill_rect(dc, sep_x, sep_y, 1.0, sep_h, sep_col);
+                }
+            }
+
+            let mut dot_x = bar_x + bar_w - tray_w;
+            if tab == SettingsTab::Taskbar {
+                let tray_eff = cfg.effective_tray_notification_effect();
+                let now_inst = Instant::now();
+                let tr_w = 18.0;
+                let tr_h = (bar_h_vis - 8.0).clamp(18.0, 26.0);
+                let tr_x = dot_x;
+                let tr_y = bar_y + (bar_h_vis - tr_h) * 0.5;
+                let tr_motion = if let Some(started) = demos.alert_started {
+                    crate::taskbar::attention::attention_motion(Some(started), now_inst)
+                } else {
+                    crate::taskbar::attention::AttentionMotion {
+                        active: true,
+                        pulse: 0.45,
+                        flash: 0.45,
+                        ..Default::default()
+                    }
+                };
+                let (tray_alpha, lift_y) = match tray_eff {
+                    TrayNotificationEffect::NativeBlink => {
+                        let blink_dim = demos.alert_started.is_some_and(|st| {
+                            let el = now_inst.saturating_duration_since(st).as_secs_f32();
+                            ((el * 2.0) as u32) % 2 == 1
+                        });
+                        if demos.alert_started.is_none() {
+                            stroke_round_rect(
+                                dc,
+                                tr_x + 0.5,
+                                tr_y + 0.5,
+                                tr_w - 1.0,
+                                tr_h - 1.0,
+                                5.0,
+                                1.0,
+                                Rgba::new(251, 146, 60, 0.55),
+                            );
+                        }
+                        (if blink_dim { 0.08 } else { 1.0 }, 0.0)
+                    }
+                    TrayNotificationEffect::Breathe
+                    | TrayNotificationEffect::Flash
+                    | TrayNotificationEffect::Bounce => {
+                        let tf = crate::taskbar::attention::AttentionFrame::for_tray(
+                            tray_eff,
+                            tr_motion,
+                            dark,
+                            cfg.animations_enabled,
+                        );
+                        if tf.plate_fill.a > 0.005 {
+                            fill_round_rect(dc, tr_x, tr_y, tr_w, tr_h, 5.0, tf.plate_fill);
+                        }
+                        if tf.plate_border.a > 0.005 {
+                            stroke_round_rect(
+                                dc,
+                                tr_x + 0.5,
+                                tr_y + 0.5,
+                                tr_w - 1.0,
+                                tr_h - 1.0,
+                                5.0,
+                                1.0,
+                                tf.plate_border,
+                            );
+                        }
+                        let dir = if is_top { 1.0 } else { -1.0 };
+                        (tf.opacity, 5.0 * tf.lift * dir)
+                    }
+                    TrayNotificationEffect::Off => (0.42, 0.0),
+                };
                 draw_text(
                     dc,
-                    glyph,
-                    &engine.fonts.icon_sm,
+                    "\u{E8BD}",
+                    &engine.fonts.icon_xs,
+                    tr_x,
+                    tr_y + lift_y,
+                    tr_w,
+                    tr_h,
+                    if tray_eff == TrayNotificationEffect::Off {
+                        pal.text_secondary.with_alpha(tray_alpha)
+                    } else {
+                        pal.text_primary.with_alpha(tray_alpha)
+                    },
+                );
+                dot_x += 22.0;
+            }
+            if show_p_ime {
+                draw_text(
+                    dc,
+                    "中",
+                    &engine.fonts.clock_date,
                     dot_x,
                     bar_y,
                     14.0,
                     bar_h_vis,
                     pal.text_secondary,
                 );
-                dot_x += 13.0 + cfg.tray_outer_gap * 0.35;
+                dot_x += 15.0;
             }
-        }
-        let clock_px = bar_x + bar_w - if show_p_notif { 58.0 } else { 46.0 };
-        draw_text(
-            dc,
-            "16:40",
-            &engine.fonts.clock_date,
-            clock_px,
-            bar_y,
-            40.0,
-            bar_h_vis,
-            pal.text_primary,
-        );
-        if show_p_notif {
+            for (show, glyph) in [
+                (cfg.show_bar_wifi, "\u{E701}"),
+                (cfg.show_bar_volume, crate::render::volume_level_glyph(0.85, false)),
+                (cfg.show_bar_battery, crate::render::battery_level_glyph(85, false)),
+            ] {
+                if show {
+                    draw_text(
+                        dc,
+                        glyph,
+                        &engine.fonts.icon_sm,
+                        dot_x,
+                        bar_y,
+                        14.0,
+                        bar_h_vis,
+                        pal.text_secondary,
+                    );
+                    dot_x += 13.0 + cfg.tray_outer_gap * 0.35;
+                }
+            }
+            let clock_px = bar_x + bar_w - if show_p_notif { 58.0 } else { 46.0 };
             draw_text(
                 dc,
-                "\u{EA8F}",
-                &engine.fonts.icon_xs,
-                bar_x + bar_w - 18.0,
+                "16:40",
+                &engine.fonts.clock_date,
+                clock_px,
                 bar_y,
-                12.0,
+                40.0,
                 bar_h_vis,
-                pal.text_secondary,
+                pal.text_primary,
             );
+            if show_p_notif {
+                draw_text(
+                    dc,
+                    "\u{EA8F}",
+                    &engine.fonts.icon_xs,
+                    bar_x + bar_w - 18.0,
+                    bar_y,
+                    12.0,
+                    bar_h_vis,
+                    pal.text_secondary,
+                );
+            }
+        }
+
+        // P0-3: Independent Flyout Material preview mini-card inside Material Hero Stage
+        if tab == SettingsTab::Material && cfg.flyout_material_independent {
+            let fw = 156.0f32.min((w - 36.0).max(112.0));
+            let fh = 84.0f32;
+            let mut fx = if is_vertical && cfg.bar_edge == BarEdge::Left {
+                (bar_x + bar_w + 18.0).min(x + w - fw - 12.0)
+            } else if is_vertical {
+                (bar_x - fw - 18.0).max(x + 12.0)
+            } else {
+                (x + w - fw - 14.0).max(x + 12.0)
+            };
+            let fy = if is_vertical {
+                y + (h - fh) * 0.5
+            } else if is_top {
+                (bar_y + bar_h_vis + 14.0).min(y + h - fh - 10.0)
+            } else {
+                (bar_y - fh - 12.0).max(y + 36.0)
+            };
+            if detail_zoom.is_some() && fx + fw > x + w - 196.0 {
+                fx = (x + w - 196.0 - fw).max(x + 12.0);
+            }
+            let fly_mat = cfg.effective_flyout_material();
+            let fly_blur = cfg.effective_flyout_glass_blur();
+            let fly_pal = ThemePalette::for_flyout(cfg);
+            let fly_crop = Some((
+                D2D_RECT_F {
+                    left: (fx - x).max(0.0),
+                    top: (fy - y).max(0.0),
+                    right: (fx - x + fw).min(w),
+                    bottom: (fy - y + fh).min(h),
+                },
+                w,
+                h,
+            ));
+            if matches!(fly_mat, BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic) {
+                if let (Some(ws), Some(crop_arg)) = (wp, fly_crop) {
+                    let dst_fly = D2D_RECT_F {
+                        left: fx,
+                        top: fy,
+                        right: fx + fw,
+                        bottom: fy + fh,
+                    };
+                    let blur_mix = crate::render::compute_glass_backdrop_opacity(fly_mat, fly_blur);
+                    if blur_mix > 0.01 {
+                        if let Some(ref b_light) = ws.bmp_blur_light {
+                            draw_wallpaper_crop_rounded(dc, b_light, ws.fit, dst_fly, 10.0, crop_arg, blur_mix);
+                        }
+                        let heavy_t = if fly_mat == BackdropMaterial::LiquidGlass {
+                            ((fly_blur - 0.25) / 0.75).clamp(0.0, 1.0) * 0.55
+                        } else {
+                            ((fly_blur - 0.15) / 0.85).clamp(0.0, 1.0)
+                        };
+                        if heavy_t > 0.01 {
+                            if let Some(ref b_heavy) = ws.bmp_blur_heavy {
+                                draw_wallpaper_crop_rounded(dc, b_heavy, ws.fit, dst_fly, 10.0, crop_arg, heavy_t);
+                            }
+                        }
+                    }
+                }
+            }
+            let fly_mica = matches!(fly_mat, BackdropMaterial::Mica | BackdropMaterial::MicaAlt).then(|| {
+                crate::render::MicaWallpaperCache {
+                    key: String::new(),
+                    bmp: wp.and_then(|w| w.bmp_blur_heavy.clone().or_else(|| w.bmp.clone())),
+                    fit: wp.map(|w| w.fit).unwrap_or(crate::render::WallpaperFit::Fill),
+                    fallback,
+                }
+            });
+            crate::render::draw_bar_material_surface(
+                dc,
+                fx,
+                fy,
+                fw,
+                fh,
+                10.0,
+                fly_pal.flyout_tint,
+                &fly_pal,
+                fly_mat,
+                fly_mica.as_ref(),
+                fly_crop,
+                None,
+            );
+            let mat_lbl = match fly_mat {
+                BackdropMaterial::LiquidGlass => "Liquid Glass",
+                BackdropMaterial::Acrylic => "Acrylic",
+                BackdropMaterial::Mica => "Mica",
+                BackdropMaterial::MicaAlt => "Mica Alt",
+                BackdropMaterial::Solid => "Solid",
+            };
+            let hdr_txt = if demos.lang == Lang::ZhCn {
+                format!("浮层 · {mat_lbl}")
+            } else {
+                format!("Flyout · {mat_lbl}")
+            };
+            draw_text(
+                dc,
+                &hdr_txt,
+                &engine.fonts.clock_date,
+                fx + 10.0,
+                fy + 6.0,
+                fw - 20.0,
+                15.0,
+                fly_pal.text_secondary,
+            );
+            let tile_w = ((fw - 26.0) * 0.5).max(36.0);
+            fill_round_rect(dc, fx + 10.0, fy + 26.0, tile_w, 26.0, 6.0, fly_pal.accent);
+            draw_text(dc, "\u{E701}", &engine.fonts.icon_xs, fx + 10.0, fy + 26.0, tile_w, 26.0, fly_pal.accent_text);
+            fill_round_rect(dc, fx + 16.0 + tile_w, fy + 26.0, tile_w, 26.0, 6.0, fly_pal.card_hover);
+            draw_text(dc, "\u{E702}", &engine.fonts.icon_xs, fx + 16.0 + tile_w, fy + 26.0, tile_w, 26.0, fly_pal.text_primary);
+            fill_round_rect(dc, fx + 10.0, fy + 61.0, fw - 20.0, 6.0, 3.0, fly_pal.card_hover);
+            fill_round_rect(dc, fx + 10.0, fy + 61.0, (fw - 20.0) * 0.62, 6.0, 3.0, fly_pal.accent);
+        }
+
+        // P0-2: Live Window Minimize Animation Demo inside Taskbar Hero Stage
+        if let Some(t_raw) = demos.win_anim_t {
+            let t = t_raw.clamp(0.0, 1.0);
+            let (tx, ty) = demo_target_pos;
+            let mw = 112.0f32;
+            let mh = 68.0f32;
+            let rest_cx = x + w * 0.5;
+            let rest_cy = if is_top {
+                (bar_y + bar_h_vis + mh * 0.5 + 18.0).min(y + h - mh * 0.5 - 8.0)
+            } else {
+                (y + (bar_y - y) * 0.44).clamp(y + mh * 0.5 + 8.0, (bar_y - mh * 0.5 - 8.0).max(y + mh * 0.5 + 8.0))
+            };
+            let win_bg = if dark { Rgba::new(34, 40, 56, 0.94) } else { Rgba::new(248, 250, 254, 0.95) };
+            let win_bd = if dark { Rgba::new(255, 255, 255, 0.24) } else { Rgba::new(0, 0, 0, 0.16) };
+            let bar_bg = if dark { Rgba::new(48, 56, 76, 0.95) } else { Rgba::new(230, 236, 246, 0.95) };
+            match cfg.window_anim_style {
+                WindowAnimStyle::Native | WindowAnimStyle::DockScale => {
+                    let is_scale = cfg.window_anim_style == WindowAnimStyle::DockScale;
+                    let e = 1.0 - (1.0 - t).powi(3);
+                    let sc = if is_scale { 1.0 - 0.84 * e } else { 1.0 - 0.46 * e };
+                    let move_k = if is_scale { e } else { e * 0.46 };
+                    let alpha = if is_scale { (1.0 - t * 0.82).max(0.08) } else { (1.0 - t).powf(1.25).max(0.04) };
+                    let cur_w = (mw * sc).max(12.0);
+                    let cur_h = (mh * sc).max(8.0);
+                    let cur_x = rest_cx + (tx - rest_cx) * move_k - cur_w * 0.5;
+                    let cur_y = rest_cy + (ty - rest_cy) * move_k - cur_h * 0.5;
+                    fill_round_rect(dc, cur_x, cur_y, cur_w, cur_h, (8.0 * sc).max(2.0), win_bg.with_alpha(win_bg.a * alpha));
+                    stroke_round_rect(dc, cur_x + 0.5, cur_y + 0.5, (cur_w - 1.0).max(1.0), (cur_h - 1.0).max(1.0), (8.0 * sc).max(2.0), 1.0, win_bd.with_alpha(win_bd.a * alpha));
+                    fill_round_rect(dc, cur_x + 2.0 * sc, cur_y + 2.0 * sc, (cur_w - 4.0 * sc).max(4.0), (14.0 * sc).max(3.0), (4.0 * sc).max(1.0), bar_bg.with_alpha(bar_bg.a * alpha));
+                    fill_round_rect(dc, cur_x + 10.0 * sc, cur_y + 24.0 * sc, (cur_w * 0.62).max(4.0), (6.0 * sc).max(2.0), 2.0, fc.accent.with_alpha(0.65 * alpha));
+                    fill_round_rect(dc, cur_x + 10.0 * sc, cur_y + 36.0 * sc, (cur_w * 0.44).max(3.0), (5.0 * sc).max(2.0), 2.0, pal.text_secondary.with_alpha(0.40 * alpha));
+                }
+                WindowAnimStyle::MacGenie | WindowAnimStyle::MacSuck => {
+                    let suck = cfg.window_anim_style == WindowAnimStyle::MacSuck;
+                    const STRIPS: usize = 8;
+                    let strip_h = mh / STRIPS as f32;
+                    for row in 0..STRIPS {
+                        let lead = if is_top { row } else { STRIPS - 1 - row };
+                        let delay = lead as f32 / (STRIPS - 1) as f32 * if suck { 0.24 } else { 0.38 };
+                        let u = ((t - delay) / (1.0 - delay)).clamp(0.0, 1.0);
+                        let e = if suck { u.powf(1.35) } else { u * u * (3.0 - 2.0 * u) };
+                        let neck = if suck { (1.0 - e * 0.88).max(0.10) } else { (1.0 - 0.86 * e * e).max(0.12) };
+                        let sw = (mw * neck).max(10.0);
+                        let sh = (strip_h + 0.8) * (1.0 - 0.35 * e);
+                        let src_cy = rest_cy - mh * 0.5 + (row as f32 + 0.5) * strip_h;
+                        let sy = src_cy + (ty - src_cy) * e - sh * 0.5;
+                        let sx = rest_cx + (tx - rest_cx) * e - sw * 0.5;
+                        let alpha = (1.0 - e * 0.72).clamp(0.15, 1.0);
+                        let col = if row <= 1 { bar_bg } else { win_bg };
+                        fill_round_rect(dc, sx, sy, sw, sh, 2.0, col.with_alpha(col.a * alpha));
+                        if row == 3 {
+                            fill_round_rect(dc, sx + sw * 0.14, sy + sh * 0.25, sw * 0.55, (sh * 0.5).max(2.0), 1.5, fc.accent.with_alpha(0.65 * alpha));
+                        }
+                    }
+                }
+                WindowAnimStyle::None => {
+                    if t < 0.22 {
+                        let wx = rest_cx - mw * 0.5;
+                        let wy = rest_cy - mh * 0.5;
+                        fill_round_rect(dc, wx, wy, mw, mh, 8.0, win_bg);
+                        stroke_round_rect(dc, wx + 0.5, wy + 0.5, mw - 1.0, mh - 1.0, 8.0, 1.0, win_bd);
+                        fill_round_rect(dc, wx + 2.0, wy + 2.0, mw - 4.0, 14.0, 4.0, bar_bg);
+                    } else if t < 0.85 {
+                        let lbl = if demos.lang == Lang::ZhCn { "无动画 · 瞬间收起" } else { "Instant · Zero delay" };
+                        let pw = 122.0;
+                        fill_squircle_ctx(dc, rest_cx - pw * 0.5, rest_cy - 12.0, pw, 24.0, 7.0, Rgba::new(14, 18, 28, 0.52));
+                        draw_text(dc, lbl, &engine.fonts.clock_date, rest_cx - pw * 0.5, rest_cy - 12.0, pw, 24.0, Rgba::new(255, 255, 255, 0.94));
+                    }
+                }
+            }
         }
 
         // Context-targeted 2.5x Detail Loupe ONLY while dragging fine-detail sliders
@@ -863,12 +1173,59 @@ impl SettingsWindow {
                 dc.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
             match zoom_kind {
-                DetailZoomKind::SurfaceClarity => {
-                    let lr = if is_dock { (cfg.dock_corner_radius * 0.9).clamp(4.0, 20.0) } else { 0.0 };
-                    if matches!(cfg.material, BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic) {
-                        draw_zoomed_wp(lx, ly, lw, lh, lr, true);
+                DetailZoomKind::SurfaceClarity | DetailZoomKind::FlyoutClarity => {
+                    let is_fly = zoom_kind == DetailZoomKind::FlyoutClarity;
+                    let lr = if is_fly {
+                        12.0
+                    } else if is_dock {
+                        (cfg.dock_corner_radius * 0.9).clamp(4.0, 20.0)
+                    } else {
+                        0.0
+                    };
+                    let z_mat = if is_fly { cfg.effective_flyout_material() } else { cfg.material };
+                    let z_blur = if is_fly { cfg.effective_flyout_glass_blur() } else { cfg.glass_blur };
+                    let z_pal = if is_fly { ThemePalette::for_flyout(cfg) } else { *pal };
+                    let z_tint = if is_fly { z_pal.flyout_tint } else { z_pal.bar_tint };
+                    if matches!(z_mat, BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic) {
+                        if let Some(ws) = wp {
+                            let crop_w = (lw / 2.5).max(16.0).min(w);
+                            let crop_h = (lh / 2.5).max(12.0).min(h);
+                            let cl = (bar_x - x + bar_w * 0.48).clamp(0.0, (w - crop_w).max(0.0));
+                            let ct = (bar_y - y).clamp(0.0, (h - crop_h).max(0.0));
+                            let zoom_crop = (
+                                D2D_RECT_F { left: cl, top: ct, right: cl + crop_w, bottom: ct + crop_h },
+                                w,
+                                h,
+                            );
+                            let dst_zoom = D2D_RECT_F { left: lx, top: ly, right: lx + lw, bottom: ly + lh };
+                            let z_mix = crate::render::compute_glass_backdrop_opacity(z_mat, z_blur);
+                            let z_heavy = if z_mat == BackdropMaterial::LiquidGlass {
+                                ((z_blur - 0.25) / 0.75).clamp(0.0, 1.0) * 0.55
+                            } else {
+                                ((z_blur - 0.15) / 0.85).clamp(0.0, 1.0)
+                            };
+                            if let Some(ref b_sharp) = ws.bmp {
+                                draw_wallpaper_crop_rounded(dc, b_sharp, ws.fit, dst_zoom, lr, zoom_crop, 1.0);
+                            }
+                            if z_mix > 0.01 {
+                                if let Some(ref b_light) = ws.bmp_blur_light {
+                                    draw_wallpaper_crop_rounded(dc, b_light, ws.fit, dst_zoom, lr, zoom_crop, z_mix);
+                                }
+                                if z_heavy > 0.01 {
+                                    if let Some(ref b_heavy) = ws.bmp_blur_heavy {
+                                        draw_wallpaper_crop_rounded(dc, b_heavy, ws.fit, dst_zoom, lr, zoom_crop, z_heavy);
+                                    }
+                                }
+                            }
+                        } else {
+                            draw_zoomed_wp(lx, ly, lw, lh, lr, true);
+                        }
                     }
-                    if is_dock {
+                    if is_fly {
+                        crate::render::draw_bar_material_surface(
+                            dc, lx, ly, lw, lh, lr, z_tint, &z_pal, z_mat, None, None, None,
+                        );
+                    } else if is_dock {
                         crate::render::draw_atrium_dock_glass(
                             dc,
                             lx,
@@ -876,9 +1233,9 @@ impl SettingsWindow {
                             lw,
                             lh,
                             lr,
-                            pal.bar_tint,
-                            pal,
-                            cfg.material,
+                            z_tint,
+                            &z_pal,
+                            z_mat,
                             cfg.dock_shadow_strength,
                             cfg.dock_highlight_strength,
                         );
@@ -890,9 +1247,9 @@ impl SettingsWindow {
                             lw,
                             lh,
                             0.0,
-                            pal.bar_tint,
-                            pal,
-                            cfg.material,
+                            z_tint,
+                            &z_pal,
+                            z_mat,
                         );
                     }
                 }
@@ -1061,13 +1418,14 @@ impl SettingsWindow {
                 dc.PopLayer();
             }
         }
-        stroke_round_rect(
+        crate::render::stroke_squircle(
+            engine,
             dc,
             x + 0.5,
             y + 0.5,
             w - 1.0,
             h - 1.0,
-            8.0,
+            11.5,
             1.0,
             fc.card_border,
         );
@@ -1089,6 +1447,7 @@ impl SettingsWindow {
         fc: &FluentColors,
         cfg: &Config,
         s: &Strings,
+        wp: Option<&WallpaperSnapshot>,
         hovered: Option<usize>,
         pressed: Option<usize>,
         _dragging_slider: Option<&SettingAct>,
@@ -1103,35 +1462,52 @@ impl SettingsWindow {
             (BackdropMaterial::MicaAlt, s.mat_mica_alt),
             (BackdropMaterial::Solid, s.mat_solid),
         ];
+        let dm = ui_density();
         let mat_count = mats.len();
-        let cols = Self::compute_adaptive_grid_cols(w, 96.0, 5, 8.0);
-        let mw = ((w - (cols.saturating_sub(1) as f32) * 8.0) / cols as f32).max(40.0);
+        let gap = dm.swatch_gap;
+        let card_h = 90.0f32;
+        let row_pitch = card_h + dm.card_gap;
+        let cols = Self::compute_adaptive_grid_cols(w, 96.0, 5, gap);
+        let mw = ((w - (cols.saturating_sub(1) as f32) * gap) / cols as f32).max(40.0);
+        let fallback = wp
+            .map(|w| w.fallback_color)
+            .unwrap_or_else(|| if fc.dark { Rgba::new(30, 38, 56, 1.0) } else { Rgba::new(96, 168, 238, 1.0) });
+
         for (mi, (m, lbl)) in mats.into_iter().enumerate() {
             let col_i = mi % cols;
             let row_i = mi / cols;
             let r = HitRect::new(
-                x + col_i as f32 * (mw + 8.0),
-                *y + row_i as f32 * 64.0,
+                x + col_i as f32 * (mw + gap),
+                *y + row_i as f32 * row_pitch,
                 mw,
-                56.0,
+                card_h,
             );
             let active = cfg.material == m;
             let st = Self::item_state(hits.len(), hovered, pressed, false);
-            let bg = if active {
-                fc.card_active
-            } else if st == ControlVisualState::Pressed {
+            let bg = if st == ControlVisualState::Pressed {
                 fc.ctrl_pressed
-            } else if st == ControlVisualState::Hover {
+            } else if st == ControlVisualState::Hover && !active {
                 fc.card_hover
             } else {
                 fc.card_bg
             };
-            fill_round_rect(dc, r.x, r.y, r.w, r.h, 6.0, bg);
-            // Rich material swatch preview matching each material's own Atrium optical preset
-            let sx = r.x + 8.0;
-            let sy = r.y + 8.0;
-            let sw = r.w - 16.0;
-            let sh = 20.0;
+            fill_squircle_ctx(dc, r.x, r.y, r.w, r.h, 10.0, bg);
+            if fc.dark {
+                fill_squircle_top_sheen_ctx(dc, r.x, r.y, r.w, r.h, 10.0, if active { 0.08 } else { 0.04 });
+            }
+
+            // Concentric inner scenic real-wallpaper preview (outer R10 - pad 5 = inner R5)
+            let sx = r.x + 5.0;
+            let sy = r.y + 5.0;
+            let sw = (r.w - 10.0).max(16.0);
+            let sh = 53.0f32;
+            let inner_r = 5.0f32;
+            let scenic_dst = D2D_RECT_F {
+                left: sx,
+                top: sy,
+                right: sx + sw,
+                bottom: sy + sh,
+            };
             let mut sw_cfg = cfg.clone();
             sw_cfg.apply_material_preset(m);
             let sw_pal = ThemePalette::with_glass_options(
@@ -1146,60 +1522,179 @@ impl SettingsWindow {
                 sw_cfg.glass_tint,
                 sw_cfg.dock_highlight_strength,
             );
+            let layer_pushed = unsafe {
+                if let Some(geo) = crate::render::create_squircle_geometry(&engine.d2d_factory, sx, sy, sw, sh, inner_r) {
+                    let mut params = D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: scenic_dst,
+                        geometricMask: ManuallyDrop::new(Some(geo.into())),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: windows::Foundation::Numerics::Matrix3x2::identity(),
+                        opacity: 1.0,
+                        opacityBrush: ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    };
+                    dc.PushLayer(&params, None);
+                    ManuallyDrop::drop(&mut params.geometricMask);
+                    true
+                } else {
+                    false
+                }
+            };
+
+            fill_rect(dc, sx, sy, sw, sh, fallback);
+            if let Some(ws) = wp {
+                let bg_bmp = match m {
+                    BackdropMaterial::Mica | BackdropMaterial::MicaAlt => {
+                        ws.bmp_blur_heavy.as_ref().or(ws.bmp.as_ref())
+                    }
+                    _ => ws.bmp.as_ref(),
+                };
+                if let Some(bmp) = bg_bmp {
+                    draw_wallpaper_cover(dc, bmp, scenic_dst, ws.fit);
+                }
+            } else {
+                crate::render::fill_vertical_gradient_round_rect(
+                    dc,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    0.0,
+                    Rgba::new(56, 152, 236, 0.96),
+                    Rgba::new(42, 118, 214, 0.94),
+                    Rgba::new(66, 92, 198, 0.96),
+                );
+            }
+
+            let dock_x = sx + 6.0;
+            let dock_y = sy + sh - 20.0;
+            let dock_w = (sw - 12.0).max(14.0);
+            let dock_h = 15.0f32;
             match m {
                 BackdropMaterial::LiquidGlass => {
-                    crate::render::fill_vertical_gradient_round_rect(
-                        dc,
-                        sx,
-                        sy,
-                        sw,
-                        sh,
-                        4.0,
-                        Rgba::new(64, 172, 242, 0.92),
-                        Rgba::new(42, 120, 212, 0.90),
-                        Rgba::new(78, 92, 206, 0.88),
-                    );
+                    draw_glass_surface(dc, dock_x, dock_y, dock_w, dock_h, 5.5, sw_pal.bar_tint, &sw_pal, m);
+                    fill_squircle_top_sheen_ctx(dc, dock_x, dock_y, dock_w, dock_h, 5.5, 0.25);
                 }
                 BackdropMaterial::Acrylic => {
-                    crate::render::fill_vertical_gradient_round_rect(
-                        dc,
-                        sx,
-                        sy,
-                        sw,
-                        sh,
-                        4.0,
-                        Rgba::new(138, 178, 214, 0.72),
-                        Rgba::new(104, 146, 186, 0.72),
-                        Rgba::new(84, 120, 158, 0.76),
-                    );
+                    if let Some(ws) = wp {
+                        if let Some(ref b_blur) = ws.bmp_blur_light.as_ref().or(ws.bmp_blur_heavy.as_ref()) {
+                            let crop = (
+                                D2D_RECT_F {
+                                    left: 6.0,
+                                    top: sh - 20.0,
+                                    right: 6.0 + dock_w,
+                                    bottom: sh - 5.0,
+                                },
+                                sw,
+                                sh,
+                            );
+                            draw_wallpaper_crop_rounded(
+                                dc,
+                                b_blur,
+                                ws.fit,
+                                D2D_RECT_F {
+                                    left: dock_x,
+                                    top: dock_y,
+                                    right: dock_x + dock_w,
+                                    bottom: dock_y + dock_h,
+                                },
+                                5.5,
+                                crop,
+                                0.92,
+                            );
+                        }
+                    }
+                    draw_glass_surface(dc, dock_x, dock_y, dock_w, dock_h, 5.5, sw_pal.bar_tint, &sw_pal, m);
                 }
-                _ => {}
+                BackdropMaterial::Mica | BackdropMaterial::MicaAlt => {
+                    let veil_a = if m == BackdropMaterial::MicaAlt { 0.48 } else { 0.30 };
+                    fill_rect(dc, sx, sy, sw, sh, sw_pal.bar_tint.with_alpha(veil_a));
+                    draw_glass_surface(dc, sx, sy + sh - 16.0, sw, 16.0, 0.0, sw_pal.bar_tint, &sw_pal, m);
+                }
+                BackdropMaterial::Solid => {
+                    fill_rect(dc, sx, sy + sh - 15.0, sw, 15.0, sw_pal.bar_tint.with_alpha(0.98));
+                }
             }
-            draw_glass_surface(dc, sx, sy, sw, sh, 4.0, sw_pal.bar_tint, &sw_pal, m);
-            stroke_round_rect(
+
+            // Crisp miniature app dots inside taskbar/dock strip for immediate scale & depth cue
+            let dot_y = if matches!(m, BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic) {
+                dock_y + (dock_h - 5.0) * 0.5
+            } else {
+                sy + sh - 15.0 + (15.0 - 5.0) * 0.5
+            };
+            let dot_cols = [
+                Rgba::new(56, 189, 248, 0.96),
+                Rgba::new(251, 146, 60, 0.96),
+                Rgba::new(52, 211, 153, 0.96),
+                Rgba::new(250, 204, 21, 0.96),
+            ];
+            let dot_span = dot_cols.len() as f32 * 5.0 + (dot_cols.len() - 1) as f32 * 4.0;
+            let mut dx = sx + (sw - dot_span) * 0.5;
+            for col in dot_cols {
+                fill_round_rect(dc, dx, dot_y, 5.0, 5.0, 2.0, col);
+                dx += 9.0;
+            }
+
+            if layer_pushed {
+                unsafe {
+                    dc.PopLayer();
+                }
+            }
+            stroke_squircle_ctx(
+                dc,
+                sx + 0.5,
+                sy + 0.5,
+                (sw - 1.0).max(1.0),
+                (sh - 1.0).max(1.0),
+                (inner_r - 0.5).max(1.0),
+                1.0,
+                fc.card_border,
+            );
+            let sel_rim = if fc.dark {
+                Rgba::new(255, 255, 255, 0.62)
+            } else {
+                Rgba::new(24, 30, 42, 0.72)
+            };
+            stroke_squircle_ctx(
                 dc,
                 r.x + 0.5,
                 r.y + 0.5,
-                r.w - 1.0,
-                r.h - 1.0,
-                6.0,
-                if active { 1.5 } else { 1.0 },
-                if active { fc.accent } else { fc.card_border },
+                (r.w - 1.0).max(1.0),
+                (r.h - 1.0).max(1.0),
+                9.5,
+                if active { 1.6 } else { 1.0 },
+                if active { sel_rim } else { fc.card_border },
             );
-            draw_text(
-                dc,
-                lbl,
-                &engine.fonts.clock_date,
-                r.x + 2.0,
-                r.y + 32.0,
-                r.w - 4.0,
-                18.0,
-                if active { fc.accent } else { fc.ink_primary },
-            );
+            if active {
+                let lbl_w = engine.measure_text_width(lbl, &engine.fonts.caption_bold_center, (r.w - 20.0).max(8.0), 24.0);
+                let dot_x = r.x + ((r.w - lbl_w - 9.0) * 0.5).max(6.0);
+                fill_circle(dc, dot_x + 2.5, r.y + 73.0, 2.5, fc.accent);
+                draw_text(
+                    dc,
+                    lbl,
+                    &engine.fonts.caption_bold_center,
+                    dot_x + 7.0,
+                    r.y + 61.0,
+                    (r.w - (dot_x - r.x) - 10.0).max(8.0),
+                    24.0,
+                    fc.ink_primary,
+                );
+            } else {
+                draw_text(
+                    dc,
+                    lbl,
+                    &engine.fonts.caption_center,
+                    r.x + 4.0,
+                    r.y + 61.0,
+                    (r.w - 8.0).max(8.0),
+                    24.0,
+                    fc.ink_primary,
+                );
+            }
             Self::push_named_hit(hits, clip, r, SettingAct::Material(m), lbl, Role::Toggle(active));
         }
         let mat_rows = (mat_count + cols - 1) / cols;
-        *y += mat_rows as f32 * 64.0 + 4.0;
+        *y += mat_rows as f32 * row_pitch + 4.0;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1211,6 +1706,7 @@ impl SettingsWindow {
         fc: &FluentColors,
         cfg: &Config,
         s: &Strings,
+        lang: Lang,
         hovered: Option<usize>,
         pressed: Option<usize>,
         _dragging_slider: Option<&SettingAct>,
@@ -1221,9 +1717,12 @@ impl SettingsWindow {
         y: &mut f32,
         w: f32,
     ) {
-        let stack_hdr = w < 430.0;
+        let stack_hdr = w < 520.0;
         let h = if stack_hdr { 182.0 } else { 148.0 };
         Self::draw_fluent_card(dc, x, *y, w, h, fc);
+        let alert_lbl = if lang == Lang::ZhCn { "试看提醒" } else { "Test Alert" };
+        let alert_w = (engine.measure_text_width(alert_lbl, &engine.fonts.caption_center, 150.0, 24.0) + 20.0)
+            .clamp(70.0, 114.0);
         let pop_w = (engine.measure_text_width(
             s.motion_popup_btn,
             &engine.fonts.caption_center,
@@ -1247,22 +1746,24 @@ impl SettingsWindow {
             if stack_hdr {
                 (w - 32.0).max(40.0)
             } else {
-                (w - pop_w - rep_w - 48.0).max(40.0)
+                (w - pop_w - rep_w - alert_w - 56.0).max(40.0)
             },
             24.0,
             fc.ink_primary,
         );
 
-        let (r_rep, r_pop) = if stack_hdr {
-            let bw = ((w - 40.0) * 0.5).max(48.0);
+        let (r_rep, r_pop, r_alert) = if stack_hdr {
+            let bw = ((w - 48.0) / 3.0).max(48.0);
             (
                 HitRect::new(x + 16.0, *y + 39.0, bw, 26.0),
                 HitRect::new(x + 24.0 + bw, *y + 39.0, bw, 26.0),
+                HitRect::new(x + 32.0 + bw * 2.0, *y + 39.0, bw, 26.0),
             )
         } else {
-            let r_pop = HitRect::new(x + w - pop_w - 16.0, *y + 9.0, pop_w, 26.0);
+            let r_alert = HitRect::new(x + w - alert_w - 16.0, *y + 9.0, alert_w, 26.0);
+            let r_pop = HitRect::new(r_alert.x - pop_w - 8.0, *y + 9.0, pop_w, 26.0);
             let r_rep = HitRect::new(r_pop.x - rep_w - 8.0, *y + 9.0, rep_w, 26.0);
-            (r_rep, r_pop)
+            (r_rep, r_pop, r_alert)
         };
         let st_rep = Self::item_state(hits.len(), hovered, pressed, false);
         Self::draw_fluent_btn(dc, r_rep, 4.0, fc, st_rep);
@@ -1280,14 +1781,14 @@ impl SettingsWindow {
 
         let st_pop = Self::item_state(hits.len(), hovered, pressed, false);
         if popup_val.is_some() {
-            fill_round_rect(dc, r_pop.x, r_pop.y, r_pop.w, r_pop.h, 4.0, fc.card_active);
-            stroke_round_rect(
+            fill_squircle_ctx(dc, r_pop.x, r_pop.y, r_pop.w, r_pop.h, 9.0, fc.card_active);
+            stroke_squircle_ctx(
                 dc,
                 r_pop.x + 0.5,
                 r_pop.y + 0.5,
                 r_pop.w - 1.0,
                 r_pop.h - 1.0,
-                4.0,
+                8.5,
                 1.0,
                 fc.accent.with_alpha(0.6),
             );
@@ -1306,11 +1807,25 @@ impl SettingsWindow {
         );
         Self::push_scroll_hit(hits, clip, r_pop, SettingAct::DemoPopup, false);
 
+        let st_alert = Self::item_state(hits.len(), hovered, pressed, false);
+        Self::draw_fluent_btn(dc, r_alert, 4.0, fc, st_alert);
+        draw_text(
+            dc,
+            alert_lbl,
+            &engine.fonts.caption_center,
+            r_alert.x,
+            r_alert.y,
+            r_alert.w,
+            r_alert.h,
+            fc.accent,
+        );
+        Self::push_scroll_hit(hits, clip, r_alert, SettingAct::ReplayAlertDemo, false);
+
         let px = x + 16.0;
         let py = *y + if stack_hdr { 74.0 } else { 40.0 };
         let pw = (w - 32.0).max(40.0);
         let ph = 86.0;
-        fill_round_rect(dc, px, py, pw, ph, 6.0, fc.ctrl_bg);
+        fill_squircle_ctx(dc, px, py, pw, ph, 10.0, fc.seg_track);
         let y_zero = py + ph * 0.84;
         let y_one = py + ph * 0.30;
         let map_y = |v: f32| (y_zero - v * (y_zero - y_one)).clamp(py + 6.0, py + ph - 6.0);
@@ -1384,17 +1899,23 @@ impl SettingsWindow {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_specimen_icons(
         hits: &mut Vec<HitItem>,
         icons: &mut IconCache,
         preview_apps: &[(String, String, isize)],
         dc: &ID2D1DeviceContext,
+        cfg: &Config,
+        tab: SettingsTab,
+        demos: HeroPreviewDemos,
         slots: &[crate::taskbar::IconSlotLayout],
         hovered: Option<usize>,
         expand_downward: bool,
         is_dock: bool,
         bar_y: f32,
         bar_h: f32,
+        rest_sz: f32,
+        icon_gap: f32,
         dark: bool,
         accent: Rgba,
         clip: (f32, f32),
@@ -1407,13 +1928,90 @@ impl SettingsWindow {
             (Rgba::new(88, 108, 224, 1.0), Rgba::new(232, 236, 255, 0.92)),
             (Rgba::new(214, 86, 118, 1.0), Rgba::new(255, 228, 236, 0.92)),
         ];
+        let slot_plate = crate::taskbar::window::compute_control_plate_style(
+            cfg.bar_style,
+            cfg.material,
+            dark,
+            None,
+        );
+        let now_inst = Instant::now();
+        let demo_motion = if let Some(started) = demos.alert_started {
+            crate::taskbar::attention::attention_motion(Some(started), now_inst)
+        } else {
+            crate::taskbar::attention::AttentionMotion {
+                active: true,
+                ..Default::default()
+            }
+        };
+        let icon_eff = cfg.effective_notification_icon_effect();
 
         for (i, sl) in slots.iter().enumerate() {
             let sz = sl.size;
-            let ix = sl.center_x - sz * 0.5;
-            let iy = sl.center_y - sz * 0.5;
-            let r = (sz * 0.24).clamp(4.0, 8.0);
             let hov = hovered == Some(hits.len());
+            let show_alert = tab == SettingsTab::Taskbar && i == 2;
+            let attn = if show_alert {
+                crate::taskbar::attention::AttentionFrame::for_taskbar(
+                    icon_eff,
+                    cfg.taskbar_alert_style,
+                    demo_motion,
+                    true,
+                    dark,
+                    cfg.animations_enabled,
+                )
+            } else {
+                crate::taskbar::attention::AttentionFrame::neutral()
+            };
+
+            let (px, py, pw, ph, pr) = crate::taskbar::window::compute_app_slot_plate_rect(
+                sl.center_x,
+                sl.center_y,
+                sz,
+                rest_sz,
+                bar_y,
+                bar_h,
+                expand_downward,
+                i < 3,
+                icon_gap,
+            );
+            if i == 0 || hov {
+                let fill = if i == 0 { slot_plate.active_fill } else { slot_plate.hover_fill };
+                let border = if i == 0 { slot_plate.active_border } else { slot_plate.hover_border };
+                fill_round_rect(dc, px, py, pw, ph, pr, fill);
+                if border.a > 0.005 {
+                    stroke_round_rect(dc, px + 0.5, py + 0.5, (pw - 1.0).max(1.0), (ph - 1.0).max(1.0), pr, 1.0, border);
+                }
+            }
+            if show_alert {
+                if let Some(glow) = attn.glow_color {
+                    crate::taskbar::attention::draw_taskbar_attention_glow_horizontal(
+                        dc, px, py, pw, ph, pr, expand_downward, glow,
+                    );
+                }
+                if attn.plate_fill.a > 0.005 {
+                    fill_round_rect(dc, px, py, pw, ph, pr, attn.plate_fill);
+                }
+                if attn.plate_border.a > 0.005 {
+                    stroke_round_rect(
+                        dc,
+                        px + 0.5,
+                        py + 0.5,
+                        (pw - 1.0).max(1.0),
+                        (ph - 1.0).max(1.0),
+                        pr,
+                        1.0,
+                        attn.plate_border,
+                    );
+                }
+            }
+
+            let lift_dir = if expand_downward { 1.0 } else { -1.0 };
+            let draw_w = sz * attn.scale_x;
+            let draw_h = sz * attn.scale_y;
+            let foot_dy = (sz - draw_h) * 0.5 * (-lift_dir);
+            let bounce_dy = if show_alert { 7.5 * attn.lift * lift_dir } else { 0.0 };
+            let ix = sl.center_x - draw_w * 0.5;
+            let iy = sl.center_y + bounce_dy + foot_dy - draw_h * 0.5;
+            let r = (sz * 0.24).clamp(4.0, 8.0);
 
             let real_bmp = preview_apps
                 .get(i)
@@ -1426,8 +2024,8 @@ impl SettingsWindow {
                         dc,
                         ix + sh_pad * 0.3,
                         iy + 1.0 + sh_pad * 0.3,
-                        sz - sh_pad * 0.6,
-                        sz - sh_pad * 0.6,
+                        draw_w - sh_pad * 0.6,
+                        draw_h - sh_pad * 0.6,
                         r,
                         Rgba::new(0, 0, 0, if dark { 0.24 } else { 0.14 }),
                     );
@@ -1438,28 +2036,16 @@ impl SettingsWindow {
                     D2D_RECT_F {
                         left: ix,
                         top: iy,
-                        right: ix + sz,
-                        bottom: iy + sz,
+                        right: ix + draw_w,
+                        bottom: iy + draw_h,
                     },
                 );
-                if hov {
-                    stroke_round_rect(
-                        dc,
-                        ix - 1.5,
-                        iy - 1.5,
-                        sz + 3.0,
-                        sz + 3.0,
-                        r,
-                        1.0,
-                        Rgba::new(255, 255, 255, 0.45),
-                    );
-                }
             } else {
                 let (bg, fg) = palette[i % palette.len()];
-                fill_round_rect(dc, ix, iy, sz, sz, r, bg);
-                let em = sz * 0.44;
+                fill_round_rect(dc, ix, iy, draw_w, draw_h, r, bg);
+                let em = draw_w * 0.44;
                 let ex = sl.center_x - em * 0.5;
-                let ey = sl.center_y - em * 0.5;
+                let ey = iy + (draw_h - em) * 0.5;
                 match i % 3 {
                     0 => fill_round_rect(dc, ex, ey, em, em, em * 0.25, fg),
                     1 => {
@@ -1469,24 +2055,34 @@ impl SettingsWindow {
                     _ => fill_round_rect(dc, ex, ey, em, em, em * 0.5, fg),
                 }
             }
+            if let Some(badge_col) = attn.badge_color {
+                crate::taskbar::attention::draw_taskbar_attention_badge(
+                    dc,
+                    ix + draw_w,
+                    iy,
+                    sz,
+                    badge_col,
+                    dark,
+                    attn.pulse,
+                );
+            }
 
             if i < 3 {
+                let alert_pill = show_alert.then_some(attn.pill_color).flatten();
                 let (ind_w, ind_h) = if is_dock {
-                    (if i == 0 { 6.5 } else { 3.2 }, 3.2)
+                    (if i == 0 || alert_pill.is_some() { 7.5 } else { 3.2 }, 3.0)
                 } else {
-                    (if i == 0 { (sz * 0.42).max(8.0) } else { 5.0 }, 2.5)
+                    (if i == 0 || alert_pill.is_some() { (sz * 0.44).max(10.0) } else { 5.5 }, 2.5)
                 };
                 let ind_y = if expand_downward {
-                    bar_y + 2.0
+                    bar_y + if is_dock { 3.6 } else { 4.2 }
                 } else {
-                    bar_y + bar_h - if is_dock { 4.8 } else { 4.5 }
+                    bar_y + bar_h - if is_dock { 6.6 } else { 6.7 }
                 };
-                let ind_col = if i == 0 {
-                    if dark {
-                        Rgba::new(255, 255, 255, 0.92)
-                    } else {
-                        accent
-                    }
+                let ind_col = if let Some(pc) = alert_pill {
+                    pc
+                } else if i == 0 {
+                    accent
                 } else if dark {
                     Rgba::new(255, 255, 255, 0.52)
                 } else {
@@ -1511,5 +2107,776 @@ impl SettingsWindow {
             );
             Self::push_scroll_hit(hits, clip, hit, SettingAct::PreviewIcon(i), false);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_notif_hero_stage(
+        hits: &mut Vec<HitItem>,
+        clip: (f32, f32),
+        engine: &RenderEngine,
+        dc: &ID2D1DeviceContext,
+        _pal: &ThemePalette,
+        fc: &FluentColors,
+        cfg: &Config,
+        s: &Strings,
+        lang: Lang,
+        wp: Option<&WallpaperSnapshot>,
+        sample: NotifPreviewSample,
+        pinned: bool,
+        motion_t: Option<f32>,
+        hovered: Option<usize>,
+        pressed: Option<usize>,
+        x: f32,
+        y: &mut f32,
+        w: f32,
+        h: f32,
+    ) {
+        use crate::config::{NotifBannerColorMode, NotifBannerMotion, NotifBannerPosition, NotifBannerPreset};
+        use crate::flyouts::notif_banner::{
+            contrast_ink_on, draw_banner_shell, effective_banner_position, mul_alpha,
+            resolve_banner_backdrop_params, resolve_card_palette, ResolvedMaterial,
+        };
+
+        let dark = cfg.is_dark();
+        let stage_h = (h + 44.0).clamp(256.0, 312.0);
+        let stage_rc = D2D_RECT_F {
+            left: x,
+            top: *y,
+            right: x + w,
+            bottom: *y + stage_h,
+        };
+        let fallback = wp
+            .map(|ws| ws.fallback_color)
+            .unwrap_or_else(|| if dark { Rgba::new(22, 26, 38, 1.0) } else { Rgba::new(212, 224, 244, 1.0) });
+
+        let layer_pushed = unsafe {
+            if let Some(geo) = crate::render::create_squircle_geometry(&engine.d2d_factory, x, *y, w, stage_h, 12.0) {
+                let mut params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: stage_rc,
+                    geometricMask: ManuallyDrop::new(Some(geo.into())),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: windows::Foundation::Numerics::Matrix3x2::identity(),
+                    opacity: 1.0,
+                    opacityBrush: ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                };
+                dc.PushLayer(&params, None);
+                ManuallyDrop::drop(&mut params.geometricMask);
+                true
+            } else {
+                false
+            }
+        };
+
+        fill_rect(dc, x, *y, w, stage_h, fallback);
+        if let Some(ws) = wp {
+            if let Some(ref bmp) = ws.bmp {
+                draw_wallpaper_cover(dc, bmp, stage_rc, ws.fit);
+            }
+        }
+
+        // Top-left live status/position readout inside desktop preview stage
+        let eff_pos = effective_banner_position(cfg.notif_banner_preset, cfg.notif_banner_position, cfg.bar_edge);
+        let pos_lbl = match eff_pos {
+            NotifBannerPosition::TopLeft => s.pos_top_left,
+            NotifBannerPosition::TopCenter => s.pos_top_center,
+            NotifBannerPosition::TopRight => s.pos_top_right,
+            NotifBannerPosition::BottomLeft => s.pos_bottom_left,
+            NotifBannerPosition::BottomRight => s.pos_bottom_right,
+            NotifBannerPosition::FollowTaskbar => s.pos_follow_taskbar,
+        };
+        let badge_txt = if !cfg.notif_takeover_enabled {
+            format!(
+                "{} · {}",
+                pos_lbl,
+                if lang == Lang::ZhCn { "试看（接管未开启）" } else { "Preview (Takeover Off)" }
+            )
+        } else if sample == NotifPreviewSample::Stacked {
+            format!(
+                "{} · {} px · {}+{}",
+                pos_lbl,
+                cfg.notif_banner_width.clamp(280, 520),
+                cfg.notif_banner_max_visible.clamp(1, 5),
+                if lang == Lang::ZhCn { "条" } else { " max" }
+            )
+        } else {
+            format!(
+                "{} · {} px ({},{})",
+                pos_lbl,
+                cfg.notif_banner_width.clamp(280, 520),
+                cfg.notif_banner_margin_x,
+                cfg.notif_banner_margin_y
+            )
+        };
+        let bw = (engine.measure_text_width(&badge_txt, &engine.fonts.caption_left, 280.0, 22.0) + 18.0)
+            .clamp(96.0, (w - 24.0).max(96.0));
+        fill_squircle_ctx(dc, x + 8.0, *y + 8.0, bw, 22.0, 7.0, Rgba::new(14, 18, 28, 0.46));
+        stroke_squircle_ctx(
+            dc,
+            x + 8.5,
+            *y + 8.5,
+            (bw - 1.0).max(1.0),
+            21.0,
+            6.5,
+            1.0,
+            Rgba::new(255, 255, 255, 0.22),
+        );
+        draw_text(
+            dc,
+            &badge_txt,
+            &engine.fonts.caption_left,
+            x + 17.0,
+            *y + 8.0,
+            (bw - 18.0).max(20.0),
+            22.0,
+            Rgba::new(255, 255, 255, 0.94),
+        );
+
+        // Render simulated 1:1 Banner(s) on top of real wallpaper
+        let (mat, _, _, use_blur) = resolve_banner_backdrop_params(cfg);
+        let accent_hint = if cfg.notif_banner_color_mode == NotifBannerColorMode::DynamicIcon {
+            Some(Rgba::new(14, 165, 233, 1.0))
+        } else if cfg.notif_banner_color_mode == NotifBannerColorMode::Custom {
+            Some(Rgba::new(
+                cfg.notif_banner_custom_accent_rgb[0],
+                cfg.notif_banner_custom_accent_rgb[1],
+                cfg.notif_banner_custom_accent_rgb[2],
+                1.0,
+            ))
+        } else {
+            None
+        };
+        let bpal = resolve_card_palette(cfg, mat, accent_hint);
+        let card_w = (cfg.notif_banner_width.clamp(280, 520) as f32).min((w - 36.0).max(240.0));
+        let is_compact = cfg.notif_banner_preset == NotifBannerPreset::CompactPill;
+        let is_island = cfg.notif_banner_preset == NotifBannerPreset::DynamicIsland;
+        let show_actions = cfg.notif_banner_show_actions && !is_compact && sample != NotifPreviewSample::Otp;
+        let show_hero_img = cfg.notif_banner_show_images
+            && !is_compact
+            && !(sample == NotifPreviewSample::Otp && cfg.notif_banner_otp_detect)
+            && sample != NotifPreviewSample::Stacked;
+        let img_extra_h = if show_hero_img { 42.0 } else { 0.0 };
+        let stacked_count = if sample == NotifPreviewSample::Stacked && !is_island {
+            cfg.notif_banner_max_visible.clamp(1, 5) as usize
+        } else {
+            1
+        };
+        let card_h = if stacked_count > 1 {
+            if is_compact {
+                40.0
+            } else if stacked_count >= 4 {
+                56.0
+            } else {
+                68.0
+            }
+        } else if is_compact {
+            46.0
+        } else if sample == NotifPreviewSample::Otp && cfg.notif_banner_otp_detect {
+            82.0
+        } else if show_actions {
+            116.0 + img_extra_h
+        } else {
+            86.0 + img_extra_h
+        };
+        let radius = if is_compact {
+            card_h * 0.5
+        } else {
+            cfg.notif_banner_radius.clamp(4.0, 32.0).min(card_h * 0.5)
+        };
+        let extra_row_h = match stacked_count {
+            1 => 0.0,
+            2 => 44.0,
+            3 => 30.0,
+            _ => 22.0,
+        };
+        let stack_gap = if stacked_count >= 4 { 4.0 } else { 6.0 };
+        let total_cards_h = if stacked_count > 1 {
+            card_h + (stacked_count - 1) as f32 * (extra_row_h + stack_gap) + 22.0
+        } else {
+            card_h
+        };
+        let mx = (10.0 + cfg.notif_banner_margin_x as f32 * 0.24).clamp(10.0, 52.0);
+        let my = (6.0 + cfg.notif_banner_margin_y as f32 * 0.18).clamp(6.0, 38.0);
+        let base_cx = match eff_pos {
+            NotifBannerPosition::TopLeft | NotifBannerPosition::BottomLeft => x + mx,
+            NotifBannerPosition::TopRight | NotifBannerPosition::BottomRight | NotifBannerPosition::FollowTaskbar => {
+                (x + w - mx - card_w).max(x + 10.0)
+            }
+            NotifBannerPosition::TopCenter => x + (w - card_w) * 0.5,
+        };
+        let dock_reserved = 58.0;
+        let upper_h = (stage_h - dock_reserved).max(140.0);
+        let base_cy = match eff_pos {
+            NotifBannerPosition::BottomLeft | NotifBannerPosition::BottomRight => {
+                (*y + upper_h - total_cards_h - my).max(*y + 34.0)
+            }
+            NotifBannerPosition::TopLeft | NotifBannerPosition::TopCenter | NotifBannerPosition::TopRight => {
+                (*y + 34.0 + my * 0.6).min((*y + upper_h - total_cards_h - 4.0).max(*y + 34.0))
+            }
+            NotifBannerPosition::FollowTaskbar => {
+                if cfg.bar_edge == BarEdge::Top {
+                    (*y + 34.0 + my * 0.6).min((*y + upper_h - total_cards_h - 4.0).max(*y + 34.0))
+                } else {
+                    (*y + upper_h - total_cards_h - my).max(*y + 34.0)
+                }
+            }
+        };
+        let (anim_dx, anim_dy, anim_alpha) = if let Some(t_raw) = motion_t {
+            let t = t_raw.clamp(0.0, 1.0);
+            let slide_x = match eff_pos {
+                NotifBannerPosition::TopLeft | NotifBannerPosition::BottomLeft => -42.0,
+                NotifBannerPosition::TopCenter => 0.0,
+                _ => 42.0,
+            };
+            let slide_y = if eff_pos == NotifBannerPosition::TopCenter { -28.0 } else { 0.0 };
+            match cfg.notif_banner_motion {
+                NotifBannerMotion::Reduced => (0.0, 0.0, t),
+                NotifBannerMotion::Snappy => {
+                    let u = (t * 1.45).clamp(0.0, 1.0);
+                    let e = 1.0 - (1.0 - u).powi(3);
+                    (slide_x * (1.0 - e), slide_y * (1.0 - e), (t * 2.0).clamp(0.2, 1.0))
+                }
+                NotifBannerMotion::Smooth => {
+                    let e = 1.0 - (1.0 - t).powi(3);
+                    (slide_x * (1.0 - e), slide_y * (1.0 - e), t.clamp(0.15, 1.0))
+                }
+                NotifBannerMotion::Jelly | NotifBannerMotion::FollowTaskbar => {
+                    let e = crate::render::motion::ease_out_back(t, 1.65);
+                    (slide_x * (1.0 - e), slide_y * (1.0 - e), (t * 1.8).clamp(0.2, 1.0))
+                }
+            }
+        } else {
+            (0.0, 0.0, 1.0)
+        };
+        let cx = base_cx + anim_dx;
+        let start_cy = base_cy + anim_dy;
+        let bpal = if anim_alpha < 0.999 {
+            bpal.shell_with_alpha(anim_alpha)
+        } else {
+            bpal
+        };
+
+        let draw_blur_under = |bx: f32, by: f32, bw_: f32, bh_: f32, br: f32| {
+            if !use_blur {
+                return;
+            }
+            if let Some(ws) = wp {
+                let crop = (
+                    D2D_RECT_F {
+                        left: (bx - x).max(0.0),
+                        top: (by - *y).max(0.0),
+                        right: (bx - x + bw_).min(w),
+                        bottom: (by - *y + bh_).min(stage_h),
+                    },
+                    w,
+                    stage_h,
+                );
+                let dst = D2D_RECT_F {
+                    left: bx,
+                    top: by,
+                    right: bx + bw_,
+                    bottom: by + bh_,
+                };
+                if mat == ResolvedMaterial::Acrylic {
+                    if let Some(ref b_heavy) = ws.bmp_blur_heavy {
+                        draw_wallpaper_crop_rounded(dc, b_heavy, ws.fit, dst, br, crop, 0.92);
+                    }
+                } else if let Some(ref b_light) = ws.bmp_blur_light {
+                    draw_wallpaper_crop_rounded(dc, b_light, ws.fit, dst, br, crop, 0.78);
+                }
+            }
+        };
+
+        if let Some(glow) = accent_hint {
+            if is_island || cfg.notif_banner_color_mode == NotifBannerColorMode::DynamicIcon {
+                crate::render::draw_squircle_glow(
+                    engine,
+                    dc,
+                    cx,
+                    start_cy,
+                    card_w,
+                    card_h,
+                    radius,
+                    glow.with_alpha(if is_island { 0.65 } else { 0.32 }),
+                    if is_island { 0.62 } else { 0.40 },
+                );
+            }
+        }
+        draw_blur_under(cx, start_cy, card_w, card_h, radius);
+        draw_banner_shell(engine, dc, cx, start_cy, card_w, card_h, radius, cfg.notif_banner_squircle, &bpal);
+
+        // Card content
+        let pad = 14.0;
+        let icon_sz = if is_compact { 26.0 } else { 36.0 };
+        let icon_x = cx + pad;
+        let icon_y = if is_compact { start_cy + (card_h - icon_sz) * 0.5 } else { start_cy + 14.0 };
+        crate::render::draw_batten_logo(dc, icon_x, icon_y, icon_sz);
+
+        let text_x = icon_x + icon_sz + 10.0;
+        let is_hovered = sample == NotifPreviewSample::Hovered;
+        let text_w = (card_w - (text_x - cx) - if is_hovered { 62.0 } else { pad }).max(60.0);
+
+        if is_compact {
+            let summary = if sample == NotifPreviewSample::Otp {
+                if lang == Lang::ZhCn { "Batten · 验证码 482910" } else { "Batten · Code 482910" }
+            } else if lang == Lang::ZhCn {
+                "Batten — 自定义通知样式实时预览"
+            } else {
+                "Batten — Live custom notification banner"
+            };
+            draw_text(
+                dc,
+                summary,
+                &engine.fonts.body_left,
+                text_x,
+                start_cy,
+                text_w,
+                card_h,
+                bpal.text_primary,
+            );
+        } else {
+            let meta_y = start_cy + 10.0;
+            draw_text(dc, "Batten", &engine.fonts.caption_bold_left, text_x, meta_y, (text_w - 50.0).max(40.0), 16.0, bpal.text_secondary);
+            draw_text(
+                dc,
+                if lang == Lang::ZhCn { "刚刚" } else { "Now" },
+                &engine.fonts.caption,
+                cx + card_w - pad - 54.0 - if is_hovered { 48.0 } else { 0.0 },
+                meta_y,
+                54.0,
+                16.0,
+                bpal.text_secondary,
+            );
+            if sample == NotifPreviewSample::Otp && cfg.notif_banner_otp_detect {
+                let code_y = meta_y + 20.0;
+                let pill_w = 70.0;
+                let pill_h = 28.0;
+                let pill_x = cx + card_w - pad - pill_w;
+                let pill_y = code_y + 2.0;
+                draw_text(dc, "482910", &engine.fonts.title_lg, text_x, code_y, (pill_x - text_x - 8.0).max(60.0), 32.0, bpal.accent);
+                let pill_active = is_hovered;
+                let pbg = if pill_active { bpal.accent } else { bpal.accent.with_alpha(if bpal.is_dark_surface { 0.24 } else { 0.15 }) };
+                let pfg = if pill_active { contrast_ink_on(bpal.accent, 1.0) } else { bpal.accent };
+                fill_round_rect(dc, pill_x, pill_y, pill_w, pill_h, 14.0, pbg);
+                if !pill_active {
+                    stroke_round_rect(dc, pill_x + 0.5, pill_y + 0.5, pill_w - 1.0, pill_h - 1.0, 14.0, 1.0, bpal.accent.with_alpha(0.35));
+                }
+                draw_text(dc, s.notif_banner_copy_code, &engine.fonts.caption_bold_center, pill_x, pill_y, pill_w, pill_h, pfg);
+            } else {
+                let title = if lang == Lang::ZhCn { "自定义通知弹窗预览" } else { "Custom Banner Preview" };
+                let body = if lang == Lang::ZhCn {
+                    "真实桌面毛玻璃、G2 超椭圆与实时配色效果"
+                } else {
+                    "Live DWM glass blur, G2 squircles and theme colors."
+                };
+                draw_text(dc, title, &engine.fonts.body_bold_left, text_x, meta_y + 19.0, text_w, 20.0, bpal.text_primary);
+                if stacked_count == 1 {
+                    draw_text(dc, body, &engine.fonts.body_wrap, text_x, meta_y + 40.0, text_w, 34.0, bpal.text_secondary);
+                } else {
+                    draw_text(dc, body, &engine.fonts.caption_left, text_x, meta_y + 39.0, text_w, 16.0, bpal.text_secondary);
+                }
+                if show_hero_img {
+                    let img_x = text_x;
+                    let img_y = meta_y + 68.0;
+                    let img_w = text_w.max(60.0);
+                    let img_h = 34.0;
+                    crate::render::fill_vertical_gradient_round_rect(
+                        dc,
+                        img_x,
+                        img_y,
+                        img_w,
+                        img_h,
+                        7.0,
+                        bpal.accent.with_alpha(0.32),
+                        bpal.accent.with_alpha(0.18),
+                        bpal.card_btn,
+                    );
+                    stroke_round_rect(dc, img_x + 0.5, img_y + 0.5, img_w - 1.0, img_h - 1.0, 7.0, 1.0, bpal.border);
+                    fill_circle(dc, img_x + 18.0, img_y + 13.0, 4.5, bpal.accent.with_alpha(0.85));
+                    draw_text(
+                        dc,
+                        if lang == Lang::ZhCn { "媒体附件预览" } else { "Media attachment" },
+                        &engine.fonts.caption_left,
+                        img_x + 30.0,
+                        img_y,
+                        (img_w - 36.0).max(40.0),
+                        img_h,
+                        bpal.text_secondary,
+                    );
+                }
+            }
+            if show_actions && stacked_count == 1 {
+                let btn_y = start_cy + card_h - 34.0;
+                let btn_h = 24.0;
+                let avail_w = (card_w - (text_x - cx) - pad).max(120.0);
+                let gap = 6.0;
+                let bw_a = ((avail_w - gap) * 0.5).clamp(56.0, 114.0);
+                let labels = if lang == Lang::ZhCn { ["查看", "标为已读"] } else { ["View", "Mark read"] };
+                for (bi, lbl) in labels.iter().enumerate() {
+                    let bx = text_x + bi as f32 * (bw_a + gap);
+                    let hov_b = is_hovered && bi == 0;
+                    fill_round_rect(
+                        dc,
+                        bx,
+                        btn_y,
+                        bw_a,
+                        btn_h,
+                        8.0,
+                        if hov_b {
+                            bpal.accent.with_alpha(if bpal.is_dark_surface { 0.28 } else { 0.18 })
+                        } else {
+                            bpal.card_btn
+                        },
+                    );
+                    stroke_round_rect(
+                        dc,
+                        bx + 0.5,
+                        btn_y + 0.5,
+                        bw_a - 1.0,
+                        btn_h - 1.0,
+                        8.0,
+                        1.0,
+                        if hov_b { bpal.accent.with_alpha(0.45) } else { bpal.card_btn_border },
+                    );
+                    draw_text(dc, lbl, &engine.fonts.caption_bold_center, bx + 4.0, btn_y, bw_a - 8.0, btn_h, bpal.text_primary);
+                }
+            }
+        }
+
+        if is_hovered {
+            let r_c = HitRect::new(cx + card_w - 30.0, start_cy + 8.0, 22.0, 22.0);
+            let r_m = HitRect::new(cx + card_w - 56.0, start_cy + 8.0, 22.0, 22.0);
+            fill_round_rect(dc, r_c.x, r_c.y, r_c.w, r_c.h, 11.0, bpal.close_btn_hover);
+            stroke_round_rect(dc, r_c.x + 0.5, r_c.y + 0.5, r_c.w - 1.0, r_c.h - 1.0, 11.0, 1.0, bpal.close_icon_hover.with_alpha(0.35));
+            draw_text(dc, "\u{E711}", &engine.fonts.icon_xs, r_c.x, r_c.y, r_c.w, r_c.h, bpal.close_icon_hover);
+            fill_round_rect(dc, r_m.x, r_m.y, r_m.w, r_m.h, 11.0, bpal.card_btn);
+            stroke_round_rect(dc, r_m.x + 0.5, r_m.y + 0.5, r_m.w - 1.0, r_m.h - 1.0, 11.0, 1.0, bpal.card_btn_border);
+            draw_text(dc, "\u{E74F}", &engine.fonts.icon_xs, r_m.x, r_m.y, r_m.w, r_m.h, bpal.text_secondary);
+        }
+
+        if is_island && sample == NotifPreviewSample::Stacked {
+            let dot_w = 5.0;
+            let dot_gap = 5.0;
+            let dx0 = cx + (card_w - 24.0) * 0.5;
+            let dy = start_cy + card_h - 9.0;
+            for i in 0..3 {
+                fill_round_rect(
+                    dc,
+                    dx0 + i as f32 * (dot_w + dot_gap),
+                    dy,
+                    if i == 0 { 9.0 } else { dot_w },
+                    dot_w,
+                    2.5,
+                    if i == 0 { bpal.accent } else { mul_alpha(bpal.text_secondary, 0.45) },
+                );
+            }
+        }
+        if !is_compact {
+            fill_round_rect(
+                dc,
+                cx + 18.0,
+                start_cy + card_h - 3.5,
+                (card_w - 36.0) * 0.68,
+                2.0,
+                1.0,
+                bpal.accent.with_alpha(if is_hovered { 0.85 } else { 0.45 }),
+            );
+        }
+
+        // Stacked cards + overflow pill when sample == Stacked & non-island
+        if stacked_count > 1 {
+            let extra_samples = [
+                ("M", if lang == Lang::ZhCn { "邮件 · 新消息提醒" } else { "Mail · New message" }),
+                ("C", if lang == Lang::ZhCn { "日历 · 15 分钟后会议" } else { "Calendar · Meeting in 15m" }),
+                ("W", if lang == Lang::ZhCn { "聊天 · 收到一条语音" } else { "Chat · Voice message" }),
+                ("S", if lang == Lang::ZhCn { "系统 · 同步已完成" } else { "System · Sync completed" }),
+            ];
+            let mut cur_y = start_cy + card_h + stack_gap;
+            for k in 0..(stacked_count - 1) {
+                let (glyph, msg) = extra_samples[k % extra_samples.len()];
+                let hk = extra_row_h;
+                let rk = if is_compact { hk * 0.5 } else { radius.min(hk * 0.5) };
+                let palk = bpal.shell_with_alpha((0.92 - k as f32 * 0.06).max(0.72));
+                draw_blur_under(cx, cur_y, card_w, hk, rk);
+                draw_banner_shell(engine, dc, cx, cur_y, card_w, hk, rk, cfg.notif_banner_squircle, &palk);
+                let badge_s = (hk - 10.0).clamp(16.0, 28.0);
+                let badge_y = cur_y + (hk - badge_s) * 0.5;
+                fill_round_rect(dc, cx + 12.0, badge_y, badge_s, badge_s, 6.0, bpal.accent.with_alpha(0.22));
+                draw_text(dc, glyph, &engine.fonts.caption_bold_center, cx + 12.0, badge_y, badge_s, badge_s, bpal.accent);
+                draw_text(
+                    dc,
+                    msg,
+                    &engine.fonts.caption_bold_left,
+                    cx + 18.0 + badge_s,
+                    cur_y,
+                    (card_w - 28.0 - badge_s).max(40.0),
+                    hk,
+                    palk.text_primary,
+                );
+                cur_y += hk + stack_gap;
+            }
+            let pill_w = 104.0;
+            let pill_h = 20.0;
+            let pill_x = cx + (card_w - pill_w) * 0.5;
+            let pill_y = cur_y + 2.0;
+            fill_round_rect(dc, pill_x, pill_y, pill_w, pill_h, 10.0, bpal.bg);
+            stroke_round_rect(dc, pill_x + 0.5, pill_y + 0.5, pill_w - 1.0, pill_h - 1.0, 10.0, 1.0, bpal.border);
+            draw_text(
+                dc,
+                &format!("{} {} {}", stacked_count, if lang == Lang::ZhCn { "条可见" } else { "visible" }, s.notif_banner_more),
+                &engine.fonts.caption_bold_center,
+                pill_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                bpal.text_primary,
+            );
+        }
+
+        // Floating Liquid Glass Control Dock INSIDE Hero Stage bottom
+        let sample_opts = [
+            (s.notif_sample_standard, sample == NotifPreviewSample::Standard, SettingAct::NotifPreviewSample(NotifPreviewSample::Standard)),
+            (s.notif_sample_otp, sample == NotifPreviewSample::Otp, SettingAct::NotifPreviewSample(NotifPreviewSample::Otp)),
+            (s.notif_sample_stacked, sample == NotifPreviewSample::Stacked, SettingAct::NotifPreviewSample(NotifPreviewSample::Stacked)),
+            (s.notif_sample_hovered, sample == NotifPreviewSample::Hovered, SettingAct::NotifPreviewSample(NotifPreviewSample::Hovered)),
+        ];
+        // Lock Pin button width strictly to max(pin, unpin) so toggling state causes 0.0px layout shift
+        let pin_on_w = engine.measure_text_width(s.notif_unpin_desktop, &engine.fonts.caption_bold_center, 180.0, 24.0);
+        let pin_off_w = engine.measure_text_width(s.notif_pin_desktop, &engine.fonts.caption_bold_center, 180.0, 24.0);
+        let pin_w = (pin_on_w.max(pin_off_w) + 34.0).clamp(96.0, 148.0);
+        let play_w = (engine.measure_text_width(s.notif_play_once, &engine.fonts.caption_bold_center, 140.0, 24.0) + 24.0).clamp(72.0, 120.0);
+        let btns_w = pin_w + 6.0 + play_w;
+        let dock_x = x + 10.0;
+        let dock_w = (w - 20.0).max(200.0);
+        let single_row_dock = dock_w >= 460.0;
+        let dock_h = 42.0;
+        let dock_y = *y + stage_h - dock_h - 10.0;
+
+        draw_soft_shadow(dc, dock_x, dock_y, dock_w, dock_h, 13.0, 0.36);
+        let dock_bg = if dark {
+            Rgba::new(20, 22, 30, 0.72)
+        } else {
+            Rgba::new(255, 255, 255, 0.76)
+        };
+        crate::render::fill_squircle(engine, dc, dock_x, dock_y, dock_w, dock_h, 13.0, dock_bg);
+        crate::render::fill_squircle_top_sheen_ctx(dc, dock_x, dock_y, dock_w, dock_h, 13.0, if dark { 0.14 } else { 0.72 });
+        crate::render::stroke_squircle(
+            engine,
+            dc,
+            dock_x + 0.5,
+            dock_y + 0.5,
+            dock_w - 1.0,
+            dock_h - 1.0,
+            12.5,
+            1.0,
+            Rgba::new(255, 255, 255, if dark { 0.16 } else { 0.85 }),
+        );
+
+        let seg_x = dock_x + 5.0;
+        let seg_w = if single_row_dock { (dock_w - btns_w - 16.0).max(200.0) } else { (dock_w - 10.0).max(160.0) };
+        let seg_h = 32.0;
+        let seg_y = dock_y + (dock_h - seg_h) * 0.5;
+        Self::draw_compact_seg(hits, clip, engine, dc, fc, hovered, pressed, seg_x, seg_y, seg_w, seg_h, &sample_opts);
+
+        let draw_dock_actions = |hits: &mut Vec<HitItem>, pin_x: f32, btn_y: f32| {
+            let pin_lbl = if pinned { s.notif_unpin_desktop } else { s.notif_pin_desktop };
+            let r_pin = HitRect::new(pin_x, btn_y, pin_w, 32.0);
+            let st_pin = Self::item_state(hits.len(), hovered, pressed, false);
+            if pinned {
+                let pbg = fc.accent.with_alpha(if dark { 0.24 } else { 0.14 });
+                let pbd = fc.accent.with_alpha(if dark { 0.45 } else { 0.30 });
+                crate::render::fill_squircle_ctx(dc, r_pin.x, r_pin.y, r_pin.w, r_pin.h, 9.0, pbg);
+                crate::render::stroke_squircle_ctx(dc, r_pin.x + 0.5, r_pin.y + 0.5, r_pin.w - 1.0, r_pin.h - 1.0, 8.5, 1.0, pbd);
+                fill_circle(dc, r_pin.x + 13.0, r_pin.y + r_pin.h * 0.5, 3.2, Rgba::new(34, 197, 94, 1.0));
+                draw_text(
+                    dc,
+                    pin_lbl,
+                    &engine.fonts.caption_bold_center,
+                    r_pin.x + 14.0,
+                    r_pin.y,
+                    (r_pin.w - 18.0).max(20.0),
+                    r_pin.h,
+                    fc.accent,
+                );
+            } else {
+                Self::draw_styled_action_btn(engine, dc, fc, r_pin, pin_lbl, ActionBtnStyle::Neutral, st_pin);
+            }
+            Self::push_named_hit(hits, clip, r_pin, SettingAct::TogglePinNotifPreview, pin_lbl, Role::Toggle(pinned));
+
+            let r_play = HitRect::new(pin_x + pin_w + 6.0, btn_y, play_w, 32.0);
+            let st_play = Self::item_state(hits.len(), hovered, pressed, false);
+            Self::draw_styled_action_btn(engine, dc, fc, r_play, s.notif_play_once, ActionBtnStyle::Neutral, st_play);
+            Self::push_named_hit(
+                hits,
+                clip,
+                r_play,
+                SettingAct::TestNotifBanner { otp: sample == NotifPreviewSample::Otp },
+                s.notif_play_once,
+                Role::Button,
+            );
+        };
+
+        if single_row_dock {
+            draw_dock_actions(hits, dock_x + dock_w - btns_w - 5.0, seg_y);
+        }
+
+        if layer_pushed {
+            unsafe {
+                dc.PopLayer();
+            }
+        }
+        crate::render::stroke_squircle(
+            engine,
+            dc,
+            x + 0.5,
+            *y + 0.5,
+            w - 1.0,
+            stage_h - 1.0,
+            11.5,
+            1.0,
+            fc.card_border,
+        );
+        *y += stage_h + 12.0;
+
+        if !single_row_dock {
+            draw_dock_actions(hits, x, *y);
+            *y += 42.0;
+        }
+
+        // 3-Column Standalone Scenic Mini-Wallpaper Preset Cards (zero nested outer box)
+        let preset_card_h = 114.0;
+        let presets = [
+            (NotifBannerPreset::FluentGlass, s.preset_fluent_glass, if lang == Lang::ZhCn { "悬浮毛玻璃" } else { "Fluent Glass" }),
+            (NotifBannerPreset::DynamicIsland, s.preset_dynamic_island, if lang == Lang::ZhCn { "顶部弹簧岛" } else { "Spring Island" }),
+            (NotifBannerPreset::CompactPill, s.preset_compact_pill, if lang == Lang::ZhCn { "单行极简药丸" } else { "Minimal Pill" }),
+        ];
+        let gap = ui_density().swatch_gap;
+        let col_w = ((w - gap * 2.0) / 3.0).max(80.0);
+        for (idx, (preset, label, sub)) in presets.iter().enumerate() {
+            let cx_p = x + idx as f32 * (col_w + gap);
+            let cy_p = *y;
+            let r = HitRect::new(cx_p, cy_p, col_w, preset_card_h);
+            let active = cfg.notif_banner_preset == *preset;
+            let st = Self::item_state(hits.len(), hovered, pressed, false);
+            let tile_bg = if st == ControlVisualState::Hover {
+                fc.card_hover
+            } else {
+                fc.card_bg
+            };
+            crate::render::fill_squircle(engine, dc, cx_p, cy_p, col_w, preset_card_h, 12.0, tile_bg);
+            if dark {
+                crate::render::fill_squircle_top_sheen_ctx(dc, cx_p, cy_p, col_w, preset_card_h, 12.0, 0.06);
+            }
+            if active {
+                let sel_rim = if dark {
+                    Rgba::new(255, 255, 255, 0.62)
+                } else {
+                    Rgba::new(24, 30, 42, 0.72)
+                };
+                crate::render::stroke_squircle(
+                    engine,
+                    dc,
+                    cx_p + 0.75,
+                    cy_p + 0.75,
+                    col_w - 1.5,
+                    preset_card_h - 1.5,
+                    11.25,
+                    1.6,
+                    sel_rim,
+                );
+            } else {
+                crate::render::stroke_squircle(
+                    engine,
+                    dc,
+                    cx_p + 0.5,
+                    cy_p + 0.5,
+                    col_w - 1.0,
+                    preset_card_h - 1.0,
+                    11.5,
+                    1.0,
+                    fc.card_border,
+                );
+            }
+
+            // Concentric miniature wallpaper scene (12.0 - 6.0 = 6.0px corner radius)
+            let mx = cx_p + 6.0;
+            let my = cy_p + 6.0;
+            let mw = (col_w - 12.0).max(40.0);
+            let mh = 56.0;
+            let m_dst = D2D_RECT_F {
+                left: mx,
+                top: my,
+                right: mx + mw,
+                bottom: my + mh,
+            };
+            let scene_bg = if dark { Rgba::new(22, 28, 44, 1.0) } else { Rgba::new(208, 222, 245, 1.0) };
+            crate::render::fill_squircle(engine, dc, mx, my, mw, mh, 6.0, scene_bg);
+            if let Some(ws) = wp {
+                if let Some(ref b_light) = ws.bmp_blur_light {
+                    let crop = (
+                        D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: stage_h },
+                        w,
+                        stage_h,
+                    );
+                    draw_wallpaper_crop_rounded(dc, b_light, ws.fit, m_dst, 6.0, crop, 0.92);
+                }
+            }
+            crate::render::stroke_squircle(engine, dc, mx + 0.5, my + 0.5, mw - 1.0, mh - 1.0, 5.5, 1.0, Rgba::new(255, 255, 255, if dark { 0.10 } else { 0.45 }));
+
+            let preview_w = (mw - 20.0).clamp(48.0, 108.0);
+            let px = mx + (mw - preview_w) * 0.5;
+            match preset {
+                NotifBannerPreset::FluentGlass => {
+                    let py = my + 14.0;
+                    draw_soft_shadow(dc, px, py, preview_w, 28.0, 7.0, 0.35);
+                    fill_round_rect(dc, px, py, preview_w, 28.0, 7.0, if dark { Rgba::new(34, 38, 48, 0.88) } else { Rgba::new(255, 255, 255, 0.86) });
+                    stroke_round_rect(dc, px + 0.5, py + 0.5, preview_w - 1.0, 27.0, 6.5, 1.0, Rgba::new(255, 255, 255, if dark { 0.16 } else { 0.72 }));
+                    fill_round_rect(dc, px + 7.0, py + 8.0, 12.0, 12.0, 3.5, fc.accent);
+                    fill_round_rect(dc, px + 23.0, py + 9.0, (preview_w - 31.0).max(8.0), 4.0, 2.0, fc.ink_primary.with_alpha(0.78));
+                    fill_round_rect(dc, px + 23.0, py + 16.0, (preview_w - 40.0).max(8.0), 3.0, 1.5, fc.ink_secondary.with_alpha(0.65));
+                }
+                NotifBannerPreset::DynamicIsland => {
+                    let pw = (preview_w * 0.86).max(44.0);
+                    let ipx = mx + (mw - pw) * 0.5;
+                    let py = my + 16.0;
+                    crate::render::draw_squircle_glow(engine, dc, ipx, py, pw, 24.0, 12.0, fc.accent.with_alpha(0.55), 0.45);
+                    fill_round_rect(dc, ipx, py, pw, 24.0, 12.0, Rgba::new(14, 16, 22, 0.96));
+                    stroke_round_rect(dc, ipx + 0.5, py + 0.5, pw - 1.0, 23.0, 11.5, 1.0, fc.accent.with_alpha(0.55));
+                    fill_circle(dc, ipx + 11.0, py + 12.0, 4.5, fc.accent);
+                    fill_round_rect(dc, ipx + 21.0, py + 10.0, (pw - 30.0).max(8.0), 4.0, 2.0, Rgba::new(240, 244, 250, 0.85));
+                }
+                NotifBannerPreset::CompactPill => {
+                    let py = my + 18.0;
+                    draw_soft_shadow(dc, px, py, preview_w, 20.0, 10.0, 0.30);
+                    fill_round_rect(dc, px, py, preview_w, 20.0, 10.0, if dark { Rgba::new(34, 38, 48, 0.88) } else { Rgba::new(255, 255, 255, 0.90) });
+                    stroke_round_rect(dc, px + 0.5, py + 0.5, preview_w - 1.0, 19.0, 9.5, 1.0, Rgba::new(255, 255, 255, if dark { 0.16 } else { 0.72 }));
+                    fill_circle(dc, px + 10.0, py + 10.0, 4.0, fc.accent);
+                    fill_round_rect(dc, px + 18.0, py + 8.5, (preview_w - 26.0).max(8.0), 3.0, 1.5, fc.ink_primary.with_alpha(0.78));
+                }
+            }
+
+            draw_text(
+                dc,
+                label,
+                if active { &engine.fonts.caption_bold_center } else { &engine.fonts.caption_center },
+                cx_p + 6.0,
+                cy_p + 70.0,
+                col_w - 12.0,
+                18.0,
+                fc.ink_primary,
+            );
+            draw_text(
+                dc,
+                sub,
+                &engine.fonts.caption_center,
+                cx_p + 6.0,
+                cy_p + 88.0,
+                col_w - 12.0,
+                16.0,
+                fc.ink_secondary,
+            );
+            Self::push_named_hit(hits, clip, r, SettingAct::NotifBannerPreset(*preset), label, Role::Toggle(active));
+        }
+        *y += preset_card_h + 12.0;
     }
 }

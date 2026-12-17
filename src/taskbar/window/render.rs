@@ -20,9 +20,14 @@ impl TaskbarManager {
     }
 
     pub(super) fn render_bar_inner(&mut self, idx: usize, allow_hidden: bool) {
+        if self.cfg.bar_edge.is_vertical() {
+            self.render_vertical_bar_inner(idx, allow_hidden);
+            return;
+        }
         let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         let cfg = &self.cfg;
         let icon_effect = cfg.effective_notification_icon_effect();
+        let alert_style = cfg.taskbar_alert_style;
         let tray_effect = cfg.effective_tray_notification_effect();
         let anims_enabled = cfg.animations_enabled;
         let now = Instant::now();
@@ -94,7 +99,9 @@ impl TaskbarManager {
         };
         let show_task_view = cfg.effective_show_task_view(is_primary);
         let lead_w = leading_buttons_width(show_search, show_task_view);
-        let is_dock = cfg.bar_style == BarStyle::FloatingDock;
+        let (eff_bar_style, max_min_alpha) =
+            compute_effective_bar_for_maximized(cfg, self.bars[idx].has_maximized_window);
+        let is_dock = eff_bar_style == BarStyle::FloatingDock;
         let incoming_target_idx = self.incoming_promote_drag.as_ref().and_then(|inc| {
             self.bars
                 .iter()
@@ -139,14 +146,24 @@ impl TaskbarManager {
             let sc = bar.scale;
             let bar_h = bar.bar_h as f32 / sc;
             let bar_top = (bar.bar_y - bar.ov_y) as f32 / sc;
-            let blur_missing = bar_needs_backdrop_host(cfg) && bar.rounded_backdrop.is_none();
-            let eff_tint = if blur_missing {
+            let remote_fallback = bar.remote_compat_active
+                && matches!(cfg.material, BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic);
+            let blur_missing =
+                bar_needs_backdrop_host_for_bar(bar, cfg) && bar.rounded_backdrop.is_none();
+            let mut eff_tint = if blur_missing {
                 pal.bar_tint.with_alpha(0.94)
+            } else if remote_fallback {
+                pal.bar_tint.with_alpha(pal.bar_tint.a.max(0.72))
             } else {
                 pal.bar_tint
             };
+            if max_min_alpha > 0.0 {
+                eff_tint.a = eff_tint.a.max(max_min_alpha);
+            }
             let eff_mat = if blur_missing {
                 BackdropMaterial::Solid
+            } else if remote_fallback {
+                BackdropMaterial::Mica
             } else {
                 cfg.material
             };
@@ -190,8 +207,8 @@ impl TaskbarManager {
             const CTRL_INSET_V: f32 = 5.0;
             let ctrl_h = (bar_h - CTRL_INSET_V * 2.0).max(20.0);
             let ctrl_y = bar_top + CTRL_INSET_V;
-            let ctrl_r = compute_dock_plate_radius(
-                cfg.bar_style,
+                let ctrl_r = compute_dock_plate_radius(
+                eff_bar_style,
                 cfg.dock_corner_radius,
                 bar_h,
                 CTRL_INSET_V,
@@ -218,7 +235,7 @@ impl TaskbarManager {
                 ctrl_r,
             )
         };
-        let bar_style_now = cfg.bar_style;
+        let bar_style_now = eff_bar_style;
         let surface_strip: Option<[f32; crate::render::LIVE_BAR_LUMA_COLS]> =
             if eff_mat_for_plate == BackdropMaterial::Solid {
                 None
@@ -331,12 +348,25 @@ impl TaskbarManager {
             bar.surface.begin_draw(sc);
             let dc = &bar.surface.dc;
 
-            let blur_missing = bar_needs_backdrop_host(cfg) && bar.rounded_backdrop.is_none();
-            let (eff_tint, eff_material) = if blur_missing {
+            let remote_fallback = bar.remote_compat_active
+                && matches!(cfg.material, BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic);
+            let blur_missing =
+                bar_needs_backdrop_host_for_bar(bar, cfg) && bar.rounded_backdrop.is_none();
+            let (mut eff_tint, eff_material) = if blur_missing {
                 (pal.bar_tint.with_alpha(0.94), BackdropMaterial::Solid)
+            } else if remote_fallback {
+                let mat = if bar.mica_wallpaper.is_some() {
+                    BackdropMaterial::Mica
+                } else {
+                    BackdropMaterial::Solid
+                };
+                (pal.bar_tint.with_alpha(pal.bar_tint.a.max(0.72)), mat)
             } else {
                 (pal.bar_tint, cfg.material)
             };
+            if max_min_alpha > 0.0 {
+                eff_tint.a = eff_tint.a.max(max_min_alpha);
+            }
 
             if is_dock {
                 let radius = cfg.dock_corner_radius.min(bar_h * 0.5);
@@ -1010,7 +1040,9 @@ impl TaskbarManager {
                         let gx = rx + ins_idx as f32 * (tw + tgap);
                         let gy = bar_top + 5.0;
                         let gh = (bar_h - 10.0).max(20.0);
-                        let slot_fill = if dark_mode {
+                        let inc_ink = ink_for(gx, tw);
+                        let inc_pal = pal_with_ink(inc_ink);
+                        let slot_fill = if inc_ink.dark_backdrop {
                             Rgba::new(255, 255, 255, 0.08)
                         } else {
                             Rgba::new(0, 0, 0, 0.05)
@@ -1023,7 +1055,7 @@ impl TaskbarManager {
                             gh - 1.0,
                             (ctrl_r - 0.5).max(0.0),
                             1.0,
-                            pal.accent.with_alpha(0.32),
+                            inc_pal.accent.with_alpha(0.32),
                         );
                         let g_dst = D2D_RECT_F {
                             left: gx + (tw - 16.0) * 0.5,
@@ -1036,8 +1068,8 @@ impl TaskbarManager {
                             engine,
                             tray_bitmaps,
                             inc_entry,
-                            dark_mode,
-                            &pal,
+                            inc_ink.dark_backdrop,
+                            &inc_pal,
                             g_dst,
                             0.42,
                         );
@@ -1055,13 +1087,15 @@ impl TaskbarManager {
                         }) {
                             icon_protrusions.push(r);
                         }
+                        let drag_ink = ink_for(fcx - isz * 0.5, isz);
+                        let drag_pal = pal_with_ink(drag_ink);
                         draw_tray_icon_or_fallback(
                             dc,
                             engine,
                             tray_bitmaps,
                             inc_entry,
-                            dark_mode,
-                            &pal,
+                            drag_ink.dark_backdrop,
+                            &drag_pal,
                             dst,
                         );
                     }
@@ -1126,7 +1160,12 @@ impl TaskbarManager {
                 let open_t = bar.control_anim.tray_chevron_open.value.clamp(0.0, 1.0);
                 let angle_deg = tray_chevron_angle_deg(expand_downward, open_t);
                 let chev_col = if any_over_tray_attention {
-                    Rgba::new(251, 146, 60, 1.0)
+                    let a = if tray_effect == TrayNotificationEffect::Breathe {
+                        attention.opacity
+                    } else {
+                        0.72 + 0.28 * attention.pulse
+                    };
+                    Rgba::new(251, 146, 60, a)
                 } else {
                     Rgba::lerp(chev_ink.text_primary, chev_ink.accent, open_t)
                 };
@@ -1684,7 +1723,7 @@ impl TaskbarManager {
             let slot_plate = plate_style_for(plate_x, plate_w);
             let slot_ink = ink_for(plate_x, plate_w);
             let dock_plate_r = compute_dock_plate_radius(
-                cfg.bar_style,
+                eff_bar_style,
                 cfg.dock_corner_radius,
                 bar_h,
                 4.0,
@@ -1696,6 +1735,7 @@ impl TaskbarManager {
             let alert_active = !entry.any_active && (entry.any_flashing || self.app_attention.contains(&entry.key));
             let attention = AttentionFrame::for_taskbar(
                 icon_effect,
+                alert_style,
                 motion,
                 alert_active,
                 slot_ink.dark_backdrop,
@@ -1726,6 +1766,18 @@ impl TaskbarManager {
                 );
             }
 
+            if let Some(glow) = attention.glow_color {
+                draw_taskbar_attention_glow_horizontal(
+                    dc,
+                    plate_x,
+                    plate_y,
+                    plate_w,
+                    plate_h,
+                    slot_plate_r,
+                    expand_downward,
+                    glow,
+                );
+            }
             if attention.plate_fill.a > 0.0 {
                 bar.surface.fast_fill_round_rect(plate_x, plate_y, plate_w, plate_h, slot_plate_r, attention.plate_fill);
             }
@@ -1751,6 +1803,10 @@ impl TaskbarManager {
                     .min(clip_r);
                 let mut elem_t = plate_y.min(icon_cy - draw_h * 0.5);
                 let mut elem_b = (plate_y + plate_h).max(icon_cy + draw_h * 0.5);
+                if attention.badge_color.is_some() {
+                    elem_r = (elem_r + 3.0).min(clip_r);
+                    elem_t -= 3.0;
+                }
                 let slot_protrudes = if expand_downward {
                     (slot.hit_rect.bottom as f32) > bar_top + bar_h + 0.5
                 } else {
@@ -1774,7 +1830,7 @@ impl TaskbarManager {
                     }
                 }
             }
-            if let Some(bmp) = icons.get_or_enqueue_for_generation(
+            let (badge_right, badge_top) = if let Some(bmp) = icons.get_or_enqueue_for_generation(
                 generation,
                 &entry.key,
                 &entry.icon_source,
@@ -1805,6 +1861,7 @@ impl TaskbarManager {
                     && hb_lift.abs() < 1e-3;
                 let dst = app_icon_draw_rect_ex(cx, icon_cy, draw_w, draw_h, scale, at_rest);
                 draw_bitmap_alpha(dc, &bmp, dst, attention.opacity);
+                (dst.right, dst.top)
             } else {
                 bar.surface.fast_fill_round_rect(
                     cx - draw_w * 0.45,
@@ -1814,14 +1871,26 @@ impl TaskbarManager {
                     6.0,
                     pal.card_active.with_alpha(pal.card_active.a * attention.opacity),
                 );
+                (cx + draw_w * 0.45, icon_cy - draw_h * 0.45)
+            };
+            if let Some(badge_col) = attention.badge_color {
+                draw_taskbar_attention_badge(
+                    dc,
+                    badge_right,
+                    badge_top,
+                    draw_sz,
+                    badge_col,
+                    slot_ink.dark_backdrop,
+                    attention.pulse,
+                );
             }
 
             if entry.is_running() {
                 let alert_pill = (!entry.any_active).then_some(attention.pill_color).flatten();
                 if is_dock {
-                    // Atrium-style minimal circular / compact pill running indicator cleanly inset from the curved Dock rim
-                    let dot_y = if expand_downward { bar_top + 2.4 } else { bar_top + bar_h - 5.2 } + lift_dy * 0.25;
-                    let dot_h = 3.4;
+                    // Atrium-style minimal circular / compact pill running indicator cleanly inset inside the plate
+                    let dot_y = if expand_downward { bar_top + 3.8 } else { bar_top + bar_h - 6.8 } + lift_dy * 0.25;
+                    let dot_h = 3.0;
                     let dot_col = if let Some(col) = alert_pill {
                         col
                     } else if entry.any_active {
@@ -1832,7 +1901,7 @@ impl TaskbarManager {
                         Rgba::new(0, 0, 0, 0.46)
                     };
                     if !entry.any_active && multi_win && alert_pill.is_none() {
-                        let ds = 3.2;
+                        let ds = 3.0;
                         let gap = 2.4;
                         bar.surface.fast_fill_round_rect(cx - ds - gap * 0.5, dot_y, ds, ds, ds * 0.5, dot_col);
                         bar.surface.fast_fill_round_rect(cx + gap * 0.5, dot_y, ds, ds, ds * 0.5, dot_col);
@@ -1853,13 +1922,13 @@ impl TaskbarManager {
                     } else {
                         slot_ink.text_secondary.with_alpha(if multi_win { 0.72 } else { 0.68 })
                     };
-                    let rest_pill_y = if expand_downward { bar_top + 2.5 } else { bar_top + bar_h - 5.0 };
+                    let rest_pill_y = if expand_downward { bar_top + 4.5 } else { bar_top + bar_h - 7.0 };
                     let pill_y = rest_pill_y + lift_dy * 0.35;
                     if !entry.any_active && multi_win && alert_pill.is_none() {
                         bar.surface
-                            .fast_fill_round_rect(cx - 6.0 * zoom_ratio, pill_y, 7.0 * zoom_ratio, 3.0, 1.5, pill_col);
+                            .fast_fill_round_rect(cx - 6.0 * zoom_ratio, pill_y, 7.0 * zoom_ratio, 2.5, 1.25, pill_col);
                         bar.surface
-                            .fast_fill_round_rect(cx + 3.0 * zoom_ratio, pill_y, 3.0 * zoom_ratio, 3.0, 1.5, pill_col);
+                            .fast_fill_round_rect(cx + 3.0 * zoom_ratio, pill_y, 3.0 * zoom_ratio, 2.5, 1.25, pill_col);
                     } else {
                         let pill_w = if entry.any_active || alert_pill.is_some() {
                             if multi_win { 18.0 } else { 16.0 }
@@ -1867,7 +1936,7 @@ impl TaskbarManager {
                             6.0
                         } * zoom_ratio;
                         bar.surface
-                            .fast_fill_round_rect(cx - pill_w * 0.5, pill_y, pill_w, 3.0, 1.5, pill_col);
+                            .fast_fill_round_rect(cx - pill_w * 0.5, pill_y, pill_w, 2.5, 1.25, pill_col);
                     }
                 }
             }
@@ -1917,11 +1986,24 @@ impl TaskbarManager {
                 && (any_over_flashing || over_slice.iter().any(|entry| self.app_attention.contains(&entry.key)));
             let attention = AttentionFrame::for_taskbar(
                 icon_effect,
+                alert_style,
                 overflow_motion,
                 over_alert,
                 ov_ink.dark_backdrop,
                 anims_enabled,
             );
+            if let Some(glow) = attention.glow_color {
+                draw_taskbar_attention_glow_horizontal(
+                    dc,
+                    ob_x,
+                    ctrl_y,
+                    ob_w,
+                    ctrl_h,
+                    ctrl_r,
+                    expand_downward,
+                    glow,
+                );
+            }
             if attention.plate_fill.a > 0.0 {
                 bar.surface.fast_fill_round_rect(ob_x, ctrl_y, ob_w, ctrl_h, ctrl_r, attention.plate_fill);
             }
@@ -1945,12 +2027,23 @@ impl TaskbarManager {
                 ctrl_h,
                 if app_overflow_open_here || any_over_active { ov_ink.accent } else { ov_ink.text_primary },
             );
+            if let Some(badge_col) = attention.badge_color {
+                draw_taskbar_attention_badge(
+                    dc,
+                    ob_x + ob_w - 5.0,
+                    ctrl_y + 4.0,
+                    22.0,
+                    badge_col,
+                    ov_ink.dark_backdrop,
+                    attention.pulse,
+                );
+            }
             if let Some(alert_col) = (!any_over_active).then_some(attention.pill_color).flatten() {
-                let pill_y = if expand_downward { bar_top + 2.5 } else { bar_top + bar_h - 5.0 };
-                bar.surface.fast_fill_round_rect(ob_x + (ob_w - 12.0) * 0.5, pill_y, 12.0, 3.0, 1.5, alert_col);
+                let pill_y = if expand_downward { ctrl_y + 1.5 } else { ctrl_y + ctrl_h - 4.0 };
+                bar.surface.fast_fill_round_rect(ob_x + (ob_w - 12.0) * 0.5, pill_y, 12.0, 2.5, 1.25, alert_col);
             } else if any_over_active {
-                let pill_y = if expand_downward { bar_top + 2.5 } else { bar_top + bar_h - 5.0 };
-                bar.surface.fast_fill_round_rect(ob_x + (ob_w - 12.0) * 0.5, pill_y, 12.0, 3.0, 1.5, ov_ink.accent);
+                let pill_y = if expand_downward { ctrl_y + 1.5 } else { ctrl_y + ctrl_h - 4.0 };
+                bar.surface.fast_fill_round_rect(ob_x + (ob_w - 12.0) * 0.5, pill_y, 12.0, 2.5, 1.25, ov_ink.accent);
             }
         } else {
             bar.app_overflow_rect = HitRect::new(0.0, 0.0, 0.0, 0.0);
@@ -2137,6 +2230,15 @@ impl TaskbarManager {
                     if sys.battery.present {
                         tip.push_str(&format!(" · {}%", sys.battery.percent));
                     }
+                    if !sys.peripherals.is_empty() {
+                        for dev in sys.peripherals.iter().take(2) {
+                            let chg = if dev.charging { "⚡" } else { "" };
+                            tip.push_str(&format!(" · {} {}%{}", dev.name, dev.battery_percent, chg));
+                        }
+                        if sys.peripherals.len() > 2 {
+                            tip.push_str(&format!(" +{}", sys.peripherals.len() - 2));
+                        }
+                    }
                     Some((bar.qs_capsule_rect, tip))
                 }
                 Some(BarControlKind::Clock) => {
@@ -2269,13 +2371,18 @@ impl TaskbarManager {
     if let Some((bx, by, bw, bh, tl, tw)) = proxy_geom {
         let (al, ar) = proxy_apps_px.unwrap_or((84, (tl - 180).max(124)));
         if let Some(proxy) = &self.tray_proxy {
-            let next_placement = (proxy_bar_rc, self.cfg.bar_edge, proxy_chevron_rc, self.cfg.auto_hide);
+            let next_placement = (
+                proxy_bar_rc,
+                self.cfg.bar_edge,
+                proxy_chevron_rc,
+                self.cfg.is_auto_hide_active(),
+            );
             if self.last_proxy_placement != Some(next_placement) {
                 proxy.update_bar_placement(
                     proxy_bar_rc,
                     self.cfg.bar_edge,
                     proxy_chevron_rc,
-                    self.cfg.auto_hide,
+                    self.cfg.is_auto_hide_active(),
                 );
                 self.last_proxy_placement = Some(next_placement);
             }

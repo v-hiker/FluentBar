@@ -5,11 +5,13 @@ pub mod context_menu;
 pub mod ime_switcher;
 pub mod launcher;
 pub mod monitor_panel;
+pub mod notif_banner;
 pub mod notifications;
 pub mod quick_settings;
 mod search_edit;
 pub mod start_menu;
 pub mod task_view;
+pub(crate) mod ui;
 pub(crate) mod win_x;
 
 use std::time::Instant;
@@ -45,10 +47,9 @@ use crate::native::{to_wide, MonitorDesc};
 use crate::native::text_input::Utf16Input;
 use crate::render::motion::Spring;
 use crate::render::{
-    fill_round_rect, stroke_round_rect, DCompSurface, HitRect, PopupBackdrop, RenderEngine, Rgba,
-    ThemePalette,
+    DCompSurface, HitRect, PopupBackdrop, RenderEngine, Rgba, ThemePalette,
 };
-use crate::services::indexer::{eval_math, IndexStore, SearchEntry};
+use crate::services::indexer::{eval_calc_or_unit, IndexStore, SearchEntry};
 use search_edit::{DeferredHostPlacement, SearchEdit};
 
 pub(super) fn draw_fluent_search_box(
@@ -60,52 +61,7 @@ pub(super) fn draw_fluent_search_box(
     hovered: bool,
     pal: &ThemePalette,
 ) -> Rgba {
-    let bg = match (focused, hovered, dark) {
-        (true, _, true) => Rgba::new(28, 32, 40, 0.92),
-        (true, _, false) => Rgba::new(255, 255, 255, 0.96),
-        (false, true, true) => Rgba::new(255, 255, 255, 0.08),
-        (false, true, false) => Rgba::new(255, 255, 255, 0.78),
-        (false, false, true) => Rgba::new(255, 255, 255, 0.055),
-        (false, false, false) => Rgba::new(255, 255, 255, 0.66),
-    };
-    let bg = Rgba::lerp(pal.flyout_tint, bg, bg.a).with_alpha(1.0);
-    fill_round_rect(dc, rect.x, rect.y, rect.w, rect.h, radius, bg);
-
-    let border = match (focused, hovered, dark) {
-        (true, _, _) => pal.accent.with_alpha(if hovered { 0.72 } else { 0.55 }),
-        (false, true, true) => Rgba::new(255, 255, 255, 0.28),
-        (false, true, false) => Rgba::new(0, 0, 0, 0.22),
-        (false, false, _) => pal.border,
-    };
-    stroke_round_rect(
-        dc,
-        rect.x + 0.5,
-        rect.y + 0.5,
-        rect.w - 1.0,
-        rect.h - 1.0,
-        (radius - 0.5).max(0.0),
-        1.0,
-        border,
-    );
-
-    if focused || hovered {
-        let bar_inset = radius.min(rect.w * 0.25).max(8.0);
-        let accent = if focused {
-            pal.accent
-        } else {
-            pal.accent.with_alpha((pal.accent.a * 0.45).clamp(0.1, 1.0))
-        };
-        fill_round_rect(
-            dc,
-            rect.x + bar_inset,
-            rect.y + rect.h - 2.0,
-            (rect.w - bar_inset * 2.0).max(8.0),
-            2.0,
-            1.0,
-            accent,
-        );
-    }
-    bg
+    ui::draw_search_box(dc, rect, radius, dark, focused, hovered, pal)
 }
 
 #[allow(dead_code, reason = "entry point for application-wide flyout visibility tracking")]
@@ -129,8 +85,8 @@ impl<const LIMIT: usize> CachedSearch<LIMIT> {
         if self.generation == Some(index.generation) && self.query == query {
             return;
         }
-        self.entries = index.search(query, LIMIT);
-        self.calculation = eval_math(query).map(|v| v.to_string());
+        self.entries = index.search_with_live_sources(query, LIMIT);
+        self.calculation = eval_calc_or_unit(query);
         query.clone_into(&mut self.query);
         self.generation = Some(index.generation);
     }
@@ -263,6 +219,7 @@ pub struct PopupHost {
     vsync_driven: bool,
     pub(crate) pop_timer_armed: std::cell::Cell<bool>,
     backdrop: PopupBackdrop,
+    sampled_backdrop_luma: Option<f32>,
     last_placed_rect: Option<(i32, i32, i32, i32)>,
     recover_retries: u8,
     refresh_timer_ms: Option<u32>,
@@ -385,6 +342,7 @@ impl PopupHost {
                 vsync_driven: false,
                 pop_timer_armed: std::cell::Cell::new(false),
                 backdrop: PopupBackdrop::new(),
+                sampled_backdrop_luma: None,
                 last_placed_rect: None,
                 recover_retries: 0,
                 refresh_timer_ms: None,
@@ -438,20 +396,48 @@ impl PopupHost {
         let pad_y = (((wa_h_px as f32 / 6.0).clamp(0.0, 10.0 * self.scale)).round() as i32)
             .min((wa_h_px - h).max(0) / 2);
 
-        let x = if center_x {
-            (anchor.x - w / 2).clamp(wa.left + pad_x, (wa.right - w - pad_x).max(wa.left + pad_x))
-        } else {
-            (anchor.x - w - pad_x).clamp(wa.left + pad_x, (wa.right - w - pad_x).max(wa.left + pad_x))
-        };
-
-        let y = match edge {
+        let (x, y) = match edge {
             BarEdge::Top => {
                 self.slide_dir = -1.0;
-                (anchor.y + pad_y).clamp(wa.top + pad_y, (wa.bottom - h - pad_y).max(wa.top + pad_y))
+                let px = if center_x {
+                    (anchor.x - w / 2).clamp(wa.left + pad_x, (wa.right - w - pad_x).max(wa.left + pad_x))
+                } else {
+                    (anchor.x - w - pad_x).clamp(wa.left + pad_x, (wa.right - w - pad_x).max(wa.left + pad_x))
+                };
+                let py = (anchor.y + pad_y).clamp(wa.top + pad_y, (wa.bottom - h - pad_y).max(wa.top + pad_y));
+                (px, py)
             }
             BarEdge::Bottom => {
                 self.slide_dir = 1.0;
-                (anchor.y - h - pad_y).clamp(wa.top + pad_y, (wa.bottom - h - pad_y).max(wa.top + pad_y))
+                let px = if center_x {
+                    (anchor.x - w / 2).clamp(wa.left + pad_x, (wa.right - w - pad_x).max(wa.left + pad_x))
+                } else {
+                    (anchor.x - w - pad_x).clamp(wa.left + pad_x, (wa.right - w - pad_x).max(wa.left + pad_x))
+                };
+                let py = (anchor.y - h - pad_y).clamp(wa.top + pad_y, (wa.bottom - h - pad_y).max(wa.top + pad_y));
+                (px, py)
+            }
+            BarEdge::Left => {
+                self.slide_dir = 0.0;
+                let px = (anchor.x + pad_x).clamp(wa.left + pad_x, (wa.right - w - pad_x).max(wa.left + pad_x));
+                let py = if center_x {
+                    anchor.y - h / 2
+                } else {
+                    anchor.y - h
+                }
+                .clamp(wa.top + pad_y, (wa.bottom - h - pad_y).max(wa.top + pad_y));
+                (px, py)
+            }
+            BarEdge::Right => {
+                self.slide_dir = 0.0;
+                let px = (anchor.x - w - pad_x).clamp(wa.left + pad_x, (wa.right - w - pad_x).max(wa.left + pad_x));
+                let py = if center_x {
+                    anchor.y - h / 2
+                } else {
+                    anchor.y - h
+                }
+                .clamp(wa.top + pad_y, (wa.bottom - h - pad_y).max(wa.top + pad_y));
+                (px, py)
             }
         };
         self.x = x;
@@ -475,7 +461,31 @@ impl PopupHost {
                 );
             }
         }
+        self.refresh_backdrop_luma_if_hidden(cfg);
         self.sync_material(cfg);
+    }
+
+    fn refresh_backdrop_luma_if_hidden(&mut self, cfg: &Config) {
+        if self.visible {
+            return;
+        }
+        if matches!(
+            cfg.effective_flyout_material(),
+            BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic
+        ) {
+            self.sampled_backdrop_luma =
+                crate::render::sample_live_rect_luma(self.x, self.y, self.width, self.height);
+        } else {
+            self.sampled_backdrop_luma = None;
+        }
+    }
+
+    pub fn effective_dark(&self, cfg: &Config) -> bool {
+        crate::render::resolve_flyout_dark_mode(cfg, self.sampled_backdrop_luma)
+    }
+
+    pub fn flyout_palette(&self, cfg: &Config) -> ThemePalette {
+        ThemePalette::for_flyout_with_dark(cfg, self.effective_dark(cfg))
     }
 
     pub(crate) fn warm_backdrop(&mut self, w_log: i32, h_log: i32, mon: &MonitorDesc, cfg: &Config) {
@@ -501,8 +511,15 @@ impl PopupHost {
     }
 
     pub fn sync_material(&mut self, cfg: &Config) {
-        self.backdrop
-            .sync(self.hwnd, cfg, self.width, self.height, self.scale, true);
+        self.backdrop.sync_with_dark(
+            self.hwnd,
+            cfg,
+            self.effective_dark(cfg),
+            self.width,
+            self.height,
+            self.scale,
+            true,
+        );
     }
 
     pub fn draw_surface(
@@ -582,6 +599,7 @@ impl PopupHost {
                 (*ptr).scale = self.scale;
             }
         }
+        self.refresh_backdrop_luma_if_hidden(cfg);
         self.sync_material(cfg);
     }
 
@@ -658,6 +676,7 @@ impl PopupHost {
                 (*ptr).scale = self.scale;
             }
         }
+        self.refresh_backdrop_luma_if_hidden(cfg);
         self.sync_material(cfg);
         true
     }
@@ -1072,7 +1091,7 @@ impl PopupHost {
         }
         let s = self.pop_spring.value.clamp(0.975, 1.0);
         let progress = ((1.0 - s) / 0.025).clamp(0.0, 1.0);
-        let dy = progress * 6.0 * self.scale * self.slide_dir;
+        let dy = progress * 8.0 * self.scale * self.slide_dir;
         let py = if self.slide_dir >= 0.0 { 1.0 } else { 0.0 };
         self.surface.set_visual_transform_anchored(s, self.anchor_rel_x, py, 0.0, dy);
         self.backdrop
@@ -1175,6 +1194,7 @@ impl PopupHost {
         self.recover_retries = 0;
         self.pending_show = None;
         self.pending_search_text = None;
+        self.sampled_backdrop_luma = None;
         if self.visible {
             self.visible = false;
             self.last_placed_rect = None;

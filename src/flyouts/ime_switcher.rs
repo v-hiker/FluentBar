@@ -11,10 +11,9 @@ use crate::native::MonitorDesc;
 use crate::render::motion::Spring;
 use crate::render::{
     draw_bitmap, draw_text, fill_rect, fill_round_rect, stroke_round_rect, HitRect, RenderEngine,
-    ThemePalette,
 };
 use crate::taskbar::ime::{
-    enumerate_all_installed_ime_profiles_ordered, enumerate_enabled_ime_profiles_ordered,
+    enumerate_all_installed_ime_profiles_ordered, enumerate_win_space_ime_profiles_ordered,
     ime_lang_badge, ime_lang_label, ImeIconCache, ImeProfileInfo,
 };
 
@@ -27,6 +26,22 @@ pub fn step_ime_switcher_index(current: usize, len: usize, backward: bool) -> us
         (cur + len - 1) % len
     } else {
         (cur + 1) % len
+    }
+}
+
+pub fn initial_ime_switcher_index(active_idx: Option<usize>, len: usize, backward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    match active_idx {
+        Some(cur) => step_ime_switcher_index(cur, len, backward),
+        None => {
+            if backward {
+                len - 1
+            } else {
+                0
+            }
+        }
     }
 }
 
@@ -81,14 +96,13 @@ impl ImeSwitcherFlyout {
         let wa = mon.work_area();
         let sc = mon.scale().max(1.0);
         let pad_x = (12.0 * sc).round() as i32;
-        let y = match cfg.bar_edge {
-            BarEdge::Top => wa.top + (6.0 * sc).round() as i32,
-            BarEdge::Bottom => wa.bottom - (6.0 * sc).round() as i32,
+        let (x, y) = match cfg.bar_edge {
+            BarEdge::Top => (wa.right - pad_x, wa.top + (6.0 * sc).round() as i32),
+            BarEdge::Bottom => (wa.right - pad_x, wa.bottom - (6.0 * sc).round() as i32),
+            BarEdge::Left => (wa.left + pad_x, wa.bottom - (6.0 * sc).round() as i32),
+            BarEdge::Right => (wa.right - pad_x, wa.bottom - (6.0 * sc).round() as i32),
         };
-        POINT {
-            x: wa.right - pad_x,
-            y,
-        }
+        POINT { x, y }
     }
 
     fn ensure_selected_visible(&mut self, list_h: f32) {
@@ -151,7 +165,10 @@ impl ImeSwitcherFlyout {
         self.last_mon = Some(mon.clone());
         if !self.host.visible {
             self.host.begin_show_round();
-            let mut list = enumerate_enabled_ime_profiles_ordered(&cfg.ime_order);
+            let mut list = enumerate_win_space_ime_profiles_ordered(
+                &cfg.ime_order,
+                &cfg.ime_hidden_in_win_space,
+            );
             if list.is_empty() {
                 list = enumerate_all_installed_ime_profiles_ordered(&cfg.ime_order);
                 if list.len() > 1 {
@@ -159,15 +176,13 @@ impl ImeSwitcherFlyout {
                 }
             }
             self.profiles = list;
-            let active_idx = self
-                .profiles
-                .iter()
-                .position(|p| p.is_active)
-                .unwrap_or(0);
-            self.selected_idx = step_ime_switcher_index(active_idx, self.profiles.len(), backward);
+            let active_idx = self.profiles.iter().position(|p| p.is_active);
+            self.selected_idx =
+                initial_ime_switcher_index(active_idx, self.profiles.len(), backward);
             self.hovered_idx = None;
             self.scroll_y = 0.0;
-            self.sel_spring.snap(active_idx as f32);
+            self.sel_spring
+                .snap(active_idx.unwrap_or(self.selected_idx) as f32);
             self.sel_spring.set_target(self.selected_idx as f32);
             self.last_sel_tick = Instant::now();
 
@@ -352,7 +367,7 @@ impl ImeSwitcherFlyout {
         }
         let wf = (self.host.width as f32 / self.host.scale.max(1.0)).max(200.0);
         let hf = (self.host.height as f32 / self.host.scale.max(1.0)).max(120.0);
-        let pal = ThemePalette::for_flyout(cfg);
+        let pal = self.host.flyout_palette(cfg);
         let lang = Lang::resolve(cfg.language);
         let zh_ui = lang == Lang::ZhCn;
 
@@ -386,8 +401,8 @@ impl ImeSwitcherFlyout {
         );
         let pill_w = 78.0f32;
         let pill_x = wf - pill_w - 12.0;
-        fill_round_rect(dc, pill_x, 11.0, pill_w, 20.0, 5.0, pal.card_bg);
-        stroke_round_rect(dc, pill_x + 0.5, 11.5, pill_w - 1.0, 19.0, 5.0, 1.0, pal.border);
+        fill_round_rect(dc, pill_x, 11.0, pill_w, 20.0, 6.5, pal.card_bg);
+        stroke_round_rect(dc, pill_x + 0.5, 11.5, pill_w - 1.0, 19.0, 6.5, 1.0, pal.border);
         draw_text(
             dc,
             "Win+Space",
@@ -417,16 +432,17 @@ impl ImeSwitcherFlyout {
         if !self.profiles.is_empty() {
             let hl_y = list_top + self.sel_spring.value * 54.0 + 3.0 - self.scroll_y;
             let hl_r = HitRect::new(10.0, hl_y, wf - 20.0, 48.0);
-            fill_round_rect(dc, hl_r.x, hl_r.y, hl_r.w, hl_r.h, 8.0, pal.card_active);
+            let (hl_bg, hl_bd) = crate::flyouts::ui::selection_surface(&pal, self.host.effective_dark(cfg), false);
+            fill_round_rect(dc, hl_r.x, hl_r.y, hl_r.w, hl_r.h, crate::flyouts::ui::RADIUS_CONTROL, hl_bg);
             stroke_round_rect(
                 dc,
                 hl_r.x + 0.5,
                 hl_r.y + 0.5,
                 hl_r.w - 1.0,
                 hl_r.h - 1.0,
-                8.0,
+                crate::flyouts::ui::RADIUS_CONTROL,
                 1.0,
-                pal.accent.with_alpha(0.55),
+                hl_bd,
             );
             fill_round_rect(dc, hl_r.x + 4.0, hl_r.y + 12.0, 3.0, 24.0, 1.5, pal.accent);
         }
@@ -527,7 +543,7 @@ impl ImeSwitcherFlyout {
 
 #[cfg(test)]
 mod tests {
-    use super::step_ime_switcher_index;
+    use super::{initial_ime_switcher_index, step_ime_switcher_index};
 
     #[test]
     fn step_ime_switcher_wraps_forward_and_backward() {
@@ -538,5 +554,14 @@ mod tests {
         assert_eq!(step_ime_switcher_index(2, 3, false), 0);
         assert_eq!(step_ime_switcher_index(0, 3, true), 2);
         assert_eq!(step_ime_switcher_index(1, 3, true), 0);
+    }
+
+    #[test]
+    fn initial_ime_switcher_index_handles_hidden_active_profile() {
+        assert_eq!(initial_ime_switcher_index(None, 0, false), 0);
+        assert_eq!(initial_ime_switcher_index(None, 3, false), 0);
+        assert_eq!(initial_ime_switcher_index(None, 3, true), 2);
+        assert_eq!(initial_ime_switcher_index(Some(0), 3, false), 1);
+        assert_eq!(initial_ime_switcher_index(Some(0), 3, true), 2);
     }
 }

@@ -7,6 +7,7 @@ mod input;
 mod lifecycle;
 mod popups;
 mod render;
+mod render_vertical;
 mod timers;
 mod wndproc;
 #[cfg(test)]
@@ -22,6 +23,7 @@ pub(crate) use geometry::{
     compute_magnified_app_menu_y, compute_right_tray_and_monitor_budget,
     is_cursor_outside_bar_interactive_area, should_allow_hover_bounce,
 };
+pub(crate) use chrome::{compute_app_slot_plate_rect, compute_control_plate_style};
 pub use wndproc::take_pending_handoff_quit;
 
 use activation::*;
@@ -72,8 +74,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    BackdropMaterial, BarEdge, BarStyle, Config, IconAlign, MiddleClickAction, MultiMonitorMode,
-    NotifBadgeStyle, NotificationIconEffect, TaskbarOverflowMode, TrayNotificationEffect,
+    AutoHideMode, BackdropMaterial, BarEdge, BarStyle, Config, IconAlign, MaximizedBarStyle,
+    MiddleClickAction, MultiMonitorMode, MultiWindowClickAction, NotifBadgeStyle,
+    NotificationIconEffect, TaskbarOverflowMode, TrayNotificationEffect,
 };
 use crate::flyouts::calendar::{lunar_day_label, lunar_full_string, solar_to_lunar};
 use crate::flyouts::context_menu::{
@@ -110,7 +113,11 @@ use crate::taskbar::ime::{
 };
 use crate::taskbar::plugins::{attached_drawings, native_attached_drawings, PluginHostManager};
 use super::native_order::{self, NativeAppOrder};
-use super::attention::{new_toasts, toast_clock, AttentionFrame, AttentionPulses, ToastAppMatch};
+use super::attention::{
+    draw_taskbar_attention_badge, draw_taskbar_attention_glow_horizontal,
+    draw_taskbar_attention_glow_vertical, new_toasts, toast_clock, AttentionFrame, AttentionPulses,
+    ToastAppMatch,
+};
 use crate::taskbar::thumbnail::{
     ThumbnailPopup, WM_APP_THUMB_ACTIVATE_WIN, WM_APP_THUMB_CLOSED_WIN, WM_APP_THUMB_MOUSE_LEAVE,
     WM_APP_THUMB_RCLICK,
@@ -162,6 +169,9 @@ const ATTENTION_WAKE_TIMER_ID: usize = 11;
 const DEVICE_RECOVERY_RETRY_TIMER_ID: usize = 12;
 const MAX_DEVICE_RECOVERY_RETRIES: u8 = 25;
 const DEVICE_RECOVERY_RETRY_MS: u32 = 600;
+const DEFERRED_REBUILD_COALESCE_TIMER_ID: usize = 13;
+const DEFERRED_REBUILD_COALESCE_MS: u32 = 70;
+const DEFERRED_REBUILD_MAX_COALESCE_MS: u64 = 220;
 const APP_SWITCH_SETTLE_TIME: Duration = Duration::from_millis(450);
 const DBT_DEVNODES_CHANGED: usize = 0x0007;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -187,7 +197,11 @@ const WM_APP_FS_STATE_HINT: u32 = WM_APP + 54;
 
 static FG_NOTIFY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static FS_HINT_PENDING: AtomicBool = AtomicBool::new(false);
-static TRACKED_FS_HWND: AtomicIsize = AtomicIsize::new(0);
+pub(super) static PENDING_TOPOLOGY_RECONCILE: AtomicBool = AtomicBool::new(false);
+pub(super) static PENDING_DWM_RECOVER: AtomicBool = AtomicBool::new(false);
+const MAX_TRACKED_FS_HWNDS: usize = 8;
+static TRACKED_FS_HWNDS: [AtomicIsize; MAX_TRACKED_FS_HWNDS] =
+    [const { AtomicIsize::new(0) }; MAX_TRACKED_FS_HWNDS];
 
 unsafe extern "system" fn fg_win_event_proc(
     _hook: HWINEVENTHOOK,
@@ -222,7 +236,9 @@ unsafe extern "system" fn fs_state_win_event_proc(
         EVENT_OBJECT_LOCATIONCHANGE => {
             !hwnd.0.is_null()
                 && (hwnd == GetForegroundWindow()
-                    || hwnd.0 as isize == TRACKED_FS_HWND.load(Ordering::Relaxed))
+                    || TRACKED_FS_HWNDS
+                        .iter()
+                        .any(|slot| slot.load(Ordering::Relaxed) == hwnd.0 as isize))
         }
         EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND => true,
         _ => false,
@@ -275,8 +291,11 @@ pub enum BarCommand {
         entry: Box<TaskbarEntry>,
         icon_screen_rect: RECT,
         shift: bool,
+        ctrl: bool,
         run_as_admin: bool,
         previous: Option<(isize, Instant)>,
+        bar_slot: Option<(usize, usize)>,
+        thumb_was_open: bool,
     },
     RefitMaximizedWorkarea,
     OpenTaskManager,
@@ -287,6 +306,12 @@ pub enum BarCommand {
     SyncSelfTray,
     ExplorerRestarted,
     SystemResumed,
+    FullscreenHookStateChanged(bool),
+    ImWindowFlashed {
+        hwnd: isize,
+        exe_name: String,
+        title: String,
+    },
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,11 +326,26 @@ pub struct OpenFlyoutFlags {
     pub ctx: bool,
     pub ime_switcher: bool,
     pub monitor_panel: bool,
+    pub monitor_handle: Option<isize>,
 }
 
 impl OpenFlyoutFlags {
     fn any_open(self) -> bool {
-        Self { clock_second_tick: false, ..self } != Self::default()
+        Self {
+            clock_second_tick: false,
+            monitor_handle: None,
+            ..self
+        } != Self::default()
+    }
+
+    pub(crate) fn any_open_on_monitor(self, mon_handle: isize) -> bool {
+        if !self.any_open() {
+            return false;
+        }
+        if self.task_view {
+            return true;
+        }
+        self.monitor_handle.is_none_or(|h| h == mon_handle)
     }
 }
 
@@ -360,6 +400,7 @@ struct BarViewState {
     cursor_local: Option<(f32, f32)>,
     mouse_leave_tracked: bool,
     thumb_click_suppressed: Option<String>,
+    thumb_open_on_lbutton_down: Option<String>,
     hovered_slot: Option<usize>,
     pressed_slot: Option<usize>,
     hovered_control: Option<BarControlKind>,
@@ -410,13 +451,19 @@ struct BarViewState {
     fullscreen_summoned_for: Option<isize>,
     fullscreen_detected_since: Option<Instant>,
     pre_hidden_for_fullscreen_until: Option<(isize, isize, Instant)>,
+    fullscreen_seam: FullscreenSeamCover,
     auto_hidden: bool,
     auto_hide_hover_since: Option<Instant>,
     auto_hide_leave_since: Option<Instant>,
     auto_hide_slide: Spring,
     auto_hiding_out: bool,
+    backdrop_slide_dx_px: i32,
     backdrop_slide_dy_px: i32,
     cached_fs_active: bool,
+    window_overlaps_bar: bool,
+    has_maximized_window: bool,
+    dynamic_maximized_snapped: bool,
+    remote_compat_active: bool,
     start_rect: HitRect,
     search_rect: HitRect,
     task_view_rect: HitRect,
@@ -542,6 +589,72 @@ pub(crate) fn should_schedule_device_recovery_retry(
     !rebuild_ok || engine_lost || engine_warp || bars_empty || !all_presented
 }
 
+pub(crate) fn device_recovery_retry_delay_ms(retries: u8) -> u32 {
+    match retries {
+        0 => 120,
+        1 => 240,
+        2 => 450,
+        _ => DEVICE_RECOVERY_RETRY_MS,
+    }
+}
+
+pub(crate) fn plan_deferred_rebuild_delay_ms(
+    requested_delay_ms: u32,
+    engine_lost: bool,
+    bars_empty: bool,
+    elapsed_since_first_ms: u64,
+) -> u32 {
+    if requested_delay_ms == 0
+        || engine_lost
+        || bars_empty
+        || elapsed_since_first_ms >= DEFERRED_REBUILD_MAX_COALESCE_MS
+    {
+        return 0;
+    }
+    let remaining = DEFERRED_REBUILD_MAX_COALESCE_MS - elapsed_since_first_ms;
+    requested_delay_ms.min(remaining as u32).max(1)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeferredRebuildPath {
+    LightRefreshInPlace,
+    RepositionInPlace,
+    FullRebuild,
+}
+
+pub(crate) fn decide_deferred_rebuild_path(
+    has_prebuilt_engine: bool,
+    forced_dwm: bool,
+    engine_lost: bool,
+    engine_warp: bool,
+    all_bars_healthy: bool,
+    expected: &[MonitorDesc],
+    current: &[MonitorDesc],
+) -> DeferredRebuildPath {
+    if has_prebuilt_engine
+        || forced_dwm
+        || engine_lost
+        || engine_warp
+        || !all_bars_healthy
+        || expected.is_empty()
+        || current.is_empty()
+    {
+        return DeferredRebuildPath::FullRebuild;
+    }
+    if !monitors_layout_differs(expected, current) {
+        return DeferredRebuildPath::LightRefreshInPlace;
+    }
+    if expected.len() == current.len()
+        && expected
+            .iter()
+            .zip(current)
+            .all(|(a, b)| a.handle == b.handle)
+    {
+        return DeferredRebuildPath::RepositionInPlace;
+    }
+    DeferredRebuildPath::FullRebuild
+}
+
 pub struct TaskbarManager {
     pub main_hwnd: HWND,
     engine: Arc<RenderEngine>,
@@ -555,6 +668,11 @@ pub struct TaskbarManager {
     native_order_requested_at: Instant,
     native_order_dirty: bool,
     live_windows: Vec<LiveWindow>,
+    window_order_seq: HashMap<isize, u64>,
+    next_window_order_seq: u64,
+    window_mru_seq: HashMap<isize, u64>,
+    next_window_mru_seq: u64,
+    multi_window_cycle_state: Option<(String, Vec<isize>)>,
     flashing: HashMap<isize, Instant>,
     app_attention: AttentionPulses,
     tray_attention: AttentionPulses,
@@ -611,10 +729,16 @@ pub struct TaskbarManager {
     last_host_anchor_check_at: Instant,
     last_fg_exe_check_at: Instant,
     last_native_enforce_check_at: Instant,
+    last_occupancy_check_at: Instant,
+    last_remote_check_at: Instant,
+    remote_compat_active: bool,
+    last_any_fullscreen_hidden: bool,
     cached_fg_exe: HashMap<usize, Option<String>>,
     last_sys_state: Arc<SystemState>,
     deferred_rebuild_pending: bool,
     deferred_rebuild_invalidate_wallpaper: bool,
+    deferred_rebuild_timer_armed: bool,
+    deferred_rebuild_first_queued_at: Option<Instant>,
     device_recovery_retries: u8,
     device_recovery_timer_armed: bool,
     pending_prebuilt_engine: Option<RenderEngine>,
@@ -648,6 +772,7 @@ pub struct TaskbarManager {
     window_list_refresh_queued: bool,
     last_app_switch_at: Option<Instant>,
     last_clock_second_key: (u16, u16, u16, u16, u16, u16),
+    last_im_flash_at: HashMap<isize, Instant>,
     cfg: Config,
 }
 
@@ -687,7 +812,9 @@ impl Drop for TaskbarManager {
             }
             self.fs_min_hook = 0;
         }
-        TRACKED_FS_HWND.store(0, Ordering::Relaxed);
+        for slot in &TRACKED_FS_HWNDS {
+            slot.store(0, Ordering::Relaxed);
+        }
         FS_HINT_PENDING.store(false, Ordering::Relaxed);
         if let Some(t) = &mut self.thumbnails {
             t.hide();

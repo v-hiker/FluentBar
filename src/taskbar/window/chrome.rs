@@ -284,6 +284,28 @@ pub(crate) fn compute_live_bar_sample_rect(
     dock_corner_radius: f32,
 ) -> Option<(i32, i32, i32, i32)> {
     let sc = scale.max(1.0);
+    if bar_edge.is_vertical() {
+        let inset_y = if bar_style == BarStyle::FloatingDock {
+            let bar_w_log = bar_w as f32 / sc;
+            let dock_r = dock_corner_radius.min(bar_w_log * 0.5);
+            (dock_r * 0.7 * sc).round() as i32
+        } else {
+            (2.0 * sc).round() as i32
+        };
+        let sy = bar_y + inset_y;
+        let sh = bar_h - inset_y * 2;
+        if sh < 16 || bar_w < 8 {
+            return None;
+        }
+        let outer_rim_px = (0.5 * sc).round().clamp(1.0, 2.0) as i32;
+        let strip_w = (1.2 * sc).round().clamp(1.0, 3.0) as i32;
+        let sx = if bar_edge == BarEdge::Left {
+            (bar_x + outer_rim_px).min(bar_x + bar_w - strip_w)
+        } else {
+            (bar_x + bar_w - outer_rim_px - strip_w).max(bar_x)
+        };
+        return Some((sx, sy, strip_w, sh));
+    }
     let inset_x = if bar_style == BarStyle::FloatingDock {
         let bar_h_log = bar_h as f32 / sc;
         let dock_r = dock_corner_radius.min(bar_h_log * 0.5);
@@ -334,10 +356,10 @@ pub(crate) fn compute_control_plate_style(
             if is_dock {
                 (
                     BarControlPlateStyle {
-                        hover_fill: Rgba::new(255, 255, 255, 0.16),
-                        hover_border: Rgba::new(255, 255, 255, 0.16),
-                        active_fill: Rgba::new(255, 255, 255, 0.24),
-                        active_border: Rgba::new(255, 255, 255, 0.24),
+                        hover_fill: Rgba::new(255, 255, 255, 0.09),
+                        hover_border: Rgba::new(255, 255, 255, 0.11),
+                        active_fill: Rgba::new(255, 255, 255, 0.145),
+                        active_border: Rgba::new(255, 255, 255, 0.17),
                     },
                     BarControlPlateStyle {
                         hover_fill: Rgba::new(255, 255, 255, 0.42),
@@ -349,10 +371,10 @@ pub(crate) fn compute_control_plate_style(
             } else {
                 (
                     BarControlPlateStyle {
-                        hover_fill: Rgba::new(255, 255, 255, 0.15),
-                        hover_border: Rgba::new(255, 255, 255, 0.20),
-                        active_fill: Rgba::new(255, 255, 255, 0.23),
-                        active_border: Rgba::new(255, 255, 255, 0.28),
+                        hover_fill: Rgba::new(255, 255, 255, 0.085),
+                        hover_border: Rgba::new(255, 255, 255, 0.11),
+                        active_fill: Rgba::new(255, 255, 255, 0.135),
+                        active_border: Rgba::new(255, 255, 255, 0.165),
                     },
                     BarControlPlateStyle {
                         hover_fill: Rgba::new(255, 255, 255, 0.50),
@@ -583,7 +605,7 @@ impl Default for BarControlAnimState {
             search_press: Spring::new(0.0, 0.13, 0.04),
             task_view_spread: Spring::new(0.0, 0.18, 0.10),
             task_view_press: Spring::new(0.0, 0.13, 0.04),
-            plate_levels: std::array::from_fn(|_| Spring::new(0.0, 0.15, 0.0)),
+            plate_levels: std::array::from_fn(|_| Spring::new(0.0, 0.14, 0.04)),
         }
     }
 }
@@ -749,21 +771,23 @@ pub(crate) fn compute_app_slot_plate_rect(
     neighbor_gap: f32,
 ) -> (f32, f32, f32, f32, f32) {
     let zoom_ratio = (draw_sz / rest_sz.max(16.0)).clamp(0.85, 2.2);
-    let rest_plate_w = (rest_sz + 10.0).max(28.0);
-    let rest_plate_h = (bar_h - 8.0).max(24.0);
+    let desired_plate_gap = 3.0f32.min(neighbor_gap * 0.45);
+    let safe_rest_pad_x = (neighbor_gap - desired_plate_gap).clamp(2.0, 10.0);
+    let rest_plate_w = (rest_sz + safe_rest_pad_x).max(24.0);
+    let rest_plate_h = (bar_h - 6.0).max(24.0);
     let rest_cy = bar_top + bar_h * 0.5;
     let lift_dy = plate_cy - rest_cy;
 
     let (plate_w, plate_y, plate_h, plate_r) = if zoom_ratio <= 1.001 {
-        let w = rest_plate_w.max(draw_sz + 8.0);
-        let h = rest_plate_h.max(draw_sz + 6.0);
-        (w, plate_cy - h * 0.5, h, 6.0)
+        let w = rest_plate_w;
+        let h = rest_plate_h.max(rest_sz + 6.0).min((bar_h - 4.0).max(24.0));
+        (w, plate_cy - h * 0.5, h, 7.0)
     } else {
-        let rest_pad_x = (rest_plate_w - rest_sz).max(8.0);
+        let rest_pad_x = (rest_plate_w - rest_sz).max(2.0);
         let zoom_t = ((zoom_ratio - 1.0) / 0.25).clamp(0.0, 1.0);
-        let safe_mag_pad_x = rest_pad_x.min((neighbor_gap * 0.88).max(4.0));
+        let safe_mag_pad_x = rest_pad_x.min((neighbor_gap * 0.88).max(2.0));
         let pad_x = rest_pad_x + (safe_mag_pad_x - rest_pad_x) * zoom_t;
-        let w = (draw_sz + pad_x).max(28.0);
+        let w = (draw_sz + pad_x).max(24.0);
 
         let rest_pad_y = (rest_plate_h - rest_sz).max(8.0);
         let pad_y = rest_pad_y + (zoom_ratio - 1.0).clamp(0.0, 1.2) * 3.0;
@@ -771,9 +795,9 @@ pub(crate) fn compute_app_slot_plate_rect(
         let mut top = plate_cy - half_h;
         let mut bot = plate_cy + half_h;
         if !expand_downward {
-            let max_bot = bar_top + bar_h - 4.0;
+            let max_bot = bar_top + bar_h - 3.0;
             if is_running && zoom_ratio > 1.05 {
-                let pill_y = bar_top + bar_h - 5.0 + lift_dy * 0.35;
+                let pill_y = bar_top + bar_h - 7.0 + lift_dy * 0.35;
                 bot = bot.max(pill_y + 3.5);
             }
             bot = bot.min(max_bot);
@@ -782,9 +806,9 @@ pub(crate) fn compute_app_slot_plate_rect(
                 .max(plate_cy + draw_sz * 0.5 + 3.0)
                 .min(bar_top + bar_h - 2.0);
         } else {
-            let min_top = bar_top + 4.0;
+            let min_top = bar_top + 3.0;
             if is_running && zoom_ratio > 1.05 {
-                let pill_y = bar_top + 2.5 + lift_dy * 0.35;
+                let pill_y = bar_top + 4.5 + lift_dy * 0.35;
                 top = top.min(pill_y - 1.5);
             }
             top = top.max(min_top);
@@ -794,7 +818,7 @@ pub(crate) fn compute_app_slot_plate_rect(
                 .max(bar_top + 2.0);
         }
         let h = (bot - top).max(24.0);
-        let r = (6.0 + (zoom_ratio - 1.0).clamp(0.0, 1.2) * 4.2).clamp(5.0, 11.0);
+        let r = (7.0 + (zoom_ratio - 1.0).clamp(0.0, 1.2) * 4.0).clamp(5.0, 11.0);
         (w, top, h, r)
     };
 
@@ -923,14 +947,14 @@ impl EdgeTriggerPreviewOverlay {
                 }
             }
             for (i, mon) in monitors.iter().enumerate() {
-                let x = mon.bounds.left;
-                let w = mon.width_px().max(1);
-                let y = match edge {
-                    BarEdge::Top => mon.bounds.top,
-                    BarEdge::Bottom => mon.bounds.bottom - px,
+                let (x, y, w, h) = match edge {
+                    BarEdge::Top => (mon.bounds.left, mon.bounds.top, mon.width_px().max(1), px),
+                    BarEdge::Bottom => (mon.bounds.left, mon.bounds.bottom - px, mon.width_px().max(1), px),
+                    BarEdge::Left => (mon.bounds.left, mon.bounds.top, px, mon.height_px().max(1)),
+                    BarEdge::Right => (mon.bounds.right - px, mon.bounds.top, px, mon.height_px().max(1)),
                 };
                 if i >= self.hwnds.len() {
-                    if let Ok(h) = CreateWindowExW(
+                    if let Ok(h_wnd) = CreateWindowExW(
                         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                         PCWSTR(cls.as_ptr()),
                         PCWSTR::null(),
@@ -938,20 +962,20 @@ impl EdgeTriggerPreviewOverlay {
                         x,
                         y,
                         w,
-                        px,
+                        h,
                         None,
                         None,
                         hinst,
                         None,
                     ) {
-                        let _ = SetLayeredWindowAttributes(h, windows::Win32::Foundation::COLORREF(0), 200, LWA_ALPHA);
-                        self.hwnds.push(h);
+                        let _ = SetLayeredWindowAttributes(h_wnd, windows::Win32::Foundation::COLORREF(0), 200, LWA_ALPHA);
+                        self.hwnds.push(h_wnd);
                     }
                 }
-                if let Some(&h) = self.hwnds.get(i) {
-                    SetWindowLongPtrW(h, GWLP_USERDATA, cref as isize);
-                    let _ = SetWindowPos(h, HWND_TOPMOST, x, y, w, px, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(h, None, true);
+                if let Some(&h_wnd) = self.hwnds.get(i) {
+                    SetWindowLongPtrW(h_wnd, GWLP_USERDATA, cref as isize);
+                    let _ = SetWindowPos(h_wnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(h_wnd, None, true);
                 }
             }
         }
@@ -969,6 +993,309 @@ impl EdgeTriggerPreviewOverlay {
 impl Drop for EdgeTriggerPreviewOverlay {
     fn drop(&mut self) {
         self.clear();
+    }
+}
+
+pub(crate) fn compute_fullscreen_bottom_seam_rect(fs_rc: RECT, mon_bounds: RECT) -> Option<RECT> {
+    if mon_bounds.right <= mon_bounds.left || mon_bounds.bottom <= mon_bounds.top {
+        return None;
+    }
+    if fs_rc.right <= fs_rc.left || fs_rc.bottom <= fs_rc.top {
+        return None;
+    }
+    if fs_rc.left > mon_bounds.left + 2
+        || fs_rc.top > mon_bounds.top + 2
+        || fs_rc.right < mon_bounds.right - 2
+    {
+        return None;
+    }
+    let gap_h = mon_bounds.bottom - fs_rc.bottom;
+    if !(1..=2).contains(&gap_h) {
+        return None;
+    }
+    let left = fs_rc.left.max(mon_bounds.left);
+    let right = fs_rc.right.min(mon_bounds.right);
+    if right <= left {
+        return None;
+    }
+    Some(RECT {
+        left,
+        top: fs_rc.bottom,
+        right,
+        bottom: mon_bounds.bottom,
+    })
+}
+
+pub(crate) fn compute_fullscreen_seam_source_rect(
+    fs_rc: RECT,
+    mon_bounds: RECT,
+    src_w: i32,
+    src_h: i32,
+    gap_h: i32,
+) -> Option<RECT> {
+    if src_w <= 0 || src_h <= 0 || !(1..=2).contains(&gap_h) {
+        return None;
+    }
+    let fs_w = fs_rc.right - fs_rc.left;
+    let fs_h = fs_rc.bottom - fs_rc.top;
+    if fs_w <= 0 || fs_h <= 0 {
+        return None;
+    }
+    let dest_left = fs_rc.left.max(mon_bounds.left);
+    let dest_right = fs_rc.right.min(mon_bounds.right);
+    if dest_right <= dest_left {
+        return None;
+    }
+    let src_left = (((dest_left - fs_rc.left) as i64 * src_w as i64) / fs_w as i64)
+        .clamp(0, (src_w - 1) as i64) as i32;
+    let src_right = (((dest_right - fs_rc.left) as i64 * src_w as i64) / fs_w as i64)
+        .clamp((src_left + 1) as i64, src_w as i64) as i32;
+    let sample_h = gap_h.min(src_h);
+    let src_top = (src_h - sample_h).max(0);
+    Some(RECT {
+        left: src_left,
+        top: src_top,
+        right: src_right,
+        bottom: src_h,
+    })
+}
+
+#[derive(Default)]
+pub(super) struct FullscreenSeamCover {
+    hwnd: HWND,
+    thumb: isize,
+    source_hwnd: isize,
+    last_rect: Option<RECT>,
+    last_src_rect: Option<RECT>,
+}
+
+impl FullscreenSeamCover {
+    fn ensure_hwnd(&mut self) -> HWND {
+        use std::sync::Once;
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::Graphics::Dwm::{
+            DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        };
+        use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            RegisterClassExW, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, MA_NOACTIVATE, WM_MOUSEACTIVATE,
+            WM_NCHITTEST, WNDCLASSEXW,
+        };
+
+        unsafe extern "system" fn seam_cover_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            match msg {
+                WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+                WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+
+        if !self.hwnd.0.is_null() && unsafe { IsWindow(self.hwnd).as_bool() } {
+            return self.hwnd;
+        }
+        static SEAM_CLASS_REG: Once = Once::new();
+        let class_w = to_wide("BattenFullscreenSeamCover");
+        unsafe {
+            let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+            SEAM_CLASS_REG.call_once(|| {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(seam_cover_wndproc),
+                    hInstance: hinst.into(),
+                    hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                    lpszClassName: PCWSTR(class_w.as_ptr()),
+                    ..Default::default()
+                };
+                let _ = RegisterClassExW(&wc);
+            });
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(class_w.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+            if !hwnd.0.is_null() {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                let val_true = BOOL(1);
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXCLUDED_FROM_PEEK,
+                    &val_true as *const _ as *const _,
+                    std::mem::size_of::<BOOL>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    &val_true as *const _ as *const _,
+                    std::mem::size_of::<BOOL>() as u32,
+                );
+                let corner = DWMWCP_DONOTROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &corner as *const _ as *const _,
+                    std::mem::size_of_val(&corner) as u32,
+                );
+            }
+            self.hwnd = hwnd;
+            self.last_rect = None;
+            hwnd
+        }
+    }
+
+    fn unregister_thumb(&mut self) {
+        use windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail;
+
+        if self.thumb != 0 {
+            unsafe {
+                let _ = DwmUnregisterThumbnail(self.thumb);
+            }
+            self.thumb = 0;
+        }
+        self.source_hwnd = 0;
+        self.last_src_rect = None;
+    }
+
+    pub(super) fn show_for(&mut self, fs_hwnd: HWND, fs_rc: RECT, mon_bounds: RECT) {
+        use windows::Win32::Graphics::Dwm::{
+            DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUpdateThumbnailProperties,
+            DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
+            DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_HWNDNEXT};
+
+        let Some(seam_rc) = compute_fullscreen_bottom_seam_rect(fs_rc, mon_bounds) else {
+            self.hide();
+            return;
+        };
+        if fs_hwnd.0.is_null() || !unsafe { IsWindow(fs_hwnd).as_bool() } {
+            self.hide();
+            return;
+        }
+        let hwnd = self.ensure_hwnd();
+        if hwnd.0.is_null() {
+            return;
+        }
+        let _diag = crate::native::crash_diag::enter_diag_op(
+            crate::native::crash_diag::DiagOp::FullscreenSeamShow,
+            0,
+        );
+
+        let source_raw = fs_hwnd.0 as isize;
+        let mut source_changed = false;
+        if self.source_hwnd != source_raw || self.thumb == 0 {
+            self.unregister_thumb();
+            self.source_hwnd = source_raw;
+            self.thumb = unsafe { DwmRegisterThumbnail(hwnd, fs_hwnd).unwrap_or(0) };
+            source_changed = true;
+        }
+
+        let w = (seam_rc.right - seam_rc.left).max(1);
+        let h = (seam_rc.bottom - seam_rc.top).max(1);
+        let was_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        let rect_changed = self.last_rect != Some(seam_rc);
+        let z_drifted = unsafe { GetWindow(fs_hwnd, GW_HWNDNEXT) != Ok(hwnd) };
+        if !was_visible || rect_changed || z_drifted {
+            unsafe {
+                let fs_topmost =
+                    (GetWindowLongPtrW(fs_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+                let self_topmost =
+                    (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+                if fs_topmost && !self_topmost {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        seam_rc.left,
+                        seam_rc.top,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+                let _ = SetWindowPos(
+                    hwnd,
+                    fs_hwnd,
+                    seam_rc.left,
+                    seam_rc.top,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+                );
+            }
+            self.last_rect = Some(seam_rc);
+        }
+
+        if self.thumb != 0 {
+            if let Ok(sz) = unsafe { DwmQueryThumbnailSourceSize(self.thumb) } {
+                if let Some(src_rc) =
+                    compute_fullscreen_seam_source_rect(fs_rc, mon_bounds, sz.cx, sz.cy, h)
+                {
+                    if !was_visible || source_changed || rect_changed || self.last_src_rect != Some(src_rc) {
+                        let props = DWM_THUMBNAIL_PROPERTIES {
+                            dwFlags: DWM_TNP_RECTDESTINATION
+                                | DWM_TNP_RECTSOURCE
+                                | DWM_TNP_OPACITY
+                                | DWM_TNP_VISIBLE
+                                | DWM_TNP_SOURCECLIENTAREAONLY,
+                            rcDestination: RECT {
+                                left: 0,
+                                top: 0,
+                                right: w,
+                                bottom: h,
+                            },
+                            rcSource: src_rc,
+                            opacity: 255,
+                            fVisible: BOOL(1),
+                            fSourceClientAreaOnly: BOOL(0),
+                        };
+                        unsafe {
+                            let _ = DwmUpdateThumbnailProperties(self.thumb, &props);
+                        }
+                        self.last_src_rect = Some(src_rc);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn hide(&mut self) {
+        self.unregister_thumb();
+        self.last_rect = None;
+        if !self.hwnd.0.is_null() && unsafe { IsWindow(self.hwnd).as_bool() } {
+            if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FullscreenSeamCover {
+    fn drop(&mut self) {
+        self.unregister_thumb();
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            self.hwnd = HWND::default();
+        }
     }
 }
 
@@ -1018,7 +1345,7 @@ pub(super) unsafe fn enforce_bar_z_order(
     }
     let _ = SetWindowPos(bar.overlay_hwnd, overlay_after, 0, 0, 0, 0, ov_flags);
 
-    let want_backdrop = bar_needs_backdrop_host(cfg) && bar.rounded_backdrop.is_some();
+    let want_backdrop = bar_needs_backdrop_host_for_bar(bar, cfg) && bar.rounded_backdrop.is_some();
     if !want_backdrop {
         if IsWindowVisible(bar.backdrop_hwnd).as_bool() {
             let _ = ShowWindow(bar.backdrop_hwnd, SW_HIDE);
@@ -1044,12 +1371,20 @@ pub(super) unsafe fn enforce_bar_z_order(
     }
 }
 
-pub(super) fn move_bar_backdrop_for_slide(bar: &mut BarViewState, dy: i32) {
-    if bar.backdrop_slide_dy_px != dy && !bar.backdrop_hwnd.0.is_null() {
+pub(super) fn move_bar_backdrop_for_slide(bar: &mut BarViewState, dx: i32, dy: i32) {
+    if (bar.backdrop_slide_dx_px != dx || bar.backdrop_slide_dy_px != dy)
+        && !bar.backdrop_hwnd.0.is_null()
+    {
+        bar.backdrop_slide_dx_px = dx;
         bar.backdrop_slide_dy_px = dy;
         unsafe {
             let _ = SetWindowPos(
-                bar.backdrop_hwnd, HWND::default(), bar.bar_x, bar.bar_y + dy, 0, 0,
+                bar.backdrop_hwnd,
+                HWND::default(),
+                bar.bar_x + dx,
+                bar.bar_y + dy,
+                0,
+                0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
         }
@@ -1057,13 +1392,18 @@ pub(super) fn move_bar_backdrop_for_slide(bar: &mut BarViewState, dy: i32) {
 }
 
 pub(super) fn sync_bar_auto_hide_transform(bar: &mut BarViewState, cfg: &Config, commit_surface: bool) {
-    let dir = if cfg.bar_edge == BarEdge::Top { -1.0 } else { 1.0 };
-    let dy = bar.auto_hide_slide.value.clamp(0.0, 1.2) * (bar.bar_h as f32 + 12.0) * dir;
-    bar.surface.set_visual_transform(1.0, 0.0, dy, 1.0);
+    let slide = bar.auto_hide_slide.value.clamp(0.0, 1.2);
+    let (dx, dy) = match cfg.bar_edge {
+        BarEdge::Top => (0.0, -slide * (bar.bar_h as f32 + 12.0)),
+        BarEdge::Bottom => (0.0, slide * (bar.bar_h as f32 + 12.0)),
+        BarEdge::Left => (-slide * (bar.bar_w as f32 + 12.0), 0.0),
+        BarEdge::Right => (slide * (bar.bar_w as f32 + 12.0), 0.0),
+    };
+    bar.surface.set_visual_transform(1.0, dx, dy, 1.0);
     if commit_surface {
         let _ = bar.surface.commit_transform();
     }
-    move_bar_backdrop_for_slide(bar, dy.round() as i32);
+    move_bar_backdrop_for_slide(bar, dx.round() as i32, dy.round() as i32);
 }
 
 pub(super) fn reset_bar_auto_hide_transform(bar: &mut BarViewState, commit_surface: bool) {
@@ -1074,7 +1414,7 @@ pub(super) fn reset_bar_auto_hide_transform(bar: &mut BarViewState, commit_surfa
     if commit_surface {
         let _ = bar.surface.commit_transform();
     }
-    move_bar_backdrop_for_slide(bar, 0);
+    move_bar_backdrop_for_slide(bar, 0, 0);
 }
 
 pub(super) fn start_bar_auto_hide_reveal(bar: &mut BarViewState, cfg: &Config, animate: bool) {
@@ -1083,6 +1423,37 @@ pub(super) fn start_bar_auto_hide_reveal(bar: &mut BarViewState, cfg: &Config, a
     bar.auto_hide_slide.snap(if animate { 1.0 } else { 0.0 });
     bar.auto_hide_slide.set_target(0.0);
     sync_bar_auto_hide_transform(bar, cfg, true);
+}
+
+pub(crate) fn should_bar_dodge_hide(
+    mode: AutoHideMode,
+    overlaps_bar: bool,
+    has_maximized: bool,
+) -> bool {
+    match mode {
+        AutoHideMode::Never => false,
+        AutoHideMode::Always => true,
+        AutoHideMode::DodgeWindows => overlaps_bar || has_maximized,
+        AutoHideMode::DodgeMaximized => has_maximized,
+    }
+}
+
+pub(crate) fn compute_effective_bar_for_maximized(
+    cfg: &Config,
+    has_maximized: bool,
+) -> (BarStyle, f32) {
+    if !has_maximized {
+        return (cfg.bar_style, 0.0);
+    }
+    match cfg.maximized_bar_style {
+        MaximizedBarStyle::Keep => (cfg.bar_style, 0.0),
+        MaximizedBarStyle::EnhanceBackdrop => {
+            (cfg.bar_style, if cfg.is_dark() { 0.82 } else { 0.88 })
+        }
+        MaximizedBarStyle::SnapToEdge => {
+            (BarStyle::Windows11, if cfg.is_dark() { 0.86 } else { 0.90 })
+        }
+    }
 }
 
 pub(super) fn bar_needs_backdrop_host(cfg: &Config) -> bool {
@@ -1094,8 +1465,12 @@ pub(super) fn bar_needs_backdrop_host(cfg: &Config) -> bool {
     )
 }
 
+pub(super) fn bar_needs_backdrop_host_for_bar(bar: &BarViewState, cfg: &Config) -> bool {
+    !bar.remote_compat_active && bar_needs_backdrop_host(cfg)
+}
+
 pub(super) fn sync_bar_backdrop(bar: &mut BarViewState, geom: &BarGeom, cfg: &Config) {
-    if !bar_needs_backdrop_host(cfg) {
+    if !bar_needs_backdrop_host_for_bar(bar, cfg) {
         // Keep the WinRT DesktopWindowTarget & HostBackdropBrush warm so toggling blur/materials never tears down DWM backdrop.
         unsafe {
             if IsWindowVisible(bar.backdrop_hwnd).as_bool() {
@@ -1104,7 +1479,8 @@ pub(super) fn sync_bar_backdrop(bar: &mut BarViewState, geom: &BarGeom, cfg: &Co
         }
         return;
     }
-    let r_px = if cfg.bar_style == BarStyle::FloatingDock {
+    let eff_style = effective_bar_style_for_bar(bar, cfg);
+    let r_px = if eff_style == BarStyle::FloatingDock {
         (cfg.dock_corner_radius.min(cfg.bar_height as f32 * 0.5)) * geom.scale
     } else {
         0.0
@@ -1145,7 +1521,7 @@ pub(super) fn sync_bar_backdrop(bar: &mut BarViewState, geom: &BarGeom, cfg: &Co
 }
 
 pub(super) fn bar_bottom_visible_hwnd(bar: &BarViewState, cfg: &Config) -> HWND {
-    if bar_needs_backdrop_host(cfg)
+    if bar_needs_backdrop_host_for_bar(bar, cfg)
         && bar.rounded_backdrop.is_some()
         && !bar.backdrop_hwnd.0.is_null()
     {
@@ -1168,6 +1544,7 @@ pub(super) fn clear_bar_transient_hover(bar: &mut BarViewState) {
     bar.cursor_local = None;
     bar.mouse_leave_tracked = false;
     bar.thumb_click_suppressed = None;
+    bar.thumb_open_on_lbutton_down = None;
     bar.ctx_locked_control = None;
     bar.ctx_locked_cursor_x = None;
     bar.ctx_locked_slot_key = None;

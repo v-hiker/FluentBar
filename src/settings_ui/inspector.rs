@@ -57,6 +57,7 @@ impl SettingsWindow {
         lang: Lang,
         monitors: &[MonitorDesc],
         running_exes: &[String],
+        expanded_accordions: &std::collections::HashSet<AccordionId>,
         hovered: Option<usize>,
         pressed: Option<usize>,
         dragging_slider: Option<&SettingAct>,
@@ -98,49 +99,6 @@ impl SettingsWindow {
                             s.theme_light,
                             cfg.theme_mode == ThemeMode::Light,
                             SettingAct::Theme(ThemeMode::Light),
-                        ),
-                    ],
-                );
-                Self::draw_insp_combo(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    fc,
-                    hovered,
-                    pressed,
-                    open_combo,
-                    pending_combo,
-                    x,
-                    y,
-                    w,
-                    s.sec_material,
-                    ComboId::Material,
-                    &[
-                        (
-                            s.mat_liquid,
-                            cfg.material == BackdropMaterial::LiquidGlass,
-                            SettingAct::Material(BackdropMaterial::LiquidGlass),
-                        ),
-                        (
-                            s.mat_acrylic,
-                            cfg.material == BackdropMaterial::Acrylic,
-                            SettingAct::Material(BackdropMaterial::Acrylic),
-                        ),
-                        (
-                            "Mica",
-                            cfg.material == BackdropMaterial::Mica,
-                            SettingAct::Material(BackdropMaterial::Mica),
-                        ),
-                        (
-                            "Mica Alt",
-                            cfg.material == BackdropMaterial::MicaAlt,
-                            SettingAct::Material(BackdropMaterial::MicaAlt),
-                        ),
-                        (
-                            s.mat_solid,
-                            cfg.material == BackdropMaterial::Solid,
-                            SettingAct::Material(BackdropMaterial::Solid),
                         ),
                     ],
                 );
@@ -198,63 +156,112 @@ impl SettingsWindow {
                             (GlassTintPreset::CoolBlue, s.tint_cool_blue, Some(Rgba::new(211, 230, 255, 1.0))),
                             (GlassTintPreset::Rose, s.tint_rose, Some(Rgba::new(255, 208, 220, 1.0))),
                             (GlassTintPreset::Mint, s.tint_mint, Some(Rgba::new(204, 244, 224, 1.0))),
-                            (GlassTintPreset::Graphite, s.tint_graphite, Some(Rgba::new(46, 49, 56, 1.0))),
+                            (GlassTintPreset::Graphite, s.tint_graphite, Some(Rgba::new(58, 62, 72, 1.0))),
                         ];
-                        let t_count = tints.len();
-                        let t_gap = 5.0f32;
-                        let t_cols = Self::compute_adaptive_grid_cols(w, 28.0, 7, t_gap);
-                        let tw = ((w - (t_cols.saturating_sub(1) as f32) * t_gap) / t_cols as f32).max(22.0);
+                        let inner_x = x + 10.0;
+                        let inner_w = (w - 20.0).max(40.0);
+                        let auto_w = 40.0f32.min(inner_w * 0.36);
+                        let dot_sz = 20.0f32;
+                        let dot_gap = 7.5f32;
+                        let mut cur_x = inner_x;
+                        let mut rel_y = 0.0f32;
+                        let mut placed = Vec::with_capacity(tints.len());
                         for (ti, (gt, lbl, opt_col)) in tints.into_iter().enumerate() {
-                            let ci = ti % t_cols;
-                            let ri = ti / t_cols;
-                            let tr = HitRect::new(
-                                x + ci as f32 * (tw + t_gap),
-                                *y + ri as f32 * 32.0,
-                                tw,
-                                26.0,
-                            );
-                            let selected = cfg.glass_tint == gt;
-                            if let Some(c) = opt_col {
-                                fill_round_rect(dc, tr.x, tr.y, tr.w, tr.h, 6.0, c);
+                            if ti == 0 {
+                                let r = HitRect::new(cur_x, rel_y, auto_w, 22.0);
+                                cur_x += auto_w + 9.0;
+                                placed.push((gt, lbl, opt_col, r, true));
                             } else {
-                                fill_round_rect(dc, tr.x, tr.y, tr.w, tr.h, 6.0, fc.card_bg);
+                                if cur_x + dot_sz > inner_x + inner_w + 0.5 {
+                                    cur_x = inner_x;
+                                    rel_y += 28.0;
+                                }
+                                let r = HitRect::new(cur_x, rel_y + 1.0, dot_sz, dot_sz);
+                                cur_x += dot_sz + dot_gap;
+                                placed.push((gt, lbl, opt_col, r, false));
+                            }
+                        }
+                        let card_h = rel_y + 22.0 + 20.0;
+                        fill_squircle_ctx(dc, x, *y, w, card_h, 10.0, fc.card_bg);
+                        if fc.dark {
+                            fill_squircle_top_sheen_ctx(dc, x, *y, w, card_h, 10.0, 0.05);
+                        }
+                        stroke_squircle_ctx(
+                            dc,
+                            x + 0.5,
+                            *y + 0.5,
+                            (w - 1.0).max(1.0),
+                            (card_h - 1.0).max(1.0),
+                            9.5,
+                            1.0,
+                            fc.card_border,
+                        );
+                        let sel_ring = if fc.dark {
+                            Rgba::new(255, 255, 255, 0.78)
+                        } else {
+                            Rgba::new(24, 30, 42, 0.68)
+                        };
+                        let base_y = *y + 10.0;
+                        for (gt, lbl, opt_col, mut r, is_auto) in placed {
+                            r.y += base_y;
+                            let selected = cfg.glass_tint == gt;
+                            if is_auto {
+                                let auto_bg = if selected {
+                                    if fc.dark { Rgba::new(255, 255, 255, 0.14) } else { Rgba::new(24, 30, 42, 0.08) }
+                                } else {
+                                    fc.seg_track
+                                };
+                                fill_squircle_ctx(dc, r.x, r.y, r.w, r.h, 11.0, auto_bg);
+                                if selected {
+                                    stroke_squircle_ctx(
+                                        dc,
+                                        r.x + 0.5,
+                                        r.y + 0.5,
+                                        r.w - 1.0,
+                                        r.h - 1.0,
+                                        10.5,
+                                        1.4,
+                                        sel_ring,
+                                    );
+                                }
                                 draw_text(
                                     dc,
                                     lbl,
-                                    &engine.fonts.caption_center,
-                                    tr.x + 2.0,
-                                    tr.y,
-                                    (tr.w - 4.0).max(8.0),
-                                    tr.h,
-                                    if selected { fc.accent } else { fc.ink_primary },
+                                    if selected {
+                                        &engine.fonts.caption_bold_center
+                                    } else {
+                                        &engine.fonts.caption_center
+                                    },
+                                    r.x + 2.0,
+                                    r.y,
+                                    (r.w - 4.0).max(8.0),
+                                    r.h,
+                                    if selected { fc.ink_primary } else { fc.ink_secondary },
                                 );
-                            }
-                            stroke_round_rect(
-                                dc,
-                                tr.x + 0.5,
-                                tr.y + 0.5,
-                                tr.w - 1.0,
-                                tr.h - 1.0,
-                                6.0,
-                                1.0,
-                                fc.ctrl_border,
-                            );
-                            if selected {
-                                stroke_round_rect(
+                            } else {
+                                let cx = r.x + r.w * 0.5;
+                                let cy = r.y + r.h * 0.5;
+                                if let Some(c) = opt_col {
+                                    fill_circle(dc, cx, cy, 9.5, c);
+                                }
+                                stroke_circle(
                                     dc,
-                                    tr.x - 1.5,
-                                    tr.y - 1.5,
-                                    tr.w + 3.0,
-                                    tr.h + 3.0,
-                                    7.5,
-                                    2.0,
-                                    fc.accent,
+                                    cx,
+                                    cy,
+                                    9.25,
+                                    1.0,
+                                    Rgba::new(15, 23, 42, if fc.dark { 0.35 } else { 0.16 }),
                                 );
+                                if fc.dark {
+                                    stroke_circle(dc, cx, cy, 9.25, 0.75, Rgba::new(255, 255, 255, 0.22));
+                                }
+                                if selected {
+                                    stroke_circle(dc, cx, cy, 12.0, 1.6, sel_ring);
+                                }
                             }
-                            Self::push_named_hit(hits, clip, tr, SettingAct::GlassTint(gt), lbl, Role::Toggle(selected));
+                            Self::push_named_hit(hits, clip, r, SettingAct::GlassTint(gt), lbl, Role::Toggle(selected));
                         }
-                        let t_rows = (t_count + t_cols - 1) / t_cols;
-                        *y += t_rows as f32 * 32.0 + 6.0;
+                        *y += card_h + ui_density().insp_card_gap;
 
                         Self::draw_insp_label(engine, dc, fc, x, y, w, s.grp_glass_lighting);
                         Self::draw_insp_toggle(
@@ -349,40 +356,60 @@ impl SettingsWindow {
                             (SolidColorPreset::Pearl, Rgba::new(235, 238, 245, 1.0)),
                             (SolidColorPreset::Mist, Rgba::new(186, 208, 210, 1.0)),
                         ];
-                        let preset_count = presets.len();
-                        let cols = Self::compute_adaptive_grid_cols(w, 42.0, 5, 8.0);
-                        let sw = ((w - (cols.saturating_sub(1) as f32) * 8.0) / cols as f32).max(20.0);
-                        for (si, (pr, col)) in presets.into_iter().enumerate() {
-                            let col_i = si % cols;
-                            let row_i = si / cols;
-                            let sr = HitRect::new(
-                                x + col_i as f32 * (sw + 8.0),
-                                *y + row_i as f32 * 34.0,
-                                sw,
-                                26.0,
-                            );
-                            fill_round_rect(dc, sr.x, sr.y, sr.w, sr.h, 4.0, col);
-                            stroke_round_rect(
+                        let inner_x = x + 12.0;
+                        let inner_w = (w - 24.0).max(40.0);
+                        let dot_sz = 22.0f32;
+                        let dot_gap = 10.0f32;
+                        let mut cur_x = inner_x;
+                        let mut rel_y = 0.0f32;
+                        let mut placed = Vec::with_capacity(presets.len());
+                        for (pr, col) in presets {
+                            if cur_x + dot_sz > inner_x + inner_w + 0.5 {
+                                cur_x = inner_x;
+                                rel_y += 30.0;
+                            }
+                            placed.push((pr, col, HitRect::new(cur_x, rel_y, dot_sz, dot_sz)));
+                            cur_x += dot_sz + dot_gap;
+                        }
+                        let card_h = rel_y + dot_sz + 20.0;
+                        fill_squircle_ctx(dc, x, *y, w, card_h, 10.0, fc.card_bg);
+                        if fc.dark {
+                            fill_squircle_top_sheen_ctx(dc, x, *y, w, card_h, 10.0, 0.05);
+                        }
+                        stroke_squircle_ctx(
+                            dc,
+                            x + 0.5,
+                            *y + 0.5,
+                            (w - 1.0).max(1.0),
+                            (card_h - 1.0).max(1.0),
+                            9.5,
+                            1.0,
+                            fc.card_border,
+                        );
+                        let sel_ring = if fc.dark {
+                            Rgba::new(255, 255, 255, 0.78)
+                        } else {
+                            Rgba::new(24, 30, 42, 0.68)
+                        };
+                        let base_y = *y + 10.0;
+                        for (pr, col, mut sr) in placed {
+                            sr.y += base_y;
+                            let cx = sr.x + sr.w * 0.5;
+                            let cy = sr.y + sr.h * 0.5;
+                            fill_circle(dc, cx, cy, 10.5, col);
+                            stroke_circle(
                                 dc,
-                                sr.x + 0.5,
-                                sr.y + 0.5,
-                                sr.w - 1.0,
-                                sr.h - 1.0,
-                                4.0,
+                                cx,
+                                cy,
+                                10.25,
                                 1.0,
-                                fc.ctrl_border,
+                                Rgba::new(15, 23, 42, if fc.dark { 0.35 } else { 0.16 }),
                             );
+                            if fc.dark {
+                                stroke_circle(dc, cx, cy, 10.25, 0.75, Rgba::new(255, 255, 255, 0.22));
+                            }
                             if cfg.solid_color_preset == pr {
-                                stroke_round_rect(
-                                    dc,
-                                    sr.x - 1.5,
-                                    sr.y - 1.5,
-                                    sr.w + 3.0,
-                                    sr.h + 3.0,
-                                    5.0,
-                                    2.0,
-                                    fc.accent,
-                                );
+                                stroke_circle(dc, cx, cy, 13.0, 1.6, sel_ring);
                             }
                             let name = match pr {
                                 SolidColorPreset::Slate => if lang == Lang::ZhCn {"板岩灰"} else {"Slate"},
@@ -393,8 +420,7 @@ impl SettingsWindow {
                             };
                             Self::push_named_hit(hits, clip, sr, SettingAct::SolidPreset(pr), name, Role::Toggle(cfg.solid_color_preset == pr));
                         }
-                        let rows = (preset_count + cols - 1) / cols;
-                        *y += rows as f32 * 34.0 + 4.0;
+                        *y += card_h + ui_density().insp_card_gap;
                     }
                 }
                 if cfg.bar_style == BarStyle::FloatingDock {
@@ -581,6 +607,16 @@ impl SettingsWindow {
                             s.edge_top,
                             cfg.bar_edge == BarEdge::Top,
                             SettingAct::BarEdge(BarEdge::Top),
+                        ),
+                        (
+                            s.edge_left,
+                            cfg.bar_edge == BarEdge::Left,
+                            SettingAct::BarEdge(BarEdge::Left),
+                        ),
+                        (
+                            s.edge_right,
+                            cfg.bar_edge == BarEdge::Right,
+                            SettingAct::BarEdge(BarEdge::Right),
                         ),
                     ],
                 );
@@ -772,7 +808,7 @@ impl SettingsWindow {
                         cfg.secondary_magnification_enabled,
                         SettingAct::ToggleZoomSecondary,
                     );
-                    Self::draw_insp_combo(
+                    Self::draw_insp_seg(
                         hits,
                         clip,
                         engine,
@@ -780,13 +816,10 @@ impl SettingsWindow {
                         fc,
                         hovered,
                         pressed,
-                        open_combo,
-                        pending_combo,
                         x,
                         y,
                         w,
                         s.sec_zoom_preset,
-                        ComboId::DockPreset,
                         &[
                             (
                                 s.preset_macos_wave,
@@ -1021,7 +1054,7 @@ impl SettingsWindow {
                     cfg.launch_bounce,
                     SettingAct::ToggleBounce,
                 );
-                Self::draw_insp_combo(
+                Self::draw_insp_seg(
                     hits,
                     clip,
                     engine,
@@ -1029,13 +1062,10 @@ impl SettingsWindow {
                     fc,
                     hovered,
                     pressed,
-                    open_combo,
-                    pending_combo,
                     x,
                     y,
                     w,
                     s.sec_notification_icon_effect,
-                    ComboId::NotificationIconEffect,
                     &[
                         (s.notification_icon_flash, NotificationIconEffect::Flash),
                         (s.notification_icon_bounce, NotificationIconEffect::Bounce),
@@ -1044,6 +1074,73 @@ impl SettingsWindow {
                         (label, cfg.notification_icon_effect == effect, SettingAct::NotificationIconEffect(effect))
                     }),
                 );
+                if cfg.notification_icon_effect != NotificationIconEffect::Off {
+                    Self::draw_insp_seg(
+                        hits,
+                        clip,
+                        engine,
+                        dc,
+                        fc,
+                        hovered,
+                        pressed,
+                        x,
+                        y,
+                        w,
+                        s.sec_taskbar_alert_style,
+                        &[
+                            (s.taskbar_alert_style_glow, TaskbarAlertStyle::Glow),
+                            (s.taskbar_alert_style_soft_plate, TaskbarAlertStyle::SoftPlate),
+                            (s.taskbar_alert_style_badge, TaskbarAlertStyle::Badge),
+                        ].map(|(label, style)| {
+                            (label, cfg.taskbar_alert_style == style, SettingAct::TaskbarAlertStyle(style))
+                        }),
+                    );
+                }
+                Self::draw_insp_seg(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    s.sec_tray_notification_effect,
+                    &[
+                        (s.tray_notification_breathe, TrayNotificationEffect::Breathe),
+                        (s.tray_notification_bounce, TrayNotificationEffect::Bounce),
+                        (s.tray_notification_flash, TrayNotificationEffect::Flash),
+                        (s.tray_notification_native, TrayNotificationEffect::NativeBlink),
+                        (s.tray_notification_off, TrayNotificationEffect::Off),
+                    ].map(|(label, effect)| {
+                        (label, cfg.tray_notification_effect == effect, SettingAct::TrayNotificationEffect(effect))
+                    }),
+                );
+            }
+            SettingsTab::Notifications => {
+                Self::draw_banner_position_grid(
+                    hits, clip, engine, dc, fc, hovered, pressed, x, y, w, s, cfg,
+                );
+                Self::draw_insp_seg(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    s.sec_notif_banner_screen,
+                    &[
+                        (s.scr_primary, cfg.notif_banner_screen == NotifBannerScreen::Primary, SettingAct::NotifBannerScreen(NotifBannerScreen::Primary)),
+                        (s.scr_cursor, cfg.notif_banner_screen == NotifBannerScreen::Cursor, SettingAct::NotifBannerScreen(NotifBannerScreen::Cursor)),
+                        (s.scr_follow_taskbar, cfg.notif_banner_screen == NotifBannerScreen::FollowTaskbar, SettingAct::NotifBannerScreen(NotifBannerScreen::FollowTaskbar)),
+                    ],
+                );
                 Self::draw_insp_combo(
                     hits,
                     clip,
@@ -1057,17 +1154,227 @@ impl SettingsWindow {
                     x,
                     y,
                     w,
-                    s.sec_tray_notification_effect,
-                    ComboId::TrayNotificationEffect,
+                    s.sec_notif_banner_material,
+                    ComboId::NotifBannerMaterial,
                     &[
-                        (s.tray_notification_native, TrayNotificationEffect::NativeBlink),
-                        (s.tray_notification_bounce, TrayNotificationEffect::Bounce),
-                        (s.tray_notification_flash, TrayNotificationEffect::Flash),
-                        (s.tray_notification_off, TrayNotificationEffect::Off),
-                    ].map(|(label, effect)| {
-                        (label, cfg.tray_notification_effect == effect, SettingAct::TrayNotificationEffect(effect))
-                    }),
+                        (s.mat_follow_flyout, cfg.notif_banner_material == NotifBannerMaterial::FollowFlyout, SettingAct::NotifBannerMaterial(NotifBannerMaterial::FollowFlyout)),
+                        (s.mat_follow_taskbar, cfg.notif_banner_material == NotifBannerMaterial::FollowTaskbar, SettingAct::NotifBannerMaterial(NotifBannerMaterial::FollowTaskbar)),
+                        (s.mat_liquid, cfg.notif_banner_material == NotifBannerMaterial::LiquidGlass, SettingAct::NotifBannerMaterial(NotifBannerMaterial::LiquidGlass)),
+                        (s.mat_acrylic, cfg.notif_banner_material == NotifBannerMaterial::Acrylic, SettingAct::NotifBannerMaterial(NotifBannerMaterial::Acrylic)),
+                        (s.mat_smoked_crystal, cfg.notif_banner_material == NotifBannerMaterial::SmokedCrystal, SettingAct::NotifBannerMaterial(NotifBannerMaterial::SmokedCrystal)),
+                        (s.mat_solid, cfg.notif_banner_material == NotifBannerMaterial::Solid, SettingAct::NotifBannerMaterial(NotifBannerMaterial::Solid)),
+                    ],
                 );
+                Self::draw_insp_seg(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    s.sec_notif_banner_color,
+                    &[
+                        (s.color_follow_system, cfg.notif_banner_color_mode == NotifBannerColorMode::FollowSystem, SettingAct::NotifBannerColorMode(NotifBannerColorMode::FollowSystem)),
+                        (s.color_dynamic_icon, cfg.notif_banner_color_mode == NotifBannerColorMode::DynamicIcon, SettingAct::NotifBannerColorMode(NotifBannerColorMode::DynamicIcon)),
+                        (s.color_custom, cfg.notif_banner_color_mode == NotifBannerColorMode::Custom, SettingAct::NotifBannerColorMode(NotifBannerColorMode::Custom)),
+                    ],
+                );
+                if cfg.notif_banner_color_mode == NotifBannerColorMode::Custom {
+                    let sw_h = 98.0;
+                    Self::draw_fluent_card(dc, x, *y, w, sw_h, fc);
+                    let rows: [(&str, [u8; 3], &[[u8; 3]], fn([u8; 3]) -> SettingAct); 3] = [
+                        (
+                            if lang == Lang::ZhCn { "背景底色" } else { "Background" },
+                            cfg.notif_banner_custom_bg_rgb,
+                            &[[18, 20, 28], [28, 32, 42], [16, 36, 46], [38, 22, 34], [244, 246, 250], [234, 238, 245]],
+                            SettingAct::NotifBannerCustomBgRgb,
+                        ),
+                        (
+                            if lang == Lang::ZhCn { "强调光晕" } else { "Accent Glow" },
+                            cfg.notif_banner_custom_accent_rgb,
+                            &[[0, 120, 212], [16, 185, 129], [245, 158, 11], [239, 68, 68], [217, 70, 239], [56, 189, 248]],
+                            SettingAct::NotifBannerCustomAccentRgb,
+                        ),
+                        (
+                            if lang == Lang::ZhCn { "文字前景" } else { "Text Ink" },
+                            cfg.notif_banner_custom_text_rgb,
+                            &[[245, 247, 252], [222, 234, 246], [250, 240, 220], [24, 26, 32], [44, 52, 66]],
+                            SettingAct::NotifBannerCustomTextRgb,
+                        ),
+                    ];
+                    for (ri, (row_lbl, cur_rgb, palette, mk_act)) in rows.iter().enumerate() {
+                        let ry = *y + 10.0 + ri as f32 * 28.0;
+                        draw_text(dc, row_lbl, &engine.fonts.caption_bold_left, x + 10.0, ry + 2.0, 66.0, 18.0, fc.ink_secondary);
+                        for (si, rgb) in palette.iter().enumerate() {
+                            let sx = x + 80.0 + si as f32 * 26.0;
+                            let sy = ry;
+                            if sx + 20.0 > x + w - 8.0 {
+                                break;
+                            }
+                            let r = HitRect::new(sx, sy, 20.0, 20.0);
+                            let selected = *cur_rgb == *rgb;
+                            let hov = hovered == Some(hits.len());
+                            let cx = sx + 10.0;
+                            let cy = sy + 10.0;
+                            fill_circle(dc, cx, cy, 9.5, Rgba::new(rgb[0], rgb[1], rgb[2], 1.0));
+                            stroke_circle(
+                                dc,
+                                cx,
+                                cy,
+                                9.25,
+                                1.0,
+                                if hov && !selected { fc.ink_primary } else { Rgba::new(15, 23, 42, if fc.dark { 0.35 } else { 0.16 }) },
+                            );
+                            if selected {
+                                stroke_circle(dc, cx, cy, 12.0, 1.8, fc.accent);
+                            }
+                            let sem_name = format!("{row_lbl} #{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+                            Self::push_named_hit(hits, clip, r, mk_act(*rgb), &sem_name, Role::Toggle(selected));
+                        }
+                    }
+                    *y += sw_h + 10.0;
+                }
+                Self::draw_insp_combo(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    fc,
+                    hovered,
+                    pressed,
+                    open_combo,
+                    pending_combo,
+                    x,
+                    y,
+                    w,
+                    s.sec_notif_banner_motion,
+                    ComboId::NotifBannerMotion,
+                    &[
+                        (s.mot_follow_taskbar, cfg.notif_banner_motion == NotifBannerMotion::FollowTaskbar, SettingAct::NotifBannerMotion(NotifBannerMotion::FollowTaskbar)),
+                        (s.mot_jelly, cfg.notif_banner_motion == NotifBannerMotion::Jelly, SettingAct::NotifBannerMotion(NotifBannerMotion::Jelly)),
+                        (s.mot_smooth, cfg.notif_banner_motion == NotifBannerMotion::Smooth, SettingAct::NotifBannerMotion(NotifBannerMotion::Smooth)),
+                        (s.mot_snappy, cfg.notif_banner_motion == NotifBannerMotion::Snappy, SettingAct::NotifBannerMotion(NotifBannerMotion::Snappy)),
+                        (s.mot_reduced, cfg.notif_banner_motion == NotifBannerMotion::Reduced, SettingAct::NotifBannerMotion(NotifBannerMotion::Reduced)),
+                    ],
+                );
+                Self::draw_insp_toggle(
+                    hits, clip, engine, dc, pal, fc, hovered, pressed, x, y, w,
+                    s.sec_notif_banner_squircle,
+                    cfg.notif_banner_squircle,
+                    SettingAct::ToggleNotifBannerSquircle,
+                );
+
+                // Collapsible Accordion 1: Dimensions, Corners & Timing
+                let geo_open = expanded_accordions.contains(&AccordionId::NotifGeometry);
+                let geo_p = Self::draw_insp_accordion_header(
+                    hits, clip, engine, dc, fc, hovered, pressed, x, y, w,
+                    AccordionId::NotifGeometry, geo_open, s.acc_notif_geometry, Some("8"),
+                );
+                if geo_open && geo_p >= 0.0 {
+                    Self::draw_insp_slider(
+                        hits, clip, engine, dc, pal, fc, hovered, pressed, dragging_slider, x, y, w,
+                        s.sec_notif_banner_width,
+                        &format!("{} px", cfg.notif_banner_width),
+                        ((cfg.notif_banner_width as f32 - 280.0) / 240.0).clamp(0.0, 1.0),
+                        cfg.notif_banner_width != def_cfg.notif_banner_width,
+                        SettingAct::NotifBannerWidth,
+                        SettingAct::ResetNotifBannerWidth,
+                    );
+                    Self::draw_insp_slider(
+                        hits, clip, engine, dc, pal, fc, hovered, pressed, dragging_slider, x, y, w,
+                        s.sec_notif_banner_radius,
+                        &format!("{:.0} px", cfg.notif_banner_radius),
+                        ((cfg.notif_banner_radius - 4.0) / 28.0).clamp(0.0, 1.0),
+                        (cfg.notif_banner_radius - def_cfg.notif_banner_radius).abs() > 0.1,
+                        SettingAct::NotifBannerRadius,
+                        SettingAct::ResetNotifBannerRadius,
+                    );
+                    Self::draw_insp_slider(
+                        hits, clip, engine, dc, pal, fc, hovered, pressed, dragging_slider, x, y, w,
+                        s.sec_notif_banner_opacity,
+                        &format!("{}%", (cfg.notif_banner_opacity * 100.0).round() as i32),
+                        ((cfg.notif_banner_opacity - 0.35) / 0.65).clamp(0.0, 1.0),
+                        (cfg.notif_banner_opacity - def_cfg.notif_banner_opacity).abs() > 0.01,
+                        SettingAct::NotifBannerOpacity,
+                        SettingAct::ResetNotifBannerOpacity,
+                    );
+                    Self::draw_insp_slider(
+                        hits, clip, engine, dc, pal, fc, hovered, pressed, dragging_slider, x, y, w,
+                        s.sec_notif_banner_duration,
+                        &format!("{:.1} s", cfg.notif_banner_duration_ms as f32 / 1000.0),
+                        ((cfg.notif_banner_duration_ms as f32 - 2000.0) / 13000.0).clamp(0.0, 1.0),
+                        cfg.notif_banner_duration_ms != def_cfg.notif_banner_duration_ms,
+                        SettingAct::NotifBannerDuration,
+                        SettingAct::ResetNotifBannerDuration,
+                    );
+                    Self::draw_insp_slider(
+                        hits, clip, engine, dc, pal, fc, hovered, pressed, dragging_slider, x, y, w,
+                        s.sec_notif_banner_otp_duration,
+                        &format!("{:.1} s", cfg.notif_banner_otp_duration_ms as f32 / 1000.0),
+                        ((cfg.notif_banner_otp_duration_ms as f32 - 3000.0) / 17000.0).clamp(0.0, 1.0),
+                        cfg.notif_banner_otp_duration_ms != def_cfg.notif_banner_otp_duration_ms,
+                        SettingAct::NotifBannerOtpDuration,
+                        SettingAct::ResetNotifBannerOtpDuration,
+                    );
+                    Self::draw_insp_slider(
+                        hits, clip, engine, dc, pal, fc, hovered, pressed, dragging_slider, x, y, w,
+                        s.sec_notif_banner_max_visible,
+                        &format!("{}", cfg.notif_banner_max_visible),
+                        ((cfg.notif_banner_max_visible as f32 - 1.0) / 4.0).clamp(0.0, 1.0),
+                        cfg.notif_banner_max_visible != def_cfg.notif_banner_max_visible,
+                        SettingAct::NotifBannerMaxVisible,
+                        SettingAct::ResetNotifBannerMaxVisible,
+                    );
+                    Self::draw_insp_slider(
+                        hits, clip, engine, dc, pal, fc, hovered, pressed, dragging_slider, x, y, w,
+                        s.sec_notif_banner_margin_x,
+                        &format!("{} px", cfg.notif_banner_margin_x),
+                        (cfg.notif_banner_margin_x as f32 / 160.0).clamp(0.0, 1.0),
+                        cfg.notif_banner_margin_x != def_cfg.notif_banner_margin_x,
+                        SettingAct::NotifBannerMarginX,
+                        SettingAct::ResetNotifBannerMarginX,
+                    );
+                    Self::draw_insp_slider(
+                        hits, clip, engine, dc, pal, fc, hovered, pressed, dragging_slider, x, y, w,
+                        s.sec_notif_banner_margin_y,
+                        &format!("{} px", cfg.notif_banner_margin_y),
+                        (cfg.notif_banner_margin_y as f32 / 160.0).clamp(0.0, 1.0),
+                        cfg.notif_banner_margin_y != def_cfg.notif_banner_margin_y,
+                        SettingAct::NotifBannerMarginY,
+                        SettingAct::ResetNotifBannerMarginY,
+                    );
+                }
+
+                // Collapsible Accordion 2: Banner Content Features
+                let beh_open = expanded_accordions.contains(&AccordionId::NotifBehavior);
+                let beh_p = Self::draw_insp_accordion_header(
+                    hits, clip, engine, dc, fc, hovered, pressed, x, y, w,
+                    AccordionId::NotifBehavior, beh_open, s.acc_notif_behavior, Some("3"),
+                );
+                if beh_open && beh_p >= 0.0 {
+                    Self::draw_insp_toggle(
+                        hits, clip, engine, dc, pal, fc, hovered, pressed, x, y, w,
+                        s.sec_notif_banner_otp,
+                        cfg.notif_banner_otp_detect,
+                        SettingAct::ToggleNotifBannerOtpDetect,
+                    );
+                    Self::draw_insp_toggle(
+                        hits, clip, engine, dc, pal, fc, hovered, pressed, x, y, w,
+                        s.sec_notif_banner_actions,
+                        cfg.notif_banner_show_actions,
+                        SettingAct::ToggleNotifBannerShowActions,
+                    );
+                    Self::draw_insp_toggle(
+                        hits, clip, engine, dc, pal, fc, hovered, pressed, x, y, w,
+                        s.sec_notif_banner_images,
+                        cfg.notif_banner_show_images,
+                        SettingAct::ToggleNotifBannerShowImages,
+                    );
+                }
             }
             _ => {}
         }

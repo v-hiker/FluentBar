@@ -47,6 +47,7 @@ impl SettingsWindow {
                     || cfg.animations_enabled != def.animations_enabled
                     || cfg.launch_bounce != def.launch_bounce
                     || cfg.notification_icon_effect != def.notification_icon_effect
+                    || cfg.taskbar_alert_style != def.taskbar_alert_style
                     || cfg.tray_notification_effect != def.tray_notification_effect
             }
             SettingsTab::Interaction => {
@@ -54,6 +55,7 @@ impl SettingsWindow {
                     || cfg.aero_peek_enabled != def.aero_peek_enabled
                     || cfg.thumb_hover_delay_ms != def.thumb_hover_delay_ms
                     || cfg.taskbar_middle_click != def.taskbar_middle_click
+                    || cfg.taskbar_multi_window_click != def.taskbar_multi_window_click
                     || cfg.middle_click_thumb_close != def.middle_click_thumb_close
                     || cfg.middle_click_qs_mute != def.middle_click_qs_mute
             }
@@ -113,6 +115,35 @@ impl SettingsWindow {
                     || cfg.notif_expand_groups_default != def.notif_expand_groups_default
                     || cfg.notif_show_images != def.notif_show_images
                     || cfg.notif_history_limit != def.notif_history_limit
+                    || cfg.notif_takeover_enabled != def.notif_takeover_enabled
+                    || cfg.notif_takeover_mode != def.notif_takeover_mode
+                    || cfg.notif_takeover_play_sound != def.notif_takeover_play_sound
+                    || cfg.notif_takeover_sound_preset != def.notif_takeover_sound_preset
+                    || cfg.notif_takeover_custom_sound_path != def.notif_takeover_custom_sound_path
+                    || cfg.notif_takeover_im_flash != def.notif_takeover_im_flash
+                    || cfg.notif_banner_preset != def.notif_banner_preset
+                    || cfg.notif_banner_position != def.notif_banner_position
+                    || cfg.notif_banner_screen != def.notif_banner_screen
+                    || cfg.notif_banner_margin_x != def.notif_banner_margin_x
+                    || cfg.notif_banner_margin_y != def.notif_banner_margin_y
+                    || cfg.notif_banner_width != def.notif_banner_width
+                    || (cfg.notif_banner_radius - def.notif_banner_radius).abs() > 0.01
+                    || cfg.notif_banner_squircle != def.notif_banner_squircle
+                    || cfg.notif_banner_material != def.notif_banner_material
+                    || cfg.notif_banner_color_mode != def.notif_banner_color_mode
+                    || cfg.notif_banner_custom_bg_rgb != def.notif_banner_custom_bg_rgb
+                    || cfg.notif_banner_custom_accent_rgb != def.notif_banner_custom_accent_rgb
+                    || cfg.notif_banner_custom_text_rgb != def.notif_banner_custom_text_rgb
+                    || (cfg.notif_banner_opacity - def.notif_banner_opacity).abs() > 0.01
+                    || cfg.notif_banner_motion != def.notif_banner_motion
+                    || cfg.notif_banner_duration_ms != def.notif_banner_duration_ms
+                    || cfg.notif_banner_otp_duration_ms != def.notif_banner_otp_duration_ms
+                    || cfg.notif_banner_max_visible != def.notif_banner_max_visible
+                    || cfg.notif_banner_show_actions != def.notif_banner_show_actions
+                    || cfg.notif_banner_show_images != def.notif_banner_show_images
+                    || cfg.notif_banner_otp_detect != def.notif_banner_otp_detect
+                    || cfg.notif_banner_fullscreen != def.notif_banner_fullscreen
+                    || cfg.notif_banner_blocked_apps != def.notif_banner_blocked_apps
             }
             SettingsTab::Monitor => {
                 cfg.show_sys_monitor != def.show_sys_monitor
@@ -126,10 +157,16 @@ impl SettingsWindow {
                     || cfg.sys_monitor_scope != def.sys_monitor_scope
             }
             SettingsTab::Ime => {
-                cfg.show_bar_ime != def.show_bar_ime || cfg.ime_order != def.ime_order
+                cfg.show_bar_ime != def.show_bar_ime
+                    || cfg.ime_order != def.ime_order
+                    || cfg.ime_hidden_in_win_space != def.ime_hidden_in_win_space
             }
             SettingsTab::AutoHide => {
-                cfg.auto_hide != def.auto_hide
+                cfg.is_auto_hide_active() != def.is_auto_hide_active()
+                    || cfg.effective_auto_hide_mode() != def.effective_auto_hide_mode()
+                    || cfg.maximized_bar_style != def.maximized_bar_style
+                    || cfg.remote_compat_mode != def.remote_compat_mode
+                    || cfg.game_mode_suspend_hooks != def.game_mode_suspend_hooks
                     || cfg.fullscreen_avoidance != def.fullscreen_avoidance
                     || cfg.auto_hide_wake_on_win_key != def.auto_hide_wake_on_win_key
                     || cfg.auto_hide_trigger_px != def.auto_hide_trigger_px
@@ -158,7 +195,9 @@ impl SettingsWindow {
                     || cfg.custom_task_view != def.custom_task_view
                     || cfg.hotkeys != def.hotkeys
             }
-            SettingsTab::System => cfg.language != def.language,
+            SettingsTab::System => {
+                cfg.language != def.language || cfg.settings_density != def.settings_density
+            }
             SettingsTab::Updates => {
                 cfg.update_auto_check != def.update_auto_check
                     || cfg.update_notify_new != def.update_notify_new
@@ -247,6 +286,7 @@ impl SettingsWindow {
     }
 
     pub(super) fn reorder_setting(&mut self, kind: ReorderListKind, from:usize, target_idx:usize, engine:&RenderEngine,cfg:&mut Config) -> SettingsSideEffect {
+        let before = cfg.clone();
         let mut changed = false;
         if target_idx != from {
             match kind {
@@ -276,6 +316,10 @@ impl SettingsWindow {
                 }
             }
         }
+        if changed && !before.approx_eq(cfg) {
+            self.push_undo_snapshot(&before);
+            self.schedule_autosave();
+        }
         if self.visible {
             self.render_and_present(engine, cfg);
         }
@@ -284,6 +328,32 @@ impl SettingsWindow {
         } else {
             SettingsSideEffect::None
         }
+    }
+
+    pub(super) fn perform_undo(&mut self, engine: &RenderEngine, cfg: &mut Config) -> SettingsSideEffect {
+        let Some(prev) = self.undo_stack.pop() else {
+            return SettingsSideEffect::None;
+        };
+        *cfg = prev;
+        self.apply_material_if_needed(cfg.is_dark());
+        if self.undo_stack.is_empty() {
+            self.dismiss_undo_toast();
+            self.saved_flash_until = Some(Instant::now() + std::time::Duration::from_secs(2));
+            if !self.hwnd.0.is_null() {
+                unsafe {
+                    let _ = SetTimer(self.hwnd, TIMER_FLASH, 2100, None);
+                }
+            }
+        } else {
+            self.arm_undo_toast();
+            let cur = self.cursor_in_window.then_some(self.last_cursor);
+            self.refresh_undo_toast_pause(cur, cfg.animations_enabled);
+        }
+        self.schedule_autosave();
+        if self.visible {
+            self.render_and_present(engine, cfg);
+        }
+        SettingsSideEffect::ConfigPreview
     }
 
     pub fn handle_event(
@@ -313,16 +383,18 @@ impl SettingsWindow {
                     SettingsSideEffect::None
                 }
             }
+            SettingsEv::AutoSaveTick => {
+                if self.autosave_pending || self.is_dirty(cfg) {
+                    return self.flush_autosave(engine, cfg, false);
+                }
+                SettingsSideEffect::None
+            }
             SettingsEv::Close => {
                 self.cancel_navigation_resize();
-                if self.is_dirty(cfg) {
-                    self.pending_close_confirm = true;
-                    if self.visible {
-                        self.render_and_present(engine, cfg);
-                    }
-                } else {
-                    self.hide();
+                if self.autosave_pending || self.is_dirty(cfg) {
+                    return self.flush_autosave(engine, cfg, true);
                 }
+                self.hide();
                 SettingsSideEffect::None
             }
             SettingsEv::Moved(x, y) => {
@@ -337,7 +409,22 @@ impl SettingsWindow {
                 if minimized {
                     self.ui_anim.cancel_closing_combo();
                     self.stop_anim_timer();
+                    if !self.hwnd.0.is_null() {
+                        unsafe {
+                            let _ = KillTimer(self.hwnd, TIMER_UNDO_TOAST);
+                        }
+                    }
+                    if self.is_undo_toast_visible() {
+                        self.undo_toast_last_tick = Some(Instant::now());
+                    }
                 } else if self.visible && !self.is_minimized() {
+                    if self.is_undo_toast_visible() && !self.undo_toast_paused && !self.autosave_pending {
+                        if let Some(prev) = self.undo_toast_last_tick {
+                            let elapsed = Instant::now().saturating_duration_since(prev).as_secs_f32();
+                            let _ = self.step_undo_toast_dt(elapsed);
+                        }
+                        self.sync_undo_toast_timer(cfg.animations_enabled);
+                    }
                     self.render_and_present(engine, cfg);
                 }
                 SettingsSideEffect::None
@@ -390,6 +477,15 @@ impl SettingsWindow {
                 }
                 SettingsSideEffect::None
             }
+            SettingsEv::UndoToastExpired => {
+                if self.is_undo_toast_visible() && !self.undo_toast_paused && !self.autosave_pending {
+                    self.dismiss_undo_toast();
+                    if self.visible && !self.is_minimized() {
+                        self.render_and_present(engine, cfg);
+                    }
+                }
+                SettingsSideEffect::None
+            }
             SettingsEv::Char(ch) => {
                 if self.manager_page == Some(ManagerPage::Profiles) && !self.search_focused
                     && !self.pending_close_confirm && self.profile_page.input_char(ch) {
@@ -417,6 +513,16 @@ impl SettingsWindow {
                 }
                 SettingsSideEffect::None
             }
+            SettingsEv::ImeRestartReady => {
+                if let Some(fb) = self.ime_restart_result.lock().ok().and_then(|mut g| g.take()) {
+                    self.ime_feedback = Some(fb);
+                }
+                self.refresh_ime_profiles_cache(cfg);
+                if self.visible && !self.is_minimized() {
+                    self.render_and_present(engine, cfg);
+                }
+                SettingsSideEffect::ImeProfilesChanged
+            }
             SettingsEv::WallpaperRetry => {
                 if self.visible && !self.is_minimized() {
                     self.render_and_present(engine, cfg);
@@ -440,11 +546,13 @@ impl SettingsWindow {
                 if self.navigation_resize.is_some() || self.profile_page.dragging_name() {
                     return SettingsSideEffect::None;
                 }
+                self.cursor_in_window = false;
                 self.nav_divider_hovered = false;
                 self.hovered = None;
                 self.pressed = None;
                 self.pressed_act = None;
                 self.dragging_slider = None;
+                let _ = self.refresh_undo_toast_pause(None, cfg.animations_enabled);
                 let had_preview_hover = self.preview_cursor_x.take().is_some();
                 unsafe {
                     if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.hwnd {
@@ -460,6 +568,7 @@ impl SettingsWindow {
                 SettingsSideEffect::None
             }
             SettingsEv::Cancel => {
+                self.cursor_in_window = false;
                 self.profile_page.end_name_selection();
                 self.cancel_navigation_resize();
                 self.hovered = None;
@@ -472,6 +581,7 @@ impl SettingsWindow {
                 self.detail_zoom = None;
                 self.active_dim_hint = None;
                 self.open_combo = None;
+                let _ = self.refresh_undo_toast_pause(None, cfg.animations_enabled);
                 unsafe {
                     if !self.hwnd.0.is_null()
                         && windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.hwnd
@@ -551,7 +661,10 @@ impl SettingsWindow {
                     return SettingsSideEffect::None;
                 }
                 if ctrl && vk == 0x53 {
-                    return self.apply_commit_outcome(engine, cfg, false);
+                    return self.flush_autosave(engine, cfg, false);
+                }
+                if ctrl && vk == 0x5A && !self.search_focused && self.recording.is_none() && self.info_modal.is_none() && self.manager_page != Some(ManagerPage::Profiles) {
+                    return self.perform_undo(engine, cfg);
                 }
                 if ctrl && vk == 0x46 && self.info_modal.is_none() {
                     self.profile_page.sync_focus(false);
@@ -667,16 +780,15 @@ impl SettingsWindow {
                         self.back_from_manager(engine, cfg);
                         return SettingsSideEffect::None;
                     }
-                    if self.is_dirty(cfg) {
-                        self.pending_close_confirm = true;
-                        self.render_and_present(engine, cfg);
-                    } else {
-                        self.hide();
+                    if self.autosave_pending || self.is_dirty(cfg) {
+                        return self.flush_autosave(engine, cfg, true);
                     }
+                    self.hide();
                 }
                 SettingsSideEffect::None
             }
             SettingsEv::Wheel(delta, wx, wy) => {
+                self.cursor_in_window = true;
                 if self.reorder_drag.is_some() || delta == 0 {
                     return SettingsSideEffect::None;
                 }
@@ -696,10 +808,7 @@ impl SettingsWindow {
                 let hf = self.h_log as f32;
                 let nav_w = self.navigation_width();
                 let (nav_top, nav_bottom) = Self::navigation_viewport(hf, nav_w < 100.0);
-                let has_preview = matches!(
-                    self.tab,
-                    SettingsTab::Material | SettingsTab::Shape | SettingsTab::Taskbar
-                );
+                let has_preview = self.tab_has_preview(self.tab);
                 let insp_w = Self::compute_inspector_w(wf, has_preview);
                 let wide_split = insp_w > 0.0;
                 let insp_x = wf - insp_w;
@@ -714,6 +823,7 @@ impl SettingsWindow {
                 .max(1.0);
                 let insp_view_h = (hf
                     - HEADER_H
+                    - 6.0
                     - if self.pending_close_confirm {
                         self.last_close_bar_reserved
                     } else {
@@ -738,6 +848,7 @@ impl SettingsWindow {
                 SettingsSideEffect::None
             }
             SettingsEv::Move(x, y) => {
+                self.cursor_in_window = true;
                 self.last_cursor = (x, y);
                 if self.profile_page.dragging_name() {
                     self.profile_page.move_name_selection(x, engine);
@@ -778,6 +889,12 @@ impl SettingsWindow {
                         self.last_slider_preview_at = Some(Instant::now());
                         self.detail_zoom = None;
                         self.active_dim_hint = None;
+                        if let Some(snap) = self.slider_drag_snapshot.take() {
+                            if !snap.approx_eq(cfg) {
+                                self.push_undo_snapshot(&snap);
+                                self.schedule_autosave();
+                            }
+                        }
                         self.hovered = self.hits.iter().rposition(|h| h.rect.contains(x, y));
                         if self.visible {
                             self.render_and_present(engine, cfg);
@@ -837,13 +954,15 @@ impl SettingsWindow {
                 } else {
                     self.hits.iter().rposition(|h| h.rect.contains(x, y))
                 };
-                if nh != self.hovered || divider_changed {
+                let undo_pause_changed = self.refresh_undo_toast_pause(Some((x, y)), cfg.animations_enabled);
+                if nh != self.hovered || divider_changed || undo_pause_changed {
                     self.hovered = nh;
                     self.render_and_present(engine, cfg);
                 }
                 SettingsSideEffect::None
             }
             SettingsEv::Down(x, y, shift) => {
+                self.cursor_in_window = true;
                 self.last_cursor = (x, y);
                 if self.manager_page == Some(ManagerPage::Profiles) && self.profile_page.is_editing()
                     && !self.hits.iter().any(|h| h.act == SettingAct::Profile(pages::profiles::Act::EditName) && h.rect.contains(x,y)) {
@@ -960,6 +1079,9 @@ impl SettingsWindow {
                     .rposition(|h| h.is_slider && h.rect.contains(x, y))
                 {
                     let item = self.hits[si].clone();
+                    if self.dragging_slider.is_none() {
+                        self.slider_drag_snapshot = Some(cfg.clone());
+                    }
                     self.dragging_slider = Some(item.act.clone());
                     self.pending_slider_preview = false;
                     self.last_slider_preview_at = Some(Instant::now());
@@ -1016,6 +1138,7 @@ impl SettingsWindow {
                 SettingsSideEffect::None
             }
             SettingsEv::Up(x, y) => {
+                self.cursor_in_window = true;
                 self.last_cursor = (x, y);
                 if self.profile_page.dragging_name() {
                     self.profile_page.move_name_selection(x,engine);
@@ -1041,6 +1164,12 @@ impl SettingsWindow {
                     self.last_slider_preview_at = Some(Instant::now());
                     self.detail_zoom = None;
                     self.active_dim_hint = None;
+                    if let Some(snap) = self.slider_drag_snapshot.take() {
+                        if !snap.approx_eq(cfg) {
+                            self.push_undo_snapshot(&snap);
+                            self.schedule_autosave();
+                        }
+                    }
                     self.hovered = self.hits.iter().rposition(|h| h.rect.contains(x, y));
                     if self.visible {
                         self.render_and_present(engine, cfg);
@@ -1113,6 +1242,7 @@ impl SettingsWindow {
             }
             SettingsEv::ActivateHit(idx) => {
                     let Some(act) = self.hits.get(idx).map(|h| h.act.clone()) else {return SettingsSideEffect::None};
+                    let before_cfg = cfg.clone();
                     let prev_recording = self.recording.take();
                     if !matches!(act, SettingAct::ToggleCombo(_)) {
                         self.open_combo = None;
@@ -1120,16 +1250,81 @@ impl SettingsWindow {
                     match act {
                         SettingAct::Close => {
                             self.open_combo = None;
-                            if self.is_dirty(cfg) {
-                                self.pending_close_confirm = true;
-                                self.render_and_present(engine, cfg);
-                            } else {
-                                self.hide();
+                            if self.autosave_pending || self.is_dirty(cfg) {
+                                return self.flush_autosave(engine, cfg, true);
                             }
+                            self.hide();
                             return SettingsSideEffect::None;
                         }
                         SettingAct::SaveDraft => {
-                            return self.apply_commit_outcome(engine, cfg, false);
+                            return self.flush_autosave(engine, cfg, false);
+                        }
+                        SettingAct::Undo => {
+                            return self.perform_undo(engine, cfg);
+                        }
+                        SettingAct::NotifSubTab(sub) => {
+                            self.notif_sub_tab = sub;
+                            if self.live_panel_preview != self.live_preview_kind_for() {
+                                self.live_panel_preview = None;
+                            }
+                            self.center_scroll_y = 0.0;
+                            self.inspector_scroll_y = 0.0;
+                            self.open_combo = None;
+                            self.ui_anim.trigger_page_enter(cfg.animations_enabled);
+                            if cfg.animations_enabled {
+                                self.ensure_anim_timer();
+                            }
+                            if self.visible {
+                                self.render_and_present(engine, cfg);
+                            }
+                            return SettingsSideEffect::None;
+                        }
+                        SettingAct::NotifPreviewSample(sample) => {
+                            self.notif_preview_sample = sample;
+                            if self.visible {
+                                self.render_and_present(engine, cfg);
+                            }
+                            if self.notif_preview_pinned {
+                                return SettingsSideEffect::SetPinnedNotifPreview {
+                                    pinned: true,
+                                    otp: sample == NotifPreviewSample::Otp,
+                                };
+                            }
+                            return SettingsSideEffect::None;
+                        }
+                        SettingAct::TogglePinNotifPreview => {
+                            self.notif_preview_pinned = !self.notif_preview_pinned;
+                            if self.visible {
+                                self.render_and_present(engine, cfg);
+                            }
+                            return SettingsSideEffect::SetPinnedNotifPreview {
+                                pinned: self.notif_preview_pinned,
+                                otp: self.notif_preview_sample == NotifPreviewSample::Otp,
+                            };
+                        }
+                        SettingAct::ToggleLivePanelPreview => {
+                            let next = match self.live_preview_kind_for() {
+                                Some(kind) if self.live_panel_preview == Some(kind) => None,
+                                Some(kind) => Some(kind),
+                                None => None,
+                            };
+                            self.live_panel_preview = next;
+                            if self.visible {
+                                self.render_and_present(engine, cfg);
+                            }
+                            return SettingsSideEffect::SetLivePanelPreview(next);
+                        }
+                        SettingAct::ToggleAccordion(acc_id) => {
+                            if !self.expanded_accordions.insert(acc_id) {
+                                self.expanded_accordions.remove(&acc_id);
+                            }
+                            if cfg.animations_enabled {
+                                self.ensure_anim_timer();
+                            }
+                            if self.visible {
+                                self.render_and_present(engine, cfg);
+                            }
+                            return SettingsSideEffect::None;
                         }
                         SettingAct::RevertDraft => {
                             self.reorder_drag = None;
@@ -1193,6 +1388,9 @@ impl SettingsWindow {
                         SettingAct::Tab(tb) => {
                             self.leave_manager();
                             self.tab = tb;
+                            if self.live_panel_preview != self.live_preview_kind_for() {
+                                self.live_panel_preview = None;
+                            }
                             self.open_combo = None;
                             self.ui_anim.clear_page_controls();
                             self.info_modal = None;
@@ -1214,6 +1412,10 @@ impl SettingsWindow {
                             }
                             if tb == SettingsTab::Updates {
                                 self.maybe_auto_check_updates(cfg);
+                            }
+                            self.ui_anim.trigger_page_enter(cfg.animations_enabled);
+                            if cfg.animations_enabled {
+                                self.ensure_anim_timer();
                             }
                             self.render_and_present(engine, cfg);
                             return SettingsSideEffect::None;
@@ -1249,6 +1451,12 @@ impl SettingsWindow {
                             self.popup_demo_hold = 0.0;
                             self.popup_demo_spring.snap(0.0);
                             self.popup_demo_spring.set_target(1.0);
+                            self.ensure_anim_timer();
+                            self.render_and_present(engine, cfg);
+                            return SettingsSideEffect::None;
+                        }
+                        SettingAct::ReplayAlertDemo => {
+                            self.alert_demo_started = Some(Instant::now());
                             self.ensure_anim_timer();
                             self.render_and_present(engine, cfg);
                             return SettingsSideEffect::None;
@@ -1315,18 +1523,49 @@ impl SettingsWindow {
                             self.ensure_anim_timer();
                         }
                         SettingAct::ToggleHoverBounce => {
-                            cfg.hover_bounce_enabled = !cfg.hover_bounce_enabled
+                            cfg.hover_bounce_enabled = !cfg.hover_bounce_enabled;
+                            if cfg.hover_bounce_enabled {
+                                self.hover_bounce_demo_sec = 1.8;
+                                self.preview_hover_phase_sec = 0.0;
+                                self.ensure_anim_timer();
+                            } else {
+                                self.hover_bounce_demo_sec = 0.0;
+                            }
                         }
-                        SettingAct::WinAnim(wa) => cfg.window_anim_style = wa,
+                        SettingAct::WinAnim(wa) => {
+                            cfg.window_anim_style = wa;
+                            self.win_anim_demo_t = Some(0.0);
+                            self.ensure_anim_timer();
+                        }
                         SettingAct::ToggleAnimations => {
                             cfg.animations_enabled = !cfg.animations_enabled
                         }
-                        SettingAct::ToggleBounce => cfg.launch_bounce = !cfg.launch_bounce,
-                        SettingAct::NotificationIconEffect(effect) => cfg.notification_icon_effect = effect,
-                        SettingAct::TrayNotificationEffect(effect) => cfg.tray_notification_effect = effect,
+                        SettingAct::ToggleBounce => {
+                            cfg.launch_bounce = !cfg.launch_bounce;
+                            if cfg.launch_bounce && self.preview_bounce_phase.len() > 1 {
+                                self.preview_bounce_phase[1] = 1.0;
+                                self.ensure_anim_timer();
+                            }
+                        }
+                        SettingAct::NotificationIconEffect(effect) => {
+                            cfg.notification_icon_effect = effect;
+                            self.alert_demo_started = Some(Instant::now());
+                            self.ensure_anim_timer();
+                        }
+                        SettingAct::TaskbarAlertStyle(style) => {
+                            cfg.taskbar_alert_style = style;
+                            self.alert_demo_started = Some(Instant::now());
+                            self.ensure_anim_timer();
+                        }
+                        SettingAct::TrayNotificationEffect(effect) => {
+                            cfg.tray_notification_effect = effect;
+                            self.alert_demo_started = Some(Instant::now());
+                            self.ensure_anim_timer();
+                        }
                         SettingAct::ToggleThumbs => cfg.show_thumbnails = !cfg.show_thumbnails,
                         SettingAct::ToggleAeroPeek => cfg.aero_peek_enabled = !cfg.aero_peek_enabled,
                         SettingAct::MiddleClickApp(act) => cfg.taskbar_middle_click = act,
+                        SettingAct::MultiWindowClickApp(act) => cfg.taskbar_multi_window_click = act,
                         SettingAct::ToggleMiddleClickThumbClose => {
                             cfg.middle_click_thumb_close = !cfg.middle_click_thumb_close
                         }
@@ -1336,7 +1575,20 @@ impl SettingsWindow {
                         SettingAct::ToggleFullscreenAvoid => {
                             cfg.fullscreen_avoidance = !cfg.fullscreen_avoidance
                         }
-                        SettingAct::ToggleAutoHide => cfg.auto_hide = !cfg.auto_hide,
+                        SettingAct::ToggleAutoHide => {
+                            let next = if cfg.is_auto_hide_active() {
+                                AutoHideMode::Never
+                            } else {
+                                AutoHideMode::Always
+                            };
+                            cfg.set_auto_hide_mode(next);
+                        }
+                        SettingAct::AutoHideMode(mode) => cfg.set_auto_hide_mode(mode),
+                        SettingAct::MaximizedBarStyle(style) => cfg.maximized_bar_style = style,
+                        SettingAct::RemoteCompatMode(mode) => cfg.remote_compat_mode = mode,
+                        SettingAct::ToggleGameModeSuspendHooks => {
+                            cfg.game_mode_suspend_hooks = !cfg.game_mode_suspend_hooks
+                        }
                         SettingAct::ToggleAutoHideWakeOnWinKey => {
                             cfg.auto_hide_wake_on_win_key = !cfg.auto_hide_wake_on_win_key
                         }
@@ -1403,6 +1655,97 @@ impl SettingsWindow {
                                     crate::config::MAX_NOTIF_HISTORY_LIMIT,
                                 )
                             };
+                        }
+                        SettingAct::ToggleNotifTakeover => {
+                            cfg.notif_takeover_enabled = !cfg.notif_takeover_enabled;
+                        }
+                        SettingAct::NotifTakeoverMode(m) => {
+                            cfg.notif_takeover_mode = m;
+                        }
+                        SettingAct::ToggleNotifTakeoverSound => {
+                            cfg.notif_takeover_play_sound = !cfg.notif_takeover_play_sound;
+                        }
+                        SettingAct::NotifSoundPreset(p) => {
+                            cfg.notif_takeover_sound_preset = p;
+                        }
+                        SettingAct::PreviewNotifSound => {
+                            return SettingsSideEffect::PreviewNotifSound;
+                        }
+                        SettingAct::PickCustomNotifSound => {
+                            return SettingsSideEffect::PickCustomNotifSound;
+                        }
+                        SettingAct::ToggleNotifTakeoverImFlash => {
+                            cfg.notif_takeover_im_flash = !cfg.notif_takeover_im_flash;
+                        }
+                        SettingAct::NotifBannerPreset(p) => {
+                            cfg.notif_banner_preset = p;
+                            if p == NotifBannerPreset::DynamicIsland
+                                && cfg.notif_banner_position == NotifBannerPosition::TopRight
+                            {
+                                cfg.notif_banner_position = NotifBannerPosition::TopCenter;
+                            } else if p == NotifBannerPreset::FluentGlass
+                                && cfg.notif_banner_position == NotifBannerPosition::TopCenter
+                            {
+                                cfg.notif_banner_position = NotifBannerPosition::TopRight;
+                            }
+                            self.notif_motion_demo_t = Some(0.0);
+                            self.ensure_anim_timer();
+                        }
+                        SettingAct::NotifBannerPosition(p) => {
+                            cfg.notif_banner_position = p;
+                            self.notif_motion_demo_t = Some(0.0);
+                            self.ensure_anim_timer();
+                        }
+                        SettingAct::NotifBannerScreen(sc) => {
+                            cfg.notif_banner_screen = sc;
+                        }
+                        SettingAct::NotifBannerMaterial(m) => {
+                            cfg.notif_banner_material = m;
+                        }
+                        SettingAct::NotifBannerColorMode(c) => {
+                            cfg.notif_banner_color_mode = c;
+                        }
+                        SettingAct::NotifBannerMotion(m) => {
+                            cfg.notif_banner_motion = m;
+                            self.notif_motion_demo_t = Some(0.0);
+                            self.ensure_anim_timer();
+                        }
+                        SettingAct::NotifBannerFullscreen(f) => {
+                            cfg.notif_banner_fullscreen = f;
+                        }
+                        SettingAct::NotifBannerCustomBgRgb(rgb) => {
+                            cfg.notif_banner_custom_bg_rgb = rgb;
+                            cfg.notif_banner_color_mode = NotifBannerColorMode::Custom;
+                        }
+                        SettingAct::NotifBannerCustomAccentRgb(rgb) => {
+                            cfg.notif_banner_custom_accent_rgb = rgb;
+                            cfg.notif_banner_color_mode = NotifBannerColorMode::Custom;
+                        }
+                        SettingAct::NotifBannerCustomTextRgb(rgb) => {
+                            cfg.notif_banner_custom_text_rgb = rgb;
+                            cfg.notif_banner_color_mode = NotifBannerColorMode::Custom;
+                        }
+                        SettingAct::ToggleNotifBannerSquircle => {
+                            cfg.notif_banner_squircle = !cfg.notif_banner_squircle;
+                        }
+                        SettingAct::ToggleNotifBannerOtpDetect => {
+                            cfg.notif_banner_otp_detect = !cfg.notif_banner_otp_detect;
+                        }
+                        SettingAct::ToggleNotifBannerShowActions => {
+                            cfg.notif_banner_show_actions = !cfg.notif_banner_show_actions;
+                        }
+                        SettingAct::ToggleNotifBannerShowImages => {
+                            cfg.notif_banner_show_images = !cfg.notif_banner_show_images;
+                        }
+                        SettingAct::RemoveNotifBlockedApp(app) => {
+                            cfg.notif_banner_blocked_apps
+                                .retain(|a| !a.eq_ignore_ascii_case(&app));
+                        }
+                        SettingAct::TestNotifBanner { otp } => {
+                            if self.visible {
+                                self.render_and_present(engine, cfg);
+                            }
+                            return SettingsSideEffect::TestNotifBanner { otp };
                         }
                         SettingAct::ToggleClockShowDate => {
                             cfg.clock_show_date = !cfg.clock_show_date
@@ -1509,6 +1852,7 @@ impl SettingsWindow {
                             }
                         }
                         SettingAct::Language(lp) => cfg.language = lp,
+                        SettingAct::SettingsDensity(d) => cfg.settings_density = d,
                         SettingAct::ToggleAutostart => {
                             cfg.autostart = !cfg.autostart;
                         }
@@ -1610,6 +1954,162 @@ impl SettingsWindow {
                                 }
                                 return SettingsSideEffect::ImeProfilesChanged;
                             }
+                            return SettingsSideEffect::None;
+                        }
+                        SettingAct::ToggleImeProfileWinSpace(idx) => {
+                            let lang = Lang::resolve(cfg.language);
+                            let zh = lang == Lang::ZhCn;
+                            let s = strings(lang);
+                            if let Some(prof) = self.ime_profiles_cache.get(idx).cloned() {
+                                let hidden_now =
+                                    is_ime_hidden_in_win_space(&prof, &cfg.ime_hidden_in_win_space);
+                                let want_hidden = !hidden_now;
+                                if want_hidden && prof.enabled {
+                                    let visible_enabled_cnt = self
+                                        .ime_profiles_cache
+                                        .iter()
+                                        .filter(|p| {
+                                            p.enabled
+                                                && !is_ime_hidden_in_win_space(
+                                                    p,
+                                                    &cfg.ime_hidden_in_win_space,
+                                                )
+                                        })
+                                        .count();
+                                    if visible_enabled_cnt <= 1 {
+                                        self.ime_feedback =
+                                            Some((s.ime_win_space_last_guard.to_string(), true));
+                                        if self.visible {
+                                            self.render_and_present(engine, cfg);
+                                        }
+                                        return SettingsSideEffect::None;
+                                    }
+                                }
+                                let _ = set_ime_hidden_in_win_space(
+                                    &mut cfg.ime_hidden_in_win_space,
+                                    &prof,
+                                    want_hidden,
+                                );
+                                let mut msg = if want_hidden {
+                                    if zh {
+                                        format!(
+                                            "{}：已从 Win+Space 隐藏（输入法仍保持启用）",
+                                            prof.description
+                                        )
+                                    } else {
+                                        format!(
+                                            "{}: Hidden from Win+Space (still enabled in Windows)",
+                                            prof.description
+                                        )
+                                    }
+                                } else if zh {
+                                    format!("{}：已加入 Win+Space 切换列表", prof.description)
+                                } else {
+                                    format!("{}: Shown in Win+Space switcher", prof.description)
+                                };
+                                if want_hidden && !cfg.hotkeys.intercept_win_space {
+                                    msg.push_str(if zh {
+                                        "；请在「快捷键与接管」中开启接管 Win + Space"
+                                    } else {
+                                        "; enable Win + Space takeover in Hotkeys for filtering to apply"
+                                    });
+                                }
+                                self.ime_feedback = Some((msg, false));
+                            } else {
+                                return SettingsSideEffect::None;
+                            }
+                        }
+                        SettingAct::RestartImeProfile(idx) => {
+                            let zh = Lang::resolve(cfg.language) == Lang::ZhCn;
+                            let Some(prof) = self.ime_profiles_cache.get(idx).cloned() else {
+                                return SettingsSideEffect::None;
+                            };
+                            if self
+                                .ime_restarting
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_err()
+                            {
+                                return SettingsSideEffect::None;
+                            }
+                            self.ime_feedback = Some((
+                                if zh {
+                                    format!("正在重启「{}」...", prof.description)
+                                } else {
+                                    format!("Restarting {}...", prof.description)
+                                },
+                                false,
+                            ));
+                            if self.visible {
+                                self.render_and_present(engine, cfg);
+                            }
+                            let hwnd_raw = self.hwnd.0 as isize;
+                            let flag = Arc::clone(&self.ime_restarting);
+                            let slot = Arc::clone(&self.ime_restart_result);
+                            let _ = std::thread::Builder::new()
+                                .name("batten-ime-restart".into())
+                                .spawn(move || {
+                                    let outcome = restart_ime_profile(&prof);
+                                    let fb = format_ime_restart_feedback(
+                                        &prof.description,
+                                        &outcome,
+                                        zh,
+                                    );
+                                    if let Ok(mut g) = slot.lock() {
+                                        *g = Some(fb);
+                                    }
+                                    flag.store(false, Ordering::Release);
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            HWND(hwnd_raw as *mut _),
+                                            WM_APP_IME_RESTART_READY,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                });
+                            return SettingsSideEffect::None;
+                        }
+                        SettingAct::RestartTextInputService => {
+                            let zh = Lang::resolve(cfg.language) == Lang::ZhCn;
+                            if self
+                                .ime_restarting
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_err()
+                            {
+                                return SettingsSideEffect::None;
+                            }
+                            self.ime_feedback = Some((
+                                if zh {
+                                    "正在重启 Windows 系统输入服务 (ctfmon / TextInputHost)...".to_string()
+                                } else {
+                                    "Restarting Windows Text Input Service (ctfmon / TextInputHost)...".to_string()
+                                },
+                                false,
+                            ));
+                            if self.visible {
+                                self.render_and_present(engine, cfg);
+                            }
+                            let hwnd_raw = self.hwnd.0 as isize;
+                            let flag = Arc::clone(&self.ime_restarting);
+                            let slot = Arc::clone(&self.ime_restart_result);
+                            let _ = std::thread::Builder::new()
+                                .name("batten-ime-restart".into())
+                                .spawn(move || {
+                                    let outcome = restart_windows_text_input_service();
+                                    let fb = format_text_input_service_restart_feedback(&outcome, zh);
+                                    if let Ok(mut g) = slot.lock() {
+                                        *g = Some(fb);
+                                    }
+                                    flag.store(false, Ordering::Release);
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            HWND(hwnd_raw as *mut _),
+                                            WM_APP_IME_RESTART_READY,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                });
                             return SettingsSideEffect::None;
                         }
                         SettingAct::ToggleImeProfileDefault(idx) => {
@@ -1722,6 +2222,7 @@ impl SettingsWindow {
                                     cfg.animations_enabled = d.animations_enabled;
                                     cfg.launch_bounce = d.launch_bounce;
                                     cfg.notification_icon_effect = d.notification_icon_effect;
+                                    cfg.taskbar_alert_style = d.taskbar_alert_style;
                                     cfg.tray_notification_effect = d.tray_notification_effect;
                                 }
                                 SettingsTab::Interaction => {
@@ -1729,6 +2230,7 @@ impl SettingsWindow {
                                     cfg.aero_peek_enabled = d.aero_peek_enabled;
                                     cfg.thumb_hover_delay_ms = d.thumb_hover_delay_ms;
                                     cfg.taskbar_middle_click = d.taskbar_middle_click;
+                                    cfg.taskbar_multi_window_click = d.taskbar_multi_window_click;
                                     cfg.middle_click_thumb_close = d.middle_click_thumb_close;
                                     cfg.middle_click_qs_mute = d.middle_click_qs_mute;
                                 }
@@ -1789,6 +2291,35 @@ impl SettingsWindow {
                                     cfg.notif_expand_groups_default = d.notif_expand_groups_default;
                                     cfg.notif_show_images = d.notif_show_images;
                                     cfg.notif_history_limit = d.notif_history_limit;
+                                    cfg.notif_takeover_enabled = d.notif_takeover_enabled;
+                                    cfg.notif_takeover_mode = d.notif_takeover_mode;
+                                    cfg.notif_takeover_play_sound = d.notif_takeover_play_sound;
+                                    cfg.notif_takeover_sound_preset = d.notif_takeover_sound_preset;
+                                    cfg.notif_takeover_custom_sound_path = d.notif_takeover_custom_sound_path;
+                                    cfg.notif_takeover_im_flash = d.notif_takeover_im_flash;
+                                    cfg.notif_banner_preset = d.notif_banner_preset;
+                                    cfg.notif_banner_position = d.notif_banner_position;
+                                    cfg.notif_banner_screen = d.notif_banner_screen;
+                                    cfg.notif_banner_margin_x = d.notif_banner_margin_x;
+                                    cfg.notif_banner_margin_y = d.notif_banner_margin_y;
+                                    cfg.notif_banner_width = d.notif_banner_width;
+                                    cfg.notif_banner_radius = d.notif_banner_radius;
+                                    cfg.notif_banner_squircle = d.notif_banner_squircle;
+                                    cfg.notif_banner_material = d.notif_banner_material;
+                                    cfg.notif_banner_color_mode = d.notif_banner_color_mode;
+                                    cfg.notif_banner_custom_bg_rgb = d.notif_banner_custom_bg_rgb;
+                                    cfg.notif_banner_custom_accent_rgb = d.notif_banner_custom_accent_rgb;
+                                    cfg.notif_banner_custom_text_rgb = d.notif_banner_custom_text_rgb;
+                                    cfg.notif_banner_opacity = d.notif_banner_opacity;
+                                    cfg.notif_banner_motion = d.notif_banner_motion;
+                                    cfg.notif_banner_duration_ms = d.notif_banner_duration_ms;
+                                    cfg.notif_banner_otp_duration_ms = d.notif_banner_otp_duration_ms;
+                                    cfg.notif_banner_max_visible = d.notif_banner_max_visible;
+                                    cfg.notif_banner_show_actions = d.notif_banner_show_actions;
+                                    cfg.notif_banner_show_images = d.notif_banner_show_images;
+                                    cfg.notif_banner_otp_detect = d.notif_banner_otp_detect;
+                                    cfg.notif_banner_fullscreen = d.notif_banner_fullscreen;
+                                    cfg.notif_banner_blocked_apps = d.notif_banner_blocked_apps;
                                 }
                                 SettingsTab::Monitor => {
                                     cfg.show_sys_monitor = d.show_sys_monitor;
@@ -1805,10 +2336,14 @@ impl SettingsWindow {
                                     cfg.show_bar_ime = d.show_bar_ime;
                                     cfg.show_disabled_imes = d.show_disabled_imes;
                                     cfg.ime_order = d.ime_order;
+                                    cfg.ime_hidden_in_win_space = d.ime_hidden_in_win_space;
                                     self.refresh_ime_profiles_cache(cfg);
                                 }
                                 SettingsTab::AutoHide => {
-                                    cfg.auto_hide = d.auto_hide;
+                                    cfg.set_auto_hide_mode(d.effective_auto_hide_mode());
+                                    cfg.maximized_bar_style = d.maximized_bar_style;
+                                    cfg.remote_compat_mode = d.remote_compat_mode;
+                                    cfg.game_mode_suspend_hooks = d.game_mode_suspend_hooks;
                                     cfg.fullscreen_avoidance = d.fullscreen_avoidance;
                                     cfg.auto_hide_wake_on_win_key = d.auto_hide_wake_on_win_key;
                                     cfg.auto_hide_trigger_px = d.auto_hide_trigger_px;
@@ -1839,6 +2374,7 @@ impl SettingsWindow {
                                 }
                                 SettingsTab::System => {
                                     cfg.language = d.language;
+                                    cfg.settings_density = d.settings_density;
                                 }
                                 SettingsTab::Updates => {
                                     cfg.update_auto_check = d.update_auto_check;
@@ -1901,6 +2437,38 @@ impl SettingsWindow {
                         SettingAct::ResetNotifPanelWidth => {
                             cfg.notif_panel_width =
                                 Config::default_for_current_system().notif_panel_width
+                        }
+                        SettingAct::ResetNotifBannerWidth => {
+                            cfg.notif_banner_width =
+                                Config::default_for_current_system().notif_banner_width
+                        }
+                        SettingAct::ResetNotifBannerRadius => {
+                            cfg.notif_banner_radius =
+                                Config::default_for_current_system().notif_banner_radius
+                        }
+                        SettingAct::ResetNotifBannerOpacity => {
+                            cfg.notif_banner_opacity =
+                                Config::default_for_current_system().notif_banner_opacity
+                        }
+                        SettingAct::ResetNotifBannerDuration => {
+                            cfg.notif_banner_duration_ms =
+                                Config::default_for_current_system().notif_banner_duration_ms
+                        }
+                        SettingAct::ResetNotifBannerOtpDuration => {
+                            cfg.notif_banner_otp_duration_ms =
+                                Config::default_for_current_system().notif_banner_otp_duration_ms
+                        }
+                        SettingAct::ResetNotifBannerMaxVisible => {
+                            cfg.notif_banner_max_visible =
+                                Config::default_for_current_system().notif_banner_max_visible
+                        }
+                        SettingAct::ResetNotifBannerMarginX => {
+                            cfg.notif_banner_margin_x =
+                                Config::default_for_current_system().notif_banner_margin_x
+                        }
+                        SettingAct::ResetNotifBannerMarginY => {
+                            cfg.notif_banner_margin_y =
+                                Config::default_for_current_system().notif_banner_margin_y
                         }
                         SettingAct::ResetDockRadius => {
                             cfg.dock_corner_radius = Config::default_for_current_system().dock_corner_radius
@@ -2154,6 +2722,14 @@ impl SettingsWindow {
                         | SettingAct::TrayInnerGap
                         | SettingAct::TrayOverflowCount
                         | SettingAct::NotifPanelWidth
+                        | SettingAct::NotifBannerWidth
+                        | SettingAct::NotifBannerRadius
+                        | SettingAct::NotifBannerOpacity
+                        | SettingAct::NotifBannerDuration
+                        | SettingAct::NotifBannerOtpDuration
+                        | SettingAct::NotifBannerMaxVisible
+                        | SettingAct::NotifBannerMarginX
+                        | SettingAct::NotifBannerMarginY
                         | SettingAct::DockRadius
                         | SettingAct::DockMargin
                         | SettingAct::DockPadding
@@ -2167,6 +2743,10 @@ impl SettingsWindow {
                         | SettingAct::AutoHideTriggerPx
                         | SettingAct::AutoHideShowDelay
                         | SettingAct::AutoHideHideDelay => {}
+                    }
+                    if !before_cfg.approx_eq(cfg) {
+                        self.push_undo_snapshot(&before_cfg);
+                        self.schedule_autosave();
                     }
                     if self.visible {
                         self.render_and_present(engine, cfg);
@@ -2193,10 +2773,12 @@ impl SettingsWindow {
             SettingAct::FlyoutOpacity => {
                 cfg.flyout_glass_opacity = (1.0 - frac.clamp(0.0, 1.0)).clamp(0.0, 1.0);
                 self.active_dim_hint = Some(s.sec_flyout_opacity);
+                self.detail_zoom = Some(DetailZoomKind::FlyoutClarity);
             }
             SettingAct::FlyoutGlassBlur => {
                 cfg.flyout_glass_blur = frac.clamp(0.0, 1.0);
                 self.active_dim_hint = Some(s.sec_flyout_blur);
+                self.detail_zoom = Some(DetailZoomKind::FlyoutClarity);
             }
             SettingAct::MicaTint => {
                 cfg.mica_tint_strength = 0.05 + frac * (0.85 - 0.05);
@@ -2243,6 +2825,49 @@ impl SettingsWindow {
                     (340.0 + frac.clamp(0.0, 1.0) * 180.0).round().clamp(340.0, 520.0) as i32;
                 self.active_dim_hint = Some(s.sec_notif_panel_width);
             }
+            SettingAct::NotifBannerWidth => {
+                cfg.notif_banner_width =
+                    (280.0 + frac.clamp(0.0, 1.0) * 240.0).round().clamp(280.0, 520.0) as i32;
+                self.active_dim_hint = Some(s.sec_notif_banner_width);
+            }
+            SettingAct::NotifBannerRadius => {
+                cfg.notif_banner_radius =
+                    (4.0 + frac.clamp(0.0, 1.0) * 28.0).round().clamp(4.0, 32.0);
+                self.active_dim_hint = Some(s.sec_notif_banner_radius);
+            }
+            SettingAct::NotifBannerOpacity => {
+                cfg.notif_banner_opacity =
+                    ((0.35 + frac.clamp(0.0, 1.0) * 0.65) * 100.0).round() / 100.0;
+                cfg.notif_banner_opacity = cfg.notif_banner_opacity.clamp(0.35, 1.0);
+                self.active_dim_hint = Some(s.sec_notif_banner_opacity);
+            }
+            SettingAct::NotifBannerDuration => {
+                cfg.notif_banner_duration_ms =
+                    (((2000.0 + frac.clamp(0.0, 1.0) * 13000.0) / 500.0).round() as u32 * 500)
+                        .clamp(2000, 15000);
+                self.active_dim_hint = Some(s.sec_notif_banner_duration);
+            }
+            SettingAct::NotifBannerOtpDuration => {
+                cfg.notif_banner_otp_duration_ms =
+                    (((3000.0 + frac.clamp(0.0, 1.0) * 17000.0) / 500.0).round() as u32 * 500)
+                        .clamp(3000, 20000);
+                self.active_dim_hint = Some(s.sec_notif_banner_otp_duration);
+            }
+            SettingAct::NotifBannerMaxVisible => {
+                cfg.notif_banner_max_visible =
+                    (1.0 + frac.clamp(0.0, 1.0) * 4.0).round().clamp(1.0, 5.0) as u8;
+                self.active_dim_hint = Some(s.sec_notif_banner_max_visible);
+            }
+            SettingAct::NotifBannerMarginX => {
+                cfg.notif_banner_margin_x =
+                    (frac.clamp(0.0, 1.0) * 160.0).round().clamp(0.0, 160.0) as i32;
+                self.active_dim_hint = Some(s.sec_notif_banner_margin_x);
+            }
+            SettingAct::NotifBannerMarginY => {
+                cfg.notif_banner_margin_y =
+                    (frac.clamp(0.0, 1.0) * 160.0).round().clamp(0.0, 160.0) as i32;
+                self.active_dim_hint = Some(s.sec_notif_banner_margin_y);
+            }
             SettingAct::DockRadius => {
                 cfg.dock_corner_radius = (6.0 + frac * 30.0).round();
                 self.active_dim_hint = Some(s.sec_dock_radius);
@@ -2280,10 +2905,18 @@ impl SettingsWindow {
             SettingAct::HoverBounceDelay => {
                 cfg.hover_bounce_delay_ms = ((100.0 + frac * 1400.0) / 50.0).round() as u32 * 50;
                 self.active_dim_hint = Some(s.sec_hover_bounce_delay);
+                if cfg.hover_bounce_enabled {
+                    self.hover_bounce_demo_sec = 1.6;
+                    self.ensure_anim_timer();
+                }
             }
             SettingAct::HoverBounceHeight => {
                 cfg.hover_bounce_height = ((1.0 + frac * 9.0) * 2.0).round() * 0.5;
                 self.active_dim_hint = Some(s.sec_hover_bounce_height);
+                if cfg.hover_bounce_enabled {
+                    self.hover_bounce_demo_sec = 1.6;
+                    self.ensure_anim_timer();
+                }
             }
             SettingAct::ThumbDelay => {
                 cfg.thumb_hover_delay_ms = ((50.0 + frac * 1450.0) / 50.0).round() as u32 * 50;
@@ -2348,11 +2981,19 @@ impl SettingsWindow {
             self.preview_hover_phase_sec = 0.0;
         }
         let delay_s = cfg.hover_bounce_delay_ms as f32 / 1000.0;
+        if self.hover_bounce_demo_sec > 0.0 {
+            self.hover_bounce_demo_sec = (self.hover_bounce_demo_sec - dt).max(0.0);
+        }
+        let demo_hb_active =
+            cfg.hover_bounce_enabled && hovered_idx_in_bar.is_none() && self.hover_bounce_demo_sec > 0.0;
         if cfg.hover_bounce_enabled && hovered_idx_in_bar.is_some() {
             self.preview_hover_dwell_sec += dt;
             if self.preview_hover_dwell_sec >= delay_s {
                 self.preview_hover_phase_sec += dt;
             }
+            moving = true;
+        } else if demo_hb_active {
+            self.preview_hover_phase_sec += dt;
             moving = true;
         }
 
@@ -2366,9 +3007,10 @@ impl SettingsWindow {
             }
             self.preview_scales[i] = self.preview_springs[i].value.clamp(0.90, 2.40);
 
-            let hb_t = if cfg.hover_bounce_enabled
+            let hb_t = if (cfg.hover_bounce_enabled
                 && hovered_idx_in_bar == Some(i)
-                && self.preview_hover_dwell_sec >= delay_s
+                && self.preview_hover_dwell_sec >= delay_s)
+                || (demo_hb_active && i == 1)
             {
                 1.0
             } else {
@@ -2423,8 +3065,36 @@ impl SettingsWindow {
                 self.popup_demo_active = false;
             }
         }
+        if let Some(started) = self.alert_demo_started {
+            if now.saturating_duration_since(started).as_secs_f32() < 5.4 {
+                moving = true;
+            } else {
+                self.alert_demo_started = None;
+            }
+        }
+        if let Some(t) = self.win_anim_demo_t {
+            let next = t + dt / 0.85;
+            if next >= 1.0 {
+                self.win_anim_demo_t = None;
+            } else {
+                self.win_anim_demo_t = Some(next);
+                moving = true;
+            }
+        }
+        if let Some(t) = self.notif_motion_demo_t {
+            let next = t + dt / 0.55;
+            if next >= 1.0 {
+                self.notif_motion_demo_t = None;
+            } else {
+                self.notif_motion_demo_t = Some(next);
+                moving = true;
+            }
+        }
 
         if self.ui_anim.step(dt, cfg.animations_enabled) {
+            moving = true;
+        }
+        if cfg.animations_enabled && self.step_undo_toast_dt(dt) {
             moving = true;
         }
 

@@ -24,8 +24,8 @@ use crate::native::{
 use crate::render::motion::{ease_out_cubic, Spring};
 use crate::render::{
     audio_device_glyph, bgra_to_d2d_bitmap, bluetooth_device_glyph, draw_bitmap,
-    draw_bitmap_rounded, draw_drag_grip, draw_text_layout, ControlVisualState, DrawCtx, HitRect,
-    RenderEngine, Rgba, ThemePalette,
+    draw_bitmap_rounded, draw_drag_grip, draw_text_clipped, draw_text_layout, ControlVisualState,
+    DrawCtx, HitRect, RenderEngine, Rgba, ThemePalette,
 };
 use crate::services::{
     wifi::validate_wifi_passphrase, MediaArtwork, MediaInfo, PowerMode, ServiceCmd, ServiceHub,
@@ -38,6 +38,21 @@ const MEDIA_CARD_HEIGHT: i32 = 134;
 const MEDIA_TIMELINE_HEIGHT: i32 = 24;
 const MEDIA_CARD_GAP: i32 = 10;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum WifiSubTab {
+    #[default]
+    Available,
+    Known,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum AudioSubTab {
+    #[default]
+    Output,
+    Input,
+    Apps,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QsPage {
     Main,
@@ -46,6 +61,7 @@ pub enum QsPage {
     Wifi,
     Projection,
     Accessibility,
+    Peripherals,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +143,11 @@ enum QsControlId {
     ProjMoreSettings,
     A11yItem(u8),
     A11yMoreSettings,
+    FooterPeripherals,
+    PeripheralsRefresh,
+    PeripheralsMoreSettings,
+    WifiTab(u8),
+    AudioTab(u8),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +161,7 @@ enum QsAction {
     ToggleBtDevice(u64, bool),
     RefreshBt,
     RefreshAudio,
+    RefreshPeripherals,
     OpenWinBtSettings,
     ToggleWifiRadio,
     ScanWifi,
@@ -191,6 +213,8 @@ enum QsAction {
     ResetDefaultTiles,
     SetProjection(DisplayTopology),
     LaunchA11y(&'static str),
+    SetWifiTab(WifiSubTab),
+    SetAudioTab(AudioSubTab),
 }
 
 #[allow(dead_code)]
@@ -569,6 +593,8 @@ pub struct QuickSettingsFlyout {
     wifi_pw_auto_connect: bool,
     wifi_pw_local_err: Option<String>,
     wifi_caret_on: bool,
+    wifi_tab: WifiSubTab,
+    audio_tab: AudioSubTab,
 }
 
 fn wifi_error_text(err: &WifiConnectError, lang: Lang) -> String {
@@ -665,6 +691,8 @@ impl QuickSettingsFlyout {
             wifi_pw_auto_connect: true,
             wifi_pw_local_err: None,
             wifi_caret_on: false,
+            wifi_tab: WifiSubTab::Available,
+            audio_tab: AudioSubTab::Output,
         })
     }
 
@@ -716,6 +744,24 @@ impl QuickSettingsFlyout {
         self.show_page(QsPage::Main, engine, cfg, sys, anchor, mon);
     }
 
+    pub fn show_preview(
+        &mut self,
+        engine: &RenderEngine,
+        cfg: &Config,
+        sys: &SystemState,
+        anchor: POINT,
+        mon: &MonitorDesc,
+    ) {
+        if self.host.visible {
+            self.last_anchor = anchor;
+            self.last_mon = Some(mon.clone());
+            self.render(engine, cfg, sys);
+            self.present_after_render(engine, cfg, sys, false, false);
+        } else {
+            self.show_page_inner(QsPage::Main, engine, cfg, sys, anchor, mon, false);
+        }
+    }
+
     pub fn show_page(
         &mut self,
         page: QsPage,
@@ -724,6 +770,20 @@ impl QuickSettingsFlyout {
         sys: &SystemState,
         anchor: POINT,
         mon: &MonitorDesc,
+    ) {
+        self.show_page_inner(page, engine, cfg, sys, anchor, mon, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_page_inner(
+        &mut self,
+        page: QsPage,
+        engine: &RenderEngine,
+        cfg: &Config,
+        sys: &SystemState,
+        anchor: POINT,
+        mon: &MonitorDesc,
+        activate: bool,
     ) {
         self.host.begin_show_round();
         self.page = page;
@@ -751,7 +811,7 @@ impl QuickSettingsFlyout {
         self.last_anchor = anchor;
         self.last_mon = Some(mon.clone());
         self.render(engine, cfg, sys);
-        self.present_after_render(engine, cfg, sys, true, cfg.animations_enabled);
+        self.present_after_render(engine, cfg, sys, activate, cfg.animations_enabled);
         if self.needs_continuous_anim(cfg, sys) && !self.host.is_vsync_driven() {
             self.host.ensure_anim_timer();
         }
@@ -854,6 +914,7 @@ impl QuickSettingsFlyout {
             QsPage::Wifi => wifi_busy,
             QsPage::Audio => sys.bt_devices.iter().any(|d| d.is_audio && d.busy),
             QsPage::Projection | QsPage::Accessibility => false,
+            QsPage::Peripherals => sys.peripherals_scanning,
         }
     }
 
@@ -1055,6 +1116,7 @@ impl QuickSettingsFlyout {
         engine: &RenderEngine,
         cfg: &Config,
         pal: &ThemePalette,
+        dark: bool,
         media: &MediaInfo,
         artwork: Option<&ID2D1Bitmap>,
         card: HitRect,
@@ -1065,21 +1127,29 @@ impl QuickSettingsFlyout {
     ) {
         let lang = Lang::resolve(cfg.language);
         let s = strings(lang);
-        fill_round_rect(dc, card.x, card.y, card.w, card.h, 12.0, pal.card_bg);
+        fill_round_rect(dc, card.x, card.y, card.w, card.h, crate::flyouts::ui::RADIUS_CARD, pal.card_bg);
         stroke_round_rect(
-            dc, card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 12.0, 1.0, pal.border,
+            dc,
+            card.x + 0.5,
+            card.y + 0.5,
+            card.w - 1.0,
+            card.h - 1.0,
+            crate::flyouts::ui::RADIUS_CARD,
+            1.0,
+            pal.border,
         );
 
         let can_jump = !media.source_aumid.is_empty() || !media.source_name.trim().is_empty();
         let jump_rect = HitRect::new(card.x + 6.0, card.y + 6.0, card.w - 12.0, 82.0);
         let jump_state = ui.ctrl_state(&QsControlId::MediaActivateSource);
         if can_jump && matches!(jump_state, ControlVisualState::Hover | ControlVisualState::Pressed) {
-            let bg = if jump_state == ControlVisualState::Pressed {
-                pal.card_active
-            } else {
-                pal.card_hover
-            };
-            fill_round_rect(dc, jump_rect.x, jump_rect.y, jump_rect.w, jump_rect.h, 9.0, bg);
+            let bg = crate::flyouts::ui::card_fill(
+                pal,
+                dark,
+                jump_state == ControlVisualState::Hover,
+                jump_state == ControlVisualState::Pressed,
+            );
+            fill_round_rect(dc, jump_rect.x, jump_rect.y, jump_rect.w, jump_rect.h, crate::flyouts::ui::RADIUS_CONTROL, bg);
         }
         if can_jump {
             Self::push_clipped_hit(
@@ -1094,7 +1164,7 @@ impl QuickSettingsFlyout {
         }
 
         let art = HitRect::new(card.x + 12.0, card.y + 12.0, 70.0, 70.0);
-        fill_round_rect(dc, art.x, art.y, art.w, art.h, 9.0, pal.card_active);
+        fill_round_rect(dc, art.x, art.y, art.w, art.h, crate::flyouts::ui::RADIUS_CONTROL, pal.card_active);
         if let Some(bitmap) = artwork {
             let dst = D2D_RECT_F {
                 left: art.x,
@@ -1102,7 +1172,7 @@ impl QuickSettingsFlyout {
                 right: art.x + art.w,
                 bottom: art.y + art.h,
             };
-            draw_bitmap_rounded(dc.dc, bitmap, dst, 9.0, true);
+            draw_bitmap_rounded(dc.dc, bitmap, dst, crate::flyouts::ui::RADIUS_CONTROL, true);
         } else {
             draw_text(
                 dc, "\u{E8D6}", &engine.fonts.icon_lg,
@@ -1198,7 +1268,7 @@ impl QuickSettingsFlyout {
                 pal.text_secondary.with_alpha(0.54)
             } else if id == QsControlId::MediaPlayPause {
                 fill_round_rect(dc, rect.x, rect.y, rect.w, rect.h, 9.0, pal.accent);
-                Self::paint_tile_half_overlay(dc, rect, rect, 9.0, true, cfg.is_dark(), pal, state);
+                Self::paint_tile_half_overlay(dc, rect, rect, 9.0, true, dark, pal, state);
                 pal.accent_text
             } else {
                 Self::draw_subtle_btn(dc, rect, 8.0, pal, state);
@@ -1373,10 +1443,10 @@ impl QuickSettingsFlyout {
             (pref_w, pref_h)
         };
 
-        let pal = ThemePalette::for_flyout(cfg);
+        let pal = self.host.flyout_palette(cfg);
         let lang = Lang::resolve(cfg.language);
         let s = strings(lang);
-        let dark = cfg.is_dark();
+        let dark = self.host.effective_dark(cfg);
 
         // Clear hits after reading persistent `self.ui.hovered_id` / `pressed_id` / `dragging_slider_id`.
         self.ui.hits.clear();
@@ -1497,6 +1567,7 @@ impl QuickSettingsFlyout {
                         engine,
                         cfg,
                         &pal,
+                        dark,
                         &sys.media,
                         self.media_artwork_bitmap.as_ref().and_then(|(_, bitmap)| bitmap.as_ref()),
                         card,
@@ -1549,14 +1620,14 @@ impl QuickSettingsFlyout {
                         } else {
                             pal.card_bg
                         };
-                        fill_round_rect(dc, pill_r.x, pill_r.y, pill_r.w, pill_r.h, 6.0, base_bg);
+                        fill_round_rect(dc, pill_r.x, pill_r.y, pill_r.w, pill_r.h, 8.0, base_bg);
                         stroke_round_rect(
                             dc,
                             pill_r.x + 0.5,
                             pill_r.y + 0.5,
                             pill_r.w - 1.0,
                             pill_r.h - 1.0,
-                            6.0,
+                            7.5,
                             if is_dragged { 1.5 } else { 1.0 },
                             if is_dragged { pal.accent } else { pal.border },
                         );
@@ -1743,13 +1814,13 @@ impl QuickSettingsFlyout {
 
                     // Base tile shell
                     let base_bg = if active { pal.accent } else { pal.card_bg };
-                    fill_round_rect(dc, pill_r.x, pill_r.y, pill_r.w, pill_r.h, 6.0, base_bg);
+                    fill_round_rect(dc, pill_r.x, pill_r.y, pill_r.w, pill_r.h, 8.0, base_bg);
 
                     if let Some(sp) = sub_page {
                         let main_r = HitRect::new(pill_r.x, pill_r.y, main_w, pill_r.h);
 
-                        Self::paint_tile_half_overlay(dc, pill_r, main_r, 6.0, active, dark, &pal, st_main);
-                        Self::paint_tile_half_overlay(dc, pill_r, trailing_r, 6.0, active, dark, &pal, st_chev);
+                        Self::paint_tile_half_overlay(dc, pill_r, main_r, 8.0, active, dark, &pal, st_main);
+                        Self::paint_tile_half_overlay(dc, pill_r, trailing_r, 8.0, active, dark, &pal, st_chev);
 
                         let border_col = if active {
                             if any_interactive {
@@ -1768,7 +1839,7 @@ impl QuickSettingsFlyout {
                             pill_r.y + 0.5,
                             pill_r.w - 1.0,
                             pill_r.h - 1.0,
-                            5.5,
+                            7.5,
                             1.0,
                             border_col,
                         );
@@ -1832,7 +1903,7 @@ impl QuickSettingsFlyout {
                             false,
                         );
                     } else {
-                        Self::paint_tile_half_overlay(dc, pill_r, pill_r, 6.0, active, dark, &pal, st_main);
+                        Self::paint_tile_half_overlay(dc, pill_r, pill_r, 8.0, active, dark, &pal, st_main);
                         let border_col = if active {
                             if st_main != ControlVisualState::Rest {
                                 pal.accent_text.with_alpha(if pal.accent_text.r < 0.5 { 0.24 } else { 0.30 })
@@ -1850,7 +1921,7 @@ impl QuickSettingsFlyout {
                             pill_r.y + 0.5,
                             pill_r.w - 1.0,
                             pill_r.h - 1.0,
-                            5.5,
+                            7.5,
                             1.0,
                             border_col,
                         );
@@ -1925,21 +1996,19 @@ impl QuickSettingsFlyout {
                     let r_add = HitRect::new((wf - 108.0) * 0.5, y, 108.0, 32.0);
                     let add_bg = if self.add_picker_open || st_add == ControlVisualState::Pressed {
                         pal.card_active
-                    } else if st_add == ControlVisualState::Hover {
-                        pal.card_hover
                     } else {
-                        pal.card_bg
+                        crate::flyouts::ui::card_fill(&pal, dark, st_add == ControlVisualState::Hover, false)
                     };
-                    fill_round_rect(dc, r_add.x, r_add.y, r_add.w, r_add.h, 16.0, add_bg);
+                    fill_round_rect(dc, r_add.x, r_add.y, r_add.w, r_add.h, crate::flyouts::ui::RADIUS_CONTROL, add_bg);
                     stroke_round_rect(
                         dc,
                         r_add.x + 0.5,
                         r_add.y + 0.5,
                         r_add.w - 1.0,
                         r_add.h - 1.0,
-                        16.0,
+                        crate::flyouts::ui::RADIUS_CONTROL,
                         1.0,
-                        pal.border,
+                        crate::flyouts::ui::card_border(&pal, dark, st_add == ControlVisualState::Hover),
                     );
                     draw_text(
                         dc,
@@ -2284,6 +2353,12 @@ impl QuickSettingsFlyout {
 
                 // Footer Strip
                 fill_round_rect(dc, 0.0, fy, wf, 1.0, 0.0, pal.border);
+                let lowest_periph = sys
+                    .peripherals
+                    .iter()
+                    .min_by_key(|p| (p.charging, p.battery_percent));
+                let has_low_periph = lowest_periph
+                    .is_some_and(|p| p.battery_percent <= 20 && !p.charging);
                 if sys.battery.present {
                     let st = if sys.battery.charging {
                         s.battery_charging
@@ -2291,25 +2366,69 @@ impl QuickSettingsFlyout {
                         s.battery_remaining
                     };
                     let bat_g = crate::render::battery_level_glyph(sys.battery.percent, sys.battery.charging);
+                    let id_bat = QsControlId::FooterPeripherals;
+                    let st_bat = self.ui.ctrl_state(&id_bat);
+                    let max_bat_w = if self.edit_mode {
+                        (wf - 168.0).max(80.0)
+                    } else {
+                        (wf - 98.0).max(120.0)
+                    };
+                    let r_bat = HitRect::new(10.0, fy + 6.0, max_bat_w, 30.0);
+                    Self::draw_subtle_btn(dc, r_bat, 6.0, &pal, st_bat);
                     draw_text(
                         dc,
                         bat_g,
                         &engine.fonts.icon_sm,
-                        14.0,
-                        fy + 10.0,
+                        r_bat.x + 6.0,
+                        r_bat.y,
                         20.0,
-                        22.0,
+                        r_bat.h,
                         pal.text_secondary,
                     );
-                    draw_text(
-                        dc,
-                        &format!("{}% · {}", sys.battery.percent, st),
+                    let summary_txt = if !self.edit_mode {
+                        if let Some(low) = lowest_periph {
+                            if has_low_periph {
+                                if lang == Lang::ZhCn {
+                                    format!("{}% · 低电 {} {}%", sys.battery.percent, low.name, low.battery_percent)
+                                } else {
+                                    format!("{}% · Low {} {}%", sys.battery.percent, low.name, low.battery_percent)
+                                }
+                            } else if sys.peripherals.len() == 1 {
+                                format!("{}% · {} {}%", sys.battery.percent, low.name, low.battery_percent)
+                            } else if lang == Lang::ZhCn {
+                                format!("{}% · {} 台外设", sys.battery.percent, sys.peripherals.len())
+                            } else {
+                                format!("{}% · {} devices", sys.battery.percent, sys.peripherals.len())
+                            }
+                        } else {
+                            format!("{}% · {}", sys.battery.percent, st)
+                        }
+                    } else {
+                        format!("{}%", sys.battery.percent)
+                    };
+                    draw_text_clipped(
+                        dc.dc,
+                        &summary_txt,
                         &engine.fonts.caption,
-                        36.0,
-                        fy + 10.0,
-                        155.0,
-                        22.0,
+                        r_bat.x + 28.0,
+                        r_bat.y + 6.0,
+                        (r_bat.w - 48.0).max(20.0),
+                        18.0,
+                        if has_low_periph { pal.danger } else { pal.text_secondary },
+                    );
+                    dc.draw_animated_chevron(
+                        r_bat.x + r_bat.w - 11.0,
+                        r_bat.y + r_bat.h * 0.5,
+                        7.0,
+                        1.2,
+                        -90.0,
                         pal.text_secondary,
+                    );
+                    self.ui.push_hit(
+                        id_bat,
+                        r_bat,
+                        Some(QsAction::OpenPage(QsPage::Peripherals)),
+                        false,
                     );
                 } else {
                     let id_fb = QsControlId::FooterFluentSettings;
@@ -2327,6 +2446,72 @@ impl QuickSettingsFlyout {
                         pal.text_secondary,
                     );
                     self.ui.push_hit(id_fb, r_fb, Some(QsAction::OpenFluentSettings), false);
+
+                    if !self.edit_mode {
+                        let id_per = QsControlId::FooterPeripherals;
+                        let st_per = self.ui.ctrl_state(&id_per);
+                        let r_per = HitRect::new(46.0, fy + 6.0, (wf - 130.0).max(96.0), 30.0);
+                        Self::draw_subtle_btn(dc, r_per, 6.0, &pal, st_per);
+                        let (icon_g, label_txt, col) = if let Some(p) = lowest_periph {
+                            let g = match p.kind {
+                                crate::services::PeripheralKind::Mouse => "\u{E962}",
+                                crate::services::PeripheralKind::Keyboard => "\u{E765}",
+                                crate::services::PeripheralKind::Headset => "\u{E7F6}",
+                                crate::services::PeripheralKind::Gamepad => "\u{E7FC}",
+                                crate::services::PeripheralKind::Pen => "\u{EDFB}",
+                                crate::services::PeripheralKind::Other => "\u{E702}",
+                            };
+                            let lbl = if sys.peripherals.len() == 1 {
+                                format!("{} {}%", p.name, p.battery_percent)
+                            } else if lang == Lang::ZhCn {
+                                format!("{} {}% 等 {} 台外设", p.name, p.battery_percent, sys.peripherals.len())
+                            } else {
+                                format!("{} {}% +{} more", p.name, p.battery_percent, sys.peripherals.len() - 1)
+                            };
+                            (g, lbl, if has_low_periph { pal.danger } else { pal.text_secondary })
+                        } else {
+                            let lbl = if lang == Lang::ZhCn {
+                                "外设电量".to_string()
+                            } else {
+                                "Devices & Battery".to_string()
+                            };
+                            ("\u{E962}", lbl, pal.text_secondary)
+                        };
+                        draw_text(
+                            dc,
+                            icon_g,
+                            &engine.fonts.icon_sm,
+                            r_per.x + 6.0,
+                            r_per.y,
+                            20.0,
+                            r_per.h,
+                            col,
+                        );
+                        draw_text_clipped(
+                            dc.dc,
+                            &label_txt,
+                            &engine.fonts.caption,
+                            r_per.x + 28.0,
+                            r_per.y + 6.0,
+                            (r_per.w - 48.0).max(20.0),
+                            18.0,
+                            col,
+                        );
+                        dc.draw_animated_chevron(
+                            r_per.x + r_per.w - 11.0,
+                            r_per.y + r_per.h * 0.5,
+                            7.0,
+                            1.2,
+                            -90.0,
+                            pal.text_secondary,
+                        );
+                        self.ui.push_hit(
+                            id_per,
+                            r_per,
+                            Some(QsAction::OpenPage(QsPage::Peripherals)),
+                            false,
+                        );
+                    }
                 }
 
                 if self.edit_mode {
@@ -2358,7 +2543,7 @@ impl QuickSettingsFlyout {
                         }
                         _ => pal.accent,
                     };
-                    fill_round_rect(dc, r_done.x, r_done.y, r_done.w, r_done.h, 4.0, done_bg);
+                    fill_round_rect(dc, r_done.x, r_done.y, r_done.w, r_done.h, crate::flyouts::ui::RADIUS_CONTROL, done_bg);
                     draw_text(
                         dc,
                         s.qs_done,
@@ -2493,27 +2678,10 @@ impl QuickSettingsFlyout {
 
                 let pre_bt_h = if !sys.bt_enabled {
                     68.0
+                } else if sys.bt_devices.is_empty() {
+                    54.0
                 } else {
-                    let scan_h = if sys.bt_scanning { 22.0 } else { 0.0 };
-                    let list_h = if sys.bt_devices.is_empty() {
-                        54.0
-                    } else {
-                        sys.bt_devices
-                            .iter()
-                            .map(|dev| {
-                                let is_active_ready =
-                                    dev.audio_connected || (!dev.is_audio && dev.connected);
-                                let is_stray_acl =
-                                    dev.is_audio && dev.connected && !dev.audio_connected;
-                                if is_active_ready || dev.busy || is_stray_acl {
-                                    62.0
-                                } else {
-                                    58.0
-                                }
-                            })
-                            .sum()
-                    };
-                    scan_h + list_h
+                    sys.bt_devices.len() as f32 * 62.0
                 };
                 self.content_h = pre_bt_h;
                 self.scroll_y = self
@@ -2569,46 +2737,25 @@ impl QuickSettingsFlyout {
                         );
                     }
                     cy += 68.0;
+                } else if sys.bt_devices.is_empty() {
+                    draw_text(
+                        dc,
+                        s.no_paired_devices,
+                        &engine.fonts.body,
+                        18.0 + slide_dx,
+                        cy + 16.0,
+                        wf - 36.0,
+                        30.0,
+                        pal.text_secondary,
+                    );
+                    cy += 54.0;
                 } else {
-                    if sys.bt_scanning {
-                        if cy + 20.0 >= clip_top && cy <= clip_bottom {
-                            draw_text(
-                                dc,
-                                s.bt_scanning,
-                                &engine.fonts.caption,
-                                18.0 + slide_dx,
-                                cy,
-                                wf - 36.0,
-                                18.0,
-                                pal.accent,
-                            );
-                        }
-                        cy += 22.0;
-                    }
-
-                    if sys.bt_devices.is_empty() {
-                        draw_text(
-                            dc,
-                            s.no_paired_devices,
-                            &engine.fonts.body,
-                            18.0 + slide_dx,
-                            cy + 16.0,
-                            wf - 36.0,
-                            30.0,
-                            pal.text_secondary,
-                        );
-                        cy += 54.0;
-                    } else {
-                        for dev in &sys.bt_devices {
-                            let is_active_ready =
-                                dev.audio_connected || (!dev.is_audio && dev.connected);
-                            let is_stray_acl =
-                                dev.is_audio && dev.connected && !dev.audio_connected;
-                            let card_h = if is_active_ready || dev.busy || is_stray_acl {
-                                56.0
-                            } else {
-                                52.0
-                            };
+                    for dev in &sys.bt_devices {
+                        let is_active_ready =
+                            dev.audio_connected || (!dev.is_audio && dev.connected);
+                        let is_stray_acl =
+                            dev.is_audio && dev.connected && !dev.audio_connected;
+                        let card_h = 56.0;
                             let card = HitRect::new(14.0 + slide_dx, cy, wf - 28.0, card_h);
                             if card.y + card.h >= clip_top && card.y <= clip_bottom {
                                 let id_row = QsControlId::BtDeviceRow(dev.address);
@@ -2643,10 +2790,10 @@ impl QuickSettingsFlyout {
                                 if is_active_ready {
                                     fill_round_rect(
                                         dc,
-                                        card.x + 2.0,
-                                        card.y + 12.0,
+                                        card.x + 3.0,
+                                        card.y + (card.h - 20.0) * 0.5,
                                         3.0,
-                                        card.h - 24.0,
+                                        20.0,
                                         1.5,
                                         pal.accent,
                                     );
@@ -2897,7 +3044,6 @@ impl QuickSettingsFlyout {
                             cy += card_h + 6.0;
                         }
                     }
-                }
 
                 self.content_h = (cy - start_y).max(0.0);
                 self.scroll_y = self
@@ -2922,7 +3068,7 @@ impl QuickSettingsFlyout {
                     r_more.y,
                     r_more.w - 12.0,
                     r_more.h,
-                    pal.text_secondary,
+                    pal.text_primary.with_alpha(0.88),
                 );
                 self.ui.push_hit(id_more, r_more, Some(QsAction::OpenWinBtSettings), false);
 
@@ -3013,17 +3159,97 @@ impl QuickSettingsFlyout {
                     );
                 }
 
+                // Segmented category tabs: Output / Input / App Mixer
+                let zh = lang == Lang::ZhCn;
+                let tab_outer = HitRect::new(14.0 + slide_dx, y + 2.0, wf - 28.0, 32.0);
+                let tab_pad = 3.0f32;
+                let tab_w = (tab_outer.w - tab_pad * 2.0) / 3.0;
+                let active_idx = match self.audio_tab {
+                    AudioSubTab::Output => 0usize,
+                    AudioSubTab::Input => 1usize,
+                    AudioSubTab::Apps => 2usize,
+                };
+                let tab_defs = [
+                    (AudioSubTab::Output, if zh { "输出" } else { "Output" }),
+                    (AudioSubTab::Input, if zh { "输入" } else { "Input" }),
+                    (
+                        AudioSubTab::Apps,
+                        if zh { "应用混音" } else { "Apps" },
+                    ),
+                ];
+                let hovered_seg = (0..3).find_map(|ti| {
+                    let st = self.ui.ctrl_state(&QsControlId::AudioTab(ti as u8));
+                    (ti != active_idx && st != ControlVisualState::Rest).then(|| {
+                        HitRect::new(
+                            tab_outer.x + tab_pad + ti as f32 * tab_w,
+                            tab_outer.y + tab_pad,
+                            tab_w,
+                            tab_outer.h - tab_pad * 2.0,
+                        )
+                    })
+                });
+                crate::flyouts::ui::draw_segmented_track(
+                    dc.dc,
+                    tab_outer,
+                    tab_outer.x + tab_pad + active_idx as f32 * tab_w,
+                    tab_w,
+                    hovered_seg,
+                    &pal,
+                    dark,
+                );
+                for (ti, (tab_val, tab_lbl)) in tab_defs.into_iter().enumerate() {
+                    let seg_r = HitRect::new(
+                        tab_outer.x + tab_pad + ti as f32 * tab_w,
+                        tab_outer.y + tab_pad,
+                        tab_w,
+                        tab_outer.h - tab_pad * 2.0,
+                    );
+                    let active = ti == active_idx;
+                    let disp_lbl = if tab_val == AudioSubTab::Apps && !sys.app_sessions.is_empty() {
+                        if zh {
+                            format!("应用 ({})", sys.app_sessions.len())
+                        } else {
+                            format!("Apps ({})", sys.app_sessions.len())
+                        }
+                    } else {
+                        tab_lbl.to_string()
+                    };
+                    crate::flyouts::ui::draw_segmented_tab_label(
+                        dc.dc,
+                        engine,
+                        seg_r,
+                        &disp_lbl,
+                        active,
+                        &pal,
+                    );
+                    self.ui.push_hit(
+                        QsControlId::AudioTab(ti as u8),
+                        seg_r,
+                        Some(QsAction::SetAudioTab(tab_val)),
+                        false,
+                    );
+                }
+                y += 38.0;
+
+                if sys.peripherals_scanning {
+                    draw_indeterminate_bar(
+                        dc,
+                        14.0,
+                        y - 4.0,
+                        wf - 28.0,
+                        2.5,
+                        anim_phase,
+                        pal.accent,
+                        pal.pill_bg,
+                    );
+                }
+
                 let clip_top = y + 2.0;
                 let clip_bottom = hf - 46.0;
                 let view_h = (clip_bottom - clip_top).max(1.0);
                 self.view_h = view_h;
 
                 let has_inputs = !sys.audio_inputs.is_empty() || sys.input_available;
-                let input_sec_h = if has_inputs {
-                    32.0 + 56.0 + sys.audio_inputs.len() as f32 * 42.0
-                } else {
-                    0.0
-                };
                 let saved_sec_h = 40.0
                     + if self.saved_audio_expanded {
                         if sys.saved_app_audio.is_empty() {
@@ -3034,16 +3260,29 @@ impl QuickSettingsFlyout {
                     } else {
                         0.0
                     };
-                let pre_audio_h = sys.audio_outputs.len() as f32 * 42.0
-                    + 32.0
-                    + 56.0
-                    + if sys.app_sessions.is_empty() {
-                        36.0
-                    } else {
-                        sys.app_sessions.len() as f32 * 56.0
+                let pre_audio_h = match self.audio_tab {
+                    AudioSubTab::Output => {
+                        56.0 + if sys.audio_outputs.is_empty() {
+                            36.0
+                        } else {
+                            sys.audio_outputs.len() as f32 * 44.0
+                        }
                     }
-                    + saved_sec_h
-                    + input_sec_h;
+                    AudioSubTab::Input => {
+                        if has_inputs {
+                            56.0 + sys.audio_inputs.len() as f32 * 44.0
+                        } else {
+                            64.0
+                        }
+                    }
+                    AudioSubTab::Apps => {
+                        (if sys.app_sessions.is_empty() {
+                            36.0
+                        } else {
+                            sys.app_sessions.len() as f32 * 56.0
+                        }) + saved_sec_h
+                    }
+                };
                 self.content_h = pre_audio_h;
                 self.scroll_y = self
                     .scroll_y
@@ -3064,248 +3303,236 @@ impl QuickSettingsFlyout {
                 let mut cy = clip_top - self.scroll_y;
                 let start_y = cy;
 
-                for ep in &sys.audio_outputs {
-                    let card = HitRect::new(16.0 + slide_dx, cy, wf - 32.0, 36.0);
-                    if card.y + card.h >= clip_top && card.y <= clip_bottom {
-                        let id_ep = QsControlId::AudioOutput(ep.id.clone());
-                        let st_ep = self.ui.ctrl_state(&id_ep);
-                        let bg = if st_ep == ControlVisualState::Pressed {
-                            pal.card_active
-                        } else if st_ep == ControlVisualState::Hover {
-                            pal.card_hover
-                        } else if ep.is_default {
-                            pal.card_active
-                        } else {
-                            pal.card_bg
-                        };
-                        fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, bg);
-                        stroke_round_rect(
-                            dc,
-                            card.x + 0.5,
-                            card.y + 0.5,
-                            card.w - 1.0,
-                            card.h - 1.0,
-                            8.0,
-                            1.0,
-                            if st_ep != ControlVisualState::Rest {
-                                pal.border.with_alpha((pal.border.a * 1.9).clamp(0.18, 0.45))
-                            } else {
-                                pal.border
-                            },
-                        );
-                        if ep.is_default {
+                if self.audio_tab == AudioSubTab::Output {
+                    // Master Volume card directly above output devices
+                    {
+                        let card = HitRect::new(16.0 + slide_dx, cy, wf - 32.0, 50.0);
+                        if card.y + card.h >= clip_top && card.y <= clip_bottom {
+                            fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, pal.card_bg);
+                            stroke_round_rect(
+                                dc,
+                                card.x + 0.5,
+                                card.y + 0.5,
+                                card.w - 1.0,
+                                card.h - 1.0,
+                                8.0,
+                                1.0,
+                                pal.border,
+                            );
                             fill_round_rect(
                                 dc,
-                                card.x + 2.0,
-                                card.y + 9.0,
+                                card.x + 3.0,
+                                card.y + 13.0,
                                 3.0,
-                                18.0,
+                                24.0,
                                 1.5,
-                                pal.accent,
+                                if sys.master_muted {
+                                    pal.text_secondary.with_alpha(0.5)
+                                } else {
+                                    pal.accent
+                                },
                             );
-                        }
-                        let dev_glyph = audio_device_glyph(&ep.name);
-                        draw_text(
-                            dc,
-                            dev_glyph,
-                            &engine.fonts.icon_md,
-                            card.x + 10.0,
-                            card.y + 2.0,
-                            26.0,
-                            32.0,
-                            if ep.is_default {
-                                pal.accent
+
+                            let default_dev_name = sys
+                                .audio_outputs
+                                .iter()
+                                .find(|d| d.is_default)
+                                .map(|d| d.name.as_str())
+                                .unwrap_or("");
+                            let master_title = if default_dev_name.is_empty() {
+                                s.audio_master_volume.to_string()
                             } else {
-                                pal.text_secondary
-                            },
-                        );
-                        draw_text(
-                            dc,
-                            &ep.name,
-                            &engine.fonts.body,
-                            card.x + 40.0,
-                            card.y,
-                            card.w - 72.0,
-                            card.h,
-                            pal.text_primary,
-                        );
-                        if ep.is_default {
+                                format!("{} · {}", s.audio_master_volume, default_dev_name)
+                            };
                             draw_text(
                                 dc,
-                                "\u{E73E}",
+                                "\u{E7F3}",
+                                &engine.fonts.icon_md,
+                                card.x + 8.0,
+                                card.y + 11.0,
+                                24.0,
+                                28.0,
+                                if sys.master_muted {
+                                    pal.text_secondary
+                                } else {
+                                    pal.accent
+                                },
+                            );
+                            draw_text(
+                                dc,
+                                &master_title,
+                                &engine.fonts.caption,
+                                card.x + 37.0,
+                                card.y + 4.0,
+                                (card.w - 47.0).max(40.0),
+                                16.0,
+                                pal.text_primary,
+                            );
+
+                            let id_mm = QsControlId::AudioSubMasterMute;
+                            let st_mm = self.ui.ctrl_state(&id_mm);
+                            let r_mm = HitRect::new(card.x + 35.0, card.y + 21.0, 24.0, 24.0);
+                            Self::draw_subtle_btn(dc, r_mm, 4.0, &pal, st_mm);
+                            draw_text(
+                                dc,
+                                crate::render::volume_level_glyph(sys.master_volume, sys.master_muted),
                                 &engine.fonts.icon_sm,
-                                card.x + card.w - 28.0,
-                                card.y + 2.0,
-                                22.0,
-                                32.0,
-                                pal.accent,
+                                r_mm.x,
+                                r_mm.y,
+                                r_mm.w,
+                                r_mm.h,
+                                pal.text_primary,
+                            );
+                            Self::push_clipped_hit(
+                                &mut self.ui.hits,
+                                clip_top,
+                                clip_bottom,
+                                id_mm,
+                                r_mm,
+                                Some(QsAction::ToggleMute),
+                                false,
+                            );
+
+                            let id_msl = QsControlId::AudioSubMasterVolSlider;
+                            let st_msl = self.ui.ctrl_state(&id_msl);
+                            let r_msl = HitRect::new(card.x + 62.0, card.y + 21.0, card.w - 108.0, 24.0);
+                            let raw_mf = if sys.master_muted {
+                                0.0
+                            } else {
+                                sys.master_volume
+                            };
+                            let mf = Self::resolve_slider_frac(
+                                &self.active_slider,
+                                &self.ui.dragging_slider_id,
+                                self.drag_settle_until,
+                                &QsAction::SetMasterVol,
+                                raw_mf,
+                            );
+                            draw_fluent_slider(dc, r_msl.x, r_msl.y, r_msl.w, r_msl.h, mf, &pal, st_msl);
+                            Self::push_clipped_hit(
+                                &mut self.ui.hits,
+                                clip_top,
+                                clip_bottom,
+                                id_msl,
+                                r_msl,
+                                Some(QsAction::SetMasterVol),
+                                true,
+                            );
+
+                            let m_pct = format!("{}%", (mf * 100.0).round() as i32);
+                            let m_pct_col = if matches!(
+                                st_msl,
+                                ControlVisualState::Dragging | ControlVisualState::Pressed
+                            ) {
+                                pal.accent
+                            } else {
+                                pal.text_secondary
+                            };
+                            draw_text(
+                                dc,
+                                &m_pct,
+                                &engine.fonts.value_right,
+                                card.x + card.w - 44.0,
+                                card.y + 23.0,
+                                36.0,
+                                20.0,
+                                m_pct_col,
                             );
                         }
-                        Self::push_clipped_hit(
-                            &mut self.ui.hits,
-                            clip_top,
-                            clip_bottom,
-                            id_ep,
-                            card,
-                            Some(QsAction::SetDefaultAudio(ep.id.clone(), false)),
-                            false,
-                        );
+                        cy += 56.0;
                     }
-                    cy += 42.0;
-                }
 
-                cy += 6.0;
-                if cy + 22.0 >= clip_top && cy <= clip_bottom {
-                    draw_text(
-                        dc,
-                        s.app_mixer_title,
-                        &engine.fonts.body_bold,
-                        18.0 + slide_dx,
-                        cy,
-                        wf - 36.0,
-                        22.0,
-                        pal.text_secondary,
-                    );
-                }
-                cy += 26.0;
-
-                // Master Volume card directly above per-app sliders to show the unified base level clearly
-                {
-                    let card = HitRect::new(16.0 + slide_dx, cy, wf - 32.0, 50.0);
-                    if card.y + card.h >= clip_top && card.y <= clip_bottom {
-                        fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, pal.card_bg);
-                        stroke_round_rect(
-                            dc,
-                            card.x + 0.5,
-                            card.y + 0.5,
-                            card.w - 1.0,
-                            card.h - 1.0,
-                            8.0,
-                            1.0,
-                            pal.border,
-                        );
-                        fill_round_rect(
-                            dc,
-                            card.x + 2.0,
-                            card.y + 12.0,
-                            3.0,
-                            26.0,
-                            1.5,
-                            if sys.master_muted {
-                                pal.text_secondary.with_alpha(0.5)
+                    for ep in &sys.audio_outputs {
+                        let card = HitRect::new(16.0 + slide_dx, cy, wf - 32.0, 38.0);
+                        if card.y + card.h >= clip_top && card.y <= clip_bottom {
+                            let id_ep = QsControlId::AudioOutput(ep.id.clone());
+                            let st_ep = self.ui.ctrl_state(&id_ep);
+                            let row_hov = st_ep != ControlVisualState::Rest;
+                            let (bg, bd) = if ep.is_default {
+                                crate::flyouts::ui::selection_surface(&pal, dark, row_hov)
                             } else {
-                                pal.accent
-                            },
-                        );
-
-                        let default_dev_name = sys
-                            .audio_outputs
-                            .iter()
-                            .find(|d| d.is_default)
-                            .map(|d| d.name.as_str())
-                            .unwrap_or("");
-                        let master_title = if default_dev_name.is_empty() {
-                            s.audio_master_volume.to_string()
-                        } else {
-                            format!("{} · {}", s.audio_master_volume, default_dev_name)
-                        };
-                        draw_text(
-                            dc,
-                            "\u{E7F3}",
-                            &engine.fonts.icon_md,
-                            card.x + 8.0,
-                            card.y + 11.0,
-                            24.0,
-                            28.0,
-                            if sys.master_muted {
-                                pal.text_secondary
-                            } else {
-                                pal.accent
-                            },
-                        );
-                        draw_text(
-                            dc,
-                            &master_title,
-                            &engine.fonts.caption,
-                            card.x + 37.0,
-                            card.y + 4.0,
-                            (card.w - 47.0).max(40.0),
-                            16.0,
-                            pal.text_primary,
-                        );
-
-                        let id_mm = QsControlId::AudioSubMasterMute;
-                        let st_mm = self.ui.ctrl_state(&id_mm);
-                        let r_mm = HitRect::new(card.x + 35.0, card.y + 21.0, 24.0, 24.0);
-                        Self::draw_subtle_btn(dc, r_mm, 4.0, &pal, st_mm);
-                        draw_text(
-                            dc,
-                            crate::render::volume_level_glyph(sys.master_volume, sys.master_muted),
-                            &engine.fonts.icon_sm,
-                            r_mm.x,
-                            r_mm.y,
-                            r_mm.w,
-                            r_mm.h,
-                            pal.text_primary,
-                        );
-                        Self::push_clipped_hit(
-                            &mut self.ui.hits,
-                            clip_top,
-                            clip_bottom,
-                            id_mm,
-                            r_mm,
-                            Some(QsAction::ToggleMute),
-                            false,
-                        );
-
-                        let id_msl = QsControlId::AudioSubMasterVolSlider;
-                        let st_msl = self.ui.ctrl_state(&id_msl);
-                        let r_msl = HitRect::new(card.x + 62.0, card.y + 21.0, card.w - 108.0, 24.0);
-                        let raw_mf = if sys.master_muted {
-                            0.0
-                        } else {
-                            sys.master_volume
-                        };
-                        let mf = Self::resolve_slider_frac(
-                            &self.active_slider,
-                            &self.ui.dragging_slider_id,
-                            self.drag_settle_until,
-                            &QsAction::SetMasterVol,
-                            raw_mf,
-                        );
-                        draw_fluent_slider(dc, r_msl.x, r_msl.y, r_msl.w, r_msl.h, mf, &pal, st_msl);
-                        Self::push_clipped_hit(
-                            &mut self.ui.hits,
-                            clip_top,
-                            clip_bottom,
-                            id_msl,
-                            r_msl,
-                            Some(QsAction::SetMasterVol),
-                            true,
-                        );
-
-                        let m_pct = format!("{}%", (mf * 100.0).round() as i32);
-                        let m_pct_col = if matches!(
-                            st_msl,
-                            ControlVisualState::Dragging | ControlVisualState::Pressed
-                        ) {
-                            pal.accent
-                        } else {
-                            pal.text_secondary
-                        };
-                        draw_text(
-                            dc,
-                            &m_pct,
-                            &engine.fonts.value_right,
-                            card.x + card.w - 44.0,
-                            card.y + 23.0,
-                            36.0,
-                            20.0,
-                            m_pct_col,
-                        );
+                                (
+                                    crate::flyouts::ui::card_fill(
+                                        &pal,
+                                        dark,
+                                        st_ep == ControlVisualState::Hover,
+                                        st_ep == ControlVisualState::Pressed,
+                                    ),
+                                    crate::flyouts::ui::card_border(&pal, dark, row_hov),
+                                )
+                            };
+                            fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, bg);
+                            stroke_round_rect(
+                                dc,
+                                card.x + 0.5,
+                                card.y + 0.5,
+                                card.w - 1.0,
+                                card.h - 1.0,
+                                8.0,
+                                1.0,
+                                bd,
+                            );
+                            if ep.is_default {
+                                fill_round_rect(
+                                    dc,
+                                    card.x + 3.0,
+                                    card.y + 10.0,
+                                    3.0,
+                                    18.0,
+                                    1.5,
+                                    pal.accent,
+                                );
+                            }
+                            let dev_glyph = audio_device_glyph(&ep.name);
+                            draw_text(
+                                dc,
+                                dev_glyph,
+                                &engine.fonts.icon_md,
+                                card.x + 10.0,
+                                card.y + 3.0,
+                                26.0,
+                                32.0,
+                                if ep.is_default {
+                                    pal.accent
+                                } else {
+                                    pal.text_secondary
+                                },
+                            );
+                            draw_text_clipped(
+                                dc.dc,
+                                &ep.name,
+                                &engine.fonts.body,
+                                card.x + 40.0,
+                                card.y + 8.0,
+                                card.w - 72.0,
+                                22.0,
+                                pal.text_primary,
+                            );
+                            if ep.is_default {
+                                draw_text(
+                                    dc,
+                                    "\u{E73E}",
+                                    &engine.fonts.icon_sm,
+                                    card.x + card.w - 28.0,
+                                    card.y + 3.0,
+                                    22.0,
+                                    32.0,
+                                    pal.accent,
+                                );
+                            }
+                            Self::push_clipped_hit(
+                                &mut self.ui.hits,
+                                clip_top,
+                                clip_bottom,
+                                id_ep,
+                                card,
+                                Some(QsAction::SetDefaultAudio(ep.id.clone(), false)),
+                                false,
+                            );
+                        }
+                        cy += 44.0;
                     }
-                    cy += 56.0;
-                }
+                } else if self.audio_tab == AudioSubTab::Apps {
 
                 if sys.app_sessions.is_empty() {
                     if cy + 26.0 >= clip_top && cy <= clip_bottom {
@@ -3819,168 +4046,28 @@ impl QuickSettingsFlyout {
                     }
                 }
 
-                if has_inputs {
-                    let zh = lang == Lang::ZhCn;
-                    cy += 6.0;
-                    if cy + 22.0 >= clip_top && cy <= clip_bottom {
+                } else if self.audio_tab == AudioSubTab::Input {
+                    if !has_inputs {
+                        let empty = if zh {
+                            "未检测到可用输入设备"
+                        } else {
+                            "No microphone / input device found"
+                        };
                         draw_text(
                             dc,
-                            if zh { "输入设备（麦克风）" } else { "Input devices (Mic)" },
-                            &engine.fonts.body_bold,
+                            empty,
+                            &engine.fonts.body,
                             18.0 + slide_dx,
-                            cy,
+                            cy + 12.0,
                             wf - 36.0,
-                            22.0,
+                            28.0,
                             pal.text_secondary,
                         );
-                    }
-                    cy += 26.0;
-
-                    let card = HitRect::new(16.0 + slide_dx, cy, wf - 32.0, 50.0);
-                    if card.y + card.h >= clip_top && card.y <= clip_bottom {
-                        fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, pal.card_bg);
-                        stroke_round_rect(
-                            dc,
-                            card.x + 0.5,
-                            card.y + 0.5,
-                            card.w - 1.0,
-                            card.h - 1.0,
-                            8.0,
-                            1.0,
-                            pal.border,
-                        );
-                        fill_round_rect(
-                            dc,
-                            card.x + 2.0,
-                            card.y + 12.0,
-                            3.0,
-                            26.0,
-                            1.5,
-                            if sys.input_muted {
-                                pal.text_secondary.with_alpha(0.5)
-                            } else {
-                                pal.accent
-                            },
-                        );
-                        let default_in_name = sys
-                            .audio_inputs
-                            .iter()
-                            .find(|e| e.is_default)
-                            .map(|e| e.name.as_str())
-                            .unwrap_or("");
-                        let in_title = if default_in_name.is_empty() {
-                            if zh { "麦克风音量".to_string() } else { "Microphone volume".to_string() }
-                        } else {
-                            format!("{} · {}", if zh { "麦克风" } else { "Mic" }, default_in_name)
-                        };
-                        draw_text(
-                            dc,
-                            "\u{E720}",
-                            &engine.fonts.icon_md,
-                            card.x + 6.0,
-                            card.y + 11.0,
-                            26.0,
-                            28.0,
-                            if sys.input_muted {
-                                pal.text_secondary
-                            } else {
-                                pal.accent
-                            },
-                        );
-                        draw_text(
-                            dc,
-                            &in_title,
-                            &engine.fonts.caption,
-                            card.x + 37.0,
-                            card.y + 4.0,
-                            (card.w - 47.0).max(40.0),
-                            16.0,
-                            pal.text_primary,
-                        );
-
-                        let id_im = QsControlId::InputMute;
-                        let st_im = self.ui.ctrl_state(&id_im);
-                        let r_im = HitRect::new(card.x + 35.0, card.y + 21.0, 24.0, 24.0);
-                        Self::draw_subtle_btn(dc, r_im, 4.0, &pal, st_im);
-                        draw_text(
-                            dc,
-                            if sys.input_muted { "\u{F781}" } else { "\u{E720}" },
-                            &engine.fonts.icon_sm,
-                            r_im.x,
-                            r_im.y,
-                            r_im.w,
-                            r_im.h,
-                            if sys.input_muted { pal.text_secondary } else { pal.text_primary },
-                        );
-                        Self::push_clipped_hit(
-                            &mut self.ui.hits,
-                            clip_top,
-                            clip_bottom,
-                            id_im,
-                            r_im,
-                            Some(QsAction::ToggleInputMute),
-                            false,
-                        );
-
-                        let id_isl = QsControlId::InputVolSlider;
-                        let st_isl = self.ui.ctrl_state(&id_isl);
-                        let r_isl = HitRect::new(card.x + 62.0, card.y + 21.0, card.w - 108.0, 24.0);
-                        let raw_if = if sys.input_muted { 0.0 } else { sys.input_volume };
-                        let ivf = Self::resolve_slider_frac(
-                            &self.active_slider,
-                            &self.ui.dragging_slider_id,
-                            self.drag_settle_until,
-                            &QsAction::SetInputVol,
-                            raw_if,
-                        );
-                        draw_fluent_slider(dc, r_isl.x, r_isl.y, r_isl.w, r_isl.h, ivf, &pal, st_isl);
-                        Self::push_clipped_hit(
-                            &mut self.ui.hits,
-                            clip_top,
-                            clip_bottom,
-                            id_isl,
-                            r_isl,
-                            Some(QsAction::SetInputVol),
-                            true,
-                        );
-
-                        let i_pct = format!("{}%", (ivf * 100.0).round() as i32);
-                        let i_pct_col = if matches!(
-                            st_isl,
-                            ControlVisualState::Dragging | ControlVisualState::Pressed
-                        ) {
-                            pal.accent
-                        } else {
-                            pal.text_secondary
-                        };
-                        draw_text(
-                            dc,
-                            &i_pct,
-                            &engine.fonts.value_right,
-                            card.x + card.w - 44.0,
-                            card.y + 23.0,
-                            36.0,
-                            20.0,
-                            i_pct_col,
-                        );
-                    }
-                    cy += 56.0;
-
-                    for ep in &sys.audio_inputs {
-                        let card = HitRect::new(16.0 + slide_dx, cy, wf - 32.0, 36.0);
+                        cy += 44.0;
+                    } else {
+                        let card = HitRect::new(16.0 + slide_dx, cy, wf - 32.0, 50.0);
                         if card.y + card.h >= clip_top && card.y <= clip_bottom {
-                            let id_ep = QsControlId::AudioInput(ep.id.clone());
-                            let st_ep = self.ui.ctrl_state(&id_ep);
-                            let bg = if st_ep == ControlVisualState::Pressed {
-                                pal.card_active
-                            } else if st_ep == ControlVisualState::Hover {
-                                pal.card_hover
-                            } else if ep.is_default {
-                                pal.card_active
-                            } else {
-                                pal.card_bg
-                            };
-                            fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, bg);
+                            fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, pal.card_bg);
                             stroke_round_rect(
                                 dc,
                                 card.x + 0.5,
@@ -3989,70 +4076,214 @@ impl QuickSettingsFlyout {
                                 card.h - 1.0,
                                 8.0,
                                 1.0,
-                                if st_ep != ControlVisualState::Rest {
-                                    pal.border.with_alpha((pal.border.a * 1.9).clamp(0.18, 0.45))
+                                pal.border,
+                            );
+                            fill_round_rect(
+                                dc,
+                                card.x + 3.0,
+                                card.y + 13.0,
+                                3.0,
+                                24.0,
+                                1.5,
+                                if sys.input_muted {
+                                    pal.text_secondary.with_alpha(0.5)
                                 } else {
-                                    pal.border
+                                    pal.accent
                                 },
                             );
-                            if ep.is_default {
-                                fill_round_rect(
-                                    dc,
-                                    card.x + 2.0,
-                                    card.y + 9.0,
-                                    3.0,
-                                    18.0,
-                                    1.5,
-                                    pal.accent,
-                                );
-                            }
+                            let default_in_name = sys
+                                .audio_inputs
+                                .iter()
+                                .find(|e| e.is_default)
+                                .map(|e| e.name.as_str())
+                                .unwrap_or("");
+                            let in_title = if default_in_name.is_empty() {
+                                if zh { "麦克风音量".to_string() } else { "Microphone volume".to_string() }
+                            } else {
+                                format!("{} · {}", if zh { "麦克风" } else { "Mic" }, default_in_name)
+                            };
                             draw_text(
                                 dc,
                                 "\u{E720}",
                                 &engine.fonts.icon_md,
-                                card.x + 10.0,
-                                card.y + 2.0,
+                                card.x + 6.0,
+                                card.y + 11.0,
                                 26.0,
-                                32.0,
-                                if ep.is_default {
-                                    pal.accent
-                                } else {
+                                28.0,
+                                if sys.input_muted {
                                     pal.text_secondary
+                                } else {
+                                    pal.accent
                                 },
                             );
                             draw_text(
                                 dc,
-                                &ep.name,
-                                &engine.fonts.body,
-                                card.x + 40.0,
-                                card.y,
-                                card.w - 72.0,
-                                card.h,
+                                &in_title,
+                                &engine.fonts.caption,
+                                card.x + 37.0,
+                                card.y + 4.0,
+                                (card.w - 47.0).max(40.0),
+                                16.0,
                                 pal.text_primary,
                             );
-                            if ep.is_default {
-                                draw_text(
-                                    dc,
-                                    "\u{E73E}",
-                                    &engine.fonts.icon_sm,
-                                    card.x + card.w - 28.0,
-                                    card.y + 2.0,
-                                    22.0,
-                                    32.0,
-                                    pal.accent,
-                                );
-                            }
+
+                            let id_im = QsControlId::InputMute;
+                            let st_im = self.ui.ctrl_state(&id_im);
+                            let r_im = HitRect::new(card.x + 35.0, card.y + 21.0, 24.0, 24.0);
+                            Self::draw_subtle_btn(dc, r_im, 4.0, &pal, st_im);
+                            draw_text(
+                                dc,
+                                if sys.input_muted { "\u{F781}" } else { "\u{E720}" },
+                                &engine.fonts.icon_sm,
+                                r_im.x,
+                                r_im.y,
+                                r_im.w,
+                                r_im.h,
+                                if sys.input_muted { pal.text_secondary } else { pal.text_primary },
+                            );
                             Self::push_clipped_hit(
                                 &mut self.ui.hits,
                                 clip_top,
                                 clip_bottom,
-                                id_ep,
-                                card,
-                                Some(QsAction::SetDefaultAudio(ep.id.clone(), true)),
+                                id_im,
+                                r_im,
+                                Some(QsAction::ToggleInputMute),
                                 false,
                             );
+
+                            let id_isl = QsControlId::InputVolSlider;
+                            let st_isl = self.ui.ctrl_state(&id_isl);
+                            let r_isl = HitRect::new(card.x + 62.0, card.y + 21.0, card.w - 108.0, 24.0);
+                            let raw_if = if sys.input_muted { 0.0 } else { sys.input_volume };
+                            let ivf = Self::resolve_slider_frac(
+                                &self.active_slider,
+                                &self.ui.dragging_slider_id,
+                                self.drag_settle_until,
+                                &QsAction::SetInputVol,
+                                raw_if,
+                            );
+                            draw_fluent_slider(dc, r_isl.x, r_isl.y, r_isl.w, r_isl.h, ivf, &pal, st_isl);
+                            Self::push_clipped_hit(
+                                &mut self.ui.hits,
+                                clip_top,
+                                clip_bottom,
+                                id_isl,
+                                r_isl,
+                                Some(QsAction::SetInputVol),
+                                true,
+                            );
+
+                            let i_pct = format!("{}%", (ivf * 100.0).round() as i32);
+                            let i_pct_col = if matches!(
+                                st_isl,
+                                ControlVisualState::Dragging | ControlVisualState::Pressed
+                            ) {
+                                pal.accent
+                            } else {
+                                pal.text_secondary
+                            };
+                            draw_text(
+                                dc,
+                                &i_pct,
+                                &engine.fonts.value_right,
+                                card.x + card.w - 44.0,
+                                card.y + 23.0,
+                                36.0,
+                                20.0,
+                                i_pct_col,
+                            );
                         }
-                        cy += 42.0;
+                        cy += 56.0;
+
+                        for ep in &sys.audio_inputs {
+                            let card = HitRect::new(16.0 + slide_dx, cy, wf - 32.0, 38.0);
+                            if card.y + card.h >= clip_top && card.y <= clip_bottom {
+                                let id_ep = QsControlId::AudioInput(ep.id.clone());
+                                let st_ep = self.ui.ctrl_state(&id_ep);
+                                let row_hov = st_ep != ControlVisualState::Rest;
+                                let (bg, bd) = if ep.is_default {
+                                    crate::flyouts::ui::selection_surface(&pal, dark, row_hov)
+                                } else {
+                                    (
+                                        crate::flyouts::ui::card_fill(
+                                            &pal,
+                                            dark,
+                                            st_ep == ControlVisualState::Hover,
+                                            st_ep == ControlVisualState::Pressed,
+                                        ),
+                                        crate::flyouts::ui::card_border(&pal, dark, row_hov),
+                                    )
+                                };
+                                fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, bg);
+                                stroke_round_rect(
+                                    dc,
+                                    card.x + 0.5,
+                                    card.y + 0.5,
+                                    card.w - 1.0,
+                                    card.h - 1.0,
+                                    8.0,
+                                    1.0,
+                                    bd,
+                                );
+                                if ep.is_default {
+                                    fill_round_rect(
+                                        dc,
+                                        card.x + 3.0,
+                                        card.y + 10.0,
+                                        3.0,
+                                        18.0,
+                                        1.5,
+                                        pal.accent,
+                                    );
+                                }
+                                draw_text(
+                                    dc,
+                                    "\u{E720}",
+                                    &engine.fonts.icon_md,
+                                    card.x + 10.0,
+                                    card.y + 3.0,
+                                    26.0,
+                                    32.0,
+                                    if ep.is_default {
+                                        pal.accent
+                                    } else {
+                                        pal.text_secondary
+                                    },
+                                );
+                                draw_text_clipped(
+                                    dc.dc,
+                                    &ep.name,
+                                    &engine.fonts.body,
+                                    card.x + 40.0,
+                                    card.y + 8.0,
+                                    card.w - 72.0,
+                                    22.0,
+                                    pal.text_primary,
+                                );
+                                if ep.is_default {
+                                    draw_text(
+                                        dc,
+                                        "\u{E73E}",
+                                        &engine.fonts.icon_sm,
+                                        card.x + card.w - 28.0,
+                                        card.y + 3.0,
+                                        22.0,
+                                        32.0,
+                                        pal.accent,
+                                    );
+                                }
+                                Self::push_clipped_hit(
+                                    &mut self.ui.hits,
+                                    clip_top,
+                                    clip_bottom,
+                                    id_ep,
+                                    card,
+                                    Some(QsAction::SetDefaultAudio(ep.id.clone(), true)),
+                                    false,
+                                );
+                            }
+                            cy += 44.0;
+                        }
                     }
                 }
 
@@ -4079,7 +4310,7 @@ impl QuickSettingsFlyout {
                     r_more.y,
                     r_more.w - 12.0,
                     r_more.h,
-                    pal.text_secondary,
+                    pal.text_primary.with_alpha(0.88),
                 );
                 self.ui.push_hit(
                     id_more,
@@ -4118,6 +4349,7 @@ impl QuickSettingsFlyout {
                     pw_local_err: &self.wifi_pw_local_err,
                     caret_on: self.wifi_caret_on,
                     wifi_toggle_val: self.wifi_toggle_spring.value,
+                    active_tab: self.wifi_tab,
                 };
                 Self::render_wifi_page(
                     dc,
@@ -4187,6 +4419,19 @@ impl QuickSettingsFlyout {
                     }
                 }
                 y += 38.0;
+
+                if sys.peripherals_scanning {
+                    draw_indeterminate_bar(
+                        dc,
+                        14.0,
+                        y - 4.0,
+                        wf - 28.0,
+                        2.5,
+                        anim_phase,
+                        pal.accent,
+                        pal.pill_bg,
+                    );
+                }
 
                 let clip_top = y + 2.0;
                 let clip_bottom = hf - 46.0;
@@ -4307,7 +4552,7 @@ impl QuickSettingsFlyout {
                     r_more.y,
                     r_more.w - 16.0,
                     r_more.h,
-                    pal.text_secondary,
+                    pal.text_primary.with_alpha(0.88),
                 );
                 self.ui.push_hit(
                     id_more,
@@ -4364,6 +4609,19 @@ impl QuickSettingsFlyout {
                     }
                 }
                 y += 38.0;
+
+                if sys.peripherals_scanning {
+                    draw_indeterminate_bar(
+                        dc,
+                        14.0,
+                        y - 4.0,
+                        wf - 28.0,
+                        2.5,
+                        anim_phase,
+                        pal.accent,
+                        pal.pill_bg,
+                    );
+                }
 
                 let clip_top = y + 2.0;
                 let clip_bottom = hf - 46.0;
@@ -4475,7 +4733,7 @@ impl QuickSettingsFlyout {
                     r_more.y,
                     r_more.w - 16.0,
                     r_more.h,
-                    pal.text_secondary,
+                    pal.text_primary.with_alpha(0.88),
                 );
                 self.ui.push_hit(
                     id_more,
@@ -4483,6 +4741,381 @@ impl QuickSettingsFlyout {
                     Some(QsAction::OpenWinUri("ms-settings:easeofaccess")),
                     false,
                 );
+            }
+
+            QsPage::Peripherals => {
+                let id_back = QsControlId::SubBack;
+                let st_back = self.ui.ctrl_state(&id_back);
+                let r_back = HitRect::new(14.0, y - 2.0, 32.0, 30.0);
+                Self::draw_subtle_btn(dc, r_back, 4.0, &pal, st_back);
+                draw_text(
+                    dc,
+                    "\u{E72B}",
+                    &engine.fonts.icon_md,
+                    r_back.x,
+                    r_back.y,
+                    r_back.w,
+                    r_back.h,
+                    pal.text_primary,
+                );
+                self.ui.push_hit(id_back, r_back, Some(QsAction::BackMain), false);
+
+                let header_clipped = slide_dx.abs() > 0.01;
+                if header_clipped {
+                    unsafe {
+                        dc.dc.PushAxisAlignedClip(
+                            &D2D_RECT_F {
+                                left: 48.0,
+                                top: (y - 6.0).max(0.0),
+                                right: wf - 8.0,
+                                bottom: y + 34.0,
+                            },
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        );
+                    }
+                }
+                let page_title = if lang == Lang::ZhCn {
+                    "外设与电量"
+                } else {
+                    "Devices & Battery"
+                };
+                draw_text(
+                    dc,
+                    page_title,
+                    &engine.fonts.title_md,
+                    52.0 + slide_dx,
+                    y - 2.0,
+                    240.0,
+                    30.0,
+                    pal.text_primary,
+                );
+                if header_clipped {
+                    unsafe {
+                        dc.dc.PopAxisAlignedClip();
+                    }
+                }
+                y += 38.0;
+
+                if sys.peripherals_scanning {
+                    draw_indeterminate_bar(
+                        dc,
+                        14.0,
+                        y - 4.0,
+                        wf - 28.0,
+                        2.5,
+                        anim_phase,
+                        pal.accent,
+                        pal.pill_bg,
+                    );
+                }
+
+                let clip_top = y + 2.0;
+                let clip_bottom = hf - 46.0;
+                let view_h = (clip_bottom - clip_top).max(1.0);
+                self.view_h = view_h;
+
+                let sys_card_h = if sys.battery.present { 64.0 } else { 0.0 };
+                let list_h = if sys.peripherals.is_empty() {
+                    96.0
+                } else {
+                    sys.peripherals.len() as f32 * 64.0
+                };
+                self.content_h = sys_card_h + list_h + 6.0;
+                self.scroll_y = self
+                    .scroll_y
+                    .clamp(0.0, (self.content_h - view_h).max(0.0));
+
+                unsafe {
+                    dc.dc.PushAxisAlignedClip(
+                        &D2D_RECT_F {
+                            left: 8.0,
+                            top: clip_top,
+                            right: wf - 8.0,
+                            bottom: clip_bottom,
+                        },
+                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    );
+                }
+                let mut cy = clip_top - self.scroll_y;
+                if sys.battery.present {
+                    let card = HitRect::new(14.0 + slide_dx, cy, wf - 28.0, 56.0);
+                    if card.y + card.h >= clip_top && card.y <= clip_bottom {
+                        fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, pal.card_bg);
+                        stroke_round_rect(
+                            dc,
+                            card.x + 0.5,
+                            card.y + 0.5,
+                            card.w - 1.0,
+                            card.h - 1.0,
+                            8.0,
+                            1.0,
+                            pal.border,
+                        );
+                        let bat_g = crate::render::battery_level_glyph(
+                            sys.battery.percent,
+                            sys.battery.charging,
+                        );
+                        draw_text(
+                            dc,
+                            bat_g,
+                            &engine.fonts.icon_md,
+                            card.x + 12.0,
+                            card.y + (card.h - 28.0) * 0.5,
+                            28.0,
+                            28.0,
+                            pal.accent,
+                        );
+                        let pc_title = if lang == Lang::ZhCn { "本机电池" } else { "This PC" };
+                        let pc_sub = if sys.battery.charging {
+                            if lang == Lang::ZhCn { "正在充电 · 接通电源" } else { "Charging · AC power" }
+                        } else if sys.battery.ac_online {
+                            if lang == Lang::ZhCn { "已接通电源" } else { "Plugged in" }
+                        } else if lang == Lang::ZhCn {
+                            "正在使用电池"
+                        } else {
+                            "On battery"
+                        };
+                        draw_text_clipped(
+                            dc.dc,
+                            pc_title,
+                            &engine.fonts.body_bold,
+                            card.x + 44.0,
+                            card.y + 8.0,
+                            card.w - 122.0,
+                            20.0,
+                            pal.text_primary,
+                        );
+                        draw_text_clipped(
+                            dc.dc,
+                            pc_sub,
+                            &engine.fonts.caption,
+                            card.x + 44.0,
+                            card.y + 29.0,
+                            card.w - 122.0,
+                            16.0,
+                            pal.text_secondary,
+                        );
+                        let pct_col = if sys.battery.percent <= 20 && !sys.battery.charging {
+                            pal.danger
+                        } else {
+                            pal.text_primary
+                        };
+                        draw_text(
+                            dc,
+                            &format!("{}%", sys.battery.percent),
+                            &engine.fonts.value_right,
+                            card.x + card.w - 68.0,
+                            card.y + 11.0,
+                            56.0,
+                            18.0,
+                            pct_col,
+                        );
+                        let bar_w = 56.0f32;
+                        let bar_x = card.x + card.w - 68.0;
+                        let bar_y = card.y + 35.0;
+                        fill_round_rect(dc, bar_x, bar_y, bar_w, 4.0, 2.0, pal.switch_off);
+                        let fill_w = (bar_w * (sys.battery.percent as f32 / 100.0)).max(3.0);
+                        fill_round_rect(dc, bar_x, bar_y, fill_w, 4.0, 2.0, pct_col);
+                    }
+                    cy += 64.0;
+                }
+
+                if sys.peripherals.is_empty() {
+                    let card = HitRect::new(14.0 + slide_dx, cy, wf - 28.0, 88.0);
+                    fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, pal.card_bg);
+                    stroke_round_rect(
+                        dc,
+                        card.x + 0.5,
+                        card.y + 0.5,
+                        card.w - 1.0,
+                        card.h - 1.0,
+                        8.0,
+                        1.0,
+                        pal.border,
+                    );
+                    let empty_title = if lang == Lang::ZhCn {
+                        "未检测到无线外设电量"
+                    } else {
+                        "No wireless peripheral battery detected"
+                    };
+                    let empty_sub = if lang == Lang::ZhCn {
+                        "已支持蓝牙键鼠/耳机、罗技 Bolt/Unifying/LIGHTSPEED、Xbox 及 DualSense 手柄"
+                    } else {
+                        "Supports Bluetooth/BLE, Logitech HID++, Xbox & DualSense controllers"
+                    };
+                    draw_text_clipped(
+                        dc.dc,
+                        empty_title,
+                        &engine.fonts.body_bold,
+                        card.x + 14.0,
+                        card.y + 14.0,
+                        card.w - 28.0,
+                        20.0,
+                        pal.text_primary,
+                    );
+                    draw_text(
+                        dc,
+                        empty_sub,
+                        &engine.fonts.caption_wrap,
+                        card.x + 14.0,
+                        card.y + 38.0,
+                        card.w - 28.0,
+                        40.0,
+                        pal.text_secondary,
+                    );
+                } else {
+                    for dev in &sys.peripherals {
+                        let card = HitRect::new(14.0 + slide_dx, cy, wf - 28.0, 58.0);
+                        if card.y + card.h >= clip_top && card.y <= clip_bottom {
+                            fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, pal.card_bg);
+                            stroke_round_rect(
+                                dc,
+                                card.x + 0.5,
+                                card.y + 0.5,
+                                card.w - 1.0,
+                                card.h - 1.0,
+                                8.0,
+                                1.0,
+                                pal.border,
+                            );
+                            let icon_g = match dev.kind {
+                                crate::services::PeripheralKind::Mouse => "\u{E962}",
+                                crate::services::PeripheralKind::Keyboard => "\u{E765}",
+                                crate::services::PeripheralKind::Headset => "\u{E7F6}",
+                                crate::services::PeripheralKind::Gamepad => "\u{E7FC}",
+                                crate::services::PeripheralKind::Pen => "\u{EDFB}",
+                                crate::services::PeripheralKind::Other => "\u{E702}",
+                            };
+                            let low = dev.battery_percent <= 20 && !dev.charging;
+                            let bar_col = if low { pal.danger } else { pal.accent };
+                            draw_text(
+                                dc,
+                                icon_g,
+                                &engine.fonts.icon_md,
+                                card.x + 12.0,
+                                card.y + (card.h - 28.0) * 0.5,
+                                28.0,
+                                28.0,
+                                if low { pal.danger } else { pal.text_primary },
+                            );
+                            draw_text_clipped(
+                                dc.dc,
+                                &dev.name,
+                                &engine.fonts.body_bold,
+                                card.x + 44.0,
+                                card.y + 9.0,
+                                card.w - 124.0,
+                                20.0,
+                                pal.text_primary,
+                            );
+                            let transport_lbl = match dev.transport {
+                                crate::services::PeripheralTransport::Bluetooth => {
+                                    if lang == Lang::ZhCn { "蓝牙 / BLE" } else { "Bluetooth" }
+                                }
+                                crate::services::PeripheralTransport::LogitechHidpp => "Logitech HID++",
+                                crate::services::PeripheralTransport::XInput => "Xbox Wireless",
+                                crate::services::PeripheralTransport::PlayStationHid => "PlayStation HID",
+                            };
+                            let sub_txt = if dev.charging {
+                                if lang == Lang::ZhCn {
+                                    format!("{transport_lbl} · 充电中")
+                                } else {
+                                    format!("{transport_lbl} · Charging")
+                                }
+                            } else if low {
+                                if lang == Lang::ZhCn {
+                                    format!("{transport_lbl} · 电量低")
+                                } else {
+                                    format!("{transport_lbl} · Low battery")
+                                }
+                            } else {
+                                transport_lbl.to_string()
+                            };
+                            draw_text_clipped(
+                                dc.dc,
+                                &sub_txt,
+                                &engine.fonts.caption,
+                                card.x + 44.0,
+                                card.y + 30.0,
+                                card.w - 124.0,
+                                16.0,
+                                if low { pal.danger } else { pal.text_secondary },
+                            );
+
+                            let pct_str = if dev.charging {
+                                format!("⚡ {}%", dev.battery_percent)
+                            } else {
+                                format!("{}%", dev.battery_percent)
+                            };
+                            draw_text(
+                                dc,
+                                &pct_str,
+                                &engine.fonts.value_right,
+                                card.x + card.w - 72.0,
+                                card.y + 11.0,
+                                60.0,
+                                18.0,
+                                if low { pal.danger } else { pal.text_primary },
+                            );
+                            let bar_w = 56.0f32;
+                            let bar_x = card.x + card.w - 68.0;
+                            let bar_y = card.y + 36.0;
+                            fill_round_rect(dc, bar_x, bar_y, bar_w, 4.0, 2.0, pal.switch_off);
+                            let fill_w = (bar_w * (dev.battery_percent as f32 / 100.0)).max(3.0);
+                            fill_round_rect(dc, bar_x, bar_y, fill_w, 4.0, 2.0, bar_col);
+                        }
+                        cy += 64.0;
+                    }
+                }
+
+                unsafe {
+                    dc.dc.PopAxisAlignedClip();
+                }
+                Self::draw_scrollbar(dc, wf, clip_top, view_h, self.scroll_y, self.content_h, &pal);
+
+                let fy = hf - 42.0;
+                fill_round_rect(dc, 0.0, fy, wf, 1.0, 0.0, pal.border);
+                let id_more = QsControlId::PeripheralsMoreSettings;
+                let st_more = self.ui.ctrl_state(&id_more);
+                let r_more = HitRect::new(14.0 + slide_dx, fy + 6.0, wf - 64.0, 30.0);
+                Self::draw_subtle_btn(dc, r_more, 4.0, &pal, st_more);
+                draw_text(
+                    dc,
+                    s.open_bt_settings,
+                    &engine.fonts.body,
+                    r_more.x + 8.0,
+                    r_more.y,
+                    r_more.w - 12.0,
+                    r_more.h,
+                    pal.text_primary.with_alpha(0.88),
+                );
+                self.ui.push_hit(id_more, r_more, Some(QsAction::OpenWinBtSettings), false);
+
+                let id_scan = QsControlId::PeripheralsRefresh;
+                let st_scan = self.ui.ctrl_state(&id_scan);
+                let r_scan = HitRect::new(wf - 44.0 + slide_dx, fy + 6.0, 30.0, 30.0);
+                Self::draw_subtle_btn(dc, r_scan, 4.0, &pal, st_scan);
+                let rot_deg = if sys.peripherals_scanning {
+                    (anim_phase * 390.0) % 360.0
+                } else {
+                    0.0
+                };
+                draw_rotating_text(
+                    dc,
+                    "\u{E72C}",
+                    &engine.fonts.icon_md,
+                    r_scan.x,
+                    r_scan.y,
+                    r_scan.w,
+                    r_scan.h,
+                    rot_deg,
+                    if sys.peripherals_scanning {
+                        pal.accent
+                    } else {
+                        pal.text_primary
+                    },
+                );
+                self.ui.push_hit(id_scan, r_scan, Some(QsAction::RefreshPeripherals), false);
             }
         }
         self.publish_controls(cfg, sys);
@@ -4615,19 +5248,22 @@ impl QuickSettingsFlyout {
         pal: &ThemePalette,
         state: ControlVisualState,
     ) {
-        let bg = match state {
-            ControlVisualState::Hover => pal.card_hover,
-            ControlVisualState::Pressed | ControlVisualState::Dragging => pal.card_active,
-            ControlVisualState::Rest | ControlVisualState::Disabled => pal.card_bg,
+        let dark = pal.text_primary.r > 0.5;
+        let eff_r = radius.max(crate::flyouts::ui::RADIUS_PILL).min((r.h * 0.5).max(4.0));
+        let hov = state == ControlVisualState::Hover;
+        let prs = matches!(state, ControlVisualState::Pressed | ControlVisualState::Dragging);
+        let bg = if dark {
+            Rgba::new(255, 255, 255, if prs { 0.19 } else if hov { 0.14 } else { 0.09 })
+        } else {
+            Rgba::new(15, 23, 42, if prs { 0.14 } else if hov { 0.095 } else { 0.055 })
         };
-        fill_round_rect(dc, r.x, r.y, r.w, r.h, radius, bg);
-        let bd = match state {
-            ControlVisualState::Hover | ControlVisualState::Pressed => {
-                pal.border.with_alpha((pal.border.a * 1.75).clamp(0.15, 0.42))
-            }
-            _ => pal.border,
+        let bd = if dark {
+            Rgba::new(255, 255, 255, if hov || prs { 0.20 } else { 0.14 })
+        } else {
+            Rgba::new(15, 23, 42, if hov || prs { 0.18 } else { 0.12 })
         };
-        stroke_round_rect(dc, r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, radius, 1.0, bd);
+        fill_round_rect(dc, r.x, r.y, r.w, r.h, eff_r, bg);
+        stroke_round_rect(dc, r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, eff_r, 1.0, bd);
     }
 
     fn draw_subtle_btn(
@@ -4637,24 +5273,11 @@ impl QuickSettingsFlyout {
         pal: &ThemePalette,
         state: ControlVisualState,
     ) {
-        let bg = match state {
-            ControlVisualState::Hover => Some(pal.card_hover),
-            ControlVisualState::Pressed | ControlVisualState::Dragging => Some(pal.card_active),
-            ControlVisualState::Rest | ControlVisualState::Disabled => None,
-        };
-        if let Some(bg_col) = bg {
-            fill_round_rect(dc, r.x, r.y, r.w, r.h, radius, bg_col);
-            stroke_round_rect(
-                dc,
-                r.x + 0.5,
-                r.y + 0.5,
-                r.w - 1.0,
-                r.h - 1.0,
-                radius,
-                1.0,
-                pal.border,
-            );
-        }
+        let dark = pal.text_primary.r > 0.5;
+        let eff_r = radius.max(crate::flyouts::ui::RADIUS_PILL).min((r.h * 0.5).max(4.0));
+        let hov = state == ControlVisualState::Hover;
+        let prs = matches!(state, ControlVisualState::Pressed | ControlVisualState::Dragging);
+        crate::flyouts::ui::draw_ghost_btn_bg(dc.dc, r, eff_r, false, hov, prs, pal, dark);
     }
 
     pub fn hide(&mut self) {
@@ -5205,6 +5828,9 @@ impl QuickSettingsFlyout {
                     QsPage::Projection => {
                         self.proj_topology = query_display_topology();
                     }
+                    QsPage::Peripherals => {
+                        hub.send(ServiceCmd::RefreshPeripherals);
+                    }
                     QsPage::Accessibility | QsPage::Main => {}
                 }
                 self.redraw_if_visible(engine, cfg, sys);
@@ -5222,12 +5848,32 @@ impl QuickSettingsFlyout {
                 self.host.hide();
                 shell_open(exe, None);
             }
+            QsAction::SetWifiTab(tab) => {
+                if self.wifi_tab != tab {
+                    self.wifi_tab = tab;
+                    self.scroll_y = 0.0;
+                    self.close_wifi_pw_prompt();
+                    self.redraw_if_visible(engine, cfg, sys);
+                }
+            }
+            QsAction::SetAudioTab(tab) => {
+                if self.audio_tab != tab {
+                    self.audio_tab = tab;
+                    self.scroll_y = 0.0;
+                    self.redraw_if_visible(engine, cfg, sys);
+                }
+            }
             QsAction::ToggleBtRadio => hub.send(ServiceCmd::ToggleBluetoothRadio(!sys.bt_enabled)),
             QsAction::ToggleBtDevice(addr, conn) => {
                 hub.send(ServiceCmd::ToggleBluetoothAudioDevice(addr, conn))
             }
             QsAction::RefreshBt => hub.send(ServiceCmd::ScanBluetooth),
             QsAction::RefreshAudio => hub.send(ServiceCmd::RefreshAudio),
+            QsAction::RefreshPeripherals => {
+                if !sys.peripherals_scanning {
+                    hub.send(ServiceCmd::RefreshPeripherals);
+                }
+            }
             QsAction::OpenWinBtSettings => {
                 self.host.hide();
                 shell_open("ms-settings:bluetooth", None);

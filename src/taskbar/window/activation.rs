@@ -44,11 +44,13 @@ pub(super) fn may_retry_window_toggle(target: HWND, previous: isize, minimize: b
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AppSlotClickPlan {
     Launch,
     Activate(isize),
     Minimize(isize),
+    MinimizeAll(Vec<isize>),
+    ToggleThumbnails,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,9 +59,59 @@ pub(crate) struct AppSlotWindowProbe {
     pub is_iconic: bool,
     pub is_fg: bool,
     pub is_active: bool,
+    pub mru_rank: u64,
 }
 
-pub(crate) fn decide_app_slot_click_target(windows: &[AppSlotWindowProbe]) -> AppSlotClickPlan {
+pub(crate) fn stabilize_live_window_order(
+    live_windows: &mut [LiveWindow],
+    order_seq: &mut HashMap<isize, u64>,
+    next_order_seq: &mut u64,
+    mru_seq: &mut HashMap<isize, u64>,
+    next_mru_seq: &mut u64,
+) {
+    let live_set: HashSet<isize> = live_windows.iter().map(|w| w.hwnd).collect();
+    order_seq.retain(|h, _| live_set.contains(h));
+    mru_seq.retain(|h, _| live_set.contains(h));
+
+    // Input is in EnumWindows top-to-bottom Z-order (index 0 = most recent).
+    // Seed missing MRU ranks in reverse so higher Z-order gets a higher initial MRU rank.
+    for w in live_windows.iter().rev() {
+        if !mru_seq.contains_key(&w.hwnd) {
+            *next_mru_seq = next_mru_seq.saturating_add(1);
+            mru_seq.insert(w.hwnd, *next_mru_seq);
+        }
+    }
+    // Seed missing display order in forward order so existing tabs stay in place across focus changes.
+    for w in live_windows.iter() {
+        if !order_seq.contains_key(&w.hwnd) {
+            *next_order_seq = next_order_seq.saturating_add(1);
+            order_seq.insert(w.hwnd, *next_order_seq);
+        }
+    }
+    live_windows.sort_by_key(|w| order_seq.get(&w.hwnd).copied().unwrap_or(u64::MAX));
+}
+
+fn pick_mru_probe_hwnd(windows: &[AppSlotWindowProbe]) -> isize {
+    let mut best_visible: Option<(u64, isize)> = None;
+    let mut best_any: Option<(u64, isize)> = None;
+    for w in windows {
+        if best_any.is_none_or(|(r, _)| w.mru_rank > r) {
+            best_any = Some((w.mru_rank, w.hwnd));
+        }
+        if !w.is_iconic && best_visible.is_none_or(|(r, _)| w.mru_rank > r) {
+            best_visible = Some((w.mru_rank, w.hwnd));
+        }
+    }
+    best_visible.or(best_any).map(|(_, h)| h).unwrap_or(0)
+}
+
+pub(crate) fn decide_app_slot_click_target_ex(
+    windows: &[AppSlotWindowProbe],
+    mode: MultiWindowClickAction,
+    ctrl: bool,
+    allow_thumbnails: bool,
+    cycle_visited: Option<&[isize]>,
+) -> AppSlotClickPlan {
     if windows.is_empty() {
         return AppSlotClickPlan::Launch;
     }
@@ -70,27 +122,59 @@ pub(crate) fn decide_app_slot_click_target(windows: &[AppSlotWindowProbe]) -> Ap
         }
         return AppSlotClickPlan::Activate(w.hwnd);
     }
-    let visible_indices: Vec<usize> = windows
+
+    if ctrl {
+        if let Some(ai) = windows.iter().position(|w| w.is_fg) {
+            return AppSlotClickPlan::Activate(windows[(ai + 1) % windows.len()].hwnd);
+        }
+        return AppSlotClickPlan::Activate(pick_mru_probe_hwnd(windows));
+    }
+
+    if mode == MultiWindowClickAction::ShowThumbnails && allow_thumbnails {
+        return AppSlotClickPlan::ToggleThumbnails;
+    }
+
+    let Some(ai) = windows.iter().position(|w| w.is_fg) else {
+        return AppSlotClickPlan::Activate(pick_mru_probe_hwnd(windows));
+    };
+
+    if mode == MultiWindowClickAction::SmartToggle && allow_thumbnails {
+        return AppSlotClickPlan::ToggleThumbnails;
+    }
+
+    // CycleWindows (or overflow-panel fallback when allow_thumbnails == false):
+    // walk every window in stable order before minimizing the visible set.
+    let mut visited: Vec<isize> = cycle_visited
+        .unwrap_or(&[])
         .iter()
-        .enumerate()
-        .filter(|(_, w)| !w.is_iconic)
-        .map(|(i, _)| i)
+        .copied()
+        .filter(|h| windows.iter().any(|w| w.hwnd == *h))
         .collect();
-    if visible_indices.len() == 1 {
-        let w = windows[visible_indices[0]];
-        if w.is_fg {
-            return AppSlotClickPlan::Minimize(w.hwnd);
+    let cur_hwnd = windows[ai].hwnd;
+    if !visited.contains(&cur_hwnd) {
+        visited.push(cur_hwnd);
+    }
+    for step in 1..windows.len() {
+        let cand = windows[(ai + step) % windows.len()].hwnd;
+        if !visited.contains(&cand) {
+            return AppSlotClickPlan::Activate(cand);
         }
     }
-    if let Some(ai) = windows
+    let visible: Vec<isize> = windows
         .iter()
-        .position(|w| w.is_fg)
-        .or_else(|| windows.iter().position(|w| w.is_active))
-    {
-        AppSlotClickPlan::Activate(windows[(ai + 1) % windows.len()].hwnd)
+        .filter(|w| !w.is_iconic)
+        .map(|w| w.hwnd)
+        .collect();
+    if !visible.is_empty() {
+        AppSlotClickPlan::MinimizeAll(visible)
     } else {
-        AppSlotClickPlan::Activate(windows[0].hwnd)
+        AppSlotClickPlan::Activate(windows[(ai + 1) % windows.len()].hwnd)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn decide_app_slot_click_target(windows: &[AppSlotWindowProbe]) -> AppSlotClickPlan {
+    decide_app_slot_click_target_ex(windows, MultiWindowClickAction::SmartToggle, false, true, None)
 }
 
 pub(crate) fn should_synthesize_click_after_lost_capture(
@@ -258,6 +342,90 @@ pub(crate) fn should_hold_fullscreen_pre_hide(
     within_deadline && target_matches_or_iconic && fg_is_chrome_or_target
 }
 
+pub(crate) fn fg_summons_bar_on_monitor(
+    fg_is_our: bool,
+    fg_is_shell_summon: bool,
+    fg_mon_handle: Option<isize>,
+    bar_mon_handle: isize,
+) -> bool {
+    (fg_is_our || fg_is_shell_summon) && fg_mon_handle == Some(bar_mon_handle)
+}
+
+pub(crate) fn should_allow_fullscreen_bg_z_scan(
+    fg_is_our: bool,
+    fg_is_shell_summon: bool,
+    fg_is_transient_menu: bool,
+    bar_already_summoned: bool,
+    fg_mon_handle: Option<isize>,
+    bar_mon_handle: isize,
+) -> bool {
+    if fg_summons_bar_on_monitor(fg_is_our, fg_is_shell_summon, fg_mon_handle, bar_mon_handle) {
+        return false;
+    }
+    !(bar_already_summoned && fg_is_transient_menu && fg_mon_handle == Some(bar_mon_handle))
+}
+
+pub(crate) fn should_clear_fullscreen_summoned(
+    still_alive: bool,
+    has_fg: bool,
+    fg_summons_this_bar: bool,
+    fg_is_transient_menu_here: bool,
+) -> bool {
+    !still_alive || (has_fg && !fg_summons_this_bar && !fg_is_transient_menu_here)
+}
+
+pub(crate) fn cursor_in_auto_hide_trigger_band(
+    edge: BarEdge,
+    bounds: RECT,
+    trig_px: i32,
+    pt: POINT,
+) -> bool {
+    let trig = trig_px.max(1);
+    match edge {
+        BarEdge::Top => pt.x >= bounds.left && pt.x < bounds.right && pt.y >= bounds.top && pt.y < bounds.top + trig,
+        BarEdge::Bottom => pt.x >= bounds.left && pt.x < bounds.right && pt.y < bounds.bottom && pt.y >= bounds.bottom - trig,
+        BarEdge::Left => pt.y >= bounds.top && pt.y < bounds.bottom && pt.x >= bounds.left && pt.x < bounds.left + trig,
+        BarEdge::Right => pt.y >= bounds.top && pt.y < bounds.bottom && pt.x < bounds.right && pt.x >= bounds.right - trig,
+    }
+}
+
+pub(crate) fn cursor_in_auto_hide_keep_band(
+    edge: BarEdge,
+    bounds: RECT,
+    bar_y: i32,
+    bar_h: i32,
+    band_margin: i32,
+    pt: POINT,
+) -> bool {
+    cursor_in_auto_hide_keep_band_rect(
+        edge,
+        bounds,
+        RECT {
+            left: bounds.left,
+            top: bar_y,
+            right: bounds.right,
+            bottom: bar_y + bar_h,
+        },
+        band_margin,
+        pt,
+    )
+}
+
+pub(crate) fn cursor_in_auto_hide_keep_band_rect(
+    edge: BarEdge,
+    bounds: RECT,
+    bar_rc: RECT,
+    band_margin: i32,
+    pt: POINT,
+) -> bool {
+    match edge {
+        BarEdge::Top => pt.x >= bounds.left && pt.x < bounds.right && pt.y >= bounds.top && pt.y <= bar_rc.bottom + band_margin,
+        BarEdge::Bottom => pt.x >= bounds.left && pt.x < bounds.right && pt.y < bounds.bottom && pt.y >= bar_rc.top - band_margin,
+        BarEdge::Left => pt.y >= bounds.top && pt.y < bounds.bottom && pt.x >= bounds.left && pt.x <= bar_rc.right + band_margin,
+        BarEdge::Right => pt.y >= bounds.top && pt.y < bounds.bottom && pt.x < bounds.right && pt.x >= bar_rc.left - band_margin,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SlowTickBarVisibility {
     pub host_visible: bool,
@@ -359,11 +527,65 @@ pub(crate) fn should_suppress_tray_hover(
 }
 
 #[inline]
-pub(super) fn vertical_dist_to_rect_edge(pt: POINT, target_rc: RECT, toward_up: bool) -> i32 {
-    if toward_up {
-        (pt.y - target_rc.bottom).max(0)
-    } else {
-        (target_rc.top - pt.y).max(0)
+pub(super) fn dist_to_thumb_rect_edge(edge: BarEdge, pt: POINT, target_rc: RECT) -> i32 {
+    match edge {
+        BarEdge::Bottom => (pt.y - target_rc.bottom).max(0),
+        BarEdge::Top => (target_rc.top - pt.y).max(0),
+        BarEdge::Left => (target_rc.left - pt.x).max(0),
+        BarEdge::Right => (pt.x - target_rc.right).max(0),
+    }
+}
+
+pub(crate) fn point_in_thumb_aim_corridor(
+    edge: BarEdge,
+    pt: POINT,
+    anchor: POINT,
+    target_rc: RECT,
+    edge_pad_px: i32,
+) -> bool {
+    match edge {
+        BarEdge::Bottom => point_in_vertical_aim_corridor(pt, anchor, target_rc, true, edge_pad_px),
+        BarEdge::Top => point_in_vertical_aim_corridor(pt, anchor, target_rc, false, edge_pad_px),
+        BarEdge::Left | BarEdge::Right => {
+            let top_y = target_rc.top - edge_pad_px;
+            let bot_y = target_rc.bottom + edge_pad_px;
+            if top_y >= bot_y {
+                return false;
+            }
+            let toward_right = edge == BarEdge::Left;
+            let edge_x = if toward_right {
+                target_rc.left as f32
+            } else {
+                target_rc.right as f32
+            };
+            let apex_x = anchor.x as f32;
+            if toward_right {
+                if pt.x <= anchor.x || apex_x >= edge_x - 1.0 || (pt.x as f32) > edge_x + 4.0 {
+                    return false;
+                }
+                if (pt.x as f32) > edge_x {
+                    return pt.y >= top_y && pt.y <= bot_y;
+                }
+            } else {
+                if pt.x >= anchor.x || apex_x <= edge_x + 1.0 || (pt.x as f32) < edge_x - 4.0 {
+                    return false;
+                }
+                if (pt.x as f32) < edge_x {
+                    return pt.y >= top_y && pt.y <= bot_y;
+                }
+            }
+            let sign = |p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)| -> f32 {
+                (p1.0 - p3.0) * (p2.1 - p3.1) - (p2.0 - p3.0) * (p1.1 - p3.1)
+            };
+            let p = (pt.x as f32, pt.y as f32);
+            let v1 = (apex_x, anchor.y as f32);
+            let v2 = (edge_x, top_y as f32);
+            let v3 = (edge_x, bot_y as f32);
+            let d1 = sign(p, v1, v2);
+            let d2 = sign(p, v2, v3);
+            let d3 = sign(p, v3, v1);
+            !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
+        }
     }
 }
 
@@ -573,11 +795,40 @@ impl TaskbarManager {
         prev_fg_opt
     }
 
+    pub(super) fn bump_window_mru(&mut self, hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        self.next_window_mru_seq = self.next_window_mru_seq.saturating_add(1);
+        self.window_mru_seq.insert(hwnd, self.next_window_mru_seq);
+    }
+
+    pub(super) fn pick_mru_entry_window(&self, entry: &TaskbarEntry) -> Option<isize> {
+        let mut best_visible: Option<(u64, isize)> = None;
+        let mut best_any: Option<(u64, isize)> = None;
+        for w in &entry.windows {
+            let h = HWND(w.hwnd as *mut _);
+            if !unsafe { IsWindow(h).as_bool() } {
+                continue;
+            }
+            let rank = self.window_mru_seq.get(&w.hwnd).copied().unwrap_or(0);
+            if best_any.is_none_or(|(r, _)| rank > r) {
+                best_any = Some((rank, w.hwnd));
+            }
+            if !unsafe { IsIconic(h).as_bool() } && best_visible.is_none_or(|(r, _)| rank > r) {
+                best_visible = Some((rank, w.hwnd));
+            }
+        }
+        best_visible.or(best_any).map(|(_, h)| h)
+    }
+
     pub(super) fn probe_app_slot_click_plan(
         &self,
         entry: &TaskbarEntry,
         prev_fg_opt: Option<HWND>,
-    ) -> AppSlotClickPlan {
+        ctrl: bool,
+        allow_thumbnails: bool,
+    ) -> (AppSlotClickPlan, Option<isize>) {
         let live_hwnds: Vec<HWND> = entry
             .windows
             .iter()
@@ -602,15 +853,30 @@ impl TaskbarManager {
                         prev_fg_opt,
                         &siblings,
                     );
+                let mru_rank = self.window_mru_seq.get(&w.hwnd).copied().unwrap_or(0);
                 AppSlotWindowProbe {
                     hwnd: w.hwnd,
                     is_iconic,
                     is_fg,
                     is_active: w.is_active,
+                    mru_rank,
                 }
             })
             .collect();
-        decide_app_slot_click_target(&probes)
+        let fg_in_group = probes.iter().find(|p| p.is_fg).map(|p| p.hwnd);
+        let cycle_visited = self
+            .multi_window_cycle_state
+            .as_ref()
+            .filter(|(k, _)| k == &entry.key)
+            .map(|(_, v)| v.as_slice());
+        let plan = decide_app_slot_click_target_ex(
+            &probes,
+            self.cfg.taskbar_multi_window_click,
+            ctrl,
+            allow_thumbnails,
+            cycle_visited,
+        );
+        (plan, fg_in_group)
     }
 
     pub(super) fn cancel_window_toggle_retries(&mut self) {
@@ -872,13 +1138,17 @@ impl TaskbarManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn activate_taskbar_entry(
         &mut self,
         entry: &TaskbarEntry,
         icon_screen_rect: RECT,
         shift: bool,
+        ctrl: bool,
         run_as_admin: bool,
         previous: Option<(isize, Instant)>,
+        bar_slot: Option<(usize, usize)>,
+        thumb_was_open: bool,
     ) {
         let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         self.acknowledge_taskbar_entry(entry);
@@ -890,6 +1160,7 @@ impl TaskbarManager {
         if run_as_admin {
             self.finish_window_transition();
             self.last_explicit_activate = None;
+            self.multi_window_cycle_state = None;
             self.note_user_launched_entry(entry);
             let admin_target = Self::best_entry_file_path(entry)
                 .filter(|p| !p.to_ascii_lowercase().starts_with("appsfolder:"));
@@ -906,6 +1177,7 @@ impl TaskbarManager {
         if shift {
             self.finish_window_transition();
             self.last_explicit_activate = None;
+            self.multi_window_cycle_state = None;
             self.note_user_launched_entry(entry);
             if entry.windows.is_empty() {
                 launch_pinned_entry(entry);
@@ -915,8 +1187,48 @@ impl TaskbarManager {
             self.queue_window_list_refresh();
             return;
         }
-        let (target_hwnd, expect_minimize) = match self.probe_app_slot_click_plan(entry, prev_fg_opt) {
+        let (plan, fg_in_group) =
+            self.probe_app_slot_click_plan(entry, prev_fg_opt, ctrl, bar_slot.is_some());
+        let (target_hwnd, expect_minimize) = match plan {
+            AppSlotClickPlan::ToggleThumbnails => {
+                self.multi_window_cycle_state = None;
+                if thumb_was_open {
+                    return;
+                }
+                if let Some((b_idx, s_idx)) = bar_slot {
+                    let resolved_si = self.bars.get(b_idx).and_then(|bar| {
+                        if bar.entries.get(s_idx).is_some_and(|e| e.key == entry.key) {
+                            Some(s_idx)
+                        } else {
+                            bar.entries.iter().position(|e| e.key == entry.key)
+                        }
+                    });
+                    if let Some(si) = resolved_si {
+                        self.bars[b_idx].thumb_click_suppressed = None;
+                        self.show_thumbnail_for_slot(b_idx, si);
+                        self.sync_interact_timer();
+                    }
+                }
+                return;
+            }
+            AppSlotClickPlan::MinimizeAll(hwnds) => {
+                self.multi_window_cycle_state = None;
+                self.last_explicit_activate = None;
+                if hwnds.len() == 1 {
+                    (HWND(hwnds[0] as *mut _), true)
+                } else {
+                    self.finish_window_transition();
+                    for h_raw in hwnds {
+                        let th = HWND(h_raw as *mut _);
+                        if unsafe { IsWindow(th).as_bool() && !IsIconic(th).as_bool() } {
+                            let _ = crate::native::force_minimize_window_async(th, false);
+                        }
+                    }
+                    return;
+                }
+            }
             AppSlotClickPlan::Minimize(h_raw) => {
+                self.multi_window_cycle_state = None;
                 self.last_explicit_activate = None;
                 (HWND(h_raw as *mut _), true)
             }
@@ -926,11 +1238,36 @@ impl TaskbarManager {
                     b.fullscreen_summoned_for = None;
                 }
                 self.last_explicit_activate = Some((h_raw, Instant::now()));
+                self.bump_window_mru(h_raw);
+                if !ctrl
+                    && entry.windows.len() >= 2
+                    && (self.cfg.taskbar_multi_window_click == MultiWindowClickAction::CycleWindows
+                        || bar_slot.is_none())
+                {
+                    let mut visited = self
+                        .multi_window_cycle_state
+                        .take()
+                        .filter(|(k, _)| k == &entry.key)
+                        .map(|(_, v)| v)
+                        .unwrap_or_default();
+                    if let Some(fg_h) = fg_in_group {
+                        if !visited.contains(&fg_h) {
+                            visited.push(fg_h);
+                        }
+                    }
+                    if !visited.contains(&h_raw) {
+                        visited.push(h_raw);
+                    }
+                    self.multi_window_cycle_state = Some((entry.key.clone(), visited));
+                } else {
+                    self.multi_window_cycle_state = None;
+                }
                 (HWND(h_raw as *mut _), false)
             }
             AppSlotClickPlan::Launch => {
                 self.finish_window_transition();
                 self.last_explicit_activate = None;
+                self.multi_window_cycle_state = None;
                 self.note_user_launched_entry(entry);
                 launch_pinned_entry(entry);
                 self.queue_window_list_refresh();
@@ -1048,9 +1385,19 @@ impl TaskbarManager {
                     entry,
                     icon_screen_rect,
                     shift,
+                    ctrl,
                     run_as_admin,
                 } => {
-                    self.activate_taskbar_entry(&entry, icon_screen_rect, shift, run_as_admin, None);
+                    self.activate_taskbar_entry(
+                        &entry,
+                        icon_screen_rect,
+                        shift,
+                        ctrl,
+                        run_as_admin,
+                        None,
+                        None,
+                        false,
+                    );
                     need_render = true;
                 }
                 AppOverflowAction::LaunchNewInstance(entry) => {
@@ -1081,6 +1428,29 @@ impl TaskbarManager {
     pub fn refresh_entries(&mut self) {
         let flashing = self.flashing.keys().copied().collect();
         self.live_windows = enumerate_live_windows(&flashing);
+        stabilize_live_window_order(
+            &mut self.live_windows,
+            &mut self.window_order_seq,
+            &mut self.next_window_order_seq,
+            &mut self.window_mru_seq,
+            &mut self.next_window_mru_seq,
+        );
+        let prune_cycle = if let Some((ref cycle_key, ref mut visited)) = self.multi_window_cycle_state {
+            visited.retain(|h| self.live_windows.iter().any(|w| w.hwnd == *h));
+            let group_count = self
+                .bars
+                .iter()
+                .flat_map(|b| &b.entries)
+                .find(|e| e.key == *cycle_key)
+                .map(|e| e.windows.len())
+                .unwrap_or(0);
+            group_count < 2
+        } else {
+            false
+        };
+        if prune_cycle {
+            self.multi_window_cycle_state = None;
+        }
         sync_running_order(&self.pinned, &self.live_windows, &mut self.running_order);
         let scope = self.cfg.window_scope;
         let preset = self.cfg.dock_anim_preset;
@@ -1287,6 +1657,23 @@ impl TaskbarManager {
                 self.wake_vsync();
             }
             if !transient_tray_menu {
+                self.bump_window_mru(hwnd);
+                let extra_mru: Vec<isize> = self
+                    .live_windows
+                    .iter()
+                    .filter(|win| win.hwnd != hwnd && matches_window(win.hwnd))
+                    .map(|win| win.hwnd)
+                    .collect();
+                for mh in extra_mru {
+                    self.bump_window_mru(mh);
+                }
+                if self
+                    .multi_window_cycle_state
+                    .as_ref()
+                    .is_some_and(|(k, _)| matched_entry_key.as_deref() != Some(k.as_str()))
+                {
+                    self.multi_window_cycle_state = None;
+                }
                 let now = Instant::now();
                 let changed = self.last_external_fg.is_none_or(|(previous, _)| previous != hwnd);
                 self.last_external_fg = Some((hwnd, now));

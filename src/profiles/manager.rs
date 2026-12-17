@@ -161,6 +161,10 @@ impl Layout {
             (BarEdge::Top, false) => "Top",
             (BarEdge::Bottom, true) => "底部",
             (BarEdge::Bottom, false) => "Bottom",
+            (BarEdge::Left, true) => "左侧",
+            (BarEdge::Left, false) => "Left",
+            (BarEdge::Right, true) => "右侧",
+            (BarEdge::Right, false) => "Right",
         };
         format!("{style}  ·  {edge}  ·  {} px", self.bar_height)
     }

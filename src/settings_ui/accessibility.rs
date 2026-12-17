@@ -12,6 +12,14 @@ impl SettingsWindow {
             TrayInnerGap => (2., 16., 1.),
             TrayOverflowCount => (2., 10., 1.),
             NotifPanelWidth => (340., 520., 1.),
+            NotifBannerWidth => (280., 520., 1.),
+            NotifBannerRadius => (4., 32., 1.),
+            NotifBannerOpacity => (35., 100., 1.),
+            NotifBannerDuration => (2., 15., 0.5),
+            NotifBannerOtpDuration => (3., 20., 0.5),
+            NotifBannerMaxVisible => (1., 5., 1.),
+            NotifBannerMarginX => (0., 160., 1.),
+            NotifBannerMarginY => (0., 160., 1.),
             DockRadius => (6., 36., 1.),
             DockMargin => (4., 40., 1.),
             DockPadding => (6., 28., 1.),
@@ -75,7 +83,36 @@ impl SettingsWindow {
                     }
                     ClearSettingsSearch => tr("清除搜索", "Clear search").into(),
                     JumpToSearchResult(_, t, _) => t.clone(),
-                    SaveDraft => s.draft_save.into(),
+                    SaveDraft => s.btn_retry_save.into(),
+                    Undo => s.btn_undo.into(),
+                    NotifSubTab(sub) => {
+                        role = Role::Toggle(self.notif_sub_tab == *sub);
+                        match sub {
+                            super::NotifSubTab::Banner => s.notif_subtab_banner.into(),
+                            super::NotifSubTab::Center => s.notif_subtab_center.into(),
+                        }
+                    }
+                    NotifPreviewSample(sample) => {
+                        role = Role::Toggle(self.notif_preview_sample == *sample);
+                        match sample {
+                            super::NotifPreviewSample::Standard => s.notif_sample_standard.into(),
+                            super::NotifPreviewSample::Otp => s.notif_sample_otp.into(),
+                            super::NotifPreviewSample::Stacked => s.notif_sample_stacked.into(),
+                            super::NotifPreviewSample::Hovered => s.notif_sample_hovered.into(),
+                        }
+                    }
+                    TogglePinNotifPreview => {
+                        role = Role::Toggle(self.notif_preview_pinned);
+                        s.notif_pin_desktop.into()
+                    }
+                    ToggleAccordion(id) => {
+                        role = Role::Toggle(self.expanded_accordions.contains(id));
+                        match id {
+                            AccordionId::NotifGeometry => s.acc_notif_geometry.into(),
+                            AccordionId::NotifBehavior => s.acc_notif_behavior.into(),
+                            AccordionId::AutoHideDelays => s.acc_autohide_delays.into(),
+                        }
+                    }
                     RevertDraft => s.draft_revert.into(),
                     Close | CloseInfoModal => s.modal_close.into(),
                     Minimize => tr("最小化", "Minimize").into(),
@@ -91,8 +128,62 @@ impl SettingsWindow {
                     OpenExternalUrl(url) | OpenUpdateDownload(url) => url.clone(),
                     RestoreAndExit => s.about_btn_exit.into(),
                     RefreshImeProfiles => s.btn_refresh_ime.into(),
+                    RestartTextInputService => s.ime_btn_restart_service.into(),
                     RemoveExcludedApp(exe) => format!("{} {exe}", tr("移除", "Remove")),
                     AddExcludedApp(exe) => format!("{} {exe}", tr("添加", "Add")),
+                    RemoveNotifBlockedApp(app) => format!("{} {app}", tr("取消静默", "Unmute")),
+                    TestNotifBanner { otp: false } => s.btn_notif_test_normal.into(),
+                    TestNotifBanner { otp: true } => s.btn_notif_test_otp.into(),
+                    ToggleNotifTakeover => {
+                        role = Role::Toggle(cfg.notif_takeover_enabled);
+                        s.sec_notif_takeover_enable.into()
+                    }
+                    ToggleNotifTakeoverSound => {
+                        role = Role::Toggle(cfg.notif_takeover_play_sound);
+                        s.sec_notif_takeover_sound.into()
+                    }
+                    NotifSoundPreset(p) => {
+                        role = Role::Toggle(cfg.notif_takeover_sound_preset == *p);
+                        match p {
+                            crate::config::NotifSoundPreset::SoftChime => s.sound_preset_soft_chime.into(),
+                            crate::config::NotifSoundPreset::Crystal => s.sound_preset_crystal.into(),
+                            crate::config::NotifSoundPreset::Marimba => s.sound_preset_marimba.into(),
+                            crate::config::NotifSoundPreset::DoubleBell => s.sound_preset_double_bell.into(),
+                            crate::config::NotifSoundPreset::WaterDrop => s.sound_preset_water_drop.into(),
+                            crate::config::NotifSoundPreset::SystemDefault => s.sound_preset_system_default.into(),
+                            crate::config::NotifSoundPreset::Custom => s.sound_preset_custom.into(),
+                        }
+                    }
+                    PreviewNotifSound => s.btn_preview_sound.into(),
+                    PickCustomNotifSound => s.btn_pick_custom_sound.into(),
+                    ToggleNotifTakeoverImFlash => {
+                        role = Role::Toggle(cfg.notif_takeover_im_flash);
+                        s.sec_notif_takeover_im_flash.into()
+                    }
+                    ToggleNotifBannerSquircle => {
+                        role = Role::Toggle(cfg.notif_banner_squircle);
+                        s.sec_notif_banner_squircle.into()
+                    }
+                    ToggleNotifBannerOtpDetect => {
+                        role = Role::Toggle(cfg.notif_banner_otp_detect);
+                        s.sec_notif_banner_otp.into()
+                    }
+                    ToggleNotifBannerShowActions => {
+                        role = Role::Toggle(cfg.notif_banner_show_actions);
+                        s.sec_notif_banner_actions.into()
+                    }
+                    ToggleNotifBannerShowImages => {
+                        role = Role::Toggle(cfg.notif_banner_show_images);
+                        s.sec_notif_banner_images.into()
+                    }
+                    NotifBannerPreset(p) => {
+                        role = Role::Toggle(cfg.notif_banner_preset == *p);
+                        match p {
+                            crate::config::NotifBannerPreset::FluentGlass => s.preset_fluent_glass.into(),
+                            crate::config::NotifBannerPreset::DynamicIsland => s.preset_dynamic_island.into(),
+                            crate::config::NotifBannerPreset::CompactPill => s.preset_compact_pill.into(),
+                        }
+                    }
                     OpenInfoModal(InfoModalKind::Changelog) => s.about_btn_changelog.into(),
                     ToggleUpdateShowNotesAfter => {
                         role = Role::Toggle(cfg.update_show_notes_after);
@@ -103,6 +194,7 @@ impl SettingsWindow {
                     RefreshRunningExes => s.refresh.into(),
                     DemoPopup => s.motion_popup_btn.into(),
                     ReplayCurve => s.motion_replay_btn.into(),
+                    ReplayAlertDemo => tr("试看提醒", "Test alert").into(),
                     PreviewIcon(i) => format!("{} {}", tr("预览图标", "Preview icon"), i + 1),
                     ClearHotkey(t) | RecordHotkey(t) => {
                         let target = match t {
@@ -118,7 +210,9 @@ impl SettingsWindow {
                     }
                     ActivateImeProfile(idx)
                     | ToggleImeProfileDefault(idx)
-                    | ToggleImeProfileEnabled(idx) => {
+                    | ToggleImeProfileWinSpace(idx)
+                    | ToggleImeProfileEnabled(idx)
+                    | RestartImeProfile(idx) => {
                         let Some(prof) = self.ime_profiles_cache.get(*idx) else {
                             continue;
                         };
@@ -128,9 +222,18 @@ impl SettingsWindow {
                                 role = Role::Toggle(prof.is_default);
                                 s.ime_set_default
                             }
+                            ToggleImeProfileWinSpace(_) => {
+                                let shown = !is_ime_hidden_in_win_space(
+                                    prof,
+                                    &cfg.ime_hidden_in_win_space,
+                                );
+                                role = Role::Toggle(shown);
+                                s.ime_win_space_shown
+                            }
+                            RestartImeProfile(_) => s.ime_btn_restart,
                             _ => {
                                 role = Role::Toggle(prof.enabled);
-                                tr("启用", "Enable")
+                                s.ime_enable_label
                             }
                         };
                         format!("{} · {label}", prof.description)
@@ -218,6 +321,8 @@ impl SettingsWindow {
                             self.hits[idx].act,
                             SettingAct::JumpToSearchResult(..) | SettingAct::ClearSettingsSearch
                         ));
+                let cur = self.cursor_in_window.then_some(self.last_cursor);
+                self.refresh_undo_toast_pause(cur, cfg.animations_enabled);
                 self.render_and_present(engine, cfg);
             }
             Action::SetText(text) => {
@@ -235,6 +340,7 @@ impl SettingsWindow {
             }
             Action::SetValue(value) if matches!(c.role, Role::Slider { .. }) => {
                 let act = self.hits[idx].act.clone();
+                let before = cfg.clone();
                 if let SettingAct::DragReorder(kind, from) = act {
                     return self.reorder_setting(
                         kind,
@@ -252,6 +358,10 @@ impl SettingsWindow {
                     ((value - min) / (max - min)).clamp(0.0, 1.0) as f32,
                     cfg,
                 );
+                if !before.approx_eq(cfg) {
+                    self.push_undo_snapshot(&before);
+                    self.schedule_autosave();
+                }
                 self.render_and_present(engine, cfg);
                 return SettingsSideEffect::ConfigPreview;
             }

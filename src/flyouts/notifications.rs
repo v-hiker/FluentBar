@@ -17,15 +17,17 @@ use crate::config::Config;
 use crate::flyouts::context_menu::{
     ContextMenuAction, ContextMenuEntry, ContextMenuRequest, MenuIcon,
 };
+use crate::flyouts::ui::{
+    self, RADIUS_CARD, RADIUS_CONTROL, RADIUS_INNER,
+};
 use crate::flyouts::{PopupCursor, PopupEvent, PopupHost};
 use crate::i18n::{strings, Lang};
 use crate::native::{copy_text_to_clipboard, shell_open, MonitorDesc};
 use crate::render::motion::Spring;
 use crate::render::{
-    draw_animated_chevron, draw_bitmap, draw_bitmap_rounded, draw_dnd_bell_zz, draw_text,
-    draw_text_clipped, draw_text_layout, draw_tooltip_bubble, draw_win11_search_icon,
-    fill_round_rect, load_wallpaper_d2d_bitmap, stroke_round_rect, HitRect, RenderEngine, Rgba,
-    ThemePalette,
+    draw_bitmap, draw_bitmap_rounded, draw_dnd_bell_zz, draw_text, draw_text_clipped,
+    draw_text_layout, draw_tooltip_bubble, draw_win11_search_icon, fill_round_rect,
+    load_wallpaper_d2d_bitmap, stroke_round_rect, HitRect, RenderEngine, Rgba,
 };
 use crate::services::indexer::IndexStore;
 use crate::services::notifications::{
@@ -219,6 +221,38 @@ impl NotificationFlyout {
         anchor: POINT,
         mon: &MonitorDesc,
     ) {
+        self.show_inner(engine, cfg, sys, index, anchor, mon, true);
+    }
+
+    pub fn show_preview(
+        &mut self,
+        engine: &RenderEngine,
+        cfg: &Config,
+        sys: &SystemState,
+        index: &IndexStore,
+        anchor: POINT,
+        mon: &MonitorDesc,
+    ) {
+        if self.host.visible {
+            self.last_anchor = anchor;
+            self.last_mon = Some(mon.clone());
+            self.redraw_if_visible(engine, cfg, sys, index);
+        } else {
+            self.show_inner(engine, cfg, sys, index, anchor, mon, false);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_inner(
+        &mut self,
+        engine: &RenderEngine,
+        cfg: &Config,
+        sys: &SystemState,
+        index: &IndexStore,
+        anchor: POINT,
+        mon: &MonitorDesc,
+        activate: bool,
+    ) {
         self.host.begin_show_round();
         self.last_anchor = anchor;
         self.last_mon = Some(mon.clone());
@@ -235,9 +269,9 @@ impl NotificationFlyout {
         self.hovered = None;
         self.hovered_card = None;
         self.render(engine, cfg, sys, index);
-        if !self.host.try_present_and_show(true, cfg.animations_enabled) {
+        if !self.host.try_present_and_show(activate, cfg.animations_enabled) {
             self.render(engine, cfg, sys, index);
-            if !self.host.try_present_and_show(true, cfg.animations_enabled) {
+            if !self.host.try_present_and_show(activate, cfg.animations_enabled) {
                 self.host.schedule_recover_retry();
             }
         }
@@ -325,9 +359,9 @@ impl NotificationFlyout {
             NotifTab::History => history_filtered.is_empty(),
         };
         let desired_h = if active_is_empty && self.search_query.trim().is_empty() && sys.notification_history.is_empty() {
-            300
+            320
         } else {
-            540
+            560
         };
         let (w, h) = if let Some(mon) = &self.last_mon {
             let pair = PopupHost::compute_clamped_viewport(w, desired_h, mon);
@@ -337,8 +371,8 @@ impl NotificationFlyout {
             (w, desired_h)
         };
 
-        let pal = ThemePalette::for_flyout(cfg);
-        let dark = cfg.is_dark();
+        let pal = self.host.flyout_palette(cfg);
+        let dark = self.host.effective_dark(cfg);
         let lang = Lang::resolve(cfg.language);
         let s = strings(lang);
         self.hits.clear();
@@ -372,40 +406,9 @@ impl NotificationFlyout {
         let icon_path_cache = &mut self.icon_path_cache;
         let body_height_cache = &mut self.body_height_cache;
 
-        // Row 1: Title + Top-right Pills (y=12..42)
-        draw_text(dc, s.notifications_title, &engine.fonts.title_md, 18.0, 12.0, 140.0, 28.0, pal.text_primary);
+        // Row 1: Title + Top-right Ghost Controls (y=14..46)
+        draw_text(dc, s.notifications_title, &engine.fonts.title_md, 18.0, 14.0, 150.0, 32.0, pal.text_primary);
 
-        let r_set = HitRect::new(wf - 44.0, 12.0, 28.0, 28.0);
-        let r_clr = HitRect::new(r_set.x - 6.0 - 76.0, 12.0, 76.0, 28.0);
-        let r_dnd = HitRect::new(r_clr.x - 6.0 - 32.0, 12.0, 32.0, 28.0);
-
-        let hov_dnd = self.hovered == Some(self.hits.len());
-        let dnd_bg = if cfg.dnd_enabled {
-            pal.accent
-        } else if hov_dnd {
-            pal.card_hover
-        } else {
-            pal.card_bg
-        };
-        fill_round_rect(dc, r_dnd.x, r_dnd.y, r_dnd.w, r_dnd.h, 5.0, dnd_bg);
-        stroke_round_rect(dc, r_dnd.x + 0.5, r_dnd.y + 0.5, r_dnd.w - 1.0, r_dnd.h - 1.0, 5.0, 1.0, pal.border);
-        draw_dnd_bell_zz(
-            engine,
-            dc,
-            r_dnd.x,
-            r_dnd.y,
-            r_dnd.w,
-            r_dnd.h,
-            if cfg.dnd_enabled { pal.accent_text } else { pal.text_primary },
-            cfg.dnd_enabled,
-        );
-        if hov_dnd {
-            let tip = if cfg.dnd_enabled { s.notif_dnd_on_tip } else { s.notif_dnd_off_tip };
-            hover_tooltip = Some((r_dnd.x + r_dnd.w * 0.5, r_dnd.y + r_dnd.h, tip.to_string()));
-        }
-        self.hits.push((r_dnd, NotifHitAct::Dnd));
-
-        let hov_clr = self.hovered == Some(self.hits.len());
         let clr_lbl = if self.tab == NotifTab::Unread {
             s.clear_all
         } else {
@@ -416,11 +419,50 @@ impl NotificationFlyout {
         } else {
             s.notif_clear_history_tip
         };
-        fill_round_rect(dc, r_clr.x, r_clr.y, r_clr.w, r_clr.h, 5.0, if hov_clr { pal.card_hover } else { pal.card_bg });
-        stroke_round_rect(dc, r_clr.x + 0.5, r_clr.y + 0.5, r_clr.w - 1.0, r_clr.h - 1.0, 5.0, 1.0, pal.border);
-        draw_text(dc, clr_lbl, &engine.fonts.caption_bold, r_clr.x, r_clr.y, r_clr.w, r_clr.h, pal.text_primary);
+        let clr_w = (engine.measure_text_width(clr_lbl, &engine.fonts.caption_bold, 120.0, 30.0) + 20.0)
+            .clamp(68.0, 112.0);
+        let r_set = HitRect::new(wf - 14.0 - 30.0, 15.0, 30.0, 30.0);
+        let r_clr = HitRect::new(r_set.x - 4.0 - clr_w, 15.0, clr_w, 30.0);
+        let r_dnd = HitRect::new(r_clr.x - 4.0 - 32.0, 15.0, 32.0, 30.0);
+
+        let hov_dnd = self.hovered == Some(self.hits.len());
+        ui::draw_ghost_btn_bg(dc, r_dnd, RADIUS_CONTROL, cfg.dnd_enabled, hov_dnd, false, &pal, dark);
+        draw_dnd_bell_zz(
+            engine,
+            dc,
+            r_dnd.x,
+            r_dnd.y,
+            r_dnd.w,
+            r_dnd.h,
+            if cfg.dnd_enabled {
+                pal.accent_text
+            } else if hov_dnd {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            },
+            cfg.dnd_enabled,
+        );
+        if hov_dnd {
+            let tip = if cfg.dnd_enabled { s.notif_dnd_on_tip } else { s.notif_dnd_off_tip };
+            hover_tooltip = Some((r_dnd.x + r_dnd.w * 0.5, r_dnd.y + r_dnd.h + 2.0, tip.to_string()));
+        }
+        self.hits.push((r_dnd, NotifHitAct::Dnd));
+
+        let hov_clr = self.hovered == Some(self.hits.len());
+        ui::draw_ghost_btn_bg(dc, r_clr, RADIUS_CONTROL, false, hov_clr, false, &pal, dark);
+        draw_text(
+            dc,
+            clr_lbl,
+            &engine.fonts.caption_bold,
+            r_clr.x,
+            r_clr.y,
+            r_clr.w,
+            r_clr.h,
+            if hov_clr { pal.text_primary } else { pal.text_secondary },
+        );
         if hov_clr {
-            hover_tooltip = Some((r_clr.x + r_clr.w * 0.5, r_clr.y + r_clr.h, clr_tip.to_string()));
+            hover_tooltip = Some((r_clr.x + r_clr.w * 0.5, r_clr.y + r_clr.h + 2.0, clr_tip.to_string()));
         }
         self.hits.push((
             r_clr,
@@ -432,12 +474,11 @@ impl NotificationFlyout {
         ));
 
         let hov_set = self.hovered == Some(self.hits.len());
-        fill_round_rect(dc, r_set.x, r_set.y, r_set.w, r_set.h, 5.0, if hov_set { pal.card_hover } else { pal.card_bg });
-        stroke_round_rect(dc, r_set.x + 0.5, r_set.y + 0.5, r_set.w - 1.0, r_set.h - 1.0, 5.0, 1.0, pal.border);
+        ui::draw_ghost_btn_bg(dc, r_set, RADIUS_CONTROL, false, hov_set, false, &pal, dark);
         draw_text(
             dc,
             "\u{E713}",
-            &engine.fonts.icon_sm,
+            &engine.fonts.icon_md,
             r_set.x,
             r_set.y,
             r_set.w,
@@ -445,17 +486,17 @@ impl NotificationFlyout {
             if hov_set { pal.text_primary } else { pal.text_secondary },
         );
         if hov_set {
-            hover_tooltip = Some((r_set.x + r_set.w * 0.5, r_set.y + r_set.h, s.notif_settings_tip.to_string()));
+            hover_tooltip = Some((r_set.x + r_set.w * 0.5, r_set.y + r_set.h + 2.0, s.notif_settings_tip.to_string()));
         }
         self.hits.push((r_set, NotifHitAct::OpenSystemSettings));
 
-        // Row 2: Unread / History segmented switch (y=46..74)
-        let tab_outer = HitRect::new(16.0, 46.0, wf - 32.0, 28.0);
-        fill_round_rect(dc, tab_outer.x, tab_outer.y, tab_outer.w, tab_outer.h, 6.0, pal.pill_bg);
-        stroke_round_rect(dc, tab_outer.x + 0.5, tab_outer.y + 0.5, tab_outer.w - 1.0, tab_outer.h - 1.0, 6.0, 1.0, pal.border);
-        let half_w = (tab_outer.w - 6.0) * 0.5;
-        let r_tab_u = HitRect::new(tab_outer.x + 2.0, tab_outer.y + 2.0, half_w, 24.0);
-        let r_tab_h = HitRect::new(r_tab_u.x + half_w + 2.0, tab_outer.y + 2.0, half_w, 24.0);
+        // Row 2: Unread / History modern segmented switch (y=54..90, h=36)
+        let tab_outer = HitRect::new(16.0, 54.0, wf - 32.0, 36.0);
+        let pad = 3.0;
+        let gap = 2.0;
+        let half_w = (tab_outer.w - pad * 2.0 - gap) * 0.5;
+        let r_tab_u = HitRect::new(tab_outer.x + pad, tab_outer.y + pad, half_w, tab_outer.h - pad * 2.0);
+        let r_tab_h = HitRect::new(r_tab_u.x + half_w + gap, tab_outer.y + pad, half_w, tab_outer.h - pad * 2.0);
 
         let tab_target = if self.tab == NotifTab::History { 1.0 } else { 0.0 };
         if cfg.animations_enabled {
@@ -466,65 +507,40 @@ impl NotificationFlyout {
         let tab_t = self.tab_indicator_spring.value.clamp(0.0, 1.0);
         let pill_x = r_tab_u.x + (r_tab_h.x - r_tab_u.x) * tab_t;
 
-        for (i, (rt, _, _)) in [
-            (r_tab_u, NotifTab::Unread, ()),
-            (r_tab_h, NotifTab::History, ()),
+        let hovered_inactive_tab = [
+            (r_tab_u, NotifTab::Unread),
+            (r_tab_h, NotifTab::History),
         ]
         .iter()
         .enumerate()
-        {
+        .find_map(|(i, (rt, kind))| {
             let hov = self.hovered == Some(self.hits.len() + i);
-            let active = (i == 0 && self.tab == NotifTab::Unread) || (i == 1 && self.tab == NotifTab::History);
-            if !active && hov {
-                fill_round_rect(dc, rt.x, rt.y, rt.w, rt.h, 5.0, pal.card_hover);
-            }
-        }
-        fill_round_rect(dc, pill_x, r_tab_u.y, half_w, r_tab_u.h, 5.0, pal.card_active);
-        stroke_round_rect(dc, pill_x + 0.5, r_tab_u.y + 0.5, half_w - 1.0, r_tab_u.h - 1.0, 5.0, 1.0, pal.border);
-        fill_round_rect(dc, pill_x + 14.0, r_tab_u.y + r_tab_u.h - 2.0, (half_w - 28.0).max(16.0), 2.0, 1.0, pal.accent);
+            (hov && self.tab != *kind).then_some(*rt)
+        });
+        ui::draw_segmented_track(dc, tab_outer, pill_x, half_w, hovered_inactive_tab, &pal, dark);
 
         for (rt, tab_kind, lbl) in [
             (r_tab_u, NotifTab::Unread, format!("{} ({})", s.notif_tab_unread, sys.notifications.len())),
             (r_tab_h, NotifTab::History, format!("{} ({})", s.notif_tab_history, sys.notification_history.len())),
         ] {
             let active = self.tab == tab_kind;
-            draw_text(
-                dc,
-                &lbl,
-                &engine.fonts.caption_bold,
-                rt.x,
-                rt.y,
-                rt.w,
-                rt.h,
-                if active { pal.text_primary } else { pal.text_secondary },
-            );
+            ui::draw_segmented_tab_label(dc, engine, rt, &lbl, active, &pal);
             self.hits.push((rt, NotifHitAct::SwitchTab(tab_kind)));
         }
 
-        // Row 3: Search bar (y=80..110)
-        let sr = HitRect::new(16.0, 80.0, wf - 32.0, 30.0);
+        // Row 3: Modern search bar (y=98..134, h=36)
+        let sr = HitRect::new(16.0, 98.0, wf - 32.0, 36.0);
         self.search_rect = sr;
-        let search_bg = if self.search_focused {
-            if dark { Rgba::new(30, 35, 44, 0.96) } else { Rgba::new(255, 255, 255, 0.96) }
-        } else if self.search_hovered {
-            pal.card_hover
-        } else {
-            pal.card_bg
-        };
-        fill_round_rect(dc, sr.x, sr.y, sr.w, sr.h, 6.0, search_bg);
-        stroke_round_rect(dc, sr.x + 0.5, sr.y + 0.5, sr.w - 1.0, sr.h - 1.0, 6.0, 1.0, pal.border);
-        if self.search_focused {
-            fill_round_rect(dc, sr.x + 10.0, sr.y + sr.h - 2.0, sr.w - 20.0, 2.0, 1.0, pal.accent);
-        }
+        let _ = ui::draw_search_box(dc, sr, 9.0, dark, self.search_focused, self.search_hovered, &pal);
         draw_win11_search_icon(
             dc,
-            sr.x + 16.0,
+            sr.x + 17.0,
             sr.y + sr.h * 0.5,
-            12.0,
+            13.5,
             if self.search_focused || !self.search_query.is_empty() { pal.accent } else { pal.text_secondary },
         );
-        let q_x = sr.x + 32.0;
-        let q_max_w = (sr.w - if self.search_query.is_empty() { 44.0 } else { 66.0 }).max(24.0);
+        let q_x = sr.x + 34.0;
+        let q_max_w = (sr.w - if self.search_query.is_empty() { 46.0 } else { 70.0 }).max(24.0);
         if self.search_query.is_empty() {
             draw_text_clipped(
                 dc,
@@ -537,7 +553,7 @@ impl NotificationFlyout {
                 pal.text_secondary,
             );
             if self.search_focused && self.caret_on {
-                fill_round_rect(dc, q_x, sr.y + 7.0, 2.2, sr.h - 14.0, 1.1, pal.accent);
+                fill_round_rect(dc, q_x, sr.y + 9.0, 2.0, sr.h - 18.0, 1.0, pal.accent);
             }
         } else {
             draw_text_clipped(
@@ -554,16 +570,14 @@ impl NotificationFlyout {
                 let qw = engine
                     .measure_text_width(&self.search_query, &engine.fonts.caption, q_max_w, sr.h)
                     .clamp(0.0, q_max_w);
-                fill_round_rect(dc, q_x + qw + 1.0, sr.y + 7.0, 2.2, sr.h - 14.0, 1.1, pal.accent);
+                fill_round_rect(dc, q_x + qw + 1.0, sr.y + 9.0, 2.0, sr.h - 18.0, 1.0, pal.accent);
             }
         }
         self.hits.push((sr, NotifHitAct::SearchBox));
         if !self.search_query.is_empty() {
-            let r_qclr = HitRect::new(sr.x + sr.w - 26.0, sr.y + 3.0, 22.0, 24.0);
+            let r_qclr = HitRect::new(sr.x + sr.w - 30.0, sr.y + 6.0, 24.0, 24.0);
             let hov_q = self.hovered == Some(self.hits.len());
-            if hov_q {
-                fill_round_rect(dc, r_qclr.x, r_qclr.y, r_qclr.w, r_qclr.h, 5.0, pal.card_hover);
-            }
+            ui::draw_ghost_btn_bg(dc, r_qclr, 12.0, false, hov_q, false, &pal, dark);
             draw_text(
                 dc,
                 "\u{E711}",
@@ -577,8 +591,8 @@ impl NotificationFlyout {
             self.hits.push((r_qclr, NotifHitAct::ClearSearch));
         }
 
-        let body_top = 118.0f32;
-        self.last_view_h = (hf - body_top - 10.0).max(1.0);
+        let body_top = 144.0f32;
+        self.last_view_h = (hf - body_top - 12.0).max(1.0);
 
         if active_is_empty {
             let empty_msg = if !self.search_query.trim().is_empty() {
@@ -588,8 +602,8 @@ impl NotificationFlyout {
             } else {
                 s.notif_history_empty
             };
-            draw_text(dc, "\u{EA8F}", &engine.fonts.icon_lg, 0.0, body_top + 38.0, wf, 40.0, pal.text_secondary);
-            draw_text(dc, empty_msg, &engine.fonts.body_center, 16.0, body_top + 84.0, wf - 32.0, 28.0, pal.text_secondary);
+            draw_text(dc, "\u{EA8F}", &engine.fonts.icon_lg, 0.0, body_top + 36.0, wf, 40.0, pal.text_secondary);
+            draw_text(dc, empty_msg, &engine.fonts.body_center, 16.0, body_top + 82.0, wf - 32.0, 28.0, pal.text_secondary);
             self.content_h = 0.0;
             self.scroll_y = 0.0;
             if let Some((tcx, tby, ref txt)) = hover_tooltip {
@@ -600,8 +614,8 @@ impl NotificationFlyout {
 
         let card_x = 16.0f32;
         let card_w = wf - 32.0;
-        let body_w = card_w - 24.0;
-        let clip_bottom = hf - 10.0;
+        let body_w = card_w - 28.0;
+        let clip_bottom = hf - 12.0;
         let clip_hit_y = |r: HitRect| -> Option<HitRect> {
             let y0 = r.y.max(body_top);
             let y1 = (r.y + r.h).min(clip_bottom);
@@ -666,7 +680,8 @@ impl NotificationFlyout {
             loaded
         };
         let mut measure_card = |cache: &mut HashMap<String, (u64, Option<(ID2D1Bitmap, f32, f32)>)>,
-                                item: &NotificationItem|
+                                item: &NotificationItem,
+                                suppress_app_dup_title: bool|
          -> CardMetrics {
             let hero = if cfg.notif_show_images {
                 get_notif_img(cache, &item.hero_image, 720, 360).map(|(bmp, bw, bh)| {
@@ -690,8 +705,12 @@ impl NotificationFlyout {
             } else {
                 body_w
             };
-            let has_title = !item.title.is_empty();
-            let has_body = !item.body.is_empty();
+            let dup_app_title = suppress_app_dup_title
+                && !item.body.trim().is_empty()
+                && !item.app_name.trim().is_empty()
+                && item.title.trim().eq_ignore_ascii_case(item.app_name.trim());
+            let has_title = !item.title.trim().is_empty() && !dup_app_title;
+            let has_body = !item.body.trim().is_empty();
             let body_h = if has_body {
                 let mut hasher = DefaultHasher::new();
                 item.body.hash(&mut hasher);
@@ -722,12 +741,12 @@ impl NotificationFlyout {
                 text_block_h += 22.0;
             }
             if has_body {
-                text_block_h += 4.0 + body_h;
+                text_block_h += if has_title { 4.0 } else { 0.0 } + body_h;
             }
             if logo.is_some() {
                 text_block_h = text_block_h.max(46.0);
             }
-            let mut card_h = 28.0;
+            let mut card_h = 30.0;
             if let Some((_, hh)) = &hero {
                 card_h += *hh + 8.0;
             }
@@ -735,7 +754,7 @@ impl NotificationFlyout {
             if let Some((_, ih)) = &inline {
                 card_h += 8.0 + *ih;
             }
-            card_h += 10.0;
+            card_h += 12.0;
             CardMetrics {
                 has_title,
                 has_body,
@@ -748,30 +767,30 @@ impl NotificationFlyout {
             }
         };
         let draw_card_body = |item: &NotificationItem, cm: &CardMetrics, card: HitRect, title_col: Rgba| {
-            let mut cur_cy = card.y + 28.0;
+            let mut cur_cy = card.y + 30.0;
             if let Some((ref bmp, hh)) = cm.hero {
                 let hr = D2D_RECT_F {
-                    left: card.x + 12.0,
+                    left: card.x + 14.0,
                     top: cur_cy,
-                    right: card.x + 12.0 + body_w,
+                    right: card.x + 14.0 + body_w,
                     bottom: cur_cy + hh,
                 };
-                draw_bitmap_rounded(dc, bmp, hr, 6.0, true);
-                stroke_round_rect(dc, hr.left + 0.5, hr.top + 0.5, body_w - 1.0, hh - 1.0, 6.0, 1.0, pal.border);
+                draw_bitmap_rounded(dc, bmp, hr, RADIUS_CONTROL, true);
+                stroke_round_rect(dc, hr.left + 0.5, hr.top + 0.5, body_w - 1.0, hh - 1.0, RADIUS_CONTROL, 1.0, pal.border);
                 cur_cy += hh + 8.0;
             }
             let row_start_y = cur_cy;
             let text_x = if let Some(ref bmp) = cm.logo {
                 let lr = D2D_RECT_F {
-                    left: card.x + 12.0,
+                    left: card.x + 14.0,
                     top: row_start_y,
-                    right: card.x + 12.0 + 46.0,
+                    right: card.x + 14.0 + 46.0,
                     bottom: row_start_y + 46.0,
                 };
-                draw_bitmap_rounded(dc, bmp, lr, if item.logo_circle { 23.0 } else { 6.0 }, item.logo_circle);
-                card.x + 12.0 + 56.0
+                draw_bitmap_rounded(dc, bmp, lr, if item.logo_circle { 23.0 } else { RADIUS_INNER }, item.logo_circle);
+                card.x + 14.0 + 56.0
             } else {
-                card.x + 12.0
+                card.x + 14.0
             };
             if cm.has_title {
                 draw_text_clipped(
@@ -787,31 +806,32 @@ impl NotificationFlyout {
                 cur_cy += 22.0;
             }
             if cm.has_body {
+                let gap_y = if cm.has_title { 2.0 } else { 0.0 };
                 draw_wrapped_text_clipped_ellipsis(
                     dc,
                     &engine.dwrite_factory,
                     &item.body,
                     &engine.fonts.body_wrap,
                     text_x,
-                    cur_cy + 2.0,
+                    cur_cy + gap_y,
                     cm.text_w,
                     cm.body_h,
-                    pal.text_secondary,
+                    if cm.has_title { pal.text_secondary } else { pal.text_primary },
                 );
-                cur_cy += 4.0 + cm.body_h;
+                cur_cy += gap_y + cm.body_h;
             }
             if cm.logo.is_some() {
                 cur_cy = cur_cy.max(row_start_y + 46.0);
             }
             if let Some((ref bmp, ih)) = cm.inline {
                 let ir = D2D_RECT_F {
-                    left: card.x + 12.0,
+                    left: card.x + 14.0,
                     top: cur_cy + 8.0,
-                    right: card.x + 12.0 + body_w,
+                    right: card.x + 14.0 + body_w,
                     bottom: cur_cy + 8.0 + ih,
                 };
-                draw_bitmap_rounded(dc, bmp, ir, 6.0, false);
-                stroke_round_rect(dc, ir.left + 0.5, ir.top + 0.5, body_w - 1.0, ih - 1.0, 6.0, 1.0, pal.border);
+                draw_bitmap_rounded(dc, bmp, ir, RADIUS_CONTROL, false);
+                stroke_round_rect(dc, ir.left + 0.5, ir.top + 0.5, body_w - 1.0, ih - 1.0, RADIUS_CONTROL, 1.0, pal.border);
             }
         };
 
@@ -821,16 +841,14 @@ impl NotificationFlyout {
                                  card: HitRect,
                                  is_history: bool,
                                  show_extra: bool| {
-            let mut right_edge = card.x + card.w - 6.0;
-            let r_ix = HitRect::new(right_edge - 22.0, card.y + 6.0, 22.0, 20.0);
+            let mut right_edge = card.x + card.w - 8.0;
+            let r_ix = HitRect::new(right_edge - 24.0, card.y + 6.0, 24.0, 22.0);
             right_edge = r_ix.x - 2.0;
 
             let hov_ix = self.hovered == Some(hits.len());
-            if hov_ix {
-                fill_round_rect(dc, r_ix.x, r_ix.y, r_ix.w, r_ix.h, 5.0, pal.card_active);
-                if is_history {
-                    *hover_tooltip = Some((r_ix.x + r_ix.w * 0.5, r_ix.y + r_ix.h, s.notif_delete_history.to_string()));
-                }
+            ui::draw_ghost_btn_bg(dc, r_ix, RADIUS_INNER, false, hov_ix, false, &pal, dark);
+            if hov_ix && is_history {
+                *hover_tooltip = Some((r_ix.x + r_ix.w * 0.5, r_ix.y + r_ix.h + 2.0, s.notif_delete_history.to_string()));
             }
             draw_text(
                 dc,
@@ -854,13 +872,13 @@ impl NotificationFlyout {
             }
 
             if show_extra || item.pinned {
-                let r_pin = HitRect::new(right_edge - 22.0, card.y + 6.0, 22.0, 20.0);
+                let r_pin = HitRect::new(right_edge - 24.0, card.y + 6.0, 24.0, 22.0);
                 right_edge = r_pin.x - 2.0;
                 let hov_p = self.hovered == Some(hits.len());
+                ui::draw_ghost_btn_bg(dc, r_pin, RADIUS_INNER, false, hov_p, false, &pal, dark);
                 if hov_p {
-                    fill_round_rect(dc, r_pin.x, r_pin.y, r_pin.w, r_pin.h, 5.0, pal.card_active);
                     let tip = if item.pinned { s.notif_unpin } else { s.notif_pin };
-                    *hover_tooltip = Some((r_pin.x + r_pin.w * 0.5, r_pin.y + r_pin.h, tip.to_string()));
+                    *hover_tooltip = Some((r_pin.x + r_pin.w * 0.5, r_pin.y + r_pin.h + 2.0, tip.to_string()));
                 }
                 draw_text(
                     dc,
@@ -885,12 +903,12 @@ impl NotificationFlyout {
 
             let just_copied = self.copied_feedback.is_some_and(|(id, _)| id == item.id);
             if show_extra || just_copied {
-                let r_cp = HitRect::new(right_edge - 22.0, card.y + 6.0, 22.0, 20.0);
+                let r_cp = HitRect::new(right_edge - 24.0, card.y + 6.0, 24.0, 22.0);
                 let hov_c = self.hovered == Some(hits.len());
+                ui::draw_ghost_btn_bg(dc, r_cp, RADIUS_INNER, false, hov_c, false, &pal, dark);
                 if hov_c {
-                    fill_round_rect(dc, r_cp.x, r_cp.y, r_cp.w, r_cp.h, 5.0, pal.card_active);
                     let tip = if just_copied { s.notif_copied_tip } else { s.notif_copy_tip };
-                    *hover_tooltip = Some((r_cp.x + r_cp.w * 0.5, r_cp.y + r_cp.h, tip.to_string()));
+                    *hover_tooltip = Some((r_cp.x + r_cp.w * 0.5, r_cp.y + r_cp.h + 2.0, tip.to_string()));
                 }
                 draw_text(
                     dc,
@@ -918,8 +936,8 @@ impl NotificationFlyout {
             let mut fcards: Vec<(&NotificationItem, CardMetrics)> = Vec::with_capacity(unread_filtered.len());
             let mut total_h = 0.0f32;
             for item in unread_filtered {
-                let cm = measure_card(notif_images_cache, item);
-                total_h += cm.card_h + 6.0;
+                let cm = measure_card(notif_images_cache, item, false);
+                total_h += cm.card_h + 8.0;
                 fcards.push((item, cm));
             }
             self.content_h = total_h.max(0.0);
@@ -938,8 +956,8 @@ impl NotificationFlyout {
                 let card = HitRect::new(card_x, y, card_w, cm.card_h);
                 if card.y + card.h >= body_top && card.y <= clip_bottom {
                     let hov_card = self.hovered_card == Some(item.id);
-                    fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, if hov_card { pal.card_hover } else { pal.card_bg });
-                    stroke_round_rect(dc, card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 8.0, 1.0, pal.border);
+                    fill_round_rect(dc, card.x, card.y, card.w, card.h, RADIUS_CARD, ui::card_fill(&pal, dark, hov_card, false));
+                    stroke_round_rect(dc, card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, RADIUS_CARD, 1.0, ui::card_border(&pal, dark, hov_card));
                     if let Some(rcard) = clip_hit_y(card) {
                         self.card_rects.push((rcard, item.clone(), false));
                     }
@@ -950,17 +968,17 @@ impl NotificationFlyout {
                                 dc,
                                 &bmp,
                                 D2D_RECT_F {
-                                    left: card.x + 12.0,
-                                    top: card.y + 8.0,
-                                    right: card.x + 28.0,
-                                    bottom: card.y + 24.0,
+                                    left: card.x + 14.0,
+                                    top: card.y + 9.0,
+                                    right: card.x + 30.0,
+                                    bottom: card.y + 25.0,
                                 },
                             );
                         } else {
-                            draw_text(dc, "\u{E737}", &engine.fonts.icon_xs, card.x + 11.0, card.y + 7.0, 18.0, 18.0, pal.accent);
+                            draw_text(dc, "\u{E737}", &engine.fonts.icon_xs, card.x + 13.0, card.y + 8.0, 18.0, 18.0, pal.accent);
                         }
                     } else {
-                        draw_text(dc, "\u{E737}", &engine.fonts.icon_xs, card.x + 11.0, card.y + 7.0, 18.0, 18.0, pal.accent);
+                        draw_text(dc, "\u{E737}", &engine.fonts.icon_xs, card.x + 13.0, card.y + 8.0, 18.0, 18.0, pal.accent);
                     }
                     let ts_lbl = format_filetime_label(item.arrival_time, lang);
                     let meta = format!("{} · {}", item.app_name, ts_lbl);
@@ -968,16 +986,16 @@ impl NotificationFlyout {
                         dc,
                         &meta,
                         &engine.fonts.caption,
-                        card.x + 33.0,
-                        card.y + 7.0,
-                        (card.w - 116.0).max(60.0),
+                        card.x + 35.0,
+                        card.y + 8.0,
+                        (card.w - 122.0).max(60.0),
                         18.0,
                         pal.text_secondary,
                     );
                     draw_card_actions(&mut self.hits, &mut hover_tooltip, item, card, false, hov_card);
                     draw_card_body(item, &cm, card, pal.text_primary);
                 }
-                y += cm.card_h + 6.0;
+                y += cm.card_h + 8.0;
             }
         } else if self.tab == NotifTab::Unread {
             struct GroupLayout<'a> {
@@ -1018,19 +1036,19 @@ impl NotificationFlyout {
                     sp.set_target(expand_target);
                 }
                 let expand_p = sp.value.clamp(0.0, 1.0);
-                let first_card = measure_card(notif_images_cache, list[0]);
+                let first_card = measure_card(notif_images_cache, list[0], true);
                 let mut extra_cards = Vec::new();
                 let mut extra_total_h = 0.0f32;
                 if list.len() > 1 && (expand_p > 0.004 || expanded) {
                     extra_cards.reserve(list.len() - 1);
                     for item in list.iter().skip(1) {
-                        let cm = measure_card(notif_images_cache, item);
-                        extra_total_h += cm.card_h + 6.0;
+                        let cm = measure_card(notif_images_cache, item, true);
+                        extra_total_h += cm.card_h + 8.0;
                         extra_cards.push(cm);
                     }
                 }
                 let revealed_h = extra_total_h * expand_p;
-                total_h += 30.0 + first_card.card_h + 6.0 + revealed_h + 6.0;
+                total_h += 34.0 + first_card.card_h + 8.0 + revealed_h + 6.0;
                 layouts.push(GroupLayout {
                     app_id,
                     list,
@@ -1058,14 +1076,14 @@ impl NotificationFlyout {
             for grp in &layouts {
                 let first = grp.list[0];
                 let hdr_y = y;
-                if hdr_y + 28.0 >= body_top && hdr_y <= clip_bottom {
+                if hdr_y + 32.0 >= body_top && hdr_y <= clip_bottom {
                     let has_group_toggle = grp.list.len() > 1 && !force_expand;
-                    let r_hdr = HitRect::new(14.0, hdr_y, (wf - 72.0) - 14.0, 28.0);
+                    let r_hdr = HitRect::new(14.0, hdr_y, (wf - 74.0) - 14.0, 32.0);
                     let hov_hdr = has_group_toggle && self.hovered == Some(self.hits.len());
                     if hov_hdr {
-                        fill_round_rect(dc, r_hdr.x, r_hdr.y, r_hdr.w, r_hdr.h, 6.0, pal.card_hover);
+                        fill_round_rect(dc, r_hdr.x, r_hdr.y, r_hdr.w, r_hdr.h, RADIUS_CONTROL, ui::card_fill(&pal, dark, true, false));
                         let tip = if grp.expanded { s.notif_group_collapse_tip } else { s.notif_group_expand_tip };
-                        hover_tooltip = Some((r_hdr.x + r_hdr.w * 0.5, r_hdr.y + r_hdr.h, tip.to_string()));
+                        hover_tooltip = Some((r_hdr.x + r_hdr.w * 0.5, r_hdr.y + r_hdr.h + 2.0, tip.to_string()));
                     }
 
                     let icon_path = resolve_notif_icon_path_cached(icon_path_cache, first, index);
@@ -1077,77 +1095,58 @@ impl NotificationFlyout {
                                 &bmp,
                                 D2D_RECT_F {
                                     left: 18.0,
-                                    top: hdr_y + 5.0,
-                                    right: 36.0,
-                                    bottom: hdr_y + 23.0,
+                                    top: hdr_y + 6.0,
+                                    right: 38.0,
+                                    bottom: hdr_y + 26.0,
                                 },
                             );
                         } else {
-                            draw_text(dc, "\u{E737}", &engine.fonts.icon_sm, 16.0, hdr_y, 20.0, 28.0, pal.accent);
+                            draw_text(dc, "\u{E737}", &engine.fonts.icon_sm, 16.0, hdr_y, 22.0, 32.0, pal.accent);
                         }
                     } else {
-                        draw_text(dc, "\u{E737}", &engine.fonts.icon_sm, 16.0, hdr_y, 20.0, 28.0, pal.accent);
+                        draw_text(dc, "\u{E737}", &engine.fonts.icon_sm, 16.0, hdr_y, 22.0, 32.0, pal.accent);
                     }
 
                     let name_w = if has_group_toggle {
                         let cnt_lbl = grp.list.len().to_string();
                         let cnt_w = engine
-                            .measure_text_width(&cnt_lbl, &engine.fonts.caption_bold, 42.0, 20.0)
+                            .measure_text_width(&cnt_lbl, &engine.fonts.caption_bold, 42.0, 22.0)
                             .clamp(12.0, 42.0);
-                        let pill_w = (cnt_w + 24.0).clamp(38.0, 66.0);
-                        let pill_x = wf - 74.0 - pill_w;
-                        let pill_y = hdr_y + 3.0;
-                        let pill_h = 22.0;
-                        fill_round_rect(
+                        let pill_w = (cnt_w + 26.0).clamp(40.0, 68.0);
+                        let pill_x = wf - 76.0 - pill_w;
+                        let pill_y = hdr_y + 4.0;
+                        let pill_h = 24.0;
+                        ui::draw_count_pill(
                             dc,
-                            pill_x,
-                            pill_y,
-                            pill_w,
-                            pill_h,
-                            5.0,
-                            if hov_hdr { pal.card_active } else { pal.pill_bg },
+                            engine,
+                            HitRect::new(pill_x, pill_y, pill_w, pill_h),
+                            &cnt_lbl,
+                            hov_hdr,
+                            &pal,
+                            dark,
+                            Some(180.0 * grp.expand_p),
                         );
-                        stroke_round_rect(
-                            dc,
-                            pill_x + 0.5,
-                            pill_y + 0.5,
-                            pill_w - 1.0,
-                            pill_h - 1.0,
-                            5.0,
-                            1.0,
-                            pal.border,
-                        );
-                        draw_text(dc, &cnt_lbl, &engine.fonts.caption_bold, pill_x + 5.0, pill_y, cnt_w + 4.0, pill_h, pal.text_primary);
-                        draw_animated_chevron(
-                            dc,
-                            pill_x + pill_w - 11.0,
-                            pill_y + pill_h * 0.5,
-                            8.5,
-                            1.3,
-                            180.0 * grp.expand_p,
-                            if hov_hdr { pal.text_primary } else { pal.text_secondary },
-                        );
-                        (pill_x - 42.0 - 6.0).max(40.0)
+                        (pill_x - 44.0 - 8.0).max(40.0)
                     } else {
-                        wf - 114.0
+                        wf - 118.0
                     };
-                    draw_text(dc, &first.app_name, &engine.fonts.body_bold, 42.0, hdr_y, name_w, 28.0, pal.text_primary);
+                    draw_text(dc, &first.app_name, &engine.fonts.body_bold, 44.0, hdr_y, name_w, 32.0, pal.text_primary);
 
                     if has_group_toggle {
                         if let Some(rh) = clip_hit_y(r_hdr) {
                             self.hits.push((rh, NotifHitAct::ToggleExpand(grp.app_id.clone())));
                             self.group_hdr_rects.push((rh, grp.app_id.clone(), first.app_name.clone()));
                         }
-                    } else if let Some(rh) = clip_hit_y(HitRect::new(14.0, hdr_y, wf - 84.0, 28.0)) {
+                    } else if let Some(rh) = clip_hit_y(HitRect::new(14.0, hdr_y, wf - 86.0, 32.0)) {
                         self.group_hdr_rects.push((rh, grp.app_id.clone(), first.app_name.clone()));
                     }
 
-                    let r_more = HitRect::new(wf - 68.0, hdr_y + 3.0, 24.0, 22.0);
-                    let r_grp_x = HitRect::new(wf - 40.0, hdr_y + 3.0, 24.0, 22.0);
+                    let r_more = HitRect::new(wf - 68.0, hdr_y + 4.0, 26.0, 24.0);
+                    let r_grp_x = HitRect::new(wf - 40.0, hdr_y + 4.0, 26.0, 24.0);
                     let hov_m = self.hovered == Some(self.hits.len());
+                    ui::draw_ghost_btn_bg(dc, r_more, RADIUS_INNER, false, hov_m, false, &pal, dark);
                     if hov_m {
-                        fill_round_rect(dc, r_more.x, r_more.y, r_more.w, r_more.h, 5.0, pal.card_hover);
-                        hover_tooltip = Some((r_more.x + r_more.w * 0.5, r_more.y + r_more.h, s.notif_group_more_tip.to_string()));
+                        hover_tooltip = Some((r_more.x + r_more.w * 0.5, r_more.y + r_more.h + 2.0, s.notif_group_more_tip.to_string()));
                     }
                     draw_text(dc, "\u{E712}", &engine.fonts.icon_sm, r_more.x, r_more.y, r_more.w, r_more.h, if hov_m { pal.text_primary } else { pal.text_secondary });
                     if let Some(rm) = clip_hit_y(r_more) {
@@ -1155,33 +1154,33 @@ impl NotificationFlyout {
                     }
 
                     let hov_x = self.hovered == Some(self.hits.len());
+                    ui::draw_ghost_btn_bg(dc, r_grp_x, RADIUS_INNER, false, hov_x, false, &pal, dark);
                     if hov_x {
-                        fill_round_rect(dc, r_grp_x.x, r_grp_x.y, r_grp_x.w, r_grp_x.h, 5.0, pal.card_hover);
-                        hover_tooltip = Some((r_grp_x.x + r_grp_x.w * 0.5, r_grp_x.y + r_grp_x.h, s.notif_group_dismiss_tip.to_string()));
+                        hover_tooltip = Some((r_grp_x.x + r_grp_x.w * 0.5, r_grp_x.y + r_grp_x.h + 2.0, s.notif_group_dismiss_tip.to_string()));
                     }
                     draw_text(dc, "\u{E711}", &engine.fonts.icon_sm, r_grp_x.x, r_grp_x.y, r_grp_x.w, r_grp_x.h, if hov_x { pal.text_primary } else { pal.text_secondary });
                     if let Some(rx) = clip_hit_y(r_grp_x) {
                         self.hits.push((rx, NotifHitAct::DismissGroup(grp.app_id.clone())));
                     }
                 }
-                y += 30.0;
+                y += 34.0;
 
                 // First (always-visible) notification card in the group
                 let first_card_rect = HitRect::new(card_x, y, card_w, grp.first_card.card_h);
                 if first_card_rect.y + first_card_rect.h >= body_top && first_card_rect.y <= clip_bottom {
                     let hov_card = self.hovered_card == Some(first.id);
-                    fill_round_rect(dc, first_card_rect.x, first_card_rect.y, first_card_rect.w, first_card_rect.h, 8.0, if hov_card { pal.card_hover } else { pal.card_bg });
-                    stroke_round_rect(dc, first_card_rect.x + 0.5, first_card_rect.y + 0.5, first_card_rect.w - 1.0, first_card_rect.h - 1.0, 8.0, 1.0, pal.border);
+                    fill_round_rect(dc, first_card_rect.x, first_card_rect.y, first_card_rect.w, first_card_rect.h, RADIUS_CARD, ui::card_fill(&pal, dark, hov_card, false));
+                    stroke_round_rect(dc, first_card_rect.x + 0.5, first_card_rect.y + 0.5, first_card_rect.w - 1.0, first_card_rect.h - 1.0, RADIUS_CARD, 1.0, ui::card_border(&pal, dark, hov_card));
                     if let Some(rcard) = clip_hit_y(first_card_rect) {
                         self.card_rects.push((rcard, first.clone(), false));
                     }
                     let time_lbl = format_filetime_label(first.arrival_time, lang);
                     let time_w = engine.measure_text_width(&time_lbl, &engine.fonts.caption, 140.0, 18.0).clamp(24.0, 140.0);
-                    draw_text(dc, &time_lbl, &engine.fonts.caption, first_card_rect.x + 12.0, first_card_rect.y + 8.0, time_w + 4.0, 18.0, pal.text_secondary);
+                    draw_text(dc, &time_lbl, &engine.fonts.caption, first_card_rect.x + 14.0, first_card_rect.y + 9.0, time_w + 4.0, 18.0, pal.text_secondary);
                     draw_card_actions(&mut self.hits, &mut hover_tooltip, first, first_card_rect, false, hov_card);
                     draw_card_body(first, &grp.first_card, first_card_rect, pal.text_primary);
                 }
-                y += grp.first_card.card_h + 6.0;
+                y += grp.first_card.card_h + 8.0;
 
                 // Animated reveal for extra cards inside the group
                 if grp.revealed_h > 0.5 && !grp.extra_cards.is_empty() {
@@ -1206,8 +1205,8 @@ impl NotificationFlyout {
                             let card = HitRect::new(card_x, ey, card_w, cm.card_h);
                             if card.y + card.h >= extra_clip_top && card.y <= extra_clip_bot {
                                 let hov_card = self.hovered_card == Some(item.id);
-                                fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, if hov_card { pal.card_hover } else { pal.card_bg });
-                                stroke_round_rect(dc, card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 8.0, 1.0, pal.border);
+                                fill_round_rect(dc, card.x, card.y, card.w, card.h, RADIUS_CARD, ui::card_fill(&pal, dark, hov_card, false));
+                                stroke_round_rect(dc, card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, RADIUS_CARD, 1.0, ui::card_border(&pal, dark, hov_card));
                                 if grp.expanded && grp.expand_p > 0.5 {
                                     if let Some(rcard) = clip_hit_y(HitRect::new(
                                         card.x,
@@ -1221,10 +1220,10 @@ impl NotificationFlyout {
                                 }
                                 let time_lbl = format_filetime_label(item.arrival_time, lang);
                                 let time_w = engine.measure_text_width(&time_lbl, &engine.fonts.caption, 140.0, 18.0).clamp(24.0, 140.0);
-                                draw_text(dc, &time_lbl, &engine.fonts.caption, card.x + 12.0, card.y + 8.0, time_w + 4.0, 18.0, pal.text_secondary);
+                                draw_text(dc, &time_lbl, &engine.fonts.caption, card.x + 14.0, card.y + 9.0, time_w + 4.0, 18.0, pal.text_secondary);
                                 draw_card_body(item, cm, card, pal.text_primary);
                             }
-                            ey += cm.card_h + 6.0;
+                            ey += cm.card_h + 8.0;
                         }
                         unsafe {
                             dc.PopAxisAlignedClip();
@@ -1239,8 +1238,8 @@ impl NotificationFlyout {
             let mut hcards: Vec<(&NotificationItem, CardMetrics)> = Vec::with_capacity(history_filtered.len());
             let mut total_h = 0.0f32;
             for item in history_filtered {
-                let cm = measure_card(notif_images_cache, item);
-                total_h += cm.card_h + 6.0;
+                let cm = measure_card(notif_images_cache, item, false);
+                total_h += cm.card_h + 8.0;
                 hcards.push((item, cm));
             }
             self.content_h = total_h.max(0.0);
@@ -1259,10 +1258,10 @@ impl NotificationFlyout {
                 let card = HitRect::new(card_x, y, card_w, cm.card_h);
                 if card.y + card.h >= body_top && card.y <= clip_bottom {
                     let hov_card = self.hovered_card == Some(item.id);
-                    fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, if hov_card { pal.card_hover } else { pal.card_bg });
-                    stroke_round_rect(dc, card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 8.0, 1.0, pal.border);
+                    fill_round_rect(dc, card.x, card.y, card.w, card.h, RADIUS_CARD, ui::card_fill(&pal, dark, hov_card, false));
+                    stroke_round_rect(dc, card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, RADIUS_CARD, 1.0, ui::card_border(&pal, dark, hov_card));
                     if item.pinned {
-                        fill_round_rect(dc, card.x + 2.0, card.y + 10.0, 3.0, (card.h - 20.0).max(14.0), 1.5, pal.accent);
+                        fill_round_rect(dc, card.x + 3.0, card.y + 12.0, 3.0, (card.h - 24.0).max(14.0), 1.5, pal.accent);
                     }
                     if let Some(rcard) = clip_hit_y(card) {
                         self.card_rects.push((rcard, item.clone(), true));
@@ -1275,17 +1274,17 @@ impl NotificationFlyout {
                                 dc,
                                 &bmp,
                                 D2D_RECT_F {
-                                    left: card.x + 12.0,
-                                    top: card.y + 8.0,
-                                    right: card.x + 28.0,
-                                    bottom: card.y + 24.0,
+                                    left: card.x + 14.0,
+                                    top: card.y + 9.0,
+                                    right: card.x + 30.0,
+                                    bottom: card.y + 25.0,
                                 },
                             );
                         } else {
-                            draw_text(dc, "\u{E737}", &engine.fonts.icon_xs, card.x + 11.0, card.y + 7.0, 18.0, 18.0, pal.accent);
+                            draw_text(dc, "\u{E737}", &engine.fonts.icon_xs, card.x + 13.0, card.y + 8.0, 18.0, 18.0, pal.accent);
                         }
                     } else {
-                        draw_text(dc, "\u{E737}", &engine.fonts.icon_xs, card.x + 11.0, card.y + 7.0, 18.0, 18.0, pal.accent);
+                        draw_text(dc, "\u{E737}", &engine.fonts.icon_xs, card.x + 13.0, card.y + 8.0, 18.0, 18.0, pal.accent);
                     }
 
                     let ts_lbl = format_history_timestamp(item.arrival_time, lang);
@@ -1296,13 +1295,13 @@ impl NotificationFlyout {
                     } else {
                         format!("{} · {}", item.app_name, ts_lbl)
                     };
-                    let meta_max_w = (card.w - 116.0).max(60.0);
+                    let meta_max_w = (card.w - 122.0).max(60.0);
                     draw_text_clipped(
                         dc,
                         &meta_text,
                         &engine.fonts.caption,
-                        card.x + 33.0,
-                        card.y + 7.0,
+                        card.x + 35.0,
+                        card.y + 8.0,
                         meta_max_w,
                         18.0,
                         if item.pinned { pal.accent } else { pal.text_secondary },
@@ -1317,7 +1316,7 @@ impl NotificationFlyout {
                     };
                     draw_card_body(item, &cm, card, title_col);
                 }
-                y += cm.card_h + 6.0;
+                y += cm.card_h + 8.0;
             }
         }
 
@@ -1925,6 +1924,9 @@ fn resolve_notif_icon_path(item: &NotificationItem, index: &IndexStore) -> Optio
         if p.exists() {
             return Some(norm);
         }
+    }
+    if let Some(reg_icon) = crate::services::notifications::resolve_aumid_icon_source(&item.raw_app_id) {
+        return Some(reg_icon);
     }
     if !item.raw_app_id.is_empty() && !item.raw_app_id.contains('\\') && !item.raw_app_id.contains('/') {
         return Some(format!("appsfolder:{}", item.raw_app_id));

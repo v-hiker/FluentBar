@@ -237,7 +237,7 @@ pub fn allow_uipi_window_message(hwnd: HWND, msg: u32) -> bool {
     }
 }
 
-pub fn current_session_id() -> Option<u32> {
+pub fn process_session_id(pid: u32) -> Option<u32> {
     type ProcToSessFn = unsafe extern "system" fn(u32, *mut u32) -> BOOL;
     unsafe {
         let dll: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
@@ -245,12 +245,16 @@ pub fn current_session_id() -> Option<u32> {
         let p = GetProcAddress(hmod, PCSTR(b"ProcessIdToSessionId\0".as_ptr()))?;
         let f: ProcToSessFn = std::mem::transmute(p);
         let mut sid = 0u32;
-        if f(windows::Win32::System::Threading::GetCurrentProcessId(), &mut sid).as_bool() {
+        if f(pid, &mut sid).as_bool() {
             Some(sid)
         } else {
             None
         }
     }
+}
+
+pub fn current_session_id() -> Option<u32> {
+    process_session_id(unsafe { windows::Win32::System::Threading::GetCurrentProcessId() })
 }
 
 /// Depth-counted thread-local guard preventing synchronous WndProc re-entrancy (`&mut Self` aliasing).

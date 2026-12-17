@@ -342,8 +342,52 @@ impl TaskbarManager {
         self.schedule_ime_refresh();
     }
 
+    fn build_ime_restart_submenu_items(
+        &self,
+        profiles: &[crate::taskbar::ime::ImeProfileInfo],
+        s: &crate::i18n::Strings,
+    ) -> Vec<ContextMenuEntry> {
+        let mut items = vec![
+            ContextMenuEntry::Item {
+                label: s.start_back_to_pinned.to_string(),
+                icon: MenuIcon::Glyph("\u{E72B}"),
+                danger: false,
+                checked: false,
+                action: ContextMenuAction::SubmenuBack,
+            },
+            ContextMenuEntry::Separator,
+        ];
+        let mut tip_count = 0usize;
+        for prof in profiles {
+            if prof.dw_profile_type != 1 {
+                continue;
+            }
+            tip_count += 1;
+            items.push(ContextMenuEntry::Item {
+                label: prof.description.clone(),
+                icon: MenuIcon::Glyph("\u{E72C}"),
+                danger: false,
+                checked: prof.is_active,
+                action: ContextMenuAction::RestartImeProfile(prof.clone()),
+            });
+        }
+        if tip_count > 0 {
+            items.push(ContextMenuEntry::Separator);
+        }
+        items.push(ContextMenuEntry::Item {
+            label: s.ime_menu_restart_service.to_string(),
+            icon: MenuIcon::Glyph("\u{E777}"),
+            danger: false,
+            checked: false,
+            action: ContextMenuAction::RestartTextInputService,
+        });
+        items
+    }
+
     pub fn build_ime_fallback_context_menu(&self, anchor: POINT, is_top: bool) -> ContextMenuRequest {
         let s = strings(Lang::resolve(self.cfg.language));
+        let profiles = list_ime_profiles_for_menu_ordered(false, &self.cfg.ime_order);
+        let restart_items = self.build_ime_restart_submenu_items(&profiles, s);
         let mut items = Vec::new();
         if self.ime_status.has_mode_button {
             items.push(ContextMenuEntry::Item {
@@ -355,6 +399,13 @@ impl TaskbarManager {
             });
         }
         items.extend([
+            ContextMenuEntry::Item {
+                label: s.ime_menu_restart.to_string(),
+                icon: MenuIcon::Glyph("\u{E72C}"),
+                danger: false,
+                checked: false,
+                action: ContextMenuAction::OpenSubmenu(restart_items),
+            },
             ContextMenuEntry::Item {
                 label: s.ime_menu_manage.to_string(),
                 icon: MenuIcon::Glyph("\u{E713}"),
@@ -388,6 +439,7 @@ impl TaskbarManager {
         if profiles.is_empty() {
             return None;
         }
+        let restart_items = self.build_ime_restart_submenu_items(&profiles, s);
         let mut items: Vec<ContextMenuEntry> = profiles
             .into_iter()
             .map(|prof| {
@@ -403,6 +455,13 @@ impl TaskbarManager {
             })
             .collect();
         items.push(ContextMenuEntry::Separator);
+        items.push(ContextMenuEntry::Item {
+            label: s.ime_menu_restart.to_string(),
+            icon: MenuIcon::Glyph("\u{E72C}"),
+            danger: false,
+            checked: false,
+            action: ContextMenuAction::OpenSubmenu(restart_items),
+        });
         items.push(ContextMenuEntry::Item {
             label: s.ime_menu_manage.to_string(),
             icon: MenuIcon::Glyph("\u{E713}"),

@@ -59,7 +59,7 @@ use crate::flyouts::{PopupCursor, PopupEvent, PopupHost};
 use crate::native::MonitorDesc;
 use crate::render::{
     draw_bitmap, draw_text, draw_text_layout, fill_rect, fill_round_rect, stroke_round_rect,
-    FontBank, HitRect, RenderEngine, Rgba, ThemePalette,
+    FontBank, HitRect, RenderEngine, Rgba,
 };
 use crate::settings_ui::SettingsTab;
 use crate::taskbar::{IconCache, TaskbarEntry};
@@ -122,6 +122,8 @@ pub enum ContextMenuAction {
     SelectTsfMenuItem(u32),
     Noop,
     ActivateImeProfile(crate::taskbar::ime::ImeProfileInfo),
+    RestartImeProfile(crate::taskbar::ime::ImeProfileInfo),
+    RestartTextInputService,
     ToggleImeProfile {
         profile: crate::taskbar::ime::ImeProfileInfo,
         enable: bool,
@@ -756,8 +758,8 @@ impl ModernContextMenu {
     ) {
         let wf = viewport_w as f32;
         let hf = viewport_h as f32;
-        let pal = ThemePalette::for_flyout(cfg);
-        let dark = cfg.is_dark();
+        let pal = host.flyout_palette(cfg);
+        let dark = host.effective_dark(cfg);
 
         let clip_top = 4.0f32;
         let clip_bottom = (hf - 4.0).max(clip_top + 1.0);
@@ -821,14 +823,14 @@ impl ModernContextMenu {
                         if *checked {
                             let (bg, border) =
                                 checked_row_colors(pal.accent, dark, false, row_hot || sw_hot);
-                            fill_round_rect(dc, r.x, r.y, r.w, r.h, 6.0, bg);
+                            fill_round_rect(dc, r.x, r.y, r.w, r.h, crate::flyouts::ui::RADIUS_PILL, bg);
                             stroke_round_rect(
                                 dc,
                                 r.x + 0.5,
                                 r.y + 0.5,
                                 r.w - 1.0,
                                 r.h - 1.0,
-                                6.0,
+                                crate::flyouts::ui::RADIUS_PILL,
                                 1.0,
                                 border,
                             );
@@ -842,7 +844,7 @@ impl ModernContextMenu {
                                 pal.accent,
                             );
                         } else if row_hot || sw_hot {
-                            fill_round_rect(dc, r.x, r.y, r.w, r.h, 6.0, pal.card_hover);
+                            fill_round_rect(dc, r.x, r.y, r.w, r.h, crate::flyouts::ui::RADIUS_PILL, pal.card_hover);
                         }
                         if let MenuIcon::Glyph(g) = icon {
                             draw_text(
@@ -907,14 +909,14 @@ impl ModernContextMenu {
                         if *checked && !disabled && !*danger {
                             let (bg, border) =
                                 checked_row_colors(pal.accent, dark, is_pressed, is_hot);
-                            fill_round_rect(dc, r.x, r.y, r.w, r.h, 6.0, bg);
+                            fill_round_rect(dc, r.x, r.y, r.w, r.h, crate::flyouts::ui::RADIUS_PILL, bg);
                             stroke_round_rect(
                                 dc,
                                 r.x + 0.5,
                                 r.y + 0.5,
                                 r.w - 1.0,
                                 r.h - 1.0,
-                                6.0,
+                                crate::flyouts::ui::RADIUS_PILL,
                                 1.0,
                                 border,
                             );
@@ -933,14 +935,14 @@ impl ModernContextMenu {
                             } else {
                                 pal.card_active.with_alpha(0.55)
                             };
-                            fill_round_rect(dc, r.x, r.y, r.w, r.h, 6.0, bg);
+                            fill_round_rect(dc, r.x, r.y, r.w, r.h, crate::flyouts::ui::RADIUS_PILL, bg);
                         } else if is_hot || (!disabled && submenu_parent_hit == Some(hit_idx)) {
                             let bg = if *danger {
                                 pal.danger.with_alpha(0.16)
                             } else {
                                 pal.card_hover
                             };
-                            fill_round_rect(dc, r.x, r.y, r.w, r.h, 6.0, bg);
+                            fill_round_rect(dc, r.x, r.y, r.w, r.h, crate::flyouts::ui::RADIUS_PILL, bg);
                         }
 
                         let fg = if disabled {

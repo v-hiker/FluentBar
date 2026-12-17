@@ -4,7 +4,9 @@ pub mod brightness;
 pub mod indexer;
 pub mod install;
 pub mod media;
+pub mod notif_takeover;
 pub mod notifications;
+pub mod peripherals;
 pub mod telemetry;
 pub mod uninstall;
 pub mod updates;
@@ -59,6 +61,36 @@ pub struct SavedAppAudio {
     pub pending_apply: bool,
     #[serde(default)]
     pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PeripheralKind {
+    Mouse = 0,
+    Keyboard = 1,
+    Headset = 2,
+    Gamepad = 3,
+    Pen = 4,
+    Other = 5,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeripheralTransport {
+    Bluetooth,
+    LogitechHidpp,
+    XInput,
+    PlayStationHid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeripheralBatteryInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: PeripheralKind,
+    pub transport: PeripheralTransport,
+    pub battery_percent: u8,
+    pub charging: bool,
+    pub connected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +274,14 @@ impl Default for BatteryInfo {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
+pub struct ToastAction {
+    pub content: String,
+    pub arguments: String,
+    pub activation_type: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct NotificationItem {
     pub id: i64,
     pub raw_app_id: String,
@@ -265,6 +305,10 @@ pub struct NotificationItem {
     pub hero_image: String,
     #[serde(default)]
     pub inline_image: String,
+    #[serde(default)]
+    pub actions: Vec<ToastAction>,
+    #[serde(default)]
+    pub otp_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -285,6 +329,8 @@ pub struct SystemState {
     pub bt_devices: Vec<BluetoothDeviceInfo>,
     pub bt_scanning: bool,
     pub bt_toggling: bool,
+    pub peripherals: Vec<PeripheralBatteryInfo>,
+    pub peripherals_scanning: bool,
 
     pub wifi_available: bool,
     pub wifi_enabled: bool,
@@ -306,6 +352,7 @@ pub struct SystemState {
     pub notifications: Vec<NotificationItem>,
     pub notification_history: Vec<NotificationItem>,
     pub unread_notifications: usize,
+    pub notifications_ready: bool,
     pub sys_cpu_pct: u8,
     pub sys_gpu_pct: u8,
     pub sys_mem_pct: u8,
@@ -355,7 +402,13 @@ fn service_med_sig(st: &SystemState) -> ServiceMedSig {
 
 fn service_slow_sig(
     st: &SystemState,
-) -> (usize, usize, bool, bool, usize, usize, bool, bool, u32, String, usize) {
+) -> (usize, usize, bool, bool, usize, usize, bool, bool, u32, String, usize, u64) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut ph = DefaultHasher::new();
+    st.peripherals.len().hash(&mut ph);
+    for p in &st.peripherals {
+        (&p.id, p.battery_percent, p.charging).hash(&mut ph);
+    }
     (
         st.app_sessions.len(),
         st.saved_app_audio.len(),
@@ -371,6 +424,7 @@ fn service_slow_sig(
         st.wifi_signal,
         st.wifi_ssid.clone(),
         st.wifi_networks.len(),
+        ph.finish(),
     )
 }
 
@@ -379,6 +433,7 @@ pub enum ServiceCmd {
     RefreshAll,
     RefreshBluetooth,
     ScanBluetooth,
+    RefreshPeripherals,
     RefreshWifi,
     RefreshAudio,
     RefreshBrightness,
@@ -773,11 +828,15 @@ impl ServiceHub {
                 audio::refresh(&state_bg);
                 post_update();
                 notifications::refresh(&state_bg);
+                if let Ok(mut g) = state_bg.lock() {
+                    g.notifications_ready = true;
+                }
                 post_update();
                 brightness::refresh(&state_bg);
                 post_update();
                 bluetooth::refresh(&state_bg);
                 bluetooth::reconcile_state_audio(&state_bg);
+                peripherals::refresh(&state_bg);
                 post_update();
                 wifi::refresh(&state_bg);
                 post_update();
@@ -806,10 +865,16 @@ impl ServiceHub {
                         Arc::clone(&shutdown_bg),
                     )
                 };
+                let wpndb_watcher = if shutdown_bg.load(Ordering::Acquire) {
+                    None
+                } else {
+                    notifications::start_wpndb_watcher(tx_clone.clone(), Arc::clone(&shutdown_bg))
+                };
 
                 let mut telemetry_interval = Duration::from_millis(1000);
                 let mut qs_open = false;
                 let mut last_slow_poll = std::time::Instant::now();
+                let mut last_peripheral_poll = std::time::Instant::now();
                 let mut last_med_poll = std::time::Instant::now();
                 let mut last_media_poll = std::time::Instant::now();
                 let mut last_telemetry_poll = Instant::now();
@@ -862,6 +927,7 @@ impl ServiceHub {
                                     );
                                 }
                                 bluetooth::refresh(&state_bg);
+                                peripherals::refresh(&state_bg);
                                 wifi::refresh(&state_bg);
                                 brightness::refresh(&state_bg);
                                 notifications::refresh(&state_bg);
@@ -870,6 +936,29 @@ impl ServiceHub {
                             ServiceCmd::RefreshBluetooth => {
                                 bluetooth::refresh(&state_bg);
                                 post_update();
+                            }
+                            ServiceCmd::RefreshPeripherals => {
+                                let already = state_bg
+                                    .lock()
+                                    .map(|g| g.peripherals_scanning)
+                                    .unwrap_or(false);
+                                if !already {
+                                    if let Ok(mut g) = state_bg.lock() {
+                                        g.peripherals_scanning = true;
+                                    }
+                                    post_update();
+                                    let st_w = Arc::clone(&state_bg);
+                                    let update = worker_update();
+                                    std::thread::spawn(move || {
+                                        let _com = ComMtaGuard::initialize();
+                                        bluetooth::refresh(&st_w);
+                                        peripherals::refresh(&st_w);
+                                        if let Ok(mut g) = st_w.lock() {
+                                            g.peripherals_scanning = false;
+                                        }
+                                        update(&st_w);
+                                    });
+                                }
                             }
                             ServiceCmd::ScanBluetooth => {
                                 let already = state_bg.lock().map(|g| g.bt_scanning).unwrap_or(false);
@@ -923,8 +1012,9 @@ impl ServiceHub {
                                 post_update();
                             }
                             ServiceCmd::RefreshNotifications => {
-                                notifications::refresh(&state_bg);
-                                post_update();
+                                if notifications::refresh_changed_forced(&state_bg) {
+                                    post_update();
+                                }
                             }
                             ServiceCmd::SetTelemetryInterval(ms) => {
                                 telemetry_interval = Duration::from_millis(ms.clamp(500, 5000) as u64);
@@ -1451,12 +1541,18 @@ impl ServiceHub {
                             audio::refresh_sessions_only(&state_bg);
                         }
                         bluetooth::refresh(&state_bg);
+                        let periph_interval = Duration::from_secs(if qs_open { 12 } else { 30 });
+                        if last_peripheral_poll.elapsed() >= periph_interval {
+                            peripherals::refresh(&state_bg);
+                            last_peripheral_poll = Instant::now();
+                        }
                         wifi::refresh_status_only(&state_bg);
                         last_slow_poll = Instant::now();
                         let next_sig = state_bg.lock().ok().map(|st| service_slow_sig(&st));
                         updated |= prev_sig != next_sig;
                         snapshot_dirty |= published_differs(&state_bg, &published_bg, |a, b| {
                             a.bt_devices != b.bt_devices
+                                || a.peripherals != b.peripherals
                                 || a.app_sessions != b.app_sessions
                                 || a.saved_app_audio != b.saved_app_audio
                         });
@@ -1467,6 +1563,7 @@ impl ServiceHub {
                         publish_snapshot(&state_bg, &published_bg, &publish_seq_bg);
                     }
                 }
+                drop(wpndb_watcher);
                 drop(session_sub);
                 drop(vol_sub);
                 drop(audio_notif);

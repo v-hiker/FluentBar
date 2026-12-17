@@ -606,30 +606,6 @@ impl SettingsWindow {
                         ),
                     ],
                 );
-                Self::draw_card_combo(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    fc,
-                    hovered,
-                    pressed,
-                    open_combo,
-                    pending_combo,
-                    x,
-                    y,
-                    w,
-                    "\u{E916}",
-                    s.mon_interval,
-                    ComboId::MonitorInterval,
-                    &[
-                        ("500 ms", cfg.sys_monitor_interval_ms == 500, SettingAct::MonitorInterval(500)),
-                        ("1000 ms", cfg.sys_monitor_interval_ms == 1000, SettingAct::MonitorInterval(1000)),
-                        ("2000 ms", cfg.sys_monitor_interval_ms == 2000, SettingAct::MonitorInterval(2000)),
-                        ("3000 ms", cfg.sys_monitor_interval_ms == 3000, SettingAct::MonitorInterval(3000)),
-                        ("5000 ms", cfg.sys_monitor_interval_ms == 5000, SettingAct::MonitorInterval(5000)),
-                    ],
-                );
                 Self::draw_card_seg(
                     hits,
                     clip,
@@ -641,24 +617,14 @@ impl SettingsWindow {
                     x,
                     y,
                     w,
-                    "\u{E7F4}",
-                    s.mon_scope,
+                    "\u{E916}",
+                    s.mon_interval,
                     &[
-                        (
-                            s.comp_scope_primary,
-                            cfg.sys_monitor_scope == ComponentScope::PrimaryOnly,
-                            SettingAct::SysMonitorScope(ComponentScope::PrimaryOnly),
-                        ),
-                        (
-                            s.comp_scope_secondary,
-                            cfg.sys_monitor_scope == ComponentScope::SecondaryOnly,
-                            SettingAct::SysMonitorScope(ComponentScope::SecondaryOnly),
-                        ),
-                        (
-                            s.comp_scope_all,
-                            cfg.sys_monitor_scope == ComponentScope::All,
-                            SettingAct::SysMonitorScope(ComponentScope::All),
-                        ),
+                        ("0.5s", cfg.sys_monitor_interval_ms == 500, SettingAct::MonitorInterval(500)),
+                        ("1s", cfg.sys_monitor_interval_ms == 1000, SettingAct::MonitorInterval(1000)),
+                        ("2s", cfg.sys_monitor_interval_ms == 2000, SettingAct::MonitorInterval(2000)),
+                        ("3s", cfg.sys_monitor_interval_ms == 3000, SettingAct::MonitorInterval(3000)),
+                        ("5s", cfg.sys_monitor_interval_ms == 5000, SettingAct::MonitorInterval(5000)),
                     ],
                 );
     }
@@ -685,6 +651,7 @@ impl SettingsWindow {
         ime_profiles: &[ImeProfileInfo],
         ime_icons: &mut ImeIconCache,
         ime_feedback: Option<&(String, bool)>,
+        ime_restarting: bool,
         reorder_drag: Option<&ReorderDragState>,
         reorder_list_meta: &mut Option<ReorderListMeta>,
         hovered: Option<usize>,
@@ -719,6 +686,10 @@ impl SettingsWindow {
 
                 // Installed IME Management Card
                 let enabled_cnt = ime_profiles.iter().filter(|p| p.enabled).count();
+                let win_space_cnt = ime_profiles
+                    .iter()
+                    .filter(|p| p.enabled && !is_ime_hidden_in_win_space(p, &cfg.ime_hidden_in_win_space))
+                    .count();
                 let total_cnt = ime_profiles.len();
                 let default_name = ime_profiles
                     .iter()
@@ -727,34 +698,37 @@ impl SettingsWindow {
                 let summary = if lang == Lang::ZhCn {
                     match default_name {
                         Some(dn) => format!(
-                            "已启用 {enabled_cnt} / 共 {total_cnt} 项 · 默认: {dn} · 拖动左侧抓手调整顺序"
+                            "已启用 {enabled_cnt} · Win+Space {win_space_cnt} / 共 {total_cnt} 项 · 默认: {dn} · 拖动左侧抓手调整顺序"
                         ),
                         None => format!(
-                            "已启用 {enabled_cnt} / 共 {total_cnt} 项 · 默认: 跟随系统语言列表 · 拖动左侧抓手调整顺序"
+                            "已启用 {enabled_cnt} · Win+Space {win_space_cnt} / 共 {total_cnt} 项 · 默认: 跟随系统语言列表 · 拖动左侧抓手调整顺序"
                         ),
                     }
                 } else {
                     match default_name {
                         Some(dn) => format!(
-                            "{enabled_cnt} enabled / {total_cnt} total · Default: {dn} · Drag handle to reorder"
+                            "{enabled_cnt} enabled · {win_space_cnt} in Win+Space / {total_cnt} total · Default: {dn}"
                         ),
                         None => format!(
-                            "{enabled_cnt} enabled / {total_cnt} total · Default: Language list · Drag handle to reorder"
+                            "{enabled_cnt} enabled · {win_space_cnt} in Win+Space / {total_cnt} total · Default: Language list"
                         ),
                     }
                 };
                 let zh_ui = lang == Lang::ZhCn;
                 let feedback_h = if ime_feedback.is_some() { 34.0 } else { 0.0 };
-                let wrap_row = w < 560.0;
-                let row_h = if wrap_row { 86.0 } else { 58.0 };
-                let row_pitch = row_h + 6.0;
+                let wrap_actions = w < 460.0;
+                let enabled_row_h = if wrap_actions { 116.0 } else { 88.0 };
+                let enabled_row_pitch = enabled_row_h + 6.0;
+                let disabled_row_h = 58.0f32;
+                let disabled_row_pitch = disabled_row_h + 6.0;
+                let disabled_cnt = total_cnt.saturating_sub(enabled_cnt);
                 let rows_h = if ime_profiles.is_empty() {
                     44.0
                 } else {
-                    ime_profiles.len() as f32 * row_pitch
+                    enabled_cnt as f32 * enabled_row_pitch + disabled_cnt as f32 * disabled_row_pitch
                 };
-                let stack_links = w < 380.0;
-                let links_h = if stack_links { 78.0 } else { 42.0 };
+                let stack_links = w < 520.0;
+                let links_h = if stack_links { 118.0 } else { 42.0 };
                 let card_h = 56.0 + feedback_h + rows_h + links_h + 14.0;
                 Self::draw_fluent_card(dc, x, *y, w, card_h, fc);
 
@@ -837,13 +811,26 @@ impl SettingsWindow {
                         *reorder_list_meta = Some(ReorderListMeta {
                             kind: ReorderListKind::Ime,
                             list_top_y,
-                            row_h,
-                            row_pitch,
+                            row_h: enabled_row_h,
+                            row_pitch: enabled_row_pitch,
                             row_x,
                             row_w,
                             count: enabled_cnt,
                         });
                     }
+
+                    let row_y_for = |idx: usize| -> f32 {
+                        if idx < enabled_cnt {
+                            list_top_y + idx as f32 * enabled_row_pitch
+                        } else {
+                            list_top_y
+                                + enabled_cnt as f32 * enabled_row_pitch
+                                + (idx - enabled_cnt) as f32 * disabled_row_pitch
+                        }
+                    };
+                    let row_h_for = |prof: &ImeProfileInfo| -> f32 {
+                        if prof.enabled { enabled_row_h } else { disabled_row_h }
+                    };
 
                     let mut draw_ime_row = |hits: &mut Vec<HitItem>,
                                             idx: usize,
@@ -878,7 +865,7 @@ impl SettingsWindow {
                         );
 
                         if has_grips && prof.enabled {
-                            let r_grip = HitRect::new(rr.x + 2.0, rr.y, 26.0, rr.h);
+                            let r_grip = HitRect::new(rr.x + 2.0, rr.y, 26.0, 56.0);
                             let grip_st = if suppress_hits {
                                 ControlVisualState::Rest
                             } else {
@@ -891,7 +878,7 @@ impl SettingsWindow {
                             } else {
                                 fc.ink_secondary.with_alpha(0.55)
                             };
-                            draw_drag_grip(dc, rr.x + 15.0, rr.y + rr.h * 0.5, grip_col);
+                            draw_drag_grip(dc, rr.x + 15.0, rr.y + 28.0, grip_col);
                             if !suppress_hits {
                                 Self::push_scroll_hit(
                                     hits,
@@ -931,15 +918,103 @@ impl SettingsWindow {
                         }
 
                         let is_tip = prof.dw_profile_type == 1;
-                        let def_btn_w = if zh_ui { 78.0 } else { 86.0 };
-                        let ctrl_w = if prof.enabled { def_btn_w + 136.0 } else { 58.0 };
-                        let text_x = ix + 42.0;
-                        let left_used = (text_x - rr.x) + 8.0;
-                        let text_w = if wrap_row {
-                            (rr.w - left_used).max(60.0)
+                        let hidden_in_ws = prof.enabled
+                            && is_ime_hidden_in_win_space(prof, &cfg.ime_hidden_in_win_space);
+
+                        // Top-right controls: [Active / Switch] + [Enable label + Toggle]
+                        let right_anchor = rr.x + rr.w - 12.0;
+                        let act_y = rr.y + 14.0;
+                        let tog_x = right_anchor - 40.0;
+                        let en_lbl_w = if zh_ui { 28.0 } else { 40.0 };
+                        let en_lbl_x = tog_x - en_lbl_w - 4.0;
+                        let r_tog = HitRect::new(tog_x - 4.0, act_y - 2.0, 48.0, 32.0);
+                        let st_t = if suppress_hits {
+                            ControlVisualState::Rest
                         } else {
-                            (rr.w - left_used - ctrl_w).max(60.0)
+                            Self::item_state(hits.len(), hovered, pressed, false)
                         };
+                        draw_text(
+                            dc,
+                            s.ime_enable_label,
+                            &engine.fonts.caption_left,
+                            en_lbl_x,
+                            act_y,
+                            en_lbl_w,
+                            28.0,
+                            fc.ink_secondary,
+                        );
+                        let ime_prog = with_ui_anim(if prof.enabled { 1.0 } else { 0.0 }, |anim, en| {
+                            anim.toggle_progress(
+                                UiAnimState::hash_key(&("ime_tog", &prof.description, prof.lang_id, prof.hkl, idx)),
+                                prof.enabled,
+                                en,
+                            )
+                        });
+                        draw_fluent_toggle(
+                            dc,
+                            tog_x,
+                            act_y + 4.0,
+                            ime_prog,
+                            pal,
+                            st_t,
+                        );
+                        if !suppress_hits {
+                            Self::push_scroll_hit(
+                                hits,
+                                clip,
+                                r_tog,
+                                SettingAct::ToggleImeProfileEnabled(idx),
+                                false,
+                            );
+                        }
+
+                        let mut top_btn_right = en_lbl_x - 10.0;
+                        if prof.is_active {
+                            let r_act = HitRect::new(top_btn_right - 68.0, act_y + 2.0, 68.0, 24.0);
+                            fill_round_rect(dc, r_act.x, r_act.y, r_act.w, r_act.h, 12.0, fc.accent.with_alpha(0.16));
+                            draw_text(
+                                dc,
+                                s.ime_active_now,
+                                &engine.fonts.caption_bold_center,
+                                r_act.x,
+                                r_act.y,
+                                r_act.w,
+                                r_act.h,
+                                fc.accent,
+                            );
+                            top_btn_right = r_act.x - 8.0;
+                        } else if prof.enabled {
+                            let r_sw = HitRect::new(top_btn_right - 68.0, act_y, 68.0, 28.0);
+                            let st_s = if suppress_hits {
+                                ControlVisualState::Rest
+                            } else {
+                                Self::item_state(hits.len(), hovered, pressed, false)
+                            };
+                            Self::draw_fluent_btn(dc, r_sw, 4.0, fc, st_s);
+                            draw_text(
+                                dc,
+                                s.ime_switch_to,
+                                &engine.fonts.caption_bold_center,
+                                r_sw.x,
+                                r_sw.y,
+                                r_sw.w,
+                                r_sw.h,
+                                fc.accent,
+                            );
+                            if !suppress_hits {
+                                Self::push_scroll_hit(
+                                    hits,
+                                    clip,
+                                    r_sw,
+                                    SettingAct::ActivateImeProfile(idx),
+                                    false,
+                                );
+                            }
+                            top_btn_right = r_sw.x - 8.0;
+                        }
+
+                        let text_x = ix + 42.0;
+                        let text_w = (top_btn_right - text_x - 6.0).max(60.0);
                         let badge_w = if prof.is_default {
                             if zh_ui { 38.0 } else { 52.0 }
                         } else {
@@ -1019,6 +1094,10 @@ impl SettingsWindow {
                             sub.push_str(" · ");
                             sub.push_str(s.ime_status_layout);
                         }
+                        if hidden_in_ws {
+                            sub.push_str(" · ");
+                            sub.push_str(s.ime_win_space_hidden_sub);
+                        }
                         draw_text(
                             dc,
                             &sub,
@@ -1030,87 +1109,104 @@ impl SettingsWindow {
                             fc.ink_secondary,
                         );
 
-                        let right_anchor = rr.x + rr.w - 12.0;
-                        let act_y = if wrap_row { rr.y + rr.h - 34.0 } else { rr.y + (rr.h - 28.0) * 0.5 };
-                        let tog_x = right_anchor - 40.0;
-                        let r_tog = HitRect::new(tog_x - 4.0, act_y - 2.0, 48.0, 32.0);
-                        let st_t = if suppress_hits {
-                            ControlVisualState::Rest
-                        } else {
-                            Self::item_state(hits.len(), hovered, pressed, false)
-                        };
-                        let ime_prog = with_ui_anim(if prof.enabled { 1.0 } else { 0.0 }, |anim, en| {
-                            anim.toggle_progress(
-                                UiAnimState::hash_key(&("ime_tog", &prof.description, prof.lang_id, prof.hkl, idx)),
-                                prof.enabled,
-                                en,
-                            )
-                        });
-                        draw_fluent_toggle(
-                            dc,
-                            tog_x,
-                            act_y + 4.0,
-                            ime_prog,
-                            pal,
-                            st_t,
-                        );
-                        if !suppress_hits {
-                            Self::push_scroll_hit(
-                                hits,
-                                clip,
-                                r_tog,
-                                SettingAct::ToggleImeProfileEnabled(idx),
-                                false,
-                            );
-                        }
+                        // Bottom action strip for enabled profiles: [Win+Space visibility] [Set default] [Restart]
+                        if prof.enabled {
+                            let strip_x0 = if wrap_actions { rr.x + 12.0 } else { text_x };
+                            let strip_max_r = rr.x + rr.w - 12.0;
+                            let mut cur_x = strip_x0;
+                            let mut cur_y = rr.y + 52.0;
+                            let btn_h = 26.0f32;
 
-                        let mut btn_right = tog_x - 10.0;
-                        if prof.is_active {
-                            let r_act = HitRect::new(btn_right - 68.0, act_y + 2.0, 68.0, 24.0);
-                            fill_round_rect(dc, r_act.x, r_act.y, r_act.w, r_act.h, 12.0, fc.accent.with_alpha(0.16));
-                            draw_text(
-                                dc,
-                                s.ime_active_now,
-                                &engine.fonts.caption_bold_center,
-                                r_act.x,
-                                r_act.y,
-                                r_act.w,
-                                r_act.h,
-                                fc.accent,
-                            );
-                            btn_right = r_act.x - 8.0;
-                        } else if prof.enabled {
-                            let r_sw = HitRect::new(btn_right - 68.0, act_y, 68.0, 28.0);
-                            let st_s = if suppress_hits {
+                            // 1. Win+Space visibility chip
+                            let ws_w = if zh_ui { 126.0 } else { 142.0 };
+                            let r_ws = HitRect::new(cur_x, cur_y, ws_w, btn_h);
+                            let st_ws = if suppress_hits {
                                 ControlVisualState::Rest
                             } else {
                                 Self::item_state(hits.len(), hovered, pressed, false)
                             };
-                            Self::draw_fluent_btn(dc, r_sw, 4.0, fc, st_s);
+                            let ws_shown = !hidden_in_ws;
+                            if ws_shown {
+                                let fill_a = match st_ws {
+                                    ControlVisualState::Pressed => 0.24,
+                                    ControlVisualState::Hover => 0.19,
+                                    _ => 0.13,
+                                };
+                                fill_round_rect(
+                                    dc,
+                                    r_ws.x,
+                                    r_ws.y,
+                                    r_ws.w,
+                                    r_ws.h,
+                                    4.0,
+                                    fc.accent.with_alpha(fill_a),
+                                );
+                                stroke_round_rect(
+                                    dc,
+                                    r_ws.x + 0.5,
+                                    r_ws.y + 0.5,
+                                    r_ws.w - 1.0,
+                                    r_ws.h - 1.0,
+                                    4.0,
+                                    1.0,
+                                    fc.accent.with_alpha(0.45),
+                                );
+                            } else {
+                                Self::draw_fluent_btn(dc, r_ws, 4.0, fc, st_ws);
+                            }
+                            let ws_col = if ws_shown {
+                                fc.accent
+                            } else if st_ws != ControlVisualState::Rest {
+                                fc.ink_primary
+                            } else {
+                                fc.ink_secondary
+                            };
                             draw_text(
                                 dc,
-                                s.ime_switch_to,
-                                &engine.fonts.caption_bold_center,
-                                r_sw.x,
-                                r_sw.y,
-                                r_sw.w,
-                                r_sw.h,
-                                fc.accent,
+                                if ws_shown { "\u{E890}" } else { "\u{ED1A}" },
+                                &engine.fonts.icon_xs,
+                                r_ws.x + 7.0,
+                                r_ws.y,
+                                15.0,
+                                r_ws.h,
+                                ws_col,
+                            );
+                            draw_text(
+                                dc,
+                                if ws_shown {
+                                    s.ime_win_space_shown
+                                } else {
+                                    s.ime_win_space_hidden
+                                },
+                                if ws_shown {
+                                    &engine.fonts.caption_bold_left
+                                } else {
+                                    &engine.fonts.caption_left
+                                },
+                                r_ws.x + 24.0,
+                                r_ws.y,
+                                r_ws.w - 28.0,
+                                r_ws.h,
+                                ws_col,
                             );
                             if !suppress_hits {
                                 Self::push_scroll_hit(
                                     hits,
                                     clip,
-                                    r_sw,
-                                    SettingAct::ActivateImeProfile(idx),
+                                    r_ws,
+                                    SettingAct::ToggleImeProfileWinSpace(idx),
                                     false,
                                 );
                             }
-                            btn_right = r_sw.x - 8.0;
-                        }
+                            cur_x += ws_w + 8.0;
 
-                        if prof.enabled {
-                            let r_def = HitRect::new(btn_right - def_btn_w, act_y, def_btn_w, 28.0);
+                            // 2. Set default button
+                            let def_btn_w = if zh_ui { 78.0 } else { 88.0 };
+                            if cur_x + def_btn_w > strip_max_r {
+                                cur_x = strip_x0;
+                                cur_y += 30.0;
+                            }
+                            let r_def = HitRect::new(cur_x, cur_y, def_btn_w, btn_h);
                             let st_def = if suppress_hits {
                                 ControlVisualState::Rest
                             } else {
@@ -1182,6 +1278,69 @@ impl SettingsWindow {
                                     false,
                                 );
                             }
+                            cur_x += def_btn_w + 8.0;
+
+                            // 3. Restart IME button (for TSF IME profiles)
+                            if is_tip {
+                                let rst_w = if ime_restarting {
+                                    if zh_ui { 84.0 } else { 96.0 }
+                                } else if zh_ui {
+                                    64.0
+                                } else {
+                                    76.0
+                                };
+                                if cur_x + rst_w > strip_max_r {
+                                    cur_x = strip_x0;
+                                    cur_y += 30.0;
+                                }
+                                let r_rst = HitRect::new(cur_x, cur_y, rst_w, btn_h);
+                                let st_rst = if suppress_hits || ime_restarting {
+                                    ControlVisualState::Rest
+                                } else {
+                                    Self::item_state(hits.len(), hovered, pressed, false)
+                                };
+                                Self::draw_fluent_btn(dc, r_rst, 4.0, fc, st_rst);
+                                let rst_col = if ime_restarting {
+                                    fc.ink_secondary.with_alpha(0.55)
+                                } else if st_rst != ControlVisualState::Rest {
+                                    fc.accent
+                                } else {
+                                    fc.ink_primary
+                                };
+                                draw_text(
+                                    dc,
+                                    "\u{E72C}",
+                                    &engine.fonts.icon_xs,
+                                    r_rst.x + 7.0,
+                                    r_rst.y,
+                                    15.0,
+                                    r_rst.h,
+                                    rst_col,
+                                );
+                                draw_text(
+                                    dc,
+                                    if ime_restarting {
+                                        s.ime_btn_restarting
+                                    } else {
+                                        s.ime_btn_restart
+                                    },
+                                    &engine.fonts.caption_left,
+                                    r_rst.x + 24.0,
+                                    r_rst.y,
+                                    r_rst.w - 28.0,
+                                    r_rst.h,
+                                    rst_col,
+                                );
+                                if !suppress_hits && !ime_restarting {
+                                    Self::push_scroll_hit(
+                                        hits,
+                                        clip,
+                                        r_rst,
+                                        SettingAct::RestartImeProfile(idx),
+                                        false,
+                                    );
+                                }
+                            }
                         }
                     };
 
@@ -1193,13 +1352,13 @@ impl SettingsWindow {
                             && d.from_idx < ime_profiles.len()
                     });
                     if let Some(drag) = active_drag {
-                        let slot_y = list_top_y + drag.target_idx as f32 * row_pitch;
+                        let slot_y = list_top_y + drag.target_idx as f32 * enabled_row_pitch;
                         fill_round_rect(
                             dc,
                             row_x,
                             slot_y,
                             row_w,
-                            row_h,
+                            enabled_row_h,
                             6.0,
                             fc.accent.with_alpha(0.08),
                         );
@@ -1208,7 +1367,7 @@ impl SettingsWindow {
                             row_x + 0.75,
                             slot_y + 0.75,
                             row_w - 1.5,
-                            row_h - 1.5,
+                            enabled_row_h - 1.5,
                             6.0,
                             1.5,
                             fc.accent.with_alpha(0.55),
@@ -1217,51 +1376,89 @@ impl SettingsWindow {
                             if idx == drag.from_idx {
                                 continue;
                             }
-                            let visual_idx = if idx < enabled_cnt {
-                                Self::reorder_visual_slot(idx, drag.from_idx, drag.target_idx)
+                            let ry = if idx < enabled_cnt {
+                                let visual_idx = Self::reorder_visual_slot(idx, drag.from_idx, drag.target_idx);
+                                list_top_y + visual_idx as f32 * enabled_row_pitch
                             } else {
-                                idx
+                                row_y_for(idx)
                             };
-                            let ry = list_top_y + visual_idx as f32 * row_pitch;
-                            draw_ime_row(hits, idx, prof, HitRect::new(row_x, ry, row_w, row_h), false, true);
+                            draw_ime_row(hits, idx, prof, HitRect::new(row_x, ry, row_w, row_h_for(prof)), false, true);
                         }
                         let drag_prof = &ime_profiles[drag.from_idx];
-                        let max_drag_y = list_top_y + (enabled_cnt.saturating_sub(1) as f32) * row_pitch + 10.0;
+                        let max_drag_y = list_top_y + (enabled_cnt.saturating_sub(1) as f32) * enabled_row_pitch + 10.0;
                         let drag_y = (drag.cursor_y - drag.grab_offset_y)
                             .clamp(list_top_y - 10.0, max_drag_y);
                         draw_ime_row(
                             hits,
                             drag.from_idx,
                             drag_prof,
-                            HitRect::new(row_x, drag_y, row_w, row_h),
+                            HitRect::new(row_x, drag_y, row_w, enabled_row_h),
                             true,
                             true,
                         );
                     } else {
                         for (idx, prof) in ime_profiles.iter().enumerate() {
-                            let ry = list_top_y + idx as f32 * row_pitch;
-                            draw_ime_row(hits, idx, prof, HitRect::new(row_x, ry, row_w, row_h), false, false);
+                            let ry = row_y_for(idx);
+                            draw_ime_row(hits, idx, prof, HitRect::new(row_x, ry, row_w, row_h_for(prof)), false, false);
                         }
                     }
-                    iy += ime_profiles.len() as f32 * row_pitch;
+                    iy += enabled_cnt as f32 * enabled_row_pitch + disabled_cnt as f32 * disabled_row_pitch;
                 }
 
-                // Bottom system settings quick links
+                // Bottom rescue + system settings quick links
+                let link_lbl_0 = if ime_restarting {
+                    s.ime_btn_restarting
+                } else {
+                    s.ime_btn_restart_service
+                };
                 let link_lbl_1 = if zh_ui { "Windows 语言与区域设置" } else { "Windows Language Settings" };
                 let link_lbl_2 = if zh_ui { "高级键盘与输入设置" } else { "Advanced Keyboard Settings" };
-                let (r_l1, r_l2) = if stack_links {
+                let (r_l0, r_l1, r_l2) = if stack_links {
                     let fw = (w - 32.0).max(80.0);
                     (
                         HitRect::new(x + 16.0, iy + 4.0, fw, 32.0),
                         HitRect::new(x + 16.0, iy + 42.0, fw, 32.0),
+                        HitRect::new(x + 16.0, iy + 80.0, fw, 32.0),
                     )
                 } else {
-                    let hw = ((w - 42.0) * 0.5).max(80.0);
+                    let bw = ((w - 52.0) / 3.0).max(80.0);
                     (
-                        HitRect::new(x + 16.0, iy + 4.0, hw, 32.0),
-                        HitRect::new(x + 16.0 + hw + 10.0, iy + 4.0, hw, 32.0),
+                        HitRect::new(x + 16.0, iy + 4.0, bw, 32.0),
+                        HitRect::new(x + 16.0 + bw + 10.0, iy + 4.0, bw, 32.0),
+                        HitRect::new(x + 16.0 + (bw + 10.0) * 2.0, iy + 4.0, bw, 32.0),
                     )
                 };
+                let st_l0 = if ime_restarting {
+                    ControlVisualState::Rest
+                } else {
+                    Self::item_state(hits.len(), hovered, pressed, false)
+                };
+                Self::draw_fluent_btn(dc, r_l0, 4.0, fc, st_l0);
+                draw_text(
+                    dc,
+                    link_lbl_0,
+                    &engine.fonts.caption_center,
+                    r_l0.x,
+                    r_l0.y,
+                    r_l0.w,
+                    r_l0.h,
+                    if ime_restarting {
+                        fc.ink_secondary.with_alpha(0.55)
+                    } else if st_l0 != ControlVisualState::Rest {
+                        fc.accent
+                    } else {
+                        fc.ink_primary
+                    },
+                );
+                if !ime_restarting {
+                    Self::push_scroll_hit(
+                        hits,
+                        clip,
+                        r_l0,
+                        SettingAct::RestartTextInputService,
+                        false,
+                    );
+                }
                 let st_l1 = Self::item_state(hits.len(), hovered, pressed, false);
                 Self::draw_fluent_btn(dc, r_l1, 4.0, fc, st_l1);
                 draw_text(
@@ -1338,6 +1535,7 @@ impl SettingsWindow {
         w: f32,
         scale: f32,
     ) {
+                Self::draw_section_heading(engine, dc, fc, x, y, w, s.grp_notif_takeover);
                 Self::draw_card_toggle(
                     hits,
                     clip,
@@ -1350,11 +1548,54 @@ impl SettingsWindow {
                     x,
                     y,
                     w,
-                    "\u{EA8F}",
-                    s.comp_notifications,
-                    s.desc_comp_notif,
-                    cfg.show_bar_notifications,
-                    SettingAct::ToggleBarNotif,
+                    "\u{E7E7}",
+                    s.sec_notif_takeover_enable,
+                    s.desc_notif_takeover_enable,
+                    cfg.notif_takeover_enabled,
+                    SettingAct::ToggleNotifTakeover,
+                );
+                Self::draw_card_combo_desc(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    fc,
+                    hovered,
+                    pressed,
+                    open_combo,
+                    pending_combo,
+                    x,
+                    y,
+                    w,
+                    "\u{E72E}",
+                    s.sec_notif_takeover_mode,
+                    s.desc_notif_takeover_mode,
+                    ComboId::NotifTakeoverMode,
+                    &[
+                        (s.notif_mode_auto, cfg.notif_takeover_mode == NotifTakeoverMode::Auto, SettingAct::NotifTakeoverMode(NotifTakeoverMode::Auto)),
+                        (s.notif_mode_focus, cfg.notif_takeover_mode == NotifTakeoverMode::FocusAssist, SettingAct::NotifTakeoverMode(NotifTakeoverMode::FocusAssist)),
+                        (s.notif_mode_window_hide, cfg.notif_takeover_mode == NotifTakeoverMode::WindowHide, SettingAct::NotifTakeoverMode(NotifTakeoverMode::WindowHide)),
+                    ],
+                );
+                Self::draw_card_seg(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{E740}",
+                    s.sec_notif_banner_fullscreen,
+                    &[
+                        (s.fs_suppress, cfg.notif_banner_fullscreen == NotifFullscreenBehavior::Suppress, SettingAct::NotifBannerFullscreen(NotifFullscreenBehavior::Suppress)),
+                        (s.fs_redirect_other_screen, cfg.notif_banner_fullscreen == NotifFullscreenBehavior::RedirectToOtherScreen, SettingAct::NotifBannerFullscreen(NotifFullscreenBehavior::RedirectToOtherScreen)),
+                        (s.fs_compact_pill, cfg.notif_banner_fullscreen == NotifFullscreenBehavior::CompactPill, SettingAct::NotifBannerFullscreen(NotifFullscreenBehavior::CompactPill)),
+                        (s.fs_show_normal, cfg.notif_banner_fullscreen == NotifFullscreenBehavior::ShowNormal, SettingAct::NotifBannerFullscreen(NotifFullscreenBehavior::ShowNormal)),
+                    ],
                 );
                 Self::draw_card_toggle(
                     hits,
@@ -1368,19 +1609,199 @@ impl SettingsWindow {
                     x,
                     y,
                     w,
-                    "\u{E708}",
-                    s.dnd,
-                    if lang == Lang::ZhCn {
-                        "开启后静默收起横幅弹窗，通知铃铛显示请勿打扰标识"
+                    "\u{E767}",
+                    s.sec_notif_takeover_sound,
+                    s.desc_notif_takeover_sound,
+                    cfg.notif_takeover_play_sound,
+                    SettingAct::ToggleNotifTakeoverSound,
+                );
+                if cfg.notif_takeover_play_sound {
+                    let sound_preset_desc = if cfg.notif_takeover_sound_preset == NotifSoundPreset::Custom {
+                        if lang == Lang::ZhCn {
+                            "支持选择本地 .wav 音频文件作为接管提示音"
+                        } else {
+                            "Use a local .wav file for incoming takeover notifications"
+                        }
+                    } else if lang == Lang::ZhCn {
+                        "可在 5 套内置合成轻柔音效、系统默认音或自定义 WAV 间切换"
                     } else {
-                        "Silences toast popups and displays the DND badge on the notification bell"
-                    },
-                    cfg.dnd_enabled,
-                    SettingAct::ToggleDndSetting,
+                        "Choose from 5 built-in chimes, Windows default sound, or a custom WAV"
+                    };
+                    Self::draw_card_combo_desc(
+                        hits,
+                        clip,
+                        engine,
+                        dc,
+                        fc,
+                        hovered,
+                        pressed,
+                        open_combo,
+                        pending_combo,
+                        x,
+                        y,
+                        w,
+                        "\u{E8D6}",
+                        s.sec_notif_takeover_sound_preset,
+                        sound_preset_desc,
+                        ComboId::NotifSoundPreset,
+                        &[
+                            (s.sound_preset_soft_chime, cfg.notif_takeover_sound_preset == NotifSoundPreset::SoftChime, SettingAct::NotifSoundPreset(NotifSoundPreset::SoftChime)),
+                            (s.sound_preset_crystal, cfg.notif_takeover_sound_preset == NotifSoundPreset::Crystal, SettingAct::NotifSoundPreset(NotifSoundPreset::Crystal)),
+                            (s.sound_preset_marimba, cfg.notif_takeover_sound_preset == NotifSoundPreset::Marimba, SettingAct::NotifSoundPreset(NotifSoundPreset::Marimba)),
+                            (s.sound_preset_double_bell, cfg.notif_takeover_sound_preset == NotifSoundPreset::DoubleBell, SettingAct::NotifSoundPreset(NotifSoundPreset::DoubleBell)),
+                            (s.sound_preset_water_drop, cfg.notif_takeover_sound_preset == NotifSoundPreset::WaterDrop, SettingAct::NotifSoundPreset(NotifSoundPreset::WaterDrop)),
+                            (s.sound_preset_system_default, cfg.notif_takeover_sound_preset == NotifSoundPreset::SystemDefault, SettingAct::NotifSoundPreset(NotifSoundPreset::SystemDefault)),
+                            (s.sound_preset_custom, cfg.notif_takeover_sound_preset == NotifSoundPreset::Custom, SettingAct::NotifSoundPreset(NotifSoundPreset::Custom)),
+                        ],
+                    );
+                    if cfg.notif_takeover_sound_preset == NotifSoundPreset::Custom {
+                        let raw_path = cfg.notif_takeover_custom_sound_path.trim();
+                        let file_desc = if raw_path.is_empty() {
+                            if lang == Lang::ZhCn {
+                                "尚未选择文件，当前将回退播放「轻柔双音」".to_string()
+                            } else {
+                                "No file selected yet (falls back to Soft Chime)".to_string()
+                            }
+                        } else {
+                            let p = std::path::Path::new(raw_path);
+                            let base = p.file_name().and_then(|n| n.to_str()).unwrap_or(raw_path);
+                            if crate::services::notif_takeover::is_valid_wav_file(p) {
+                                if lang == Lang::ZhCn {
+                                    format!("当前文件：{base}")
+                                } else {
+                                    format!("Current file: {base}")
+                                }
+                            } else if lang == Lang::ZhCn {
+                                format!("文件不存在或不是有效 WAV：{base}（将回退默认音）")
+                            } else {
+                                format!("Missing or invalid WAV: {base} (falls back to Soft Chime)")
+                            }
+                        };
+                        Self::draw_card_dual_action(
+                            hits,
+                            clip,
+                            engine,
+                            dc,
+                            fc,
+                            hovered,
+                            pressed,
+                            x,
+                            y,
+                            w,
+                            "\u{E8E5}",
+                            s.sec_notif_custom_sound_file,
+                            &file_desc,
+                            (s.btn_pick_custom_sound, ActionBtnStyle::Neutral, SettingAct::PickCustomNotifSound),
+                            (s.btn_preview_sound, ActionBtnStyle::Accent, SettingAct::PreviewNotifSound),
+                        );
+                    } else {
+                        let cur_name = match cfg.notif_takeover_sound_preset {
+                            NotifSoundPreset::SoftChime => s.sound_preset_soft_chime,
+                            NotifSoundPreset::Crystal => s.sound_preset_crystal,
+                            NotifSoundPreset::Marimba => s.sound_preset_marimba,
+                            NotifSoundPreset::DoubleBell => s.sound_preset_double_bell,
+                            NotifSoundPreset::WaterDrop => s.sound_preset_water_drop,
+                            NotifSoundPreset::SystemDefault => s.sound_preset_system_default,
+                            NotifSoundPreset::Custom => s.sound_preset_custom,
+                        };
+                        let preview_desc = if lang == Lang::ZhCn {
+                            format!("当前已选：{cur_name}")
+                        } else {
+                            format!("Selected: {cur_name}")
+                        };
+                        Self::draw_card_action(
+                            hits,
+                            clip,
+                            engine,
+                            dc,
+                            fc,
+                            hovered,
+                            pressed,
+                            x,
+                            y,
+                            w,
+                            "\u{E768}",
+                            s.sec_notif_preview_sound,
+                            &preview_desc,
+                            s.btn_preview_sound,
+                            fc.accent,
+                            SettingAct::PreviewNotifSound,
+                        );
+                    }
+                }
+                Self::draw_card_toggle(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    pal,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{E8BD}",
+                    s.sec_notif_takeover_im_flash,
+                    s.desc_notif_takeover_im_flash,
+                    cfg.notif_takeover_im_flash,
+                    SettingAct::ToggleNotifTakeoverImFlash,
                 );
-                // Inline small specimen badge showing bell + DND zzz indicator cleanly
-                Self::draw_fluent_card(dc, x, *y, w, 58.0, fc);
-                draw_dnd_bell_zz(engine, dc, x + 16.0, *y + 15.0, 28.0, 28.0, fc.accent, cfg.dnd_enabled);
+                if !cfg.notif_banner_blocked_apps.is_empty() {
+                    Self::draw_section_heading(engine, dc, fc, x, y, w, s.grp_notif_blocked_apps);
+                    let blocked_desc = if lang == Lang::ZhCn {
+                        "该应用通知当前已静默横幅弹窗（仍可在通知中心查看）"
+                    } else {
+                        "Banner popups muted for this app (still kept in Notification Center)"
+                    };
+                    let unmute_btn = if lang == Lang::ZhCn { "取消静默" } else { "Unmute" };
+                    for app in &cfg.notif_banner_blocked_apps {
+                        Self::draw_card_action(
+                            hits,
+                            clip,
+                            engine,
+                            dc,
+                            fc,
+                            hovered,
+                            pressed,
+                            x,
+                            y,
+                            w,
+                            "\u{E74F}",
+                            app,
+                            blocked_desc,
+                            unmute_btn,
+                            fc.danger,
+                            SettingAct::RemoveNotifBlockedApp(app.clone()),
+                        );
+                    }
+                }
+
+                Self::draw_section_heading(engine, dc, fc, x, y, w, s.grp_notif_center_badge);
+                let dnd_desc = if lang == Lang::ZhCn {
+                    "开启后静默收起横幅弹窗，通知铃铛显示请勿打扰标识"
+                } else {
+                    "Silences toast popups and displays the DND badge on the notification bell"
+                };
+                Self::draw_card_toggle_group(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    pal,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    &[
+                        ("\u{EA8F}", s.comp_notifications, s.desc_comp_notif, cfg.show_bar_notifications, SettingAct::ToggleBarNotif),
+                        ("\u{E708}", s.dnd, dnd_desc, cfg.dnd_enabled, SettingAct::ToggleDndSetting),
+                    ],
+                );
+                Self::draw_fluent_card(dc, x, *y, w, 54.0, fc);
+                draw_dnd_bell_zz(engine, dc, x + 16.0, *y + 13.0, 28.0, 28.0, fc.accent, cfg.dnd_enabled);
                 draw_text(
                     dc,
                     if cfg.dnd_enabled {
@@ -1392,22 +1813,64 @@ impl SettingsWindow {
                     x + 54.0,
                     *y,
                     w - 72.0,
-                    58.0,
+                    54.0,
                     fc.ink_secondary,
                 );
-                *y += 68.0;
+                *y += 64.0;
 
+                // Live miniature bell + badge preview card
+                let bcard_h = 64.0;
+                Self::draw_fluent_card(dc, x, *y, w, bcard_h, fc);
                 draw_text(
                     dc,
-                    s.grp_notif_badge,
+                    if lang == Lang::ZhCn { "任务栏角标实时预览" } else { "Taskbar badge preview" },
                     &engine.fonts.body_bold_left,
-                    x,
-                    *y + 2.0,
-                    w,
-                    22.0,
+                    x + 16.0,
+                    *y + 10.0,
+                    (w - 196.0).max(80.0),
+                    20.0,
                     fc.ink_primary,
                 );
-                *y += 28.0;
+                let badge_desc = match cfg.notif_badge_style {
+                    NotifBadgeStyle::Count => if lang == Lang::ZhCn { "存在 3 条未读通知时显示精确数量胶囊" } else { "Shows unread count pill when 3 notifications exist" },
+                    NotifBadgeStyle::Dot => if lang == Lang::ZhCn { "存在未读通知时仅显示极简角标圆点" } else { "Shows minimal accent dot when unread notifications exist" },
+                    NotifBadgeStyle::Hidden => if lang == Lang::ZhCn { "有未读通知时保持图标纯净无角标" } else { "Keeps notification bell clean without badge" },
+                };
+                draw_text(
+                    dc,
+                    badge_desc,
+                    &engine.fonts.caption_left,
+                    x + 16.0,
+                    *y + 32.0,
+                    (w - 196.0).max(80.0),
+                    20.0,
+                    fc.ink_secondary,
+                );
+                let pill_w = 148.0;
+                let pill_h = 36.0;
+                let pill_x = x + w - pill_w - 16.0;
+                let pill_y = *y + (bcard_h - pill_h) * 0.5;
+                let strip_bg = if fc.dark { Rgba::new(18, 22, 30, 0.92) } else { Rgba::new(236, 240, 248, 0.96) };
+                fill_round_rect(dc, pill_x, pill_y, pill_w, pill_h, 9.0, strip_bg);
+                stroke_round_rect(dc, pill_x + 0.5, pill_y + 0.5, pill_w - 1.0, pill_h - 1.0, 9.0, 1.0, fc.card_border);
+                draw_text(dc, "\u{E701}", &engine.fonts.icon_xs, pill_x + 12.0, pill_y, 16.0, pill_h, fc.ink_secondary);
+                draw_text(dc, "16:40", &engine.fonts.clock_date, pill_x + 36.0, pill_y, 46.0, pill_h, fc.ink_primary);
+                let bx = pill_x + 98.0;
+                let by = pill_y + (pill_h - 24.0) * 0.5;
+                fill_round_rect(dc, bx, by, 34.0, 24.0, 6.0, fc.card_hover);
+                draw_text(dc, "\u{EA8F}", &engine.fonts.icon_xs, bx, by, 34.0, 24.0, fc.ink_primary);
+                match cfg.notif_badge_style {
+                    NotifBadgeStyle::Count => {
+                        fill_round_rect(dc, bx + 20.0, by - 2.0, 15.0, 13.0, 6.5, fc.accent);
+                        draw_text(dc, "3", &engine.fonts.caption_bold_center, bx + 20.0, by - 2.0, 15.0, 13.0, fc.accent_text);
+                    }
+                    NotifBadgeStyle::Dot => {
+                        fill_circle(dc, bx + 25.0, by + 5.0, 3.8, fc.accent);
+                    }
+                    NotifBadgeStyle::Hidden => {}
+                }
+                *y += bcard_h + 10.0;
+
                 Self::draw_card_seg(
                     hits,
                     clip,
@@ -1440,18 +1903,6 @@ impl SettingsWindow {
                     ],
                 );
 
-                *y += 6.0;
-                draw_text(
-                    dc,
-                    s.grp_notif_layout,
-                    &engine.fonts.body_bold_left,
-                    x,
-                    *y + 2.0,
-                    w,
-                    22.0,
-                    fc.ink_primary,
-                );
-                *y += 28.0;
                 Self::draw_card_slider(
                     hits,
                     clip,
@@ -1472,73 +1923,19 @@ impl SettingsWindow {
                     SettingAct::NotifPanelWidth,
                     SettingAct::ResetNotifPanelWidth,
                 );
-                Self::draw_card_toggle(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    pal,
-                    fc,
-                    hovered,
-                    pressed,
-                    x,
-                    y,
-                    w,
-                    "\u{E8FD}",
-                    s.sec_notif_group_by_app,
-                    if lang == Lang::ZhCn {
-                        "将同一个应用的未读通知折叠聚合为一组"
-                    } else {
-                        "Group unread notifications from the same app together"
-                    },
-                    cfg.notif_group_by_app,
-                    SettingAct::ToggleNotifGroupByApp,
-                );
+
+                let d_grp = if lang == Lang::ZhCn { "将同一个应用的未读通知折叠聚合为一组" } else { "Group unread notifications from the same app together" };
+                let d_exp = if lang == Lang::ZhCn { "打开通知中心时默认展开应用分组内全部条目" } else { "Show all notifications inside each app group automatically" };
+                let d_img = if lang == Lang::ZhCn { "在通知卡片中展示应用推送的横幅大图和内嵌图片" } else { "Display hero and inline preview images inside notification cards" };
+                let mut list_toggles = vec![
+                    ("\u{E8FD}", s.sec_notif_group_by_app, d_grp, cfg.notif_group_by_app, SettingAct::ToggleNotifGroupByApp),
+                ];
                 if cfg.notif_group_by_app {
-                    Self::draw_card_toggle(
-                        hits,
-                        clip,
-                        engine,
-                        dc,
-                        pal,
-                        fc,
-                        hovered,
-                        pressed,
-                        x,
-                        y,
-                        w,
-                        "\u{E70D}",
-                        s.sec_notif_expand_groups,
-                        if lang == Lang::ZhCn {
-                            "打开通知中心时默认展开应用分组内全部条目"
-                        } else {
-                            "Show all notifications inside each app group automatically"
-                        },
-                        cfg.notif_expand_groups_default,
-                        SettingAct::ToggleNotifExpandGroupsDefault,
-                    );
+                    list_toggles.push(("\u{E70D}", s.sec_notif_expand_groups, d_exp, cfg.notif_expand_groups_default, SettingAct::ToggleNotifExpandGroupsDefault));
                 }
-                Self::draw_card_toggle(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    pal,
-                    fc,
-                    hovered,
-                    pressed,
-                    x,
-                    y,
-                    w,
-                    "\u{EB9F}",
-                    s.sec_notif_show_images,
-                    if lang == Lang::ZhCn {
-                        "在通知卡片中展示应用推送的横幅大图和内嵌图片"
-                    } else {
-                        "Display hero and inline preview images inside notification cards"
-                    },
-                    cfg.notif_show_images,
-                    SettingAct::ToggleNotifShowImages,
+                list_toggles.push(("\u{EB9F}", s.sec_notif_show_images, d_img, cfg.notif_show_images, SettingAct::ToggleNotifShowImages));
+                Self::draw_card_toggle_group(
+                    hits, clip, engine, dc, pal, fc, hovered, pressed, x, y, w, &list_toggles,
                 );
 
                 *y += 6.0;

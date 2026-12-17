@@ -13,7 +13,7 @@ use crate::native::{
 };
 use crate::render::{
     draw_bitmap, draw_text, draw_text_clipped, draw_win11_search_icon, fill_round_rect,
-    stroke_round_rect, HitRect, RenderEngine, ThemePalette,
+    stroke_round_rect, HitRect, RenderEngine,
 };
 use crate::services::indexer::{EntryKind, IndexStore};
 
@@ -135,7 +135,7 @@ impl LauncherFlyout {
             (560, LAUNCHER_HEIGHT)
         };
 
-        let pal = ThemePalette::for_flyout(cfg);
+        let pal = self.host.flyout_palette(cfg);
         let language = Lang::resolve(cfg.language);
         let s = strings(language);
         self.row_rects.clear();
@@ -191,7 +191,7 @@ impl LauncherFlyout {
             cfg.effective_flyout_material(),
         );
         let dc = &self.host.surface.dc;
-        let dark = cfg.is_dark();
+        let dark = self.host.effective_dark(cfg);
         let search_focused = !self.host.visible || self.host.search_has_focus();
         let sr = HitRect::new(16.0, 12.0, wf - 32.0, 40.0);
         self.search_rect = sr;
@@ -221,7 +221,7 @@ impl LauncherFlyout {
         if !self.query.is_empty() {
             let r_clr = HitRect::new(sr.x + sr.w - 34.0, sr.y + 7.0, 26.0, 26.0);
             if self.clear_hovered {
-                fill_round_rect(dc, r_clr.x, r_clr.y, r_clr.w, r_clr.h, 13.0, pal.card_active);
+                crate::flyouts::ui::draw_ghost_btn_bg(dc, r_clr, 13.0, false, true, false, &pal, dark);
             }
             draw_text(
                 dc,
@@ -242,9 +242,13 @@ impl LauncherFlyout {
                 if y + 44.0 <= body_bottom {
                     let r = HitRect::new(16.0, y, wf - 32.0, 44.0);
                     let sel = self.selected == 0;
-                    fill_round_rect(dc, r.x, r.y, r.w, r.h, 9.0, pal.card_active);
                     if sel {
-                        stroke_round_rect(dc, r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 9.0, 1.2, pal.accent);
+                        let (bg, bd) = crate::flyouts::ui::selection_surface(&pal, dark, false);
+                        fill_round_rect(dc, r.x, r.y, r.w, r.h, crate::flyouts::ui::RADIUS_CONTROL, bg);
+                        stroke_round_rect(dc, r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, crate::flyouts::ui::RADIUS_CONTROL, 1.0, bd);
+                    } else {
+                        fill_round_rect(dc, r.x, r.y, r.w, r.h, crate::flyouts::ui::RADIUS_CONTROL, pal.card_bg);
+                        stroke_round_rect(dc, r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, crate::flyouts::ui::RADIUS_CONTROL, 1.0, pal.border);
                     }
                     draw_text(dc, &format!("{} = {}", s.launcher_calc_label, val), &engine.fonts.body_bold, r.x + 14.0, r.y, r.w - 28.0, r.h, pal.accent);
                     self.calc_rect = Some(r);
@@ -266,18 +270,13 @@ impl LauncherFlyout {
                 let r = HitRect::new(16.0, y, wf - 32.0, 44.0);
                 let sel = offset + i == self.selected;
                 let hov = self.hovered_row == Some(offset + i);
-                let row_bg = if sel {
-                    pal.card_active
-                } else if hov {
-                    pal.card_hover
-                } else {
-                    pal.card_bg
-                };
-                fill_round_rect(dc, r.x, r.y, r.w, r.h, 9.0, row_bg);
                 if sel {
-                    stroke_round_rect(dc, r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 9.0, 1.0, pal.accent);
+                    let (bg, bd) = crate::flyouts::ui::selection_surface(&pal, dark, hov);
+                    fill_round_rect(dc, r.x, r.y, r.w, r.h, crate::flyouts::ui::RADIUS_CONTROL, bg);
+                    stroke_round_rect(dc, r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, crate::flyouts::ui::RADIUS_CONTROL, 1.0, bd);
                 } else if hov {
-                    stroke_round_rect(dc, r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 9.0, 1.0, pal.border);
+                    fill_round_rect(dc, r.x, r.y, r.w, r.h, crate::flyouts::ui::RADIUS_CONTROL, crate::flyouts::ui::card_fill(&pal, dark, true, false));
+                    stroke_round_rect(dc, r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, crate::flyouts::ui::RADIUS_CONTROL, 1.0, crate::flyouts::ui::card_border(&pal, dark, true));
                 }
 
                 if item.kind == EntryKind::App {
@@ -293,7 +292,11 @@ impl LauncherFlyout {
                         draw_text(dc, "\u{E737}", &engine.fonts.icon_md, r.x + 8.0, r.y, 28.0, r.h, if sel { pal.accent } else { pal.text_secondary });
                     }
                 } else {
-                    let g = if item.kind == EntryKind::Folder { "\u{E8B7}" } else { "\u{E8A5}" };
+                    let g = match item.kind {
+                        EntryKind::Folder => "\u{E8B7}",
+                        EntryKind::Setting => "\u{E713}",
+                        _ => "\u{E8A5}",
+                    };
                     draw_text(dc, g, &engine.fonts.icon_md, r.x + 8.0, r.y, 28.0, r.h, if sel { pal.accent } else { pal.text_secondary });
                 }
                 draw_text_clipped(dc, &item.name, &engine.fonts.body_bold, r.x + 44.0, r.y + 4.0, r.w - 58.0, 18.0, pal.text_primary);
@@ -409,7 +412,7 @@ impl LauncherFlyout {
                             if let Some(entry) = self.search.entries.get(vis_i).cloned() {
                                 let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
                                 self.hide();
-                                if ctrl {
+                                if ctrl && entry.kind != EntryKind::Setting {
                                     shell_reveal_in_file_manager(&entry.path);
                                 } else {
                                     let _ = launch_app_or_shortcut(&entry.path.to_string_lossy());

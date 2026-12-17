@@ -188,16 +188,18 @@ impl TaskbarManager {
 
     pub fn fullscreen_summoned_overlay_hwnd(&self, prefer_pt: Option<POINT>) -> Option<HWND> {
         if let Some(pt) = prefer_pt {
-            if let Some(matched) = self.bars.iter().find(|b| {
-                b.fullscreen_summoned_for.is_some()
-                    && pt.x >= b.mon.bounds.left
-                    && pt.x < b.mon.bounds.right
-                    && pt.y >= b.mon.bounds.top
-                    && pt.y < b.mon.bounds.bottom
-                    && unsafe { IsWindowVisible(b.overlay_hwnd).as_bool() }
-            }) {
-                return Some(matched.overlay_hwnd);
-            }
+            return self
+                .bars
+                .iter()
+                .find(|b| {
+                    b.fullscreen_summoned_for.is_some()
+                        && pt.x >= b.mon.bounds.left
+                        && pt.x < b.mon.bounds.right
+                        && pt.y >= b.mon.bounds.top
+                        && pt.y < b.mon.bounds.bottom
+                        && unsafe { IsWindowVisible(b.overlay_hwnd).as_bool() }
+                })
+                .map(|b| b.overlay_hwnd);
         }
         self.bars
             .iter()
@@ -206,6 +208,30 @@ impl TaskbarManager {
                     && unsafe { IsWindowVisible(b.overlay_hwnd).as_bool() }
             })
             .map(|b| b.overlay_hwnd)
+    }
+
+    pub fn fullscreen_summoned_overlay_hwnd_for_window(
+        &self,
+        from_hwnd: HWND,
+        prefer_pt: Option<POINT>,
+    ) -> Option<HWND> {
+        if prefer_pt.is_some() {
+            return self.fullscreen_summoned_overlay_hwnd(prefer_pt);
+        }
+        if !from_hwnd.0.is_null() {
+            let from_mon =
+                unsafe { MonitorFromWindow(from_hwnd, MONITOR_DEFAULTTONEAREST).0 as isize };
+            return self
+                .bars
+                .iter()
+                .find(|b| {
+                    b.fullscreen_summoned_for.is_some()
+                        && b.mon.handle == from_mon
+                        && unsafe { IsWindowVisible(b.overlay_hwnd).as_bool() }
+                })
+                .map(|b| b.overlay_hwnd);
+        }
+        self.fullscreen_summoned_overlay_hwnd(None)
     }
 
     pub fn wake_for_shell_hotkey(&mut self, target_mon: Option<&MonitorDesc>) {
@@ -224,7 +250,7 @@ impl TaskbarManager {
             .map(|p| p.hwnd)
             .or_else(|| self.plugins.primary_overlay_anchor());
         let now = Instant::now();
-        let allow_auto_wake = self.cfg.auto_hide && wake_auto_hidden;
+        let allow_auto_wake = self.cfg.is_auto_hide_active() && wake_auto_hidden;
         let mut any_revealed = false;
         let mut indices_to_render = Vec::new();
         for idx in 0..self.bars.len() {
@@ -260,10 +286,11 @@ impl TaskbarManager {
                 self.bars[idx].last_fullscreen_hwnd = fs_hwnd;
                 self.bars[idx].fullscreen_summoned_for = fs_hwnd.or(Some(0));
                 self.bars[idx].hidden_for_fullscreen = false;
+                self.bars[idx].fullscreen_seam.hide();
                 self.bars[idx].fullscreen_detected_since = None;
                 self.bars[idx].auto_hide_hover_since = None;
                 self.bars[idx].auto_hide_leave_since = Some(now);
-                let animate = was_hidden && self.cfg.auto_hide && self.cfg.animations_enabled
+                let animate = was_hidden && self.cfg.is_auto_hide_active() && self.cfg.animations_enabled
                     && !self.keep_native_preview;
                 start_bar_auto_hide_reveal(&mut self.bars[idx], &self.cfg, animate);
                 if was_hidden || active_fs.is_some() {
@@ -481,9 +508,14 @@ impl TaskbarManager {
                                 })
                                 .and_then(|si| bar.entries.get(si))
                                 .is_some_and(|entry| {
+                                    let ctrl = unsafe {
+                                        (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+                                    };
                                     matches!(
-                                        self.probe_app_slot_click_plan(entry, Some(cur_fg)),
+                                        self.probe_app_slot_click_plan(entry, Some(cur_fg), ctrl, true).0,
                                         AppSlotClickPlan::Minimize(_)
+                                            | AppSlotClickPlan::MinimizeAll(_)
+                                            | AppSlotClickPlan::ToggleThumbnails
                                     )
                                 }),
                             _ => false,
@@ -533,11 +565,12 @@ impl TaskbarManager {
         if self.main_hwnd.0.is_null() || self.device_recovery_timer_armed {
             return;
         }
+        let delay_ms = device_recovery_retry_delay_ms(self.device_recovery_retries);
         unsafe {
             if SetTimer(
                 self.main_hwnd,
                 DEVICE_RECOVERY_RETRY_TIMER_ID,
-                DEVICE_RECOVERY_RETRY_MS,
+                delay_ms,
                 None,
             ) != 0
             {
@@ -555,29 +588,215 @@ impl TaskbarManager {
         self.device_recovery_timer_armed = false;
     }
 
-    pub(super) fn queue_deferred_rebuild(&mut self, invalidate_wallpaper: bool) {
+    pub(super) fn queue_deferred_rebuild_coalesced(
+        &mut self,
+        invalidate_wallpaper: bool,
+        delay_ms: u32,
+    ) {
         self.deferred_rebuild_invalidate_wallpaper |= invalidate_wallpaper;
-        if !self.deferred_rebuild_pending {
-            self.deferred_rebuild_pending = unsafe {
-                PostMessageW(self.main_hwnd, WM_APP_DEFERRED_REBUILD, WPARAM(0), LPARAM(0)).is_ok()
-            };
+        let elapsed_ms = self
+            .deferred_rebuild_first_queued_at
+            .map_or(0, |t| t.elapsed().as_millis() as u64);
+        let eff_delay = plan_deferred_rebuild_delay_ms(
+            delay_ms,
+            self.engine.is_device_lost(),
+            self.bars.is_empty(),
+            elapsed_ms,
+        );
+        if eff_delay == 0 || self.main_hwnd.0.is_null() {
+            if self.deferred_rebuild_timer_armed && !self.main_hwnd.0.is_null() {
+                unsafe {
+                    let _ = KillTimer(self.main_hwnd, DEFERRED_REBUILD_COALESCE_TIMER_ID);
+                }
+            }
+            self.deferred_rebuild_timer_armed = false;
+            self.deferred_rebuild_first_queued_at = None;
+            if !self.deferred_rebuild_pending {
+                self.deferred_rebuild_pending = unsafe {
+                    PostMessageW(self.main_hwnd, WM_APP_DEFERRED_REBUILD, WPARAM(0), LPARAM(0))
+                        .is_ok()
+                };
+            }
+            return;
         }
+        if self.deferred_rebuild_first_queued_at.is_none() {
+            self.deferred_rebuild_first_queued_at = Some(Instant::now());
+        }
+        let armed = unsafe {
+            SetTimer(
+                self.main_hwnd,
+                DEFERRED_REBUILD_COALESCE_TIMER_ID,
+                eff_delay,
+                None,
+            ) != 0
+        };
+        if armed {
+            self.deferred_rebuild_timer_armed = true;
+        } else {
+            self.deferred_rebuild_timer_armed = false;
+            self.deferred_rebuild_first_queued_at = None;
+            if !self.deferred_rebuild_pending {
+                self.deferred_rebuild_pending = unsafe {
+                    PostMessageW(self.main_hwnd, WM_APP_DEFERRED_REBUILD, WPARAM(0), LPARAM(0))
+                        .is_ok()
+                };
+            }
+        }
+    }
+
+    pub(super) fn queue_deferred_rebuild(&mut self, invalidate_wallpaper: bool) {
+        self.queue_deferred_rebuild_coalesced(invalidate_wallpaper, 0);
     }
 
     pub fn run_deferred_rebuild(&mut self) {
         let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
-        if !std::mem::take(&mut self.deferred_rebuild_pending) {
+        if self.deferred_rebuild_timer_armed && !self.main_hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.main_hwnd, DEFERRED_REBUILD_COALESCE_TIMER_ID);
+            }
+        }
+        self.deferred_rebuild_timer_armed = false;
+        self.deferred_rebuild_first_queued_at = None;
+
+        let forced_reconcile = PENDING_TOPOLOGY_RECONCILE.swap(false, Ordering::AcqRel);
+        let forced_dwm = PENDING_DWM_RECOVER.swap(false, Ordering::AcqRel);
+        if !std::mem::take(&mut self.deferred_rebuild_pending) && !forced_reconcile && !forced_dwm {
             return;
         }
-        if std::mem::take(&mut self.deferred_rebuild_invalidate_wallpaper) {
+        let invalidate_wallpaper =
+            std::mem::take(&mut self.deferred_rebuild_invalidate_wallpaper) || forced_dwm;
+        if forced_dwm {
+            crate::render::reset_shared_winrt_compositor();
+            self.invalidate_popup_backdrops();
+        }
+        if invalidate_wallpaper {
             self.invalidate_wallpaper_cache();
         }
         let cfg = self.cfg.clone();
         let prebuilt = self.pending_prebuilt_engine.take();
         let prev_engine_ptr = Arc::as_ptr(&self.engine);
-        let rebuild_ok = self.rebuild_monitors_with_engine(&cfg, prebuilt).is_ok();
-        if rebuild_ok && Arc::as_ptr(&self.engine) != prev_engine_ptr {
+
+        let monitors = crate::native::enumerate_monitors();
+        let filtered: Vec<MonitorDesc> = match cfg.multi_monitor_mode {
+            MultiMonitorMode::PrimaryOnly => monitors.into_iter().filter(|m| m.is_primary).collect(),
+            MultiMonitorMode::AllMonitors => monitors,
+        };
+        let current: Vec<MonitorDesc> = self.bars.iter().map(|b| b.mon.clone()).collect();
+        let all_bars_healthy = !self.bars.is_empty()
+            && self.bars.iter().all(|b| {
+                !b.surface.is_device_lost()
+                    && !b.surface.is_warp
+                    && b.first_frame_presented
+                    && !b.surface.needs_recover_redraw
+                    && unsafe {
+                        IsWindow(b.overlay_hwnd).as_bool() && IsWindow(b.backdrop_hwnd).as_bool()
+                    }
+            });
+
+        let rebuild_ok = match decide_deferred_rebuild_path(
+            prebuilt.is_some(),
+            forced_dwm,
+            self.engine.is_device_lost(),
+            self.engine.is_warp,
+            all_bars_healthy,
+            &filtered,
+            &current,
+        ) {
+            DeferredRebuildPath::LightRefreshInPlace => {
+                let t0 = Instant::now();
+                for (bar, new_mon) in self.bars.iter_mut().zip(filtered.iter()) {
+                    bar.mon = new_mon.clone();
+                    bar.needs_render = true;
+                    bar.backdrop_resample_requested = true;
+                }
+                let t_render = Instant::now();
+                self.render_dirty_bars();
+                let render_ms = t_render.elapsed().as_millis() as u64;
+                let t_show = Instant::now();
+                let bars_active = self.bars_active();
+                let proxy_host_idx = self.tray_host_bar_idx().unwrap_or(0);
+                for idx in 0..self.bars.len() {
+                    let show_bar = bars_active && bar_is_effectively_visible(&self.bars[idx]);
+                    if idx == proxy_host_idx {
+                        if let Some(proxy) = &self.tray_proxy {
+                            proxy.set_visible(show_bar);
+                            if show_bar {
+                                proxy.keep_topmost(true, bar_bottom_visible_hwnd(&self.bars[idx], &cfg));
+                            }
+                        }
+                    }
+                    let anchor = if idx == proxy_host_idx {
+                        self.host_overlay_above_anchor()
+                    } else {
+                        None
+                    };
+                    unsafe {
+                        enforce_bar_z_order(&self.bars[idx], &cfg, show_bar, anchor);
+                    }
+                }
+                if bars_active && cfg.hide_native_taskbar {
+                    enforce_native_taskbar_hidden();
+                }
+                self.sync_host_z_anchor_atomics();
+                let show_ms = t_show.elapsed().as_millis() as u64;
+                crate::native::crash_diag::log_slow_rebuild_event(
+                    "light_in_place",
+                    self.bars.len(),
+                    t0.elapsed().as_millis() as u64,
+                    0,
+                    render_ms,
+                    show_ms,
+                    0,
+                    0,
+                );
+                true
+            }
+            DeferredRebuildPath::RepositionInPlace => {
+                let t0 = Instant::now();
+                let primary_changed = self
+                    .bars
+                    .iter()
+                    .zip(filtered.iter())
+                    .any(|(b, m)| b.mon.is_primary != m.is_primary);
+                for (bar, new_mon) in self.bars.iter_mut().zip(filtered.iter()) {
+                    bar.mon = new_mon.clone();
+                    bar.backdrop_resample_requested = true;
+                }
+                if primary_changed {
+                    self.refresh_entries();
+                }
+                let t_render = Instant::now();
+                self.reposition_bars_in_place_ex(&cfg, false);
+                let render_ms = t_render.elapsed().as_millis() as u64;
+                let t_appbar = Instant::now();
+                if self.bars_active() && cfg.hide_native_taskbar {
+                    self.sync_workarea_for_config(&cfg);
+                    enforce_native_taskbar_hidden();
+                }
+                let appbar_ms = t_appbar.elapsed().as_millis() as u64;
+                self.sync_host_z_anchor_atomics();
+                crate::native::crash_diag::log_slow_rebuild_event(
+                    "reposition_in_place",
+                    self.bars.len(),
+                    t0.elapsed().as_millis() as u64,
+                    0,
+                    render_ms,
+                    0,
+                    appbar_ms,
+                    0,
+                );
+                true
+            }
+            DeferredRebuildPath::FullRebuild => self
+                .rebuild_monitors_with_engine_ex(&cfg, prebuilt, !invalidate_wallpaper)
+                .is_ok(),
+        };
+
+        if rebuild_ok && (Arc::as_ptr(&self.engine) != prev_engine_ptr || forced_dwm) {
             self.pending_cmds.push(BarCommand::DwmCompositionChanged);
+        }
+        if PENDING_TOPOLOGY_RECONCILE.load(Ordering::Acquire) || self.monitors_layout_changed(&cfg) {
+            self.queue_topology_refresh();
         }
         let all_presented = self.all_bars_presented();
         if should_schedule_device_recovery_retry(
@@ -891,6 +1110,42 @@ impl TaskbarManager {
                         self.wake_vsync();
                     }
                 }
+                if lparam.0 != 0 && self.cfg.notif_takeover_enabled && self.cfg.notif_takeover_im_flash {
+                    let target_hwnd = HWND(lparam.0 as *mut _);
+                    let flash_exe = crate::native::window_exe_name(target_hwnd)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let is_im = matches!(
+                        flash_exe.as_str(),
+                        "wechat.exe" | "weixin.exe" | "wxwork.exe" | "feishu.exe" | "lark.exe" | "dingtalk.exe" | "qq.exe"
+                    );
+                    if is_im {
+                        let cooldown_ok = self
+                            .last_im_flash_at
+                            .get(&lparam.0)
+                            .is_none_or(|t| now.saturating_duration_since(*t) >= Duration::from_secs(8));
+                        if cooldown_ok {
+                            self.last_im_flash_at.insert(lparam.0, now);
+                            let mut tbuf = [0u16; 128];
+                            let n = unsafe {
+                                windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(
+                                    target_hwnd,
+                                    &mut tbuf,
+                                )
+                            };
+                            let title = if n > 0 {
+                                String::from_utf16_lossy(&tbuf[..n as usize])
+                            } else {
+                                String::new()
+                            };
+                            self.pending_cmds.push(BarCommand::ImWindowFlashed {
+                                hwnd: lparam.0,
+                                exe_name: flash_exe,
+                                title,
+                            });
+                        }
+                    }
+                }
                 self.render_all();
             } else if code == HSHELL_REDRAW {
                 if !self.app_switch_is_settling() || self.redraw_changed_window_metadata(lparam.0) {
@@ -1142,6 +1397,13 @@ impl TaskbarManager {
                         }
                         self.wake_vsync();
                     }
+                } else if wparam.0 == DEFERRED_REBUILD_COALESCE_TIMER_ID {
+                    unsafe {
+                        let _ = KillTimer(hwnd, DEFERRED_REBUILD_COALESCE_TIMER_ID);
+                    }
+                    self.deferred_rebuild_timer_armed = false;
+                    self.deferred_rebuild_first_queued_at = None;
+                    self.queue_deferred_rebuild(false);
                 } else if wparam.0 == DEVICE_RECOVERY_RETRY_TIMER_ID {
                     unsafe {
                         let _ = KillTimer(hwnd, DEVICE_RECOVERY_RETRY_TIMER_ID);
@@ -1257,39 +1519,37 @@ impl TaskbarManager {
             windows::Win32::UI::WindowsAndMessaging::WM_DEVICECHANGE
                 if hwnd == self.main_hwnd && wparam.0 == DBT_DEVNODES_CHANGED => {
                 // DBT_DEVNODES_CHANGED also arrives when a monitor changes on the same display mode.
+                crate::taskbar::tray::notify_display_transition_grace(800);
                 self.queue_topology_refresh();
                 Some(LRESULT(1))
             }
             WM_DISPLAYCHANGE => {
-                if hwnd != self.main_hwnd {
+                let is_bar_overlay = self.bars.iter().any(|b| b.overlay_hwnd == hwnd);
+                if hwnd != self.main_hwnd && !is_bar_overlay {
                     return Some(LRESULT(0));
                 }
+                crate::taskbar::tray::notify_display_transition_grace(1200);
+                PENDING_TOPOLOGY_RECONCILE.store(true, Ordering::Release);
                 self.reset_window_transition_geometry();
                 self.queue_topology_refresh();
-                let cfg = self.cfg.clone();
                 self.device_recovery_retries = 0;
-                if self.engine.is_device_lost()
-                    || self.engine.is_warp
-                    || self.bars.is_empty()
-                    || self.monitors_layout_changed(&cfg)
-                {
-                    self.queue_deferred_rebuild(true);
-                } else {
-                    self.refresh_in_place_after_system_event();
-                }
+                self.queue_deferred_rebuild_coalesced(false, DEFERRED_REBUILD_COALESCE_MS);
                 Some(LRESULT(0))
             }
             WM_DPICHANGED_MSG => {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
                 let dpi_changed = new_dpi >= 96
-                    && self
-                        .bars
-                        .iter()
-                        .any(|b| b.overlay_hwnd == hwnd && b.mon.dpi != new_dpi);
+                    && (hwnd == self.main_hwnd
+                        || self
+                            .bars
+                            .iter()
+                            .any(|b| (b.overlay_hwnd == hwnd || b.backdrop_hwnd == hwnd) && b.mon.dpi != new_dpi));
                 if dpi_changed {
+                    crate::taskbar::tray::notify_display_transition_grace(1200);
+                    PENDING_TOPOLOGY_RECONCILE.store(true, Ordering::Release);
                     self.reset_window_transition_geometry();
                     self.queue_topology_refresh();
-                    self.queue_deferred_rebuild(true);
+                    self.queue_deferred_rebuild_coalesced(false, DEFERRED_REBUILD_COALESCE_MS);
                 }
                 Some(LRESULT(0))
             }
@@ -1297,17 +1557,10 @@ impl TaskbarManager {
                 if hwnd == self.main_hwnd
                     && (wparam.0 == PBT_APMRESUMEAUTOMATIC_CODE || wparam.0 == PBT_APMRESUMESUSPEND_CODE)
                 {
-                    let cfg = self.cfg.clone();
+                    crate::taskbar::tray::notify_display_transition_grace(1000);
+                    PENDING_TOPOLOGY_RECONCILE.store(true, Ordering::Release);
                     self.device_recovery_retries = 0;
-                    if self.engine.is_device_lost()
-                        || self.engine.is_warp
-                        || self.bars.is_empty()
-                        || self.monitors_layout_changed(&cfg)
-                    {
-                        self.queue_deferred_rebuild(true);
-                    } else {
-                        self.refresh_in_place_after_system_event();
-                    }
+                    self.queue_deferred_rebuild_coalesced(false, DEFERRED_REBUILD_COALESCE_MS);
                     self.pending_cmds.push(BarCommand::SystemResumed);
                 }
                 Some(LRESULT(0))
@@ -1319,17 +1572,10 @@ impl TaskbarManager {
                         WTS_CONSOLE_CONNECT_CODE | WTS_REMOTE_CONNECT_CODE | WTS_SESSION_UNLOCK_CODE
                     )
                 {
-                    let cfg = self.cfg.clone();
+                    crate::taskbar::tray::notify_display_transition_grace(1000);
+                    PENDING_TOPOLOGY_RECONCILE.store(true, Ordering::Release);
                     self.device_recovery_retries = 0;
-                    if self.engine.is_device_lost()
-                        || self.engine.is_warp
-                        || self.bars.is_empty()
-                        || self.monitors_layout_changed(&cfg)
-                    {
-                        self.queue_deferred_rebuild(true);
-                    } else {
-                        self.refresh_in_place_after_system_event();
-                    }
+                    self.queue_deferred_rebuild_coalesced(false, DEFERRED_REBUILD_COALESCE_MS);
                     self.pending_cmds.push(BarCommand::SystemResumed);
                 }
                 Some(LRESULT(0))
@@ -1339,8 +1585,7 @@ impl TaskbarManager {
                     return Some(LRESULT(0));
                 }
                 if msg == WM_SETTINGCHANGE && self.keep_native_preview {
-                    let cfg = self.cfg.clone();
-                    self.reposition_bars_in_place(&cfg);
+                    self.queue_deferred_rebuild(false);
                 }
                 self.pending_cmds.push(BarCommand::ThemeChanged);
                 Some(LRESULT(0))
@@ -1349,7 +1594,9 @@ impl TaskbarManager {
                 if hwnd != self.main_hwnd {
                     return Some(LRESULT(0));
                 }
-                self.recover_after_dwm_composition_changed();
+                PENDING_DWM_RECOVER.store(true, Ordering::Release);
+                PENDING_TOPOLOGY_RECONCILE.store(true, Ordering::Release);
+                self.queue_deferred_rebuild_coalesced(false, DEFERRED_REBUILD_COALESCE_MS);
                 Some(LRESULT(0))
             }
             _ => None,
@@ -1436,6 +1683,7 @@ pub(super) unsafe extern "system" fn overlay_wndproc(
             && !SESSION_END_RESTORED.swap(true, Ordering::SeqCst)
         {
             crate::services::stop_all_service_delivery();
+            crate::services::notif_takeover::emergency_restore_notif_takeover();
             crate::native::restore_native_taskbar_if_taken_over();
         }
         return LRESULT(0);
@@ -1496,6 +1744,30 @@ pub(super) unsafe extern "system" fn overlay_wndproc(
     }
 
     let Some(_guard) = crate::native::compat::try_enter_wndproc_lock(&OVERLAY_LOCK) else {
+        if matches!(
+            msg,
+            WM_DISPLAYCHANGE
+                | WM_DPICHANGED_MSG
+                | windows::Win32::UI::WindowsAndMessaging::WM_DEVICECHANGE
+                | WM_WTSSESSION_CHANGE_MSG
+                | WM_POWERBROADCAST_MSG
+                | WM_DWMCOMPOSITIONCHANGED_MSG
+        ) {
+            crate::taskbar::tray::notify_display_transition_grace(1200);
+            PENDING_TOPOLOGY_RECONCILE.store(true, Ordering::Release);
+            if msg == WM_DWMCOMPOSITIONCHANGED_MSG {
+                PENDING_DWM_RECOVER.store(true, Ordering::Release);
+            }
+            let main_raw = MAIN_OVERLAY_HWND.load(Ordering::Relaxed);
+            if main_raw != 0 {
+                let _ = PostMessageW(
+                    HWND(main_raw as *mut _),
+                    WM_APP_DEFERRED_REBUILD,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
 

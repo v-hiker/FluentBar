@@ -790,6 +790,48 @@ impl StartMenuFlyout {
         anchor: POINT,
         mon: &MonitorDesc,
     ) {
+        self.show_inner(engine, cfg, index, pinned, anchor, mon, true);
+    }
+
+    pub fn show_preview(
+        &mut self,
+        engine: &RenderEngine,
+        cfg: &Config,
+        index: &IndexStore,
+        pinned: &[PinnedApp],
+        anchor: POINT,
+        mon: &MonitorDesc,
+    ) {
+        if self.host.visible {
+            self.last_anchor = anchor;
+            self.last_mon = Some(mon.clone());
+            self.render(engine, cfg, index, pinned);
+            self.present_after_render(engine, cfg, index, pinned, false, false);
+        } else {
+            self.show_inner(engine, cfg, index, pinned, anchor, mon, false);
+        }
+    }
+
+    pub fn sync_preview_default_view(&mut self, default_all_apps: bool) {
+        if default_all_apps {
+            self.pending_scroll_to_all_apps = true;
+        } else {
+            self.pending_scroll_to_all_apps = false;
+            self.scroll_y = 0.0;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_inner(
+        &mut self,
+        engine: &RenderEngine,
+        cfg: &Config,
+        index: &IndexStore,
+        pinned: &[PinnedApp],
+        anchor: POINT,
+        mon: &MonitorDesc,
+        activate: bool,
+    ) {
         self.host.begin_show_round();
         self.end_pin_drag();
         self.fallback_pins.get_mut().take();
@@ -822,7 +864,7 @@ impl StartMenuFlyout {
         self.last_anchor = anchor;
         self.last_mon = Some(mon.clone());
         self.render(engine, cfg, index, pinned);
-        self.present_after_render(engine, cfg, index, pinned, true, cfg.animations_enabled);
+        self.present_after_render(engine, cfg, index, pinned, activate, cfg.animations_enabled);
     }
 
     pub fn warm_backdrop(&mut self, cfg: &Config, mon: &MonitorDesc) {
@@ -979,7 +1021,7 @@ impl StartMenuFlyout {
             self.host.set_size_and_place(w, h, self.last_anchor, mon, true, cfg);
         }
 
-        let pal = ThemePalette::for_flyout(cfg);
+        let pal = self.host.flyout_palette(cfg);
         self.hits.clear();
         self.power_overlay_hits_start = None;
         self.right_hits.clear();
@@ -1034,7 +1076,7 @@ impl StartMenuFlyout {
         let side_pad = start_menu_side_padding(cfg.start_menu_layout, wf);
 
         let compact_y = hf < 280.0;
-        let dark = cfg.is_dark();
+        let dark = self.host.effective_dark(cfg);
         let search_focused = !self.host.visible || self.host.search_has_focus();
         let mut y = if cfg.start_show_search_bar || !self.query.is_empty() || self.host.search_is_composing() {
             let sr_y = if compact_y { 10.0 } else { 24.0 };
@@ -1146,33 +1188,41 @@ impl StartMenuFlyout {
                 let hov = self.hovered == Some(self.hits.len());
                 let sel = si == self.search_selected;
                 if sel {
-                    fill_round_rect(dc, rr.x, rr.y, rr.w, rr.h, 8.0, pal.card_active);
-                    stroke_round_rect(dc, rr.x + 0.5, rr.y + 0.5, rr.w - 1.0, rr.h - 1.0, 8.0, 1.2, pal.accent);
+                    let (bg, bd) = crate::flyouts::ui::selection_surface(&pal, dark, hov);
+                    fill_round_rect(dc, rr.x, rr.y, rr.w, rr.h, crate::flyouts::ui::RADIUS_CONTROL, bg);
+                    stroke_round_rect(dc, rr.x + 0.5, rr.y + 0.5, rr.w - 1.0, rr.h - 1.0, crate::flyouts::ui::RADIUS_CONTROL, 1.0, bd);
                 } else if hov {
-                    fill_round_rect(dc, rr.x, rr.y, rr.w, rr.h, 8.0, pal.card_hover);
-                    stroke_round_rect(dc, rr.x + 0.5, rr.y + 0.5, rr.w - 1.0, rr.h - 1.0, 8.0, 1.0, pal.border);
+                    fill_round_rect(dc, rr.x, rr.y, rr.w, rr.h, crate::flyouts::ui::RADIUS_CONTROL, crate::flyouts::ui::card_fill(&pal, dark, true, false));
+                    stroke_round_rect(dc, rr.x + 0.5, rr.y + 0.5, rr.w - 1.0, rr.h - 1.0, crate::flyouts::ui::RADIUS_CONTROL, 1.0, crate::flyouts::ui::card_border(&pal, dark, true));
                 } else {
-                    fill_round_rect(dc, rr.x, rr.y, rr.w, rr.h, 8.0, pal.card_bg);
+                    fill_round_rect(dc, rr.x, rr.y, rr.w, rr.h, crate::flyouts::ui::RADIUS_CONTROL, pal.card_bg);
                 }
 
-                if let Some(bmp) = self.app_icons.get(&entry.path) {
-                    draw_bitmap(dc, &bmp, D2D_RECT_F { left: rr.x + 10.0, top: rr.y + 9.0, right: rr.x + 38.0, bottom: rr.y + 37.0 });
+                if entry.kind != EntryKind::Setting {
+                    if let Some(bmp) = self.app_icons.get(&entry.path) {
+                        draw_bitmap(dc, &bmp, D2D_RECT_F { left: rr.x + 10.0, top: rr.y + 9.0, right: rr.x + 38.0, bottom: rr.y + 37.0 });
+                    } else {
+                        let g = match entry.kind {
+                            EntryKind::App => "\u{E737}",
+                            EntryKind::Folder => "\u{E8B7}",
+                            EntryKind::File => "\u{E8A5}",
+                            EntryKind::Setting => "\u{E713}",
+                        };
+                        draw_text(dc, g, &engine.fonts.icon_md, rr.x + 8.0, rr.y, 28.0, rr.h, pal.accent);
+                    }
                 } else {
-                    let g = match entry.kind {
-                        EntryKind::App => "\u{E737}",
-                        EntryKind::Folder => "\u{E8B7}",
-                        EntryKind::File => "\u{E8A5}",
-                    };
-                    draw_text(dc, g, &engine.fonts.icon_md, rr.x + 8.0, rr.y, 28.0, rr.h, pal.accent);
+                    draw_text(dc, "\u{E713}", &engine.fonts.icon_md, rr.x + 8.0, rr.y, 28.0, rr.h, pal.accent);
                 }
                 draw_text_clipped(dc, &entry.name, &engine.fonts.body_bold, rr.x + 48.0, rr.y + 5.0, rr.w - 60.0, 19.0, pal.text_primary);
                 draw_text_clipped(dc, &entry.subtitle, &engine.fonts.caption, rr.x + 48.0, rr.y + 24.0, rr.w - 60.0, 16.0, pal.text_secondary);
-                let target = if entry.kind == EntryKind::App {
-                    RightTarget::AllApp(entry.name.clone(), entry.path.clone())
-                } else {
-                    RightTarget::FileOrFolder(entry.name.clone(), entry.path.clone())
-                };
-                self.right_hits.push((rr, target));
+                if entry.kind != EntryKind::Setting {
+                    let target = if entry.kind == EntryKind::App {
+                        RightTarget::AllApp(entry.name.clone(), entry.path.clone())
+                    } else {
+                        RightTarget::FileOrFolder(entry.name.clone(), entry.path.clone())
+                    };
+                    self.right_hits.push((rr, target));
+                }
                 self.hits.push((rr, StartAction::Launch(entry.path.clone())));
                 y += 52.0;
             }
@@ -1195,8 +1245,8 @@ impl StartMenuFlyout {
                     .clamp(68.0, 124.0);
                 let r_back = HitRect::new(wf - side_pad - back_w, y, back_w, 26.0);
                 let hov_back = self.hovered == Some(self.hits.len());
-                fill_round_rect(dc, r_back.x, r_back.y, r_back.w, r_back.h, 6.0, if hov_back { pal.card_hover } else { pal.card_bg });
-                stroke_round_rect(dc, r_back.x + 0.5, r_back.y + 0.5, r_back.w - 1.0, r_back.h - 1.0, 6.0, 1.0, pal.border);
+                fill_round_rect(dc, r_back.x, r_back.y, r_back.w, r_back.h, crate::flyouts::ui::RADIUS_CONTROL, crate::flyouts::ui::card_fill(&pal, dark, hov_back, false));
+                stroke_round_rect(dc, r_back.x + 0.5, r_back.y + 0.5, r_back.w - 1.0, r_back.h - 1.0, crate::flyouts::ui::RADIUS_CONTROL, 1.0, crate::flyouts::ui::card_border(&pal, dark, hov_back));
                 draw_text(dc, "\u{E76B}", &engine.fonts.icon_xs, r_back.x + 8.0, r_back.y, 12.0, r_back.h, pal.text_primary);
                 draw_text(dc, s.start_back_to_pinned, &engine.fonts.caption_bold, r_back.x + 18.0, r_back.y, r_back.w - 24.0, r_back.h, pal.text_primary);
                 if let Some(hit) = body.clip(r_back) { self.hits.push((hit, StartAction::CloseLetterJump)); }
@@ -1547,9 +1597,10 @@ impl StartMenuFlyout {
                     let gh = 78.0;
                     let gx = (self.drag_cur.0 - gw * 0.5).clamp(8.0, wf - gw - 8.0);
                     let gy = (self.drag_cur.1 - gh * 0.5).clamp(8.0, hf - gh - 8.0);
-                    draw_soft_shadow(dc, gx, gy + 2.0, gw, gh, 10.0, 0.25);
-                    fill_round_rect(dc, gx, gy, gw, gh, 10.0, pal.card_active);
-                    stroke_round_rect(dc, gx + 0.5, gy + 0.5, gw - 1.0, gh - 1.0, 10.0, 1.2, pal.accent);
+                    draw_soft_shadow(dc, gx, gy + 2.0, gw, gh, crate::flyouts::ui::RADIUS_CARD, 0.25);
+                    let (drag_bg, drag_bd) = crate::flyouts::ui::selection_surface(&pal, dark, false);
+                    fill_round_rect(dc, gx, gy, gw, gh, crate::flyouts::ui::RADIUS_CARD, drag_bg);
+                    stroke_round_rect(dc, gx + 0.5, gy + 0.5, gw - 1.0, gh - 1.0, crate::flyouts::ui::RADIUS_CARD, 1.0, drag_bd);
                     let ix = gx + (gw - 34.0) * 0.5;
                     if let Some(bmp) = self.app_icons.get(Path::new(&icon_src)) {
                         draw_bitmap(dc, &bmp, D2D_RECT_F { left: ix, top: gy + 10.0, right: ix + 34.0, bottom: gy + 44.0 });
@@ -1565,7 +1616,7 @@ impl StartMenuFlyout {
         }
 
         fill_rect(dc, 0.0, footer_top, wf, footer_h, pal.card_bg);
-        fill_rect(dc, 0.0, footer_top, wf, 1.0, pal.border);
+        fill_rect(dc, 0.0, footer_top, wf, 1.0, pal.border.with_alpha(0.65));
 
         // Left: Real Windows user avatar + %USERNAME% label
         let up = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"));
@@ -1643,8 +1694,8 @@ impl StartMenuFlyout {
             let fr = HitRect::new(qx, btn_y, btn_sz, btn_sz);
             qx -= btn_step;
             let hov = self.hovered == Some(self.hits.len());
+            crate::flyouts::ui::draw_ghost_btn_bg(dc, fr, crate::flyouts::ui::RADIUS_CONTROL, false, hov, false, &pal, dark);
             if hov {
-                fill_round_rect(dc, fr.x, fr.y, fr.w, fr.h, 6.0, pal.card_hover);
                 hovered_tip = Some((tip, fr));
             }
             draw_text(
@@ -1660,17 +1711,16 @@ impl StartMenuFlyout {
             self.hits.push((fr, act));
         }
         let hov_p = self.hovered == Some(self.hits.len()) || self.power_menu_open;
-        if hov_p {
-            fill_round_rect(
-                dc,
-                r_pwr.x,
-                r_pwr.y,
-                r_pwr.w,
-                r_pwr.h,
-                6.0,
-                if self.power_menu_open { pal.card_active } else { pal.card_hover },
-            );
-        }
+        crate::flyouts::ui::draw_ghost_btn_bg(
+            dc,
+            r_pwr,
+            crate::flyouts::ui::RADIUS_CONTROL,
+            self.power_menu_open,
+            hov_p,
+            false,
+            &pal,
+            dark,
+        );
         draw_text(
             dc,
             "\u{E7E8}",
@@ -1679,7 +1729,7 @@ impl StartMenuFlyout {
             r_pwr.y,
             r_pwr.w,
             r_pwr.h,
-            pal.text_primary,
+            if self.power_menu_open { pal.accent_text } else { pal.text_primary },
         );
         self.hits.push((r_pwr, StartAction::TogglePowerMenu));
 

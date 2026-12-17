@@ -164,6 +164,16 @@ pub(crate) fn is_adoptable_top_level_monitor(
                 && rc.top >= mon_bounds.top - 8
                 && rc.bottom <= mon_bounds.top + 140
         }
+        BarEdge::Left => {
+            rc.left <= mon_bounds.left + 12
+                && rc.left >= mon_bounds.left - 8
+                && rc.right <= mon_bounds.left + 160
+        }
+        BarEdge::Right => {
+            rc.right >= mon_bounds.right - 12
+                && rc.right <= mon_bounds.right + 8
+                && rc.left >= mon_bounds.right - 160
+        }
     }
 }
 
@@ -397,7 +407,16 @@ impl DockedArgus {
             let y = child_top - proxy.top - local.1;
             let holder_width = (proxy.right - proxy.left).max(child.right - holder.left);
             let holder_height = (proxy.bottom - proxy.top).max(child.bottom - holder.top);
-            SetWindowPos(self.holder, HWND_TOP, x, y, holder_width, holder_height, SWP_NOACTIVATE).is_ok()
+            SetWindowPos(
+                self.holder,
+                HWND_TOP,
+                x,
+                y,
+                holder_width,
+                holder_height,
+                SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            )
+            .is_ok()
         }
     }
 }
@@ -1076,7 +1095,7 @@ impl PluginHostManager {
                             0,
                             0,
                             0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                         );
                     }
                 }

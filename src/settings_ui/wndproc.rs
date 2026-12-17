@@ -365,9 +365,15 @@ pub(super) unsafe extern "system" fn settings_wndproc(
             } else if wparam.0 == TIMER_FLASH {
                 let _ = KillTimer(hwnd, TIMER_FLASH);
                 cb(tag, SettingsEv::FlashExpired);
+            } else if wparam.0 == TIMER_UNDO_TOAST {
+                let _ = KillTimer(hwnd, TIMER_UNDO_TOAST);
+                cb(tag, SettingsEv::UndoToastExpired);
             } else if wparam.0 == TIMER_WALLPAPER_RETRY {
                 let _ = KillTimer(hwnd, TIMER_WALLPAPER_RETRY);
                 cb(tag, SettingsEv::WallpaperRetry);
+            } else if wparam.0 == TIMER_AUTOSAVE {
+                let _ = KillTimer(hwnd, TIMER_AUTOSAVE);
+                cb(tag, SettingsEv::AutoSaveTick);
             } else if wparam.0 == managers::COMPONENT_TIMER {
                 cb(tag, SettingsEv::RefreshComponents);
             }
@@ -461,6 +467,10 @@ pub(super) unsafe extern "system" fn settings_wndproc(
         }
         x if x == WM_APP_UPDATE_READY => {
             cb(tag, SettingsEv::UpdateStatusReady);
+            LRESULT(0)
+        }
+        x if x == WM_APP_IME_RESTART_READY => {
+            cb(tag, SettingsEv::ImeRestartReady);
             LRESULT(0)
         }
         WM_SYSKEYDOWN => {

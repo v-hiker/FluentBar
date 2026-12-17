@@ -33,9 +33,24 @@ impl TaskbarManager {
         }
 
         let pinned = scan_pinned_apps(&cfg.pinned_order);
-        let live_windows = enumerate_live_windows(&HashSet::new());
+        let mut live_windows = enumerate_live_windows(&HashSet::new());
+        let mut window_order_seq = HashMap::new();
+        let mut next_window_order_seq = 0u64;
+        let mut window_mru_seq = HashMap::new();
+        let mut next_window_mru_seq = 0u64;
+        stabilize_live_window_order(
+            &mut live_windows,
+            &mut window_order_seq,
+            &mut next_window_order_seq,
+            &mut window_mru_seq,
+            &mut next_window_mru_seq,
+        );
         let native_app_order = NativeAppOrder::default();
         let native_order_refresh = native_order::request();
+        let initial_remote_compat = Config::resolve_remote_compat_active(
+            cfg.remote_compat_mode,
+            crate::native::is_remote_control_session_active(),
+        );
         let win_anim = WindowAnimator::new(Arc::clone(&engine));
 
         let mut mgr = Box::new(Self {
@@ -51,6 +66,11 @@ impl TaskbarManager {
             native_order_requested_at: Instant::now(),
             native_order_dirty: false,
             live_windows,
+            window_order_seq,
+            next_window_order_seq,
+            window_mru_seq,
+            next_window_mru_seq,
+            multi_window_cycle_state: None,
             flashing: HashMap::new(),
             app_attention: AttentionPulses::default(),
             tray_attention: AttentionPulses::default(),
@@ -107,10 +127,16 @@ impl TaskbarManager {
             last_host_anchor_check_at: Instant::now(),
             last_fg_exe_check_at: Instant::now(),
             last_native_enforce_check_at: Instant::now(),
+            last_occupancy_check_at: Instant::now(),
+            last_remote_check_at: Instant::now(),
+            remote_compat_active: initial_remote_compat,
+            last_any_fullscreen_hidden: false,
             cached_fg_exe: HashMap::new(),
             last_sys_state: sys_state.into(),
             deferred_rebuild_pending: false,
             deferred_rebuild_invalidate_wallpaper: false,
+            deferred_rebuild_timer_armed: false,
+            deferred_rebuild_first_queued_at: None,
             device_recovery_retries: 0,
             device_recovery_timer_armed: false,
             pending_prebuilt_engine: None,
@@ -144,6 +170,7 @@ impl TaskbarManager {
             window_list_refresh_queued: false,
             last_app_switch_at: None,
             last_clock_second_key: (0, 0, 0, 0, 0, 99),
+            last_im_flash_at: HashMap::new(),
             cfg: cfg.clone(),
         });
 
@@ -264,6 +291,10 @@ impl TaskbarManager {
         self.cfg.hide_native_taskbar || self.keep_native_preview
     }
 
+    pub fn any_fullscreen_hidden(&self) -> bool {
+        self.bars.iter().any(|b| b.hidden_for_fullscreen)
+    }
+
     pub fn control_anchor_on_monitor(&self, mon: &MonitorDesc, kind: BarControlKind) -> POINT {
         let bar = self
             .bars
@@ -273,11 +304,6 @@ impl TaskbarManager {
             .or_else(|| self.bars.first());
         if let Some(bar) = bar {
             let sc = bar.scale.max(1.0);
-            let bar_edge_y = if self.cfg.bar_edge == BarEdge::Top {
-                bar.bar_y + bar.bar_h
-            } else {
-                bar.bar_y
-            };
             let mut rect = bar.control_rect(kind);
             if rect.w <= 0.0 {
                 rect = match kind {
@@ -286,12 +312,58 @@ impl TaskbarManager {
                     _ => rect,
                 };
             }
+            if self.cfg.bar_edge.is_vertical() {
+                let bar_edge_x = if self.cfg.bar_edge == BarEdge::Left {
+                    bar.bar_x + bar.bar_w
+                } else {
+                    bar.bar_x
+                };
+                if rect.w > 0.0 {
+                    return POINT {
+                        x: bar_edge_x,
+                        y: bar.ov_y + ((rect.y + rect.h * 0.5) * sc).round() as i32,
+                    };
+                }
+                return POINT {
+                    x: bar_edge_x,
+                    y: match kind {
+                        BarControlKind::QuickSettings
+                        | BarControlKind::Clock
+                        | BarControlKind::Notifications => bar.bar_y + bar.bar_h,
+                        _ => bar.bar_y + (28.0 * sc).round() as i32,
+                    },
+                };
+            }
+            let bar_edge_y = if self.cfg.bar_edge == BarEdge::Top {
+                bar.bar_y + bar.bar_h
+            } else {
+                bar.bar_y
+            };
             if rect.w > 0.0 {
                 return POINT {
                     x: bar.ov_x + ((rect.x + rect.w * 0.5) * sc).round() as i32,
                     y: bar_edge_y,
                 };
             }
+        }
+        if self.cfg.bar_edge.is_vertical() {
+            let wa = mon.work_area();
+            let ax = if self.cfg.bar_edge == BarEdge::Left {
+                mon.bounds.left + self.cfg.bar_height
+            } else {
+                mon.bounds.right - self.cfg.bar_height
+            };
+            let ay = match kind {
+                BarControlKind::QuickSettings | BarControlKind::Clock | BarControlKind::Notifications => {
+                    mon.bounds.bottom - 24
+                }
+                _ => match self.cfg.icon_align {
+                    IconAlign::Left => wa.top + 26,
+                    IconAlign::Right => (mon.bounds.bottom - 260).max(wa.top + 26),
+                    IconAlign::Center => (mon.bounds.top + mon.bounds.bottom) / 2,
+                },
+            };
+            return POINT { x: ax, y: ay };
         }
         let ay = if self.cfg.bar_edge == BarEdge::Top {
             mon.bounds.top + self.cfg.bar_height
@@ -396,7 +468,8 @@ impl TaskbarManager {
         });
         let desired = compute_interact_timer_ms(
             active_interaction,
-            self.cfg.auto_hide,
+            self.cfg.is_auto_hide_active()
+                || self.cfg.maximized_bar_style != MaximizedBarStyle::Keep,
             self.pending_workarea_refit_at.is_some(),
             pending_fs_confirm,
             self.native_hide_enforce_until.is_some(),
@@ -606,7 +679,8 @@ impl TaskbarManager {
             }
             self.cfg.hide_native_taskbar = false;
             if !self.bars_active() {
-                for b in &self.bars {
+                for b in &mut self.bars {
+                    b.fullscreen_seam.hide();
                     unsafe {
                         enforce_bar_z_order(b, &self.cfg, false, None);
                     }
@@ -661,7 +735,7 @@ impl TaskbarManager {
             self.bars[idx].fullscreen_detected_since = None;
             self.bars[idx].pre_hidden_for_fullscreen_until = None;
             self.bars[idx].hidden_for_fullscreen = hide_fs;
-            let vis = !hide_fs && !self.cfg.auto_hide;
+            let vis = !hide_fs && !self.cfg.is_auto_hide_active();
             unsafe {
                 enforce_bar_z_order(&self.bars[idx], &self.cfg, vis, None);
             }
@@ -671,11 +745,16 @@ impl TaskbarManager {
         }
 
         let preserve_native = self.bars.first().is_some_and(|b0| {
+            let thickness = if self.cfg.bar_edge.is_vertical() {
+                b0.bar_w
+            } else {
+                b0.bar_h
+            };
             should_preserve_native_workarea(
                 self.cfg.bar_style,
-                self.cfg.auto_hide,
+                self.cfg.is_auto_hide_active(),
                 self.cfg.bar_edge,
-                b0.bar_h,
+                thickness,
             )
         });
 
@@ -693,7 +772,10 @@ impl TaskbarManager {
         }
 
         // Step B: Register persistent AppBar ONLY when not preserving Explorer's matching 48px band.
-        if !preserve_native && self.cfg.bar_style == BarStyle::Windows11 && !self.cfg.auto_hide {
+        if !preserve_native
+            && self.cfg.bar_style == BarStyle::Windows11
+            && !self.cfg.is_auto_hide_active()
+        {
             if let Some(b0) = self.bars.first() {
                 let registered_appbar = register_appbar(
                     self.main_hwnd,
@@ -794,7 +876,7 @@ impl TaskbarManager {
             self.bars[idx].fullscreen_detected_since = None;
             self.bars[idx].pre_hidden_for_fullscreen_until = None;
             self.bars[idx].hidden_for_fullscreen = hide_fs;
-            if !self.cfg.auto_hide {
+            if !self.cfg.is_auto_hide_active() {
                 self.bars[idx].auto_hidden = false;
                 self.bars[idx].auto_hide_hover_since = None;
                 self.bars[idx].auto_hide_leave_since = None;
@@ -856,7 +938,7 @@ impl TaskbarManager {
             self.bars[idx].fullscreen_detected_since = None;
             self.bars[idx].pre_hidden_for_fullscreen_until = None;
             self.bars[idx].hidden_for_fullscreen = hide_fs;
-            let vis = !hide_fs && !handoff_cfg.auto_hide;
+            let vis = !hide_fs && !handoff_cfg.is_auto_hide_active();
             unsafe {
                 enforce_bar_z_order(&self.bars[idx], &handoff_cfg, vis, None);
             }
@@ -875,7 +957,21 @@ impl TaskbarManager {
         cfg: &Config,
         prebuilt_engine: Option<RenderEngine>,
     ) -> windows::core::Result<()> {
+        self.rebuild_monitors_with_engine_ex(cfg, prebuilt_engine, true)
+    }
+
+    pub(super) fn rebuild_monitors_with_engine_ex(
+        &mut self,
+        cfg: &Config,
+        prebuilt_engine: Option<RenderEngine>,
+        preserve_wallpaper: bool,
+    ) -> windows::core::Result<()> {
+        let t_total = Instant::now();
         let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
+        let _diag = crate::native::crash_diag::enter_diag_op(
+            crate::native::crash_diag::DiagOp::RebuildMonitors,
+            self.bars.len() as u64,
+        );
         struct HwndGuard(HWND);
         impl Drop for HwndGuard {
             fn drop(&mut self) {
@@ -988,7 +1084,7 @@ impl TaskbarManager {
                     None,
                 )?;
                 let mut bd_guard = HwndGuard(backdrop_hwnd);
-                let use_blur_bd = bar_needs_backdrop_host(cfg);
+                let use_blur_bd = !self.remote_compat_active && bar_needs_backdrop_host(cfg);
                 let mut rounded_backdrop = None;
                 if use_blur_bd {
                     let r_px = if cfg.bar_style == BarStyle::FloatingDock {
@@ -1059,8 +1155,13 @@ impl TaskbarManager {
                 if idx == 0
                     && cfg.hide_native_taskbar
                     && cfg.bar_style == BarStyle::Windows11
-                    && !cfg.auto_hide
-                    && !should_preserve_native_workarea(cfg.bar_style, cfg.auto_hide, cfg.bar_edge, geom.bar_h)
+                    && !cfg.is_auto_hide_active()
+                    && !should_preserve_native_workarea(
+                        cfg.bar_style,
+                        cfg.is_auto_hide_active(),
+                        cfg.bar_edge,
+                        if cfg.bar_edge.is_vertical() { geom.bar_w } else { geom.bar_h },
+                    )
                 {
                     pending_appbar = Some((
                         self.main_hwnd,
@@ -1077,6 +1178,31 @@ impl TaskbarManager {
                 ov_guard.0 = HWND::default();
                 bd_guard.0 = HWND::default();
                 let prev_bar = self.bars.iter().find(|b| b.mon.handle == mon.handle);
+                let wall_src = prev_bar
+                    .or_else(|| self.bars.iter().find(|b| b.mon.device_name == mon.device_name))
+                    .or_else(|| {
+                        self.bars
+                            .iter()
+                            .find(|b| b.mon.is_primary == mon.is_primary)
+                    })
+                    .or_else(|| self.bars.first());
+                let inherited_wall_luma = if preserve_wallpaper {
+                    wall_src.and_then(|b| b.wallpaper_luma.clone())
+                } else {
+                    None
+                };
+                let inherited_live_luma = if preserve_wallpaper {
+                    wall_src.and_then(|b| b.live_backdrop_luma.clone())
+                } else {
+                    None
+                };
+                let inherited_seg_dark = if preserve_wallpaper {
+                    wall_src.map_or([cfg.is_dark(); crate::render::LIVE_BAR_LUMA_COLS], |b| {
+                        b.segment_dark_backdrop
+                    })
+                } else {
+                    [cfg.is_dark(); crate::render::LIVE_BAR_LUMA_COLS]
+                };
                 let preserved_fs_hwnd = prev_bar.and_then(|b| b.last_fullscreen_hwnd);
                 let preserved_fs_summoned = prev_bar.and_then(|b| b.fullscreen_summoned_for);
                 let preserved_fs_since = prev_bar.and_then(|b| b.fullscreen_detected_since);
@@ -1088,7 +1214,8 @@ impl TaskbarManager {
                 {
                     preserved_fs = true;
                 }
-                let preserved_auto_hidden = cfg.auto_hide && prev_bar.is_some_and(|b| b.auto_hidden);
+                let preserved_auto_hidden =
+                    cfg.is_auto_hide_active() && prev_bar.is_some_and(|b| b.auto_hidden);
                 let mut auto_hide_slide = Spring::new(if preserved_auto_hidden { 1.0 } else { 0.0 }, 0.14, 0.02);
                 auto_hide_slide.snap(if preserved_auto_hidden { 1.0 } else { 0.0 });
                 let mut bar = BarViewState {
@@ -1096,9 +1223,9 @@ impl TaskbarManager {
                     backdrop_hwnd,
                     rounded_backdrop,
                     mica_wallpaper: None,
-                    wallpaper_luma: None,
-                    live_backdrop_luma: None,
-                    segment_dark_backdrop: [cfg.is_dark(); crate::render::LIVE_BAR_LUMA_COLS],
+                    wallpaper_luma: inherited_wall_luma,
+                    live_backdrop_luma: inherited_live_luma,
+                    segment_dark_backdrop: inherited_seg_dark,
                     last_drawn_tint: (if cfg.is_dark() { 0.1 } else { 0.95 }, 0.05),
                     last_backdrop_sample_at: None,
                     backdrop_resample_requested: true,
@@ -1120,6 +1247,7 @@ impl TaskbarManager {
                     cursor_local: None,
                     mouse_leave_tracked: false,
                     thumb_click_suppressed: None,
+                    thumb_open_on_lbutton_down: None,
                     hovered_slot: None,
                     pressed_slot: None,
                     hovered_control: None,
@@ -1170,13 +1298,19 @@ impl TaskbarManager {
                     fullscreen_summoned_for: preserved_fs_summoned,
                     fullscreen_detected_since: preserved_fs_since,
                     pre_hidden_for_fullscreen_until: None,
+                    fullscreen_seam: FullscreenSeamCover::default(),
                     auto_hidden: preserved_auto_hidden,
                     auto_hide_hover_since: None,
                     auto_hide_leave_since: None,
                     auto_hide_slide,
                     auto_hiding_out: preserved_auto_hidden,
+                    backdrop_slide_dx_px: 0,
                     backdrop_slide_dy_px: 0,
                     cached_fs_active: false,
+                    window_overlaps_bar: prev_bar.is_some_and(|b| b.window_overlaps_bar),
+                    has_maximized_window: prev_bar.is_some_and(|b| b.has_maximized_window),
+                    dynamic_maximized_snapped: false,
+                    remote_compat_active: self.remote_compat_active,
                     layout_bounds: geom.layout_bounds,
                     start_rect: HitRect::new(0.0, 0.0, 0.0, 0.0),
                     search_rect: HitRect::new(0.0, 0.0, 0.0, 0.0),
@@ -1227,21 +1361,18 @@ impl TaskbarManager {
         }
 
         // All new monitor surfaces succeeded; render first frame BEFORE showing new bars or tearing
-        // down old bars so transitions never expose a black unrendered frame or empty taskbar gap.
+        // down old bars, and defer blocking cross-process AppBar sync until after new bars present.
+        let build_ms = t_total.elapsed().as_millis() as u64;
         self.cfg = cfg.clone();
         self.dock_auto_w_log.clear();
         let old_bars = std::mem::take(&mut self.bars);
         self.bars = std::mem::take(&mut new_bars.0);
-        if let Some((appbar_hwnd, edge, rc)) = pending_appbar {
-            register_appbar(appbar_hwnd, edge, rc);
-        } else {
-            let _ = unregister_appbar();
-        }
-        self.render_all();
-        unsafe {
-            let _ = DwmFlush();
-        }
 
+        let t_render = Instant::now();
+        self.render_all();
+        let render_ms = t_render.elapsed().as_millis() as u64;
+
+        let t_show = Instant::now();
         self.last_proxy_geom = None;
         self.last_proxy_placement = None;
         self.last_proxy_icon_rects.clear();
@@ -1272,7 +1403,8 @@ impl TaskbarManager {
                 self.plugins.keep_above_bar();
             }
         } else {
-            for b in &self.bars {
+            for b in &mut self.bars {
+                b.fullscreen_seam.hide();
                 unsafe {
                     enforce_bar_z_order(b, cfg, false, None);
                 }
@@ -1281,18 +1413,43 @@ impl TaskbarManager {
         if bars_active && cfg.hide_native_taskbar {
             enforce_native_taskbar_hidden();
         }
-        unsafe {
-            let _ = DwmFlush();
-        }
-        for b in old_bars {
-            let (ov, bd) = (b.overlay_hwnd, b.backdrop_hwnd);
-            drop(b);
+        let show_ms = t_show.elapsed().as_millis() as u64;
+
+        let t_teardown = Instant::now();
+        if !old_bars.is_empty() {
             unsafe {
-                let _ = DestroyWindow(ov);
-                let _ = DestroyWindow(bd);
+                let _ = DwmFlush();
+            }
+            for b in old_bars {
+                let (ov, bd) = (b.overlay_hwnd, b.backdrop_hwnd);
+                drop(b);
+                unsafe {
+                    let _ = DestroyWindow(ov);
+                    let _ = DestroyWindow(bd);
+                }
             }
         }
+        let teardown_ms = t_teardown.elapsed().as_millis() as u64;
+
+        let t_appbar = Instant::now();
+        if let Some((appbar_hwnd, edge, rc)) = pending_appbar {
+            register_appbar(appbar_hwnd, edge, rc);
+        } else {
+            let _ = unregister_appbar();
+        }
+        let appbar_ms = t_appbar.elapsed().as_millis() as u64;
+
         self.sync_host_z_anchor_atomics();
+        crate::native::crash_diag::log_slow_rebuild_event(
+            "full_rebuild",
+            self.bars.len(),
+            t_total.elapsed().as_millis() as u64,
+            build_ms,
+            render_ms,
+            show_ms,
+            appbar_ms,
+            teardown_ms,
+        );
         Ok(())
     }
 
@@ -1314,6 +1471,7 @@ impl TaskbarManager {
                 self.keep_native_preview,
             );
             bar.layout_bounds = geom.layout_bounds;
+            let scale_changed = (geom.scale - bar.scale).abs() > 0.001;
             let geom_changed = geom.bar_x != bar.bar_x
                 || geom.bar_y != bar.bar_y
                 || geom.bar_w != bar.bar_w
@@ -1321,11 +1479,13 @@ impl TaskbarManager {
                 || geom.ov_x != bar.ov_x
                 || geom.ov_y != bar.ov_y
                 || geom.ov_w != bar.ov_w
-                || geom.ov_h != bar.ov_h;
+                || geom.ov_h != bar.ov_h
+                || scale_changed;
 
             if geom_changed {
                 geom_changed_any = true;
                 bar.dock_surface_cache.invalidate();
+                bar.backdrop_slide_dx_px = 0;
                 bar.backdrop_slide_dy_px = 0;
                 bar.bar_x = geom.bar_x;
                 bar.bar_y = geom.bar_y;
@@ -1336,6 +1496,9 @@ impl TaskbarManager {
                 bar.ov_w = geom.ov_w;
                 bar.ov_h = geom.ov_h;
                 bar.scale = geom.scale;
+                if scale_changed {
+                    bar.cached_clock_key = (0, 0, 0, 0, 0, 99);
+                }
                 let _ = bar.surface.resize(geom.ov_w, geom.ov_h);
                 bar.overlay_rgn_rects = None;
                 bar.overlay_rgn_hover_envelope = false;
@@ -1369,11 +1532,11 @@ impl TaskbarManager {
 
             let was_bd_vis = unsafe { IsWindowVisible(bar.backdrop_hwnd).as_bool() };
             sync_bar_backdrop(bar, &geom, cfg);
-            if geom_changed && cfg.auto_hide && !bar.auto_hidden && !bar.hidden_for_fullscreen {
+            if geom_changed && cfg.is_auto_hide_active() && !bar.auto_hidden && !bar.hidden_for_fullscreen {
                 sync_bar_auto_hide_transform(bar, cfg, true);
             }
             let bar_vis = bars_active && bar_is_effectively_visible(bar);
-            let want_bd_vis = bar_vis && bar_needs_backdrop_host(cfg) && bar.rounded_backdrop.is_some();
+            let want_bd_vis = bar_vis && bar_needs_backdrop_host_for_bar(bar, cfg) && bar.rounded_backdrop.is_some();
             if was_bd_vis != want_bd_vis {
                 bd_toggled.push(idx);
             }
@@ -1459,6 +1622,9 @@ impl TaskbarManager {
         if self.cfg.disabled_taskbar_components != cfg.disabled_taskbar_components {
             self.plugins.set_disabled(&cfg.disabled_taskbar_components);
         }
+        if self.cfg.taskbar_multi_window_click != cfg.taskbar_multi_window_click {
+            self.multi_window_cycle_state = None;
+        }
         for bar in &mut self.bars {
             bar.dock_surface_cache.invalidate();
         }
@@ -1497,7 +1663,7 @@ impl TaskbarManager {
                 let was_bd_vis = unsafe { IsWindowVisible(bar.backdrop_hwnd).as_bool() };
                 sync_bar_backdrop(bar, &geom, cfg);
                 let bar_vis = bars_active && bar_is_effectively_visible(bar);
-                let want_bd = bar_vis && bar_needs_backdrop_host(cfg) && bar.rounded_backdrop.is_some();
+                let want_bd = bar_vis && bar_needs_backdrop_host_for_bar(bar, cfg) && bar.rounded_backdrop.is_some();
                 if want_bd != was_bd_vis {
                     z_toggle_bars.push((idx, bar_vis));
                 }
@@ -1531,10 +1697,13 @@ impl TaskbarManager {
             self.sync_interact_timer();
             return;
         }
-        let prev_auto_hide = self.cfg.auto_hide;
+        let prev_auto_hide = self.cfg.is_auto_hide_active();
+        let prev_auto_hide_mode = self.cfg.effective_auto_hide_mode();
         let prev_bar_style = self.cfg.bar_style;
         let prev_bar_edge = self.cfg.bar_edge;
         let prev_bar_height = self.cfg.bar_height;
+        let prev_remote_compat_mode = self.cfg.remote_compat_mode;
+        let prev_maximized_bar_style = self.cfg.maximized_bar_style;
 
         let prev_theme_mode = self.cfg.theme_mode;
         let prev_material = self.cfg.material;
@@ -1601,10 +1770,20 @@ impl TaskbarManager {
         }
         let zoom_changed = cfg.magnification_enabled != self.cfg.magnification_enabled
             || cfg.secondary_magnification_enabled != self.cfg.secondary_magnification_enabled;
+        let alert_style_changed = cfg.taskbar_alert_style != self.cfg.taskbar_alert_style;
+        let attention_effect_changed =
+            prev_app_attention != next_app_attention || prev_tray_attention != next_tray_attention;
         let tray_blink_mode_changed = prev_tray_synthetic != next_tray_synthetic;
         self.cfg = cfg.clone();
+        if alert_style_changed {
+            if let Some(p) = self.app_overflow.as_mut() {
+                p.refresh_theme_if_visible(cfg);
+            }
+        }
         if tray_blink_mode_changed {
             self.sync_tray_blink_replacement();
+            self.render_all();
+        } else if alert_style_changed || attention_effect_changed {
             self.render_all();
         }
         if zoom_changed {
@@ -1712,17 +1891,20 @@ impl TaskbarManager {
             0
         };
         if !self.bars_active() {
-            for b in &self.bars {
+            for b in &mut self.bars {
+                b.fullscreen_seam.hide();
                 unsafe {
                     enforce_bar_z_order(b, cfg, false, None);
                 }
             }
-        } else if !cfg.auto_hide {
+        } else if !cfg.is_auto_hide_active() {
             let proxy_host_idx = self.tray_host_bar_idx().unwrap_or(0);
             for b_idx in 0..self.bars.len() {
                 let was_hidden = self.bars[b_idx].auto_hidden;
                 let slide_off = self.bars[b_idx].auto_hide_slide.value.abs() > 0.001
-                    || self.bars[b_idx].auto_hiding_out || self.bars[b_idx].backdrop_slide_dy_px != 0;
+                    || self.bars[b_idx].auto_hiding_out
+                    || self.bars[b_idx].backdrop_slide_dx_px != 0
+                    || self.bars[b_idx].backdrop_slide_dy_px != 0;
                 let b = &mut self.bars[b_idx];
                 b.auto_hidden = false;
                 b.auto_hide_hover_since = None;
@@ -1774,27 +1956,200 @@ impl TaskbarManager {
         if !cfg.hide_native_taskbar {
             let _ = unregister_appbar();
             self.pending_workarea_refit_at = None;
-        } else if cfg.auto_hide != prev_auto_hide
+        } else if cfg.is_auto_hide_active() != prev_auto_hide
+            || cfg.effective_auto_hide_mode() != prev_auto_hide_mode
             || cfg.bar_style != prev_bar_style
             || cfg.bar_edge != prev_bar_edge
             || cfg.bar_height != prev_bar_height
         {
             self.sync_workarea_for_config(cfg);
             let preserve_native = self.bars.first().is_some_and(|b0| {
-                should_preserve_native_workarea(cfg.bar_style, cfg.auto_hide, cfg.bar_edge, b0.bar_h)
+                let thickness = if cfg.bar_edge.is_vertical() { b0.bar_w } else { b0.bar_h };
+                should_preserve_native_workarea(
+                    cfg.bar_style,
+                    cfg.is_auto_hide_active(),
+                    cfg.bar_edge,
+                    thickness,
+                )
             });
             if !preserve_native
-                && (cfg.auto_hide != prev_auto_hide
+                && (cfg.is_auto_hide_active() != prev_auto_hide
+                    || cfg.effective_auto_hide_mode() != prev_auto_hide_mode
                     || cfg.bar_style != prev_bar_style
-                    || (cfg.bar_height != prev_bar_height && cfg.bar_style == BarStyle::Windows11 && !cfg.auto_hide))
+                    || (cfg.bar_height != prev_bar_height
+                        && cfg.bar_style == BarStyle::Windows11
+                        && !cfg.is_auto_hide_active()))
             {
                 self.pending_workarea_refit_at = Some(Instant::now() + Duration::from_millis(250));
             }
+        }
+        if cfg.remote_compat_mode != prev_remote_compat_mode {
+            let _ = self.sync_remote_compat_state(true);
+            self.render_dirty_bars();
+        }
+        if cfg.maximized_bar_style != prev_maximized_bar_style {
+            for idx in 0..self.bars.len() {
+                let want_snap = cfg.maximized_bar_style == MaximizedBarStyle::SnapToEdge
+                    && cfg.bar_style == BarStyle::FloatingDock
+                    && self.bars[idx].has_maximized_window;
+                if self.bars[idx].dynamic_maximized_snapped != want_snap {
+                    self.bars[idx].dynamic_maximized_snapped = want_snap;
+                    self.apply_single_bar_dynamic_style(idx);
+                } else {
+                    self.bars[idx].dock_surface_cache.invalidate();
+                    self.bars[idx].needs_render = true;
+                }
+            }
+            self.render_dirty_bars();
         }
         if clock_changed {
             self.schedule_next_clock_timer();
         }
         self.sync_interact_timer();
+    }
+
+    pub fn refresh_remote_compat_now(&mut self) {
+        if self.sync_remote_compat_state(true) && !self.is_animating {
+            self.render_dirty_bars();
+        }
+    }
+
+    pub(super) fn sync_remote_compat_state(&mut self, force: bool) -> bool {
+        let now = Instant::now();
+        if !force && now.duration_since(self.last_remote_check_at) < Duration::from_secs(3) {
+            return false;
+        }
+        self.last_remote_check_at = now;
+        let detected = match self.cfg.remote_compat_mode {
+            crate::config::RemoteCompatMode::Auto => {
+                crate::native::is_remote_control_session_active()
+            }
+            _ => false,
+        };
+        let next = Config::resolve_remote_compat_active(self.cfg.remote_compat_mode, detected);
+        if next == self.remote_compat_active {
+            return false;
+        }
+        self.remote_compat_active = next;
+        let bars_active = self.bars_active();
+        let proxy_host_idx = self.tray_host_bar_idx().unwrap_or(0);
+        let host_above_anchor = self.host_overlay_above_anchor();
+        for idx in 0..self.bars.len() {
+            let bar = &mut self.bars[idx];
+            bar.remote_compat_active = next;
+            bar.dock_surface_cache.invalidate();
+            bar.needs_render = true;
+            let geom = BarGeom {
+                layout_bounds: bar.layout_bounds,
+                bar_x: bar.bar_x,
+                bar_y: bar.bar_y,
+                bar_w: bar.bar_w,
+                bar_h: bar.bar_h,
+                ov_x: bar.ov_x,
+                ov_y: bar.ov_y,
+                ov_w: bar.ov_w,
+                ov_h: bar.ov_h,
+                scale: bar.scale,
+            };
+            sync_bar_backdrop(bar, &geom, &self.cfg);
+            let bar_vis = bars_active && bar_is_effectively_visible(bar);
+            let above_anchor = if idx == proxy_host_idx {
+                host_above_anchor
+            } else {
+                None
+            };
+            unsafe {
+                enforce_bar_z_order(bar, &self.cfg, bar_vis, above_anchor);
+            }
+        }
+        true
+    }
+
+    pub(super) fn apply_single_bar_dynamic_style(&mut self, idx: usize) {
+        if idx >= self.bars.len() {
+            return;
+        }
+        let bars_active = self.bars_active();
+        let proxy_host_idx = self.tray_host_bar_idx().unwrap_or(0);
+        let host_above_anchor = self.host_overlay_above_anchor();
+        let auto_w_entry = self.dock_auto_w_log.get(&idx).copied();
+        let (geom_changed, vis) = {
+            let bar = &mut self.bars[idx];
+            let mut eff_cfg = self.cfg.clone();
+            eff_cfg.bar_style = effective_bar_style_for_bar(bar, &self.cfg);
+            let auto_w = if eff_cfg.bar_style == BarStyle::FloatingDock {
+                auto_w_entry
+            } else {
+                None
+            };
+            let geom = compute_bar_geometry(&bar.mon, &eff_cfg, auto_w, self.keep_native_preview);
+            bar.layout_bounds = geom.layout_bounds;
+            let geom_changed = geom.bar_x != bar.bar_x
+                || geom.bar_y != bar.bar_y
+                || geom.bar_w != bar.bar_w
+                || geom.bar_h != bar.bar_h
+                || geom.ov_x != bar.ov_x
+                || geom.ov_y != bar.ov_y
+                || geom.ov_w != bar.ov_w
+                || geom.ov_h != bar.ov_h;
+            bar.dock_surface_cache.invalidate();
+            bar.needs_render = true;
+            if geom_changed {
+                bar.bar_x = geom.bar_x;
+                bar.bar_y = geom.bar_y;
+                bar.bar_w = geom.bar_w;
+                bar.bar_h = geom.bar_h;
+                bar.ov_x = geom.ov_x;
+                bar.ov_y = geom.ov_y;
+                bar.ov_w = geom.ov_w;
+                bar.ov_h = geom.ov_h;
+                bar.scale = geom.scale;
+                let _ = bar.surface.resize(geom.ov_w, geom.ov_h);
+                bar.overlay_rgn_rects = None;
+                bar.overlay_rgn_hover_envelope = false;
+                bar.apps_lane_clip_px = None;
+                bar.icon_protrusions.clear();
+                bar.tooltip_protrusions.clear();
+                unsafe {
+                    let _ = SetWindowPos(
+                        bar.backdrop_hwnd,
+                        HWND_TOPMOST,
+                        geom.bar_x,
+                        geom.bar_y,
+                        geom.bar_w,
+                        geom.bar_h,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                    let _ = SetWindowPos(
+                        bar.overlay_hwnd,
+                        HWND_TOPMOST,
+                        geom.ov_x,
+                        geom.ov_y,
+                        geom.ov_w,
+                        geom.ov_h,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
+                sync_overlay_clip_region_for_bar(bar, &self.cfg);
+            }
+            sync_bar_backdrop(bar, &geom, &self.cfg);
+            let vis = bars_active && bar_is_effectively_visible(bar);
+            (geom_changed, vis)
+        };
+        if geom_changed && idx == proxy_host_idx {
+            self.last_proxy_geom = None;
+            self.last_proxy_placement = None;
+            self.last_proxy_icon_rects.clear();
+            self.last_plugin_slot = None;
+        }
+        let above_anchor = if idx == proxy_host_idx {
+            host_above_anchor
+        } else {
+            None
+        };
+        unsafe {
+            enforce_bar_z_order(&self.bars[idx], &self.cfg, vis, above_anchor);
+        }
     }
 
     pub(super) fn sync_workarea_for_config(&self, cfg: &Config) {
@@ -1805,11 +2160,13 @@ impl TaskbarManager {
         let Some(b0) = self.bars.first() else {
             return;
         };
-        if should_preserve_native_workarea(cfg.bar_style, cfg.auto_hide, cfg.bar_edge, b0.bar_h) {
+        let auto_active = cfg.is_auto_hide_active();
+        let b0_thickness = if cfg.bar_edge.is_vertical() { b0.bar_w } else { b0.bar_h };
+        if should_preserve_native_workarea(cfg.bar_style, auto_active, cfg.bar_edge, b0_thickness) {
             let _ = unregister_appbar();
             let _ = crate::native::set_native_taskbar_autohide(false);
             enforce_native_taskbar_hidden();
-        } else if cfg.bar_style == BarStyle::Windows11 && !cfg.auto_hide {
+        } else if cfg.bar_style == BarStyle::Windows11 && !auto_active {
             let _ = crate::native::set_native_taskbar_autohide(true);
             let _ = register_appbar(
                 self.main_hwnd,
@@ -1833,15 +2190,149 @@ impl TaskbarManager {
             MultiMonitorMode::PrimaryOnly => monitors.into_iter().filter(|m| m.is_primary).collect(),
             MultiMonitorMode::AllMonitors => monitors,
         };
-        if filtered.len() != self.bars.len() {
+        let current: Vec<MonitorDesc> = self.bars.iter().map(|b| b.mon.clone()).collect();
+        monitors_layout_differs(&filtered, &current)
+    }
+
+    pub fn is_monitor_fullscreen_cached(&self, mon_handle: isize) -> bool {
+        self.bars.iter().any(|b| {
+            b.mon.handle == mon_handle
+                && (b.hidden_for_fullscreen || b.pre_hidden_for_fullscreen_until.is_some())
+        })
+    }
+
+    pub fn is_monitor_desc_fullscreen(&self, mon: &MonitorDesc) -> bool {
+        self.is_monitor_fullscreen_cached(mon.handle)
+            || crate::native::is_fullscreen_active_on_monitor(mon)
+    }
+
+    /// Reconciles taskbar surfaces if display topology, DPI, or pending lock-contended
+    /// topology notifications indicate a mismatch. Returns `true` if a rebuild was queued.
+    #[allow(dead_code)]
+    pub fn is_monitor_fullscreen(&self, mon_handle: isize) -> bool {
+        if self.is_monitor_fullscreen_cached(mon_handle) {
             return true;
         }
-        filtered.iter().zip(&self.bars).any(|(m, b)| {
-            m.handle != b.mon.handle
-                || m.bounds != b.mon.bounds
-                || m.dpi != b.mon.dpi
-                || m.is_primary != b.mon.is_primary
-        })
+        let mon = self
+            .bars
+            .iter()
+            .find(|b| b.mon.handle == mon_handle)
+            .map(|b| b.mon.clone())
+            .or_else(|| {
+                crate::native::enumerate_monitors()
+                    .into_iter()
+                    .find(|m| m.handle == mon_handle)
+            });
+        mon.as_ref()
+            .is_some_and(crate::native::is_fullscreen_active_on_monitor)
+    }
+
+    pub fn resolve_banner_delivery(
+        &self,
+        screen: crate::config::NotifBannerScreen,
+        policy: crate::config::NotifFullscreenBehavior,
+    ) -> crate::flyouts::notif_banner::BannerTargetPlan {
+        let preferred = self.resolve_banner_monitor(screen);
+        if !self.is_monitor_desc_fullscreen(&preferred) {
+            return crate::flyouts::notif_banner::BannerTargetPlan::Show {
+                monitor: preferred,
+                is_fullscreen: false,
+                redirected: false,
+            };
+        }
+        if policy != crate::config::NotifFullscreenBehavior::RedirectToOtherScreen {
+            return crate::flyouts::notif_banner::resolve_fullscreen_banner_target(
+                &preferred,
+                &[],
+                &[],
+                None,
+                policy,
+                |_| true,
+            );
+        }
+        let all_monitors = crate::native::enumerate_monitors();
+        let bar_handles: Vec<isize> = self.bars.iter().map(|b| b.mon.handle).collect();
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let cursor_mon_handle = all_monitors
+            .iter()
+            .find(|m| {
+                pt.x >= m.bounds.left
+                    && pt.x < m.bounds.right
+                    && pt.y >= m.bounds.top
+                    && pt.y < m.bounds.bottom
+            })
+            .map(|m| m.handle);
+        crate::flyouts::notif_banner::resolve_fullscreen_banner_target(
+            &preferred,
+            &all_monitors,
+            &bar_handles,
+            cursor_mon_handle,
+            policy,
+            |m| {
+                if m.handle == preferred.handle {
+                    true
+                } else {
+                    self.is_monitor_desc_fullscreen(m)
+                }
+            },
+        )
+    }
+
+    pub fn resolve_banner_monitor(&self, screen: crate::config::NotifBannerScreen) -> MonitorDesc {
+        match screen {
+            crate::config::NotifBannerScreen::Cursor => {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                self.bars
+                    .iter()
+                    .find(|b| {
+                        pt.x >= b.mon.bounds.left
+                            && pt.x < b.mon.bounds.right
+                            && pt.y >= b.mon.bounds.top
+                            && pt.y < b.mon.bounds.bottom
+                    })
+                    .map(|b| b.mon.clone())
+                    .or_else(|| self.bars.iter().find(|b| b.mon.is_primary).map(|b| b.mon.clone()))
+                    .or_else(|| self.bars.first().map(|b| b.mon.clone()))
+                    .unwrap_or_else(|| crate::native::enumerate_monitors().into_iter().next().unwrap_or_default())
+            }
+            crate::config::NotifBannerScreen::FollowTaskbar => self
+                .bars
+                .get(self.tray_host_bar_idx().unwrap_or(0))
+                .or_else(|| self.bars.first())
+                .map(|b| b.mon.clone())
+                .unwrap_or_else(|| crate::native::enumerate_monitors().into_iter().next().unwrap_or_default()),
+            crate::config::NotifBannerScreen::Primary => self
+                .bars
+                .iter()
+                .find(|b| b.mon.is_primary)
+                .or_else(|| self.bars.first())
+                .map(|b| b.mon.clone())
+                .unwrap_or_else(|| crate::native::enumerate_monitors().into_iter().next().unwrap_or_default()),
+        }
+    }
+
+    pub fn reconcile_monitors_if_changed(&mut self) -> bool {
+        let invalid_bar = self
+            .bars
+            .iter()
+            .any(|b| unsafe { !IsWindow(b.overlay_hwnd).as_bool() });
+        let urgent = invalid_bar || self.engine.is_device_lost() || self.bars.is_empty();
+        if !urgent && (self.deferred_rebuild_pending || self.deferred_rebuild_timer_armed) {
+            return false;
+        }
+        let pending = PENDING_TOPOLOGY_RECONCILE.swap(false, Ordering::AcqRel);
+        if urgent || pending || self.monitors_layout_changed(&self.cfg) {
+            self.reset_window_transition_geometry();
+            self.queue_deferred_rebuild(false);
+            return true;
+        }
+        false
     }
 
     pub(super) fn invalidate_popup_backdrops(&mut self) {
@@ -1953,7 +2444,7 @@ impl TaskbarManager {
     pub fn schedule_workarea_release_refit(&mut self) {
         let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         if self.cfg.hide_native_taskbar
-            && (self.cfg.bar_style == BarStyle::FloatingDock || self.cfg.auto_hide)
+            && (self.cfg.bar_style == BarStyle::FloatingDock || self.cfg.is_auto_hide_active())
         {
             unregister_appbar();
             self.pending_workarea_refit_at = Some(Instant::now() + Duration::from_millis(300));

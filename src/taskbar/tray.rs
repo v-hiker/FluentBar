@@ -2,12 +2,13 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, COLORREF, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, GetLastError, BOOL, COLORREF, ERROR_SUCCESS, ERROR_TIMEOUT, HANDLE, HWND, LPARAM,
+    LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
@@ -36,28 +37,27 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_RBUTTON, VK_RWIN, VK_TAB,
 };
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::Shell::{SHGetKnownFolderPath, ABE_BOTTOM, ABE_TOP, KF_FLAG_DEFAULT};
+use windows::Win32::UI::Shell::{SHGetKnownFolderPath, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyWindow, EnumWindows, FindWindowW, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetForegroundWindow, GetGUIThreadInfo, GetPropW, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
-    PostMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW, SendNotifyMessageW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WindowFromPoint, ASFW_ANY, CREATESTRUCTW, CS_DBLCLKS, GUITHREADINFO, GUI_INMENUMODE,
-    GUI_POPUPMENUMODE, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER, HICON,
-    HTTRANSPARENT, HWND_BOTTOM, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW,
-    LWA_ALPHA, MSGFLT_ALLOW, SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED,
-    WM_CONTEXTMENU, WM_COPYDATA, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    PostMessageW, RegisterClassW, RegisterWindowMessageW, RemovePropW, SendMessageTimeoutW,
+    SendNotifyMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetPropW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WindowFromPoint, ASFW_ANY, CREATESTRUCTW,
+    CS_DBLCLKS, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GWLP_USERDATA, GWL_EXSTYLE,
+    GWL_STYLE, GW_HWNDPREV, GW_OWNER, HICON, HTTRANSPARENT, HWND_BOTTOM, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSGFLT_ALLOW, SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_COPYDATA, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 
 use crate::config::{BackdropMaterial, BarEdge, Config, TrayNotificationEffect, TrayOverflowLayout};
@@ -75,11 +75,21 @@ use crate::render::{
     fill_vertical_gradient_round_rect, stroke_linear_gradient_round_rect, stroke_round_rect,
     DCompSurface, HitRect, PopupBackdrop, RenderEngine, Rgba, ThemePalette,
 };
-use crate::taskbar::extract_d2d_icon;
+use crate::taskbar::extract_d2d_icon_adapted;
 use crate::taskbar::plugins::attached_drawings;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_APP_OVERFLOW_ACTION: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 21;
+const TASKBAND_HWND_PROP: &str = "TaskbandHWND";
+
+fn choose_taskband_prop_hwnd(
+    explorer_taskband: Option<isize>,
+    fallback_mstask_sw: isize,
+) -> Option<isize> {
+    explorer_taskband
+        .filter(|&h| h != 0)
+        .or_else(|| (fallback_mstask_sw != 0).then_some(fallback_mstask_sw))
+}
 
 pub(super) struct HwndGuard(Option<HWND>);
 
@@ -1628,6 +1638,10 @@ pub(crate) fn should_forward_notify_to_explorer(
     }
 }
 
+pub(crate) fn is_foreign_third_party_tray_winner(winner_pid: u32, our_pid: u32, shell_pid: u32) -> bool {
+    winner_pid != 0 && winner_pid != our_pid && (shell_pid == 0 || winner_pid != shell_pid)
+}
+
 pub(crate) fn should_skip_explorer_harvest_class(class_name: &str) -> bool {
     matches!(
         class_name,
@@ -1930,6 +1944,8 @@ impl TrayProxy {
         init_place.bar_edge = match edge {
             BarEdge::Top => ABE_TOP,
             BarEdge::Bottom => ABE_BOTTOM,
+            BarEdge::Left => ABE_LEFT,
+            BarEdge::Right => ABE_RIGHT,
         };
         let placement = Arc::new(Mutex::new(init_place));
         let registry_watch = TrayRegistryWatch::new();
@@ -2197,6 +2213,7 @@ impl TrayProxy {
                 registry_watch,
                 last_registry_poll_at: None,
             };
+            proxy.sync_taskband_prop();
             proxy.sync_plugin_clip();
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = proxy.ensure_findwindow_topmost();
@@ -2290,6 +2307,22 @@ impl TrayProxy {
         }
     }
 
+    pub fn has_foreign_third_party_tray_host(&self) -> bool {
+        unsafe {
+            let cls = to_wide("Shell_TrayWnd");
+            let Ok(first) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) else {
+                return false;
+            };
+            if first.0.is_null() || first == self.hwnd {
+                return false;
+            }
+            let mut winner_pid = 0u32;
+            GetWindowThreadProcessId(first, Some(&mut winner_pid));
+            let shell_pid = crate::native::explorer_shell_pid();
+            is_foreign_third_party_tray_winner(winner_pid, std::process::id(), shell_pid)
+        }
+    }
+
     pub fn icon_count(&self) -> usize {
         self.icons.lock().map(|g| g.len()).unwrap_or(0)
     }
@@ -2305,6 +2338,9 @@ impl TrayProxy {
     fn demote_hidden_explorer_tray(&self, max_wait_ms: u64) -> bool {
         if self.is_findwindow_winner() {
             return true;
+        }
+        if self.has_foreign_third_party_tray_host() {
+            return false;
         }
         let Some(exp) = crate::native::find_explorer_shell_tray() else {
             return self.is_findwindow_winner();
@@ -2369,15 +2405,58 @@ impl TrayProxy {
         wait_until_winner(max_wait_ms)
     }
 
+    /// Mirrors Explorer's `TaskbandHWND` property onto `FluentBarTrayProxy` (or falls back
+    /// to our proxy `MSTaskSwWClass` child) so `ITaskbarList3::HrInit` succeeds instead of `E_NOTIMPL`.
+    pub fn sync_taskband_prop(&self) {
+        unsafe {
+            if self.hwnd.0.is_null() || !IsWindow(self.hwnd).as_bool() {
+                return;
+            }
+            let prop_name = to_wide(TASKBAND_HWND_PROP);
+            let prop_ptr = PCWSTR(prop_name.as_ptr());
+            let explorer_taskband = crate::native::find_explorer_shell_tray()
+                .filter(|&exp| exp != self.hwnd && !exp.0.is_null() && IsWindow(exp).as_bool())
+                .and_then(|exp| {
+                    let h = GetPropW(exp, prop_ptr);
+                    (!h.0.is_null() && IsWindow(HWND(h.0)).as_bool()).then_some(h.0 as isize)
+                });
+            let fallback = if !self.mstask_sw_hwnd.0.is_null() && IsWindow(self.mstask_sw_hwnd).as_bool() {
+                self.mstask_sw_hwnd.0 as isize
+            } else {
+                0
+            };
+            let desired = choose_taskband_prop_hwnd(explorer_taskband, fallback);
+            let current = GetPropW(self.hwnd, prop_ptr);
+            match desired {
+                Some(target) => {
+                    let target_handle = HANDLE(target as *mut _);
+                    if current != target_handle {
+                        let _ = SetPropW(self.hwnd, prop_ptr, target_handle);
+                    }
+                }
+                None => {
+                    if !current.0.is_null() {
+                        let _ = RemovePropW(self.hwnd, prop_ptr);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn ensure_findwindow_over_hidden_explorer(&self) -> bool {
+        self.sync_taskband_prop();
         if self.is_findwindow_winner() {
             return true;
+        }
+        if self.has_foreign_third_party_tray_host() {
+            return false;
         }
         self.demote_hidden_explorer_tray(0)
     }
 
     pub fn ensure_findwindow_topmost(&self) -> bool {
-        if crate::native::is_screenshot_overlay_active() {
+        self.sync_taskband_prop();
+        if crate::native::is_screenshot_overlay_active() || self.has_foreign_third_party_tray_host() {
             return self.is_findwindow_winner();
         }
         let bar_rect = self
@@ -2416,6 +2495,7 @@ impl TrayProxy {
     pub fn reset_harvest_for_explorer_restart(&self) {
         self.startup_broadcast_done.store(false, Ordering::SeqCst);
         self.harvest_retries.store(0, Ordering::SeqCst);
+        self.sync_taskband_prop();
         let _ = self.ensure_findwindow_topmost();
     }
 
@@ -2824,6 +2904,8 @@ impl TrayProxy {
             p.bar_edge = match edge {
                 BarEdge::Top => ABE_TOP,
                 BarEdge::Bottom => ABE_BOTTOM,
+                BarEdge::Left => ABE_LEFT,
+                BarEdge::Right => ABE_RIGHT,
             };
             p.chevron_rect = chevron_rect;
             p.auto_hide = auto_hide;
@@ -2923,6 +3005,76 @@ impl Drop for TrayProxy {
             let _ = DestroyWindow(self.hwnd);
         }
     }
+}
+
+static EXPLORER_FWD_BASE: OnceLock<Instant> = OnceLock::new();
+static EXPLORER_FWD_BACKOFF_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn monotonic_ms_now() -> u64 {
+    let base = EXPLORER_FWD_BASE.get_or_init(Instant::now);
+    base.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn extend_explorer_forward_backoff_at(now_ms: u64, duration_ms: u64) {
+    let target = now_ms.saturating_add(duration_ms);
+    let mut cur = EXPLORER_FWD_BACKOFF_UNTIL_MS.load(Ordering::Relaxed);
+    while cur < target {
+        match EXPLORER_FWD_BACKOFF_UNTIL_MS.compare_exchange_weak(
+            cur,
+            target,
+            Ordering::Release,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn explorer_forward_allowed_at(now_ms: u64) -> bool {
+    now_ms >= EXPLORER_FWD_BACKOFF_UNTIL_MS.load(Ordering::Acquire)
+}
+
+/// Suppresses synchronous `WM_COPYDATA` forwarding to Explorer during display topology or DPI transitions
+/// so `proxy_wndproc` never deadlocks against Explorer's own synchronous broadcast.
+pub fn notify_display_transition_grace(ms: u64) {
+    extend_explorer_forward_backoff_at(monotonic_ms_now(), ms);
+}
+
+fn explorer_forward_allowed() -> bool {
+    explorer_forward_allowed_at(monotonic_ms_now())
+}
+
+fn record_explorer_forward_timeout(backoff_ms: u64) {
+    extend_explorer_forward_backoff_at(monotonic_ms_now(), backoff_ms);
+}
+
+unsafe fn forward_copydata_to_explorer_bounded(
+    exp: HWND,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    timeout_ms: u32,
+    backoff_ms: u64,
+) -> Option<usize> {
+    if !explorer_forward_allowed() {
+        return None;
+    }
+    let mut res = 0usize;
+    let ok = SendMessageTimeoutW(
+        exp,
+        WM_COPYDATA,
+        wparam,
+        lparam,
+        SMTO_ABORTIFHUNG,
+        timeout_ms,
+        Some(&mut res),
+    )
+    .0 != 0;
+    if !ok && GetLastError() == ERROR_TIMEOUT {
+        record_explorer_forward_timeout(backoff_ms);
+        return None;
+    }
+    Some(res)
 }
 
 struct ProxyState {
@@ -3061,32 +3213,22 @@ unsafe extern "system" fn proxy_wndproc(
                 }
                 if let Some(exp) = crate::native::find_explorer_shell_tray() {
                     if exp != hwnd && !exp.0.is_null() {
-                        let mut res = 0usize;
-                        let _ = SendMessageTimeoutW(
-                            exp,
-                            WM_COPYDATA,
-                            wparam,
-                            lparam,
-                            SMTO_ABORTIFHUNG,
-                            1000,
-                            Some(&mut res),
-                        );
-                        return LRESULT(res as isize);
+                        if let Some(res) = forward_copydata_to_explorer_bounded(
+                            exp, wparam, lparam, 120, 1500,
+                        ) {
+                            return LRESULT(res as isize);
+                        }
+                        return LRESULT(0);
                     }
                 }
             } else if let Some(exp) = crate::native::find_explorer_shell_tray() {
                 if exp != hwnd && !exp.0.is_null() {
-                    let mut res = 0usize;
-                    let _ = SendMessageTimeoutW(
-                        exp,
-                        WM_COPYDATA,
-                        wparam,
-                        lparam,
-                        SMTO_ABORTIFHUNG,
-                        1000,
-                        Some(&mut res),
-                    );
-                    return LRESULT(res as isize);
+                    if let Some(res) = forward_copydata_to_explorer_bounded(
+                        exp, wparam, lparam, 120, 1500,
+                    ) {
+                        return LRESULT(res as isize);
+                    }
+                    return LRESULT(0);
                 }
             }
         } else if cds.dwData == 1 && cds.cbData as usize >= std::mem::size_of::<ShellTrayDataHeader>() {
@@ -3109,37 +3251,40 @@ unsafe extern "system" fn proxy_wndproc(
                 .unwrap_or(true);
             let wire_owner = hdr.nid.hwnd as i32 as isize;
             let owner_alive = wire_owner != 0 && IsWindow(HWND(wire_owner as *mut _)).as_bool();
-            if should_forward_notify_to_explorer(hdr.dw_message, harvest_done, owner_alive) {
+            if should_forward_notify_to_explorer(hdr.dw_message, harvest_done, owner_alive)
+                && explorer_forward_allowed()
+            {
                 if let Some(exp) = crate::native::find_explorer_shell_tray() {
                     if exp != hwnd && !exp.0.is_null() {
-                        let mut res = 0usize;
-                        let _ = SendMessageTimeoutW(
+                        let timeout_ms = if harvest_done { 35 } else { 25 };
+                        if forward_copydata_to_explorer_bounded(
                             exp,
-                            WM_COPYDATA,
                             wparam,
                             lparam,
-                            SMTO_ABORTIFHUNG,
-                            if harvest_done { 150 } else { 60 },
-                            Some(&mut res),
-                        );
-                        let cls = to_wide("Shell_TrayWnd");
-                        if !IsWindowVisible(exp).as_bool()
-                            && FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null())
-                                .is_ok_and(|first| first != hwnd)
+                            timeout_ms,
+                            1500,
+                        )
+                        .is_some()
                         {
-                            let _ = SetWindowPos(
-                                exp,
-                                hwnd,
-                                0,
-                                0,
-                                0,
-                                0,
-                                SWP_NOMOVE
-                                    | SWP_NOSIZE
-                                    | SWP_NOACTIVATE
-                                    | SWP_NOOWNERZORDER
-                                    | SWP_ASYNCWINDOWPOS,
-                            );
+                            let cls = to_wide("Shell_TrayWnd");
+                            if !IsWindowVisible(exp).as_bool()
+                                && FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null())
+                                    .is_ok_and(|first| first != hwnd)
+                            {
+                                let _ = SetWindowPos(
+                                    exp,
+                                    hwnd,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE
+                                        | SWP_NOSIZE
+                                        | SWP_NOACTIVATE
+                                        | SWP_NOOWNERZORDER
+                                        | SWP_ASYNCWINDOWPOS,
+                                );
+                            }
                         }
                     }
                 }
@@ -3177,9 +3322,13 @@ unsafe extern "system" fn proxy_wndproc(
         }
     }
 
-    if msg == WM_NCDESTROY && !ptr.is_null() {
-        drop(Box::from_raw(ptr));
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    if msg == WM_NCDESTROY {
+        let prop_name = to_wide(TASKBAND_HWND_PROP);
+        let _ = RemovePropW(hwnd, PCWSTR(prop_name.as_ptr()));
+        if !ptr.is_null() {
+            drop(Box::from_raw(ptr));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        }
     }
 
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -3723,20 +3872,79 @@ pub(crate) fn classify_incoming_drag_zone(
     scale: f32,
 ) -> IncomingDragZone {
     let sc = scale.max(1.0);
+    let pad = (14.0 * sc).round() as i32;
+    let gap_pad = (4.0 * sc).round() as i32;
+    let chev_pad = (12.0 * sc).round() as i32;
+    let corridor_pad = (12.0 * sc).round() as i32;
+
+    if edge.is_vertical() {
+        let chev_bot_limit = chev_rc.bottom + (2.0 * sc).round() as i32;
+        let in_taskbar_band = match edge {
+            BarEdge::Left => screen_pt.x <= bar_edge_y,
+            BarEdge::Right => screen_pt.x >= bar_edge_y,
+            _ => unreachable!(),
+        };
+        if in_taskbar_band && screen_pt.y > chev_bot_limit {
+            return IncomingDragZone::Outside;
+        }
+        let (in_left, in_right) = match edge {
+            BarEdge::Left => ((pop_rc.left - gap_pad).max(bar_edge_y + 1), pop_rc.right + pad),
+            BarEdge::Right => (pop_rc.left - pad, (pop_rc.right + gap_pad).min(bar_edge_y - 1)),
+            _ => unreachable!(),
+        };
+        if screen_pt.y >= pop_rc.top - pad
+            && screen_pt.y <= pop_rc.bottom + pad
+            && screen_pt.x >= in_left
+            && screen_pt.x <= in_right
+        {
+            return IncomingDragZone::InsidePanel;
+        }
+        if screen_pt.x >= chev_rc.left - chev_pad
+            && screen_pt.x <= chev_rc.right + chev_pad
+            && screen_pt.y >= chev_rc.top - chev_pad
+            && screen_pt.y <= chev_bot_limit
+        {
+            return IncomingDragZone::BridgeOrChevron;
+        }
+        let corr_top = pop_rc.top.min(chev_rc.top) - corridor_pad;
+        let corr_bot = pop_rc.bottom.max(chev_rc.bottom) + corridor_pad;
+        let (corr_left, corr_right) = if screen_pt.y <= chev_bot_limit {
+            match edge {
+                BarEdge::Left => (chev_rc.left - chev_pad, pop_rc.left + pad),
+                BarEdge::Right => (pop_rc.right - pad, chev_rc.right + chev_pad),
+                _ => unreachable!(),
+            }
+        } else {
+            match edge {
+                BarEdge::Left => (bar_edge_y + 1, pop_rc.left + pad),
+                BarEdge::Right => (pop_rc.right - pad, bar_edge_y - 1),
+                _ => unreachable!(),
+            }
+        };
+        if screen_pt.x >= corr_left
+            && screen_pt.x <= corr_right
+            && screen_pt.y >= corr_top
+            && screen_pt.y <= corr_bot
+        {
+            return IncomingDragZone::BridgeOrChevron;
+        }
+        return IncomingDragZone::Outside;
+    }
+
     let chev_right_limit = chev_rc.right + (2.0 * sc).round() as i32;
     let in_taskbar_band = match edge {
         BarEdge::Bottom => screen_pt.y >= bar_edge_y,
         BarEdge::Top => screen_pt.y <= bar_edge_y,
+        _ => unreachable!(),
     };
     if in_taskbar_band && screen_pt.x > chev_right_limit {
         return IncomingDragZone::Outside;
     }
 
-    let pad = (14.0 * sc).round() as i32;
-    let gap_pad = (4.0 * sc).round() as i32;
     let (in_top, in_bot) = match edge {
         BarEdge::Bottom => (pop_rc.top - pad, (pop_rc.bottom + gap_pad).min(bar_edge_y - 1)),
         BarEdge::Top => ((pop_rc.top - gap_pad).max(bar_edge_y + 1), pop_rc.bottom + pad),
+        _ => unreachable!(),
     };
     if screen_pt.x >= pop_rc.left - pad
         && screen_pt.x <= pop_rc.right + pad
@@ -3746,7 +3954,6 @@ pub(crate) fn classify_incoming_drag_zone(
         return IncomingDragZone::InsidePanel;
     }
 
-    let chev_pad = (12.0 * sc).round() as i32;
     if screen_pt.x >= chev_rc.left - chev_pad
         && screen_pt.x <= chev_right_limit
         && screen_pt.y >= chev_rc.top - chev_pad
@@ -3755,18 +3962,19 @@ pub(crate) fn classify_incoming_drag_zone(
         return IncomingDragZone::BridgeOrChevron;
     }
 
-    let corridor_pad = (12.0 * sc).round() as i32;
     let corr_left = pop_rc.left.min(chev_rc.left) - corridor_pad;
     let corr_right = pop_rc.right.max(chev_rc.right) + corridor_pad;
     let (corr_top, corr_bot) = if screen_pt.x <= chev_right_limit {
         match edge {
             BarEdge::Bottom => (pop_rc.bottom - pad, chev_rc.bottom + chev_pad),
             BarEdge::Top => (chev_rc.top - chev_pad, pop_rc.top + pad),
+            _ => unreachable!(),
         }
     } else {
         match edge {
             BarEdge::Bottom => (pop_rc.bottom - pad, bar_edge_y - 1),
             BarEdge::Top => (bar_edge_y + 1, pop_rc.top + pad),
+            _ => unreachable!(),
         }
     };
     if screen_pt.x >= corr_left
@@ -3891,7 +4099,7 @@ pub fn resolve_tray_bitmap_cached(
         }
     }
     if bmp.is_none() && (!ic.exe_path.is_empty() || ic.owner_hwnd != 0) {
-        bmp = extract_d2d_icon(dc, &ic.exe_path, ic.owner_hwnd);
+        bmp = extract_d2d_icon_adapted(dc, &ic.exe_path, ic.owner_hwnd, dark);
     }
     with_tray_bitmap_key(&ic.key, dark, |probe| {
         if let Some(slot) = cache.get_mut(probe) {
@@ -4051,6 +4259,7 @@ pub struct TrayOverflowPopup {
     glass_highlight: f32,
     lang: Lang,
     pal: ThemePalette,
+    sampled_backdrop_luma: Option<f32>,
     inner_gap: f32,
     layout_mode: TrayOverflowLayout,
     fixed_count: u8,
@@ -4152,7 +4361,7 @@ impl TrayOverflowPopup {
                 scroll_row: 0,
                 last_icons: Vec::new(),
                 attention_pulses: AttentionPulses::default(),
-                attention_effect: TrayNotificationEffect::NativeBlink,
+                attention_effect: TrayNotificationEffect::default(),
                 attention_animations_enabled: true,
                 attention_animating: false,
                 last_anchor_x: 0,
@@ -4169,6 +4378,7 @@ impl TrayOverflowPopup {
                 glass_highlight: 0.80,
                 lang: Lang::ZhCn,
                 pal: ThemePalette::for_mode(true, 0.78, BackdropMaterial::Mica),
+                sampled_backdrop_luma: None,
                 inner_gap: 6.0,
                 layout_mode: TrayOverflowLayout::FixedColumns,
                 fixed_count: 5,
@@ -4208,10 +4418,12 @@ impl TrayOverflowPopup {
         let dir = match self.edge {
             BarEdge::Top => -1.0,
             BarEdge::Bottom => 1.0,
+            BarEdge::Left | BarEdge::Right => 0.0,
         };
         let py = match self.edge {
             BarEdge::Top => 0.0,
             BarEdge::Bottom => 1.0,
+            BarEdge::Left | BarEdge::Right => 0.5,
         };
         let dy = prog * 5.0 * self.scale * dir;
         self.surface
@@ -4461,6 +4673,63 @@ impl TrayOverflowPopup {
         )
     }
 
+    fn compute_popup_pos(&self, w_px: i32, h_px: i32, sc: f32) -> (i32, i32) {
+        let mon_bounds = self.last_mon.as_ref().map(|m| m.work_area()).unwrap_or(RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        });
+        let pad = (8.0 * sc).round() as i32;
+        match self.edge {
+            BarEdge::Top => (
+                (self.last_anchor_x - w_px / 2)
+                    .clamp(mon_bounds.left + pad, (mon_bounds.right - w_px - pad).max(mon_bounds.left + pad)),
+                (self.last_anchor_y + pad)
+                    .clamp(mon_bounds.top + pad, (mon_bounds.bottom - h_px - pad).max(mon_bounds.top + pad)),
+            ),
+            BarEdge::Bottom => (
+                (self.last_anchor_x - w_px / 2)
+                    .clamp(mon_bounds.left + pad, (mon_bounds.right - w_px - pad).max(mon_bounds.left + pad)),
+                (self.last_anchor_y - h_px - pad)
+                    .clamp(mon_bounds.top + pad, (mon_bounds.bottom - h_px - pad).max(mon_bounds.top + pad)),
+            ),
+            BarEdge::Left => (
+                (self.last_anchor_x + pad)
+                    .clamp(mon_bounds.left + pad, (mon_bounds.right - w_px - pad).max(mon_bounds.left + pad)),
+                (self.last_anchor_y - h_px / 2)
+                    .clamp(mon_bounds.top + pad, (mon_bounds.bottom - h_px - pad).max(mon_bounds.top + pad)),
+            ),
+            BarEdge::Right => (
+                (self.last_anchor_x - w_px - pad)
+                    .clamp(mon_bounds.left + pad, (mon_bounds.right - w_px - pad).max(mon_bounds.left + pad)),
+                (self.last_anchor_y - h_px / 2)
+                    .clamp(mon_bounds.top + pad, (mon_bounds.bottom - h_px - pad).max(mon_bounds.top + pad)),
+            ),
+        }
+    }
+
+    fn apply_adaptive_theme(&mut self, cfg: &Config, sample_if_hidden: bool) {
+        if sample_if_hidden && !self.visible {
+            if matches!(
+                self.material,
+                BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic
+            ) {
+                let (w_log, h_log, _, _) = self.grid_dims();
+                let sc = self.scale;
+                let w_px = (w_log as f32 * sc).round() as i32;
+                let h_px = (h_log as f32 * sc).round() as i32;
+                let (px, py) = self.compute_popup_pos(w_px, h_px, sc);
+                self.sampled_backdrop_luma =
+                    crate::render::sample_live_rect_luma(px, py, w_px, h_px);
+            } else {
+                self.sampled_backdrop_luma = None;
+            }
+        }
+        self.dark = crate::render::resolve_flyout_dark_mode(cfg, self.sampled_backdrop_luma);
+        self.pal = ThemePalette::for_flyout_with_dark(cfg, self.dark);
+    }
+
     pub fn invalidate_backdrop(&mut self) {
         let _guard = enter_wndproc_lock(&OVERFLOW_LOCK);
         self.backdrop.invalidate();
@@ -4471,18 +4740,17 @@ impl TrayOverflowPopup {
             || self.fixed_count != cfg.tray_overflow_fixed_count.clamp(2, 10)
             || self.scrollable != cfg.tray_overflow_scrollable
             || (self.inner_gap - cfg.tray_inner_gap.clamp(0.0, 24.0)).abs() > 0.1;
-        self.dark = cfg.is_dark();
         self.opacity = cfg.effective_flyout_glass_opacity();
         self.material = cfg.effective_flyout_material();
         self.glass_blur = cfg.effective_flyout_glass_blur();
         self.liquid_specular = cfg.liquid_specular;
         self.glass_highlight = cfg.dock_highlight_strength;
         self.lang = Lang::resolve(cfg.language);
-        self.pal = ThemePalette::for_flyout(cfg);
         self.inner_gap = cfg.tray_inner_gap.clamp(0.0, 24.0);
         self.layout_mode = cfg.tray_overflow_layout;
         self.fixed_count = cfg.tray_overflow_fixed_count.clamp(2, 10);
         self.scrollable = cfg.tray_overflow_scrollable;
+        self.apply_adaptive_theme(cfg, false);
         if self.visible {
             {
                 let _guard = enter_wndproc_lock(&OVERFLOW_LOCK);
@@ -4644,18 +4912,17 @@ impl TrayOverflowPopup {
         self.last_mon = Some(mon.clone());
         self.scale = mon.scale();
         self.edge = cfg.bar_edge;
-        self.dark = cfg.is_dark();
         self.opacity = cfg.effective_flyout_glass_opacity();
         self.material = cfg.effective_flyout_material();
         self.glass_blur = cfg.effective_flyout_glass_blur();
         self.liquid_specular = cfg.liquid_specular;
         self.glass_highlight = cfg.dock_highlight_strength;
         self.lang = Lang::resolve(cfg.language);
-        self.pal = ThemePalette::for_flyout(cfg);
         self.inner_gap = cfg.tray_inner_gap.clamp(0.0, 24.0);
         self.layout_mode = cfg.tray_overflow_layout;
         self.fixed_count = cfg.tray_overflow_fixed_count.clamp(2, 10);
         self.scrollable = cfg.tray_overflow_scrollable;
+        self.apply_adaptive_theme(cfg, true);
         self.scroll_row = 0;
         if self.hovered.take().is_some() {
             self.emit_action(OverflowAction::HoverChanged(None));
@@ -4727,18 +4994,17 @@ impl TrayOverflowPopup {
         self.last_mon = Some(mon.clone());
         self.scale = mon.scale();
         self.edge = cfg.bar_edge;
-        self.dark = cfg.is_dark();
         self.opacity = cfg.effective_flyout_glass_opacity();
         self.material = cfg.effective_flyout_material();
         self.glass_blur = cfg.effective_flyout_glass_blur();
         self.liquid_specular = cfg.liquid_specular;
         self.glass_highlight = cfg.dock_highlight_strength;
         self.lang = Lang::resolve(cfg.language);
-        self.pal = ThemePalette::for_flyout(cfg);
         self.inner_gap = cfg.tray_inner_gap.clamp(0.0, 24.0);
         self.layout_mode = cfg.tray_overflow_layout;
         self.fixed_count = cfg.tray_overflow_fixed_count.clamp(2, 10);
         self.scrollable = cfg.tray_overflow_scrollable;
+        self.apply_adaptive_theme(cfg, true);
         self.scroll_row = 0;
         if self.hovered.take().is_some() {
             self.emit_action(OverflowAction::HoverChanged(None));
@@ -5231,25 +5497,7 @@ impl TrayOverflowPopup {
             self.apply_pop_transform();
             let _ = self.surface.commit_transform();
             self.backdrop.commit_sync();
-            let mon_bounds = self.last_mon.as_ref().map(|m| m.work_area()).unwrap_or(RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            });
-            let pad = (8.0 * sc).round() as i32;
-            let px = (self.last_anchor_x - w_px / 2)
-                .clamp(mon_bounds.left + pad, (mon_bounds.right - w_px - pad).max(mon_bounds.left + pad));
-            let py = match self.edge {
-                BarEdge::Top => (self.last_anchor_y + pad).clamp(
-                    mon_bounds.top + pad,
-                    (mon_bounds.bottom - h_px - pad).max(mon_bounds.top + pad),
-                ),
-                BarEdge::Bottom => (self.last_anchor_y - h_px - pad).clamp(
-                    mon_bounds.top + pad,
-                    (mon_bounds.bottom - h_px - pad).max(mon_bounds.top + pad),
-                ),
-            };
+            let (px, py) = self.compute_popup_pos(w_px, h_px, sc);
             let _guard = enter_wndproc_lock(&OVERFLOW_LOCK);
             unsafe {
                 let _ = SetWindowPos(
@@ -5322,6 +5570,7 @@ impl TrayOverflowPopup {
         self.drag_active = false;
         self.drag_outside = false;
         self.drag_lift.snap(0.0);
+        self.sampled_backdrop_luma = None;
         if was_outside {
             self.emit_action(OverflowAction::DragPromoteCancel);
             self.emit_action(OverflowAction::DragOutsideState(false));
@@ -6897,7 +7146,7 @@ unsafe extern "system" fn overflow_wndproc(
                                                 ar.bottom - mh
                                             }
                                         }
-                                        BarEdge::Bottom => {
+                                        BarEdge::Bottom | BarEdge::Left | BarEdge::Right => {
                                             if ar.bottom - mh >= work.top {
                                                 ar.bottom - mh
                                             } else {
@@ -8654,6 +8903,12 @@ mod tests {
         assert!(!should_skip_explorer_harvest_class("SystemTray_Main"));
         assert!(!should_skip_explorer_harvest_class("BluetoothNotificationAreaIconWindowClass"));
 
+        assert!(!is_foreign_third_party_tray_winner(0, 100, 200));
+        assert!(!is_foreign_third_party_tray_winner(100, 100, 200));
+        assert!(!is_foreign_third_party_tray_winner(200, 100, 200));
+        assert!(is_foreign_third_party_tray_winner(300, 100, 200));
+        assert!(is_foreign_third_party_tray_winner(300, 100, 0));
+
         assert_eq!(overflow_click_close_delay_ms(true, 500), 220);
         assert_eq!(overflow_click_close_delay_ms(false, 200), 400);
         assert_eq!(overflow_click_close_delay_ms(false, 500), 500);
@@ -9369,5 +9624,53 @@ mod tests {
             "tooltips_class32",
             false,
         ));
+    }
+
+    #[test]
+    fn explorer_forward_backoff_window_blocks_during_grace_and_recovers_after_expiry() {
+        let base = EXPLORER_FWD_BACKOFF_UNTIL_MS.load(Ordering::Acquire);
+        let t0 = base.saturating_add(100);
+        assert!(explorer_forward_allowed_at(t0));
+        extend_explorer_forward_backoff_at(t0, 1200);
+        assert!(!explorer_forward_allowed_at(t0));
+        assert!(!explorer_forward_allowed_at(t0 + 1199));
+        assert!(explorer_forward_allowed_at(t0 + 1200));
+    }
+
+    #[test]
+    fn taskband_prop_selection_and_window_prop_roundtrip_work() {
+        assert_eq!(choose_taskband_prop_hwnd(Some(0x1234), 0x5678), Some(0x1234));
+        assert_eq!(choose_taskband_prop_hwnd(Some(0), 0x5678), Some(0x5678));
+        assert_eq!(choose_taskband_prop_hwnd(None, 0x5678), Some(0x5678));
+        assert_eq!(choose_taskband_prop_hwnd(None, 0), None);
+
+        unsafe {
+            let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+            let cls = to_wide("STATIC");
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE,
+                None,
+                hinst,
+                None,
+            )
+            .expect("create temporary message window");
+            let prop_name = to_wide(TASKBAND_HWND_PROP);
+            let prop_ptr = PCWSTR(prop_name.as_ptr());
+            let target = HANDLE(0x1035Ausize as *mut _);
+            assert!(SetPropW(hwnd, prop_ptr, target).is_ok());
+            assert_eq!(GetPropW(hwnd, prop_ptr), target);
+            let removed = RemovePropW(hwnd, prop_ptr).expect("remove prop");
+            assert_eq!(removed, target);
+            assert!(GetPropW(hwnd, prop_ptr).0.is_null());
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

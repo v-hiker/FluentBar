@@ -40,7 +40,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
     IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -50,9 +50,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIDevice1, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, GetDIBits,
@@ -151,11 +152,61 @@ impl ThemePalette {
         )
     }
 
+    fn compute_flyout_glass_veil_alpha(cfg: &Config, dark: bool) -> f32 {
+        let mat = cfg.effective_flyout_material();
+        let op = cfg.effective_flyout_glass_opacity().clamp(0.0, 1.0);
+        if !cfg.flyout_material_independent {
+            match (mat, dark) {
+                (BackdropMaterial::LiquidGlass, true) => (0.34 + op * 0.48).clamp(0.34, 0.84),
+                (BackdropMaterial::LiquidGlass, false) => (0.30 + op * 0.54).clamp(0.30, 0.86),
+                (BackdropMaterial::Acrylic, true) => (0.36 + op * 0.52).clamp(0.36, 0.88),
+                (BackdropMaterial::Acrylic, false) => (0.40 + op * 0.50).clamp(0.40, 0.90),
+                _ => Self::with_glass_options(
+                    dark,
+                    op,
+                    mat,
+                    cfg.mica_tint_strength,
+                    cfg.solid_color_preset,
+                    cfg.liquid_specular,
+                    cfg.effective_flyout_glass_blur().clamp(0.0, 1.0),
+                    cfg.glass_refraction,
+                    cfg.glass_tint,
+                    cfg.dock_highlight_strength,
+                )
+                .flyout_tint
+                .a,
+            }
+        } else {
+            match mat {
+                BackdropMaterial::LiquidGlass => (0.20 + op * 0.72).clamp(0.20, 0.92),
+                BackdropMaterial::Acrylic => (0.28 + op * 0.66).clamp(0.28, 0.94),
+                _ => Self::with_glass_options(
+                    dark,
+                    op,
+                    mat,
+                    cfg.mica_tint_strength,
+                    cfg.solid_color_preset,
+                    cfg.liquid_specular,
+                    cfg.effective_flyout_glass_blur().clamp(0.0, 1.0),
+                    cfg.glass_refraction,
+                    cfg.glass_tint,
+                    cfg.dock_highlight_strength,
+                )
+                .flyout_tint
+                .a,
+            }
+        }
+    }
+
     /// Optical palette tailored for multi-line flyouts and popup cards.
     /// When following the taskbar material, applies an automatic readability veil
     /// so bright/high-contrast desktop text behind large glass panels stays muted.
     pub fn for_flyout(cfg: &Config) -> Self {
-        let dark = cfg.is_dark();
+        Self::for_flyout_with_dark(cfg, cfg.is_dark())
+    }
+
+    /// Optical palette tailored for flyouts with an explicit (e.g. backdrop-adaptive) polarity.
+    pub fn for_flyout_with_dark(cfg: &Config, dark: bool) -> Self {
         let mat = cfg.effective_flyout_material();
         let op = cfg.effective_flyout_glass_opacity().clamp(0.0, 1.0);
         let blur = cfg.effective_flyout_glass_blur().clamp(0.0, 1.0);
@@ -175,21 +226,7 @@ impl ThemePalette {
             && crate::native::is_dwm_composition_enabled()
         {
             let caps = crate::native::os_capabilities();
-            let base_alpha = if !cfg.flyout_material_independent {
-                match (mat, dark) {
-                    (BackdropMaterial::LiquidGlass, true) => (0.48 + op * 0.40).clamp(0.48, 0.88),
-                    (BackdropMaterial::LiquidGlass, false) => (0.56 + op * 0.34).clamp(0.56, 0.90),
-                    (BackdropMaterial::Acrylic, true) => (0.56 + op * 0.34).clamp(0.56, 0.90),
-                    (BackdropMaterial::Acrylic, false) => (0.64 + op * 0.28).clamp(0.64, 0.92),
-                    _ => pal.flyout_tint.a,
-                }
-            } else {
-                match mat {
-                    BackdropMaterial::LiquidGlass => (0.20 + op * 0.72).clamp(0.20, 0.92),
-                    BackdropMaterial::Acrylic => (0.28 + op * 0.66).clamp(0.28, 0.94),
-                    _ => pal.flyout_tint.a,
-                }
-            };
+            let base_alpha = Self::compute_flyout_glass_veil_alpha(cfg, dark);
             let min_floor = if !caps.supports_dwm_system_backdrop {
                 match mat {
                     BackdropMaterial::LiquidGlass => 0.68,
@@ -201,7 +238,61 @@ impl ThemePalette {
             };
             pal.flyout_tint = pal.flyout_tint.with_alpha(base_alpha.max(min_floor));
         }
+        if dark && matches!(mat, BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic) {
+            if mat == BackdropMaterial::LiquidGlass && cfg.glass_tint == GlassTintPreset::Auto {
+                pal.flyout_tint = Rgba::new(16, 20, 28, pal.flyout_tint.a);
+            }
+            pal.card_bg = Rgba::new(255, 255, 255, 0.085);
+            pal.card_hover = Rgba::new(255, 255, 255, 0.145);
+            pal.card_active = Rgba::new(96, 205, 255, 0.24);
+            pal.border = Rgba::new(255, 255, 255, 0.16);
+            pal.pill_bg = Rgba::new(255, 255, 255, 0.13);
+            pal.text_primary = Rgba::new(250, 252, 255, 0.97);
+            pal.text_secondary = Rgba::new(210, 218, 232, 0.86);
+            if cfg.liquid_specular {
+                pal.specular = Rgba::new(
+                    255,
+                    255,
+                    255,
+                    (0.42 + 0.36 * pal.glass_highlight).clamp(0.36, 0.82),
+                );
+            }
+        }
+        if !dark {
+            pal.card_bg = match mat {
+                BackdropMaterial::Solid if cfg.solid_color_preset == SolidColorPreset::Pearl => {
+                    Rgba::new(255, 255, 255, 0.90)
+                }
+                BackdropMaterial::Solid => Rgba::new(255, 255, 255, 0.78),
+                _ => Rgba::new(255, 255, 255, 0.72),
+            };
+            pal.card_hover = Rgba::new(255, 255, 255, 0.86);
+            pal.border = Rgba::new(15, 23, 42, 0.085);
+            pal.pill_bg = Rgba::new(15, 23, 42, 0.075);
+            pal.text_secondary = Rgba::new(34, 42, 56, 0.84);
+        }
         pal
+    }
+
+    pub fn resolve_flyout_dark_mode(cfg: &Config, sampled_backdrop_luma: Option<f32>) -> bool {
+        let theme_dark = cfg.is_dark();
+        if theme_dark {
+            return true;
+        }
+        let mat = cfg.effective_flyout_material();
+        if !matches!(mat, BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic) {
+            return false;
+        }
+        let Some(bg_luma) = sampled_backdrop_luma else {
+            return false;
+        };
+        let caps = crate::native::os_capabilities();
+        if !crate::native::is_dwm_composition_enabled() || !caps.supports_dwm_system_backdrop {
+            return false;
+        }
+        let light_veil_a = Self::compute_flyout_glass_veil_alpha(cfg, false);
+        let light_surface_luma = bg_luma * (1.0 - light_veil_a) + 0.985 * light_veil_a;
+        bg_luma < 0.46 && light_surface_luma < 0.60
     }
 
     pub fn for_mode(dark: bool, glass_opacity: f32, material: BackdropMaterial) -> Self {
@@ -434,6 +525,12 @@ impl ThemePalette {
     }
 }
 
+/// Resolves whether a glass flyout should adapt to dark glass polarity given the sampled backdrop luminance.
+#[inline]
+pub fn resolve_flyout_dark_mode(cfg: &Config, sampled_backdrop_luma: Option<f32>) -> bool {
+    ThemePalette::resolve_flyout_dark_mode(cfg, sampled_backdrop_luma)
+}
+
 pub struct FontBank {
     pub title_xl: IDWriteTextFormat,
     pub title_lg: IDWriteTextFormat,
@@ -460,6 +557,13 @@ pub struct FontBank {
     pub clock_big: IDWriteTextFormat,
     pub clock_bar: IDWriteTextFormat,
     pub clock_date: IDWriteTextFormat,
+    pub cal_clock: IDWriteTextFormat,
+    pub cal_day_regular: IDWriteTextFormat,
+    pub cal_day_medium: IDWriteTextFormat,
+    pub cal_day_bold: IDWriteTextFormat,
+    pub cal_weekday: IDWriteTextFormat,
+    pub cal_sub: IDWriteTextFormat,
+    pub cal_sub_bold: IDWriteTextFormat,
     pub value_right: IDWriteTextFormat,
     pub mon_label_sm: IDWriteTextFormat,
     pub mon_val_sm: IDWriteTextFormat,
@@ -544,6 +648,13 @@ impl FontBank {
             clock_big: make_fmt(dw, "Microsoft YaHei UI", 26.0, true, false, true, false)?,
             clock_bar: make_fmt(dw, "Microsoft YaHei UI", 12.0, true, true, true, false)?,
             clock_date: make_fmt(dw, "Microsoft YaHei UI", 10.5, false, true, true, false)?,
+            cal_clock: make_fmt_weight(dw, "Segoe UI Variable Display", 26.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+            cal_day_regular: make_fmt_center_weight(dw, "Segoe UI Variable Text", 13.5, DWRITE_FONT_WEIGHT_NORMAL)?,
+            cal_day_medium: make_fmt_center_weight(dw, "Segoe UI Variable Text", 13.5, DWRITE_FONT_WEIGHT_MEDIUM)?,
+            cal_day_bold: make_fmt_center_weight(dw, "Segoe UI Variable Text", 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            cal_weekday: make_fmt_center_weight(dw, "Microsoft YaHei UI", 11.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+            cal_sub: make_fmt_center_weight(dw, "Microsoft YaHei UI", 9.5, DWRITE_FONT_WEIGHT_NORMAL)?,
+            cal_sub_bold: make_fmt_center_weight(dw, "Microsoft YaHei UI", 9.5, DWRITE_FONT_WEIGHT_MEDIUM)?,
             value_right: make_fmt_right(dw, "Microsoft YaHei UI", 12.5, true)?,
             mon_label_sm: make_fmt_weight(dw, "Segoe UI Variable Text", 10.75, DWRITE_FONT_WEIGHT_NORMAL)?,
             mon_val_sm: make_fmt_weight(dw, "Segoe UI Variable Text", 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
@@ -653,6 +764,19 @@ fn make_fmt_weight(
         }
         Ok(fmt)
     }
+}
+
+fn make_fmt_center_weight(
+    dw: &IDWriteFactory,
+    family: &str,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> windows::core::Result<IDWriteTextFormat> {
+    let fmt = make_fmt_weight(dw, family, size, weight)?;
+    unsafe {
+        fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+    }
+    Ok(fmt)
 }
 
 pub fn make_scaled_center_text_format(dw: &IDWriteFactory, size: f32) -> Option<IDWriteTextFormat> {
@@ -969,6 +1093,9 @@ impl DCompSurface {
         let h = height.max(1) as u32;
         let buffer_count = buffer_count.clamp(2, 3);
         unsafe {
+            if let Ok(dev1) = engine.dxgi_device.cast::<IDXGIDevice1>() {
+                let _ = dev1.SetMaximumFrameLatency(1);
+            }
             let swap_chain = create_composition_swap_chain(
                 &engine.dxgi_factory,
                 &engine.dxgi_device,
@@ -1017,6 +1144,17 @@ impl DCompSurface {
     }
 
     pub fn recover_for_hr(&mut self, cause: Option<windows::core::HRESULT>) -> windows::core::Result<()> {
+        let cause_raw = cause.map(|h| h.0).unwrap_or(0);
+        let _diag = crate::native::crash_diag::enter_diag_op(
+            crate::native::crash_diag::DiagOp::DCompRecover,
+            cause_raw as u32 as u64,
+        );
+        let res = self.recover_for_hr_inner(cause);
+        crate::native::crash_diag::record_dcomp_recover_event(cause_raw, res.is_ok(), self.is_warp);
+        res
+    }
+
+    fn recover_for_hr_inner(&mut self, cause: Option<windows::core::HRESULT>) -> windows::core::Result<()> {
         clear_active_dc_brush(&self.dc);
         clear_dc_render_caches(&self.dc);
         unsafe {
@@ -1465,6 +1603,14 @@ impl DCompSurface {
                 .cast::<ID3D11Device>()
                 .map(|d| d.GetDeviceRemovedReason().is_err())
                 .unwrap_or(true)
+        }
+    }
+
+    pub fn trim_gpu_memory(&self) {
+        unsafe {
+            if let Ok(dev3) = self.dxgi_device.cast::<IDXGIDevice3>() {
+                dev3.Trim();
+            }
         }
     }
 
@@ -2042,6 +2188,31 @@ thread_local! {
         const { std::cell::RefCell::new([const { None }; 24]) };
     static MICA_BITMAP_BRUSH_CACHE: std::cell::RefCell<Vec<((usize, usize), ID2D1BitmapBrush1)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static WALLPAPER_SCALED_CACHE: std::cell::RefCell<Vec<(WallpaperScaledCacheKey, Vec<u8>, u32, u32)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WallpaperScaledCacheKey {
+    path: String,
+    file_len: u64,
+    mtime_nanos: u128,
+    max_w: u32,
+    max_h: u32,
+}
+
+fn wallpaper_file_sig(path: &str) -> Option<(u64, u128)> {
+    if path.is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), mtime_nanos))
 }
 
 const MAX_CACHED_GRAD_STOPS: usize = 4;
@@ -2127,6 +2298,11 @@ pub fn clear_render_thread_caches() {
         }
     });
     MICA_BITMAP_BRUSH_CACHE.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            g.clear();
+        }
+    });
+    WALLPAPER_SCALED_CACHE.with(|cell| {
         if let Ok(mut g) = cell.try_borrow_mut() {
             g.clear();
         }
@@ -2308,6 +2484,392 @@ pub fn stroke_round_rect(
     }
 }
 
+thread_local! {
+    static ACTIVE_D2D_FACTORY: std::cell::RefCell<Option<ID2D1Factory1>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII scope guard binding the active `ID2D1Factory1` so stateless draw helpers
+/// can emit genuine 3-segment G2 continuous squircles without changing signatures.
+pub struct D2dFactoryGuard(Option<ID2D1Factory1>);
+
+impl D2dFactoryGuard {
+    pub fn enter(factory: &ID2D1Factory1) -> Self {
+        let prev = ACTIVE_D2D_FACTORY.with(|cell| cell.borrow_mut().replace(factory.clone()));
+        Self(prev)
+    }
+}
+
+impl Drop for D2dFactoryGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_D2D_FACTORY.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Creates a genuine 3-segment Apple/Figma-style G2-continuous squircle (`smoothing = 0.60`):
+/// each corner uses an ease-in cubic Bézier from the flat edge, a central circular arc,
+/// and an ease-out cubic Bézier to the perpendicular edge, avoiding distortion on wide pills.
+pub fn create_squircle_geometry(
+    factory: &ID2D1Factory1,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+) -> Option<ID2D1PathGeometry> {
+    create_squircle_geometry_with_smoothing(factory, x, y, w, h, r, 0.30)
+}
+
+pub fn create_squircle_geometry_with_smoothing(
+    factory: &ID2D1Factory1,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    smoothing: f32,
+) -> Option<ID2D1PathGeometry> {
+    use windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT;
+    if w <= 1.0 || h <= 1.0 {
+        return None;
+    }
+    let max_side = (w * 0.5).min(h * 0.5);
+    let rr = r.max(0.0).min(max_side);
+    if rr < 0.5 {
+        return None;
+    }
+    let avail_s = ((max_side / rr) - 1.0).max(0.0);
+    let eff_s = smoothing.clamp(0.0, 1.0).min(avail_s * 0.96);
+    unsafe {
+        let geo = factory.CreatePathGeometry().ok()?;
+        let sink = geo.Open().ok()?;
+        let r_x = x + w;
+        let b_y = y + h;
+        let arc_to = |px: f32, py: f32, radius: f32| {
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F { x: px, y: py },
+                size: D2D_SIZE_F {
+                    width: radius,
+                    height: radius,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+        };
+        if eff_s <= 0.02 {
+            sink.BeginFigure(D2D_POINT_2F { x: x + rr, y }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(D2D_POINT_2F { x: r_x - rr, y });
+            arc_to(r_x, y + rr, rr);
+            sink.AddLine(D2D_POINT_2F { x: r_x, y: b_y - rr });
+            arc_to(r_x - rr, b_y, rr);
+            sink.AddLine(D2D_POINT_2F { x: x + rr, y: b_y });
+            arc_to(x, b_y - rr, rr);
+            sink.AddLine(D2D_POINT_2F { x, y: y + rr });
+            arc_to(x + rr, y, rr);
+        } else {
+            let p = (rr * (1.0 + eff_s)).min(max_side);
+            let phi = std::f32::consts::FRAC_PI_4 * eff_s;
+            let sin_p = phi.sin();
+            let cos_p = phi.cos();
+            let tan_half = (phi * 0.5).tan();
+            let p1x = -rr * (1.0 - sin_p);
+            let p1y = rr * (1.0 - cos_p);
+            let l2 = rr * tan_half;
+            let vx = p1x - l2 * cos_p;
+            let l1 = ((p + vx).max(0.0) * 0.85).min((1.5 * l2 * l2) / (rr * sin_p).max(1e-4));
+            let c1x = vx - l1;
+            let p2x = -p1y;
+            let p2y = -p1x;
+            let vy = -vx;
+            let c2y = -c1x;
+
+            sink.BeginFigure(D2D_POINT_2F { x: x + p, y }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(D2D_POINT_2F { x: r_x - p, y });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: r_x + c1x, y },
+                point2: D2D_POINT_2F { x: r_x + vx, y },
+                point3: D2D_POINT_2F {
+                    x: r_x + p1x,
+                    y: y + p1y,
+                },
+            });
+            arc_to(r_x + p2x, y + p2y, rr);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: r_x, y: y + vy },
+                point2: D2D_POINT_2F { x: r_x, y: y + c2y },
+                point3: D2D_POINT_2F { x: r_x, y: y + p },
+            });
+
+            sink.AddLine(D2D_POINT_2F { x: r_x, y: b_y - p });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: r_x,
+                    y: b_y - c2y,
+                },
+                point2: D2D_POINT_2F {
+                    x: r_x,
+                    y: b_y - vy,
+                },
+                point3: D2D_POINT_2F {
+                    x: r_x + p2x,
+                    y: b_y - p2y,
+                },
+            });
+            arc_to(r_x + p1x, b_y - p1y, rr);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: r_x + vx, y: b_y },
+                point2: D2D_POINT_2F {
+                    x: r_x + c1x,
+                    y: b_y,
+                },
+                point3: D2D_POINT_2F { x: r_x - p, y: b_y },
+            });
+
+            sink.AddLine(D2D_POINT_2F { x: x + p, y: b_y });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: x - c1x, y: b_y },
+                point2: D2D_POINT_2F { x: x - vx, y: b_y },
+                point3: D2D_POINT_2F {
+                    x: x - p1x,
+                    y: b_y - p1y,
+                },
+            });
+            arc_to(x - p2x, b_y - p2y, rr);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x, y: b_y - vy },
+                point2: D2D_POINT_2F { x, y: b_y - c2y },
+                point3: D2D_POINT_2F { x, y: b_y - p },
+            });
+
+            sink.AddLine(D2D_POINT_2F { x, y: y + p });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x, y: y + c2y },
+                point2: D2D_POINT_2F { x, y: y + vy },
+                point3: D2D_POINT_2F {
+                    x: x - p2x,
+                    y: y + p2y,
+                },
+            });
+            arc_to(x - p1x, y + p1y, rr);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: x - vx, y },
+                point2: D2D_POINT_2F { x: x - c1x, y },
+                point3: D2D_POINT_2F { x: x + p, y },
+            });
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        let _ = sink.Close();
+        Some(geo.into())
+    }
+}
+
+pub fn fill_squircle_ctx(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    color: Rgba,
+) {
+    if color.a <= 0.001 {
+        return;
+    }
+    let geo = ACTIVE_D2D_FACTORY
+        .with(|cell| cell.borrow().as_ref().and_then(|f| create_squircle_geometry(f, x, y, w, h, r)));
+    if let Some(geo) = geo {
+        if let Some(b) = brush(dc, color) {
+            unsafe { dc.FillGeometry(&geo, &b, None) };
+            return;
+        }
+    }
+    fill_round_rect(dc, x, y, w, h, r, color);
+}
+
+pub fn stroke_squircle_ctx(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    stroke: f32,
+    color: Rgba,
+) {
+    if stroke <= 0.0 || color.a <= 0.001 {
+        return;
+    }
+    let geo = ACTIVE_D2D_FACTORY
+        .with(|cell| cell.borrow().as_ref().and_then(|f| create_squircle_geometry(f, x, y, w, h, r)));
+    if let Some(geo) = geo {
+        if let Some(b) = brush(dc, color) {
+            unsafe { dc.DrawGeometry(&geo, &b, stroke, None) };
+            return;
+        }
+    }
+    stroke_round_rect(dc, x, y, w, h, r, stroke, color);
+}
+
+pub fn fill_squircle_top_sheen_ctx(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    _h: f32,
+    r: f32,
+    alpha: f32,
+) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.002 {
+        return;
+    }
+    let inset = (r * 0.72).min(w * 0.3);
+    let sw = (w - inset * 2.0).max(0.0);
+    if sw > 2.0 {
+        fill_rect(dc, x + inset, y + 0.75, sw, 1.0, Rgba::new(255, 255, 255, a));
+    }
+}
+
+pub fn fill_squircle(
+    engine: &RenderEngine,
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    color: Rgba,
+) {
+    if let Some(geo) = create_squircle_geometry(&engine.d2d_factory, x, y, w, h, r) {
+        if let Some(b) = brush(dc, color) {
+            unsafe { dc.FillGeometry(&geo, &b, None) };
+            return;
+        }
+    }
+    fill_round_rect(dc, x, y, w, h, r, color);
+}
+
+pub fn stroke_squircle(
+    engine: &RenderEngine,
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    stroke: f32,
+    color: Rgba,
+) {
+    if stroke <= 0.0 {
+        return;
+    }
+    if let Some(geo) = create_squircle_geometry(&engine.d2d_factory, x, y, w, h, r) {
+        if let Some(b) = brush(dc, color) {
+            unsafe { dc.DrawGeometry(&geo, &b, stroke, None) };
+            return;
+        }
+    }
+    stroke_round_rect(dc, x, y, w, h, r, stroke, color);
+}
+
+pub fn draw_squircle_glow(
+    engine: &RenderEngine,
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    color: Rgba,
+    intensity: f32,
+) {
+    let inten = intensity.clamp(0.0, 1.5);
+    if inten <= 0.01 || color.a <= 0.01 {
+        return;
+    }
+    let Some(geo) = create_squircle_geometry(&engine.d2d_factory, x, y, w, h, r) else {
+        return;
+    };
+    let steps = 6;
+    for i in (0..steps).rev() {
+        let t = i as f32 / (steps - 1) as f32;
+        let stroke_w = 2.0 + t * 14.0;
+        let alpha = color.a * inten * 0.24 * (-2.3 * t).exp();
+        if alpha > 0.002 {
+            if let Some(b) = brush(dc, color.with_alpha(alpha)) {
+                unsafe { dc.DrawGeometry(&geo, &b, stroke_w, None) };
+            }
+        }
+    }
+}
+
+/// Extracts a balanced dominant accent color from premultiplied or straight BGRA pixels
+/// using 12 hue buckets weighted by saturation and luminance.
+pub fn extract_dominant_accent_rgb(bgra: &[u8], width: u32, height: u32) -> Option<Rgba> {
+    let total = width.checked_mul(height)? as usize;
+    if total == 0 || bgra.len() < total * 4 {
+        return None;
+    }
+    let mut bucket_weight = [0.0f32; 12];
+    let mut bucket_rgb = [[0.0f32; 3]; 12];
+    let stride_px = (total / 256).max(1);
+    for idx in (0..total).step_by(stride_px) {
+        let o = idx * 4;
+        let a = bgra[o + 3] as f32 / 255.0;
+        if a < 0.25 {
+            continue;
+        }
+        let inv_a = if a < 0.99 { 1.0 / a } else { 1.0 };
+        let b = (bgra[o] as f32 / 255.0 * inv_a).clamp(0.0, 1.0);
+        let g = (bgra[o + 1] as f32 / 255.0 * inv_a).clamp(0.0, 1.0);
+        let r = (bgra[o + 2] as f32 / 255.0 * inv_a).clamp(0.0, 1.0);
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let delta = max_c - min_c;
+        if max_c < 0.12 || min_c > 0.92 || delta < 0.12 {
+            continue;
+        }
+        let sat = delta / max_c.max(1e-4);
+        let mut hue = if (max_c - r).abs() < 1e-5 {
+            ((g - b) / delta).rem_euclid(6.0)
+        } else if (max_c - g).abs() < 1e-5 {
+            (b - r) / delta + 2.0
+        } else {
+            (r - g) / delta + 4.0
+        };
+        hue = (hue / 6.0).rem_euclid(1.0);
+        let bucket = ((hue * 12.0).floor() as usize).min(11);
+        let weight = a * sat * (0.4 + 0.6 * max_c);
+        bucket_weight[bucket] += weight;
+        bucket_rgb[bucket][0] += r * weight;
+        bucket_rgb[bucket][1] += g * weight;
+        bucket_rgb[bucket][2] += b * weight;
+    }
+    let (best_idx, &best_w) = bucket_weight
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))?;
+    if best_w <= 0.01 {
+        return None;
+    }
+    let mut r = (bucket_rgb[best_idx][0] / best_w).clamp(0.0, 1.0);
+    let mut g = (bucket_rgb[best_idx][1] / best_w).clamp(0.0, 1.0);
+    let mut b = (bucket_rgb[best_idx][2] / best_w).clamp(0.0, 1.0);
+    // Keep accent readable on dark & frosted surfaces
+    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    if luma < 0.36 {
+        let boost = (0.36 / luma.max(0.08)).min(2.2);
+        r = (r * boost).clamp(0.0, 1.0);
+        g = (g * boost).clamp(0.0, 1.0);
+        b = (b * boost).clamp(0.0, 1.0);
+    }
+    Some(Rgba { r, g, b, a: 1.0 })
+}
+
 pub fn fill_rect(dc: &ID2D1DeviceContext, x: f32, y: f32, w: f32, h: f32, color: Rgba) {
     if let Some(b) = brush(dc, color) {
         let rc = D2D_RECT_F {
@@ -2320,20 +2882,47 @@ pub fn fill_rect(dc: &ID2D1DeviceContext, x: f32, y: f32, w: f32, h: f32, color:
     }
 }
 
-/// Subtle ambient drop shadow strictly for large elevated cards and floating surfaces.
+/// Two-stage physical elevation shadow (wide ambient bloom + mid elevation + tight contact occlusion).
 pub fn draw_soft_shadow(dc: &ID2D1DeviceContext, x: f32, y: f32, w: f32, h: f32, r: f32, intensity: f32) {
     let alpha = intensity.clamp(0.0, 1.0);
     if alpha <= 0.01 {
         return;
     }
-    fill_round_rect(
+    fill_squircle_ctx(
+        dc,
+        x - 1.5,
+        y + 5.0,
+        w + 3.0,
+        h + 1.5,
+        r + 1.5,
+        Rgba::new(15, 23, 42, 0.014 * alpha),
+    );
+    fill_squircle_ctx(
         dc,
         x - 1.0,
-        y + 2.0,
+        y + 3.5,
         w + 2.0,
-        h + 2.0,
+        h + 1.0,
         r + 1.0,
-        Rgba::new(0, 0, 0, 0.11 * alpha),
+        Rgba::new(15, 23, 42, 0.026 * alpha),
+    );
+    fill_squircle_ctx(
+        dc,
+        x - 0.5,
+        y + 2.0,
+        w + 1.0,
+        h + 0.5,
+        r + 0.5,
+        Rgba::new(15, 23, 42, 0.042 * alpha),
+    );
+    fill_squircle_ctx(
+        dc,
+        x,
+        y + 1.0,
+        w,
+        h,
+        r,
+        Rgba::new(15, 23, 42, 0.064 * alpha),
     );
 }
 
@@ -2509,6 +3098,110 @@ pub fn sample_live_bar_strip_luma(
                 *luma = invert_glass_strip_luma(measured, tint_luma, tint_a);
             }
             Some(smooth_luma_strip_3tap(&raw))
+        }
+    })
+}
+
+const LIVE_RECT_LUMA_DIM: usize = 8;
+
+struct LiveRectLumaScratch {
+    mem_dc: HDC,
+    hdib: HBITMAP,
+    old_bmp: HGDIOBJ,
+    bits_ptr: *mut u8,
+}
+
+impl LiveRectLumaScratch {
+    fn new() -> Option<Self> {
+        unsafe {
+            let mem_dc = CreateCompatibleDC(HDC::default());
+            if mem_dc.is_invalid() {
+                return None;
+            }
+            let Some((hdib, bits_ptr)) =
+                create_top_down_dib(mem_dc, LIVE_RECT_LUMA_DIM as i32, LIVE_RECT_LUMA_DIM as i32)
+            else {
+                let _ = DeleteDC(mem_dc);
+                return None;
+            };
+            let old_bmp = SelectObject(mem_dc, hdib);
+            if old_bmp.is_invalid() {
+                let _ = DeleteObject(hdib);
+                let _ = DeleteDC(mem_dc);
+                return None;
+            }
+            let _ = SetStretchBltMode(mem_dc, HALFTONE);
+            let _ = SetBrushOrgEx(mem_dc, 0, 0, None);
+            Some(Self {
+                mem_dc,
+                hdib,
+                old_bmp,
+                bits_ptr,
+            })
+        }
+    }
+}
+
+impl Drop for LiveRectLumaScratch {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.mem_dc, self.old_bmp);
+            let _ = DeleteObject(self.hdib);
+            let _ = DeleteDC(self.mem_dc);
+        }
+    }
+}
+
+thread_local! {
+    static LIVE_RECT_LUMA_SCRATCH: std::cell::RefCell<Option<LiveRectLumaScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Samples the average Rec.709 luminance of the live desktop rectangle before a flyout shows.
+pub fn sample_live_rect_luma(x_px: i32, y_px: i32, w_px: i32, h_px: i32) -> Option<f32> {
+    if w_px < 16 || h_px < 16 {
+        return None;
+    }
+    LIVE_RECT_LUMA_SCRATCH.with(|cell| {
+        let mut cached = cell.try_borrow_mut().ok()?;
+        if cached.is_none() {
+            *cached = Some(LiveRectLumaScratch::new()?);
+        }
+        let scratch = cached.as_ref()?;
+        unsafe {
+            let screen_dc = GetDC(HWND::default());
+            if screen_dc.is_invalid() {
+                return None;
+            }
+            let copied = StretchBlt(
+                scratch.mem_dc,
+                0,
+                0,
+                LIVE_RECT_LUMA_DIM as i32,
+                LIVE_RECT_LUMA_DIM as i32,
+                screen_dc,
+                x_px,
+                y_px,
+                w_px,
+                h_px,
+                SRCCOPY,
+            )
+            .as_bool();
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            let _ = GdiFlush();
+            if !copied {
+                return None;
+            }
+            let samples = LIVE_RECT_LUMA_DIM * LIVE_RECT_LUMA_DIM;
+            let px = std::slice::from_raw_parts(scratch.bits_ptr, samples * 4);
+            let mut sum = 0.0f32;
+            for bgra in px.chunks_exact(4) {
+                let b = bgra[0] as f32 / 255.0;
+                let g = bgra[1] as f32 / 255.0;
+                let r = bgra[2] as f32 / 255.0;
+                sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            }
+            Some((sum / samples as f32).clamp(0.0, 1.0))
         }
     })
 }
@@ -3397,6 +4090,38 @@ pub fn fill_vertical_gradient_round_rect(
     fill_round_rect(dc, x, y, w, h, r, mid_col);
 }
 
+pub fn fill_horizontal_gradient_round_rect(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    left_col: Rgba,
+    mid_col: Rgba,
+    right_col: Rgba,
+) {
+    if w <= 0.5 || h <= 0.5 {
+        return;
+    }
+    let stops = [(0.0f32, left_col), (0.45f32, mid_col), (1.0f32, right_col)];
+    if let Some(b) = cached_linear_gradient_brush(
+        dc,
+        D2D_POINT_2F { x, y: 0.0 },
+        D2D_POINT_2F { x: x + w, y: 0.0 },
+        &stops,
+    ) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+            radiusX: r,
+            radiusY: r,
+        };
+        unsafe { dc.FillRoundedRectangle(&rr, &b) };
+        return;
+    }
+    fill_round_rect(dc, x, y, w, h, r, mid_col);
+}
+
 fn draw_mica_wallpaper_crop(
     dc: &ID2D1DeviceContext,
     cache: &MicaWallpaperCache,
@@ -3662,6 +4387,19 @@ pub fn draw_bar_material_surface_ex(
     );
 }
 
+pub(crate) fn liquid_glass_bottom_bevel_alpha(
+    docked_edge: Option<BarEdge>,
+    dark_tint: bool,
+    tint_alpha: f32,
+    h: f32,
+) -> f32 {
+    if docked_edge.is_some() || h < 18.0 {
+        return 0.0;
+    }
+    let a = (if dark_tint { 0.032 } else { 0.014 }) * (1.0 - 0.65 * tint_alpha).clamp(0.25, 1.0);
+    if a > 0.002 { a } else { 0.0 }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_bar_material_surface_inner(
     dc: &ID2D1DeviceContext,
@@ -3807,8 +4545,8 @@ fn draw_bar_material_surface_inner(
                     Rgba::new(255, 255, 255, 0.0),
                 );
             }
-            let bevel_a = (if dark_tint { 0.032 } else { 0.014 }) * (1.0 - 0.65 * tint.a).clamp(0.25, 1.0);
-            if h >= 18.0 && bevel_a > 0.002 {
+            let bevel_a = liquid_glass_bottom_bevel_alpha(docked_edge, dark_tint, tint.a, h);
+            if bevel_a > 0.002 {
                 let bot_h = (h * 0.28).clamp(5.0, 14.0);
                 fill_vertical_gradient_round_rect(
                     dc,
@@ -3861,6 +4599,8 @@ fn draw_bar_material_surface_inner(
     match docked_edge {
         Some(BarEdge::Bottom) => fill_rect(dc, x, y, w, 1.0, rim),
         Some(BarEdge::Top) => fill_rect(dc, x, y + h - 1.0, w, 1.0, rim),
+        Some(BarEdge::Left) => fill_rect(dc, x + w - 1.0, y, 1.0, h, rim),
+        Some(BarEdge::Right) => fill_rect(dc, x, y, 1.0, h, rim),
         None => {
             stroke_round_rect(dc, x + 0.5, y + 0.5, w - 1.0, h - 1.0, rim_radius, 1.0, rim);
         }
@@ -3911,14 +4651,22 @@ pub fn draw_flyout_surface_ex(
     let caps = crate::native::os_capabilities();
     let r_card = if caps.supports_dwm_round_corners { 8.0 } else { 0.0 };
     fill_round_rect(dc, 0.0, 0.0, w, h, r_card, tint);
+    let dark_surface = pal.text_primary.r > 0.5;
     let hi = if pal.liquid_specular { pal.glass_highlight.clamp(0.0, 1.0) } else { 0.0 };
     let top_a = match material {
-        BackdropMaterial::LiquidGlass if pal.liquid_specular => (0.018 + 0.082 * hi).clamp(0.0, 0.10),
+        BackdropMaterial::LiquidGlass if pal.liquid_specular && dark_surface => {
+            (0.024 + 0.066 * hi).clamp(0.0, 0.095)
+        }
+        BackdropMaterial::LiquidGlass if pal.liquid_specular => (0.014 + 0.068 * hi).clamp(0.0, 0.085),
         BackdropMaterial::Acrylic => (0.012 + 0.038 * hi).clamp(0.0, 0.055),
         _ => 0.0,
     };
     if top_a > 0.002 {
-        let sheen_h = (h * 0.28).clamp(16.0, 96.0);
+        let sheen_h = if dark_surface && material == BackdropMaterial::LiquidGlass {
+            (h * 0.24).clamp(18.0, 84.0)
+        } else {
+            (h * 0.28).clamp(16.0, 96.0)
+        };
         fill_vertical_gradient_round_rect(
             dc,
             0.0,
@@ -3935,6 +4683,8 @@ pub fn draw_flyout_surface_ex(
         if let Some(nb) = noise_brush {
             let noise_op = if material == BackdropMaterial::Acrylic {
                 (tint.a / 0.14).clamp(0.15, 0.85)
+            } else if dark_surface {
+                0.14
             } else {
                 0.20
             };
@@ -3958,9 +4708,18 @@ pub fn draw_flyout_surface_ex(
         }
     }
     if material == BackdropMaterial::LiquidGlass && pal.liquid_specular {
-        let bevel_a = (0.045 * (0.40 + 0.60 * hi)).clamp(0.016, 0.045);
+        let (bevel_a, bot_h) = if dark_surface {
+            (
+                (0.062 * (0.45 + 0.55 * hi)).clamp(0.020, 0.064),
+                (h * 0.16).clamp(8.0, 20.0),
+            )
+        } else {
+            (
+                (0.036 * (0.40 + 0.60 * hi)).clamp(0.012, 0.036),
+                (h * 0.14).clamp(6.0, 16.0),
+            )
+        };
         if h >= 24.0 {
-            let bot_h = (h * 0.14).clamp(6.0, 16.0);
             fill_vertical_gradient_round_rect(
                 dc,
                 0.0,
@@ -3974,9 +4733,19 @@ pub fn draw_flyout_surface_ex(
             );
         }
         let r_rim = if caps.supports_dwm_round_corners { 7.5 } else { 0.0 };
-        let rim_tl = pal.specular.with_alpha((0.22 + 0.36 * hi).clamp(0.18, 0.58));
-        let rim_mid = pal.border.with_alpha((0.16 + 0.14 * hi).clamp(0.12, 0.34));
-        let rim_br = pal.specular.with_alpha((0.08 + 0.12 * hi).clamp(0.06, 0.22));
+        let (rim_tl, rim_mid, rim_br) = if dark_surface {
+            (
+                Rgba::new(255, 255, 255, (0.38 + 0.34 * hi).clamp(0.30, 0.74)),
+                Rgba::new(255, 255, 255, (0.12 + 0.10 * hi).clamp(0.10, 0.24)),
+                Rgba::new(255, 255, 255, (0.18 + 0.14 * hi).clamp(0.14, 0.34)),
+            )
+        } else {
+            (
+                pal.specular.with_alpha((0.26 + 0.40 * hi).clamp(0.20, 0.64)),
+                pal.border.with_alpha((0.16 + 0.14 * hi).clamp(0.12, 0.34)),
+                pal.specular.with_alpha((0.10 + 0.14 * hi).clamp(0.08, 0.24)),
+            )
+        };
         stroke_linear_gradient_round_rect(
             dc,
             0.5,
@@ -3989,6 +4758,20 @@ pub fn draw_flyout_surface_ex(
             D2D_POINT_2F { x: 0.0, y: 0.0 },
             D2D_POINT_2F { x: w, y: h },
         );
+        if dark_surface && hi > 0.05 {
+            let inset = r_card.max(4.0);
+            let catch_w = (w - 2.0 * inset).max(0.0);
+            if catch_w > 2.0 {
+                fill_rect(
+                    dc,
+                    inset,
+                    1.0,
+                    catch_w,
+                    1.0,
+                    Rgba::new(255, 255, 255, (0.14 * hi).clamp(0.0, 0.16)),
+                );
+            }
+        }
         return;
     }
     if !caps.supports_dwm_round_corners {
@@ -4758,9 +5541,26 @@ pub fn decode_wallpaper_scaled_bgra(
         WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
     };
 
-    if path.is_empty() || !std::path::Path::new(path).exists() {
-        return None;
+    let (file_len, mtime_nanos) = wallpaper_file_sig(path)?;
+    let cap_w = max_w.max(32);
+    let cap_h = max_h.max(18);
+    let cache_key = WallpaperScaledCacheKey {
+        path: path.to_string(),
+        file_len,
+        mtime_nanos,
+        max_w: cap_w,
+        max_h: cap_h,
+    };
+    if let Some(hit) = WALLPAPER_SCALED_CACHE.with(|cell| {
+        cell.try_borrow().ok().and_then(|vec| {
+            vec.iter()
+                .find(|(k, _, _, _)| *k == cache_key)
+                .map(|(_, px, w, h)| (px.clone(), *w, *h))
+        })
+    }) {
+        return Some(hit);
     }
+
     let wide = to_wide(path);
     unsafe {
         let wic = cached_wic_factory()?;
@@ -4778,8 +5578,8 @@ pub fn decode_wallpaper_scaled_bgra(
         if sw == 0 || sh == 0 {
             return None;
         }
-        let scale = (max_w.max(32) as f32 / sw as f32)
-            .min(max_h.max(18) as f32 / sh as f32)
+        let scale = (cap_w as f32 / sw as f32)
+            .min(cap_h as f32 / sh as f32)
             .min(1.0);
         let tw = ((sw as f32 * scale).round() as u32).max(1);
         let th = ((sh as f32 * scale).round() as u32).max(1);
@@ -4812,6 +5612,14 @@ pub fn decode_wallpaper_scaled_bgra(
         let stride = tw * 4;
         let mut pixels = vec![0u8; (stride * th) as usize];
         conv.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+        WALLPAPER_SCALED_CACHE.with(|cell| {
+            if let Ok(mut vec) = cell.try_borrow_mut() {
+                if vec.len() >= 8 {
+                    vec.remove(0);
+                }
+                vec.push((cache_key, pixels.clone(), tw, th));
+            }
+        });
         Some((pixels, tw, th))
     }
 }
@@ -5202,15 +6010,24 @@ pub fn draw_fluent_slider_animated(
     let pt = if state == ControlVisualState::Disabled { 0.0 } else { press_t.clamp(0.0, 1.0) };
     let interact_t = ht.max(pt);
     let cy = y + h * 0.5;
-    let track_h = 4.0f32;
-    let track_rest = pal.pill_bg;
-    let track_active_bg = pal.switch_off.with_alpha((pal.switch_off.a * 1.45).min(0.45));
+    let track_h = 4.5f32;
+    let dark = pal.text_primary.r > 0.7;
+    let track_rest = if dark {
+        Rgba::new(255, 255, 255, 0.18)
+    } else {
+        Rgba::new(15, 23, 42, 0.15)
+    };
+    let track_active_bg = if dark {
+        Rgba::new(255, 255, 255, 0.24)
+    } else {
+        Rgba::new(15, 23, 42, 0.20)
+    };
     let track_col = if state == ControlVisualState::Disabled {
         pal.text_secondary.with_alpha(0.16)
     } else {
         Rgba::lerp(track_rest, track_active_bg, interact_t)
     };
-    fill_round_rect(dc, x, cy - track_h * 0.5, w, track_h, 2.0, track_col);
+    fill_round_rect(dc, x, cy - track_h * 0.5, w, track_h, track_h * 0.5, track_col);
 
     let accent_hover = Rgba::lerp(pal.accent, Rgba::new(255, 255, 255, 1.0), 0.08);
     let accent_press = Rgba::lerp(pal.accent, Rgba::new(0, 0, 0, 1.0), 0.08);
@@ -5221,62 +6038,147 @@ pub fn draw_fluent_slider_animated(
     };
     if state != ControlVisualState::Disabled || f > 0.001 {
         let fill_w = (w * f).max(track_h).min(w);
-        fill_round_rect(dc, x, cy - track_h * 0.5, fill_w, track_h, 2.0, active_col);
+        fill_round_rect(dc, x, cy - track_h * 0.5, fill_w, track_h, track_h * 0.5, active_col);
     }
 
-    let outer_r: f32 = 10.0 + 0.5 * pt;
-    let thumb_pad = (outer_r * 0.25).min(w * 0.5);
-    let tx = x + (w * f).clamp(thumb_pad, w - thumb_pad);
-    let dark = pal.text_primary.r > 0.7;
+    let knob_w: f32 = 16.0 + 1.0 * ht + 1.0 * pt;
+    let knob_h: f32 = knob_w;
+    let knob_r: f32 = knob_w * 0.5;
+    let thumb_pad = (knob_w * 0.5).min(w * 0.5);
+    let tx = x + (w * f).clamp(thumb_pad, (w - thumb_pad).max(thumb_pad));
+    let kl = tx - knob_w * 0.5;
+    let kt = cy - knob_h * 0.5;
     let outer_fill = match (state, dark) {
-        (ControlVisualState::Disabled, true) => Rgba::new(68, 68, 72, 0.78),
-        (ControlVisualState::Disabled, false) => Rgba::new(244, 245, 248, 0.88),
-        (_, true) => Rgba::new(68, 68, 72, 1.0),
-        (_, false) => Rgba::new(255, 255, 255, 1.0),
+        (ControlVisualState::Disabled, true) => Rgba::new(190, 194, 204, 0.68),
+        (ControlVisualState::Disabled, false) => Rgba::new(250, 251, 254, 0.88),
+        _ => Rgba::new(255, 255, 255, 0.99),
     };
-    let rest_stroke = pal.border.with_alpha((pal.border.a * 1.1).min(0.32));
-    let hover_stroke = pal.border.with_alpha((pal.border.a * 1.5).min(0.45));
-    let press_stroke = pal.accent.with_alpha(0.85);
+    let rest_stroke = if dark {
+        Rgba::new(0, 0, 0, 0.28)
+    } else {
+        Rgba::new(15, 23, 42, 0.18)
+    };
+    let hover_stroke = if dark {
+        Rgba::new(0, 0, 0, 0.34)
+    } else {
+        Rgba::new(15, 23, 42, 0.26)
+    };
+    let press_stroke = pal.accent;
     let outer_stroke = if state == ControlVisualState::Disabled {
-        pal.border.with_alpha((pal.border.a * 0.7).min(0.20))
+        rest_stroke
     } else {
         Rgba::lerp(Rgba::lerp(rest_stroke, hover_stroke, ht), press_stroke, pt)
     };
-    let stroke_w = 1.0 + 0.5 * pt;
-    fill_round_rect(
-        dc,
-        tx - outer_r,
-        cy - outer_r,
-        outer_r * 2.0,
-        outer_r * 2.0,
-        outer_r,
-        outer_fill,
-    );
+    let stroke_w = 1.0;
+    fill_round_rect(dc, kl, kt, knob_w, knob_h, knob_r, outer_fill);
     stroke_round_rect(
         dc,
-        tx - outer_r + 0.5,
-        cy - outer_r + 0.5,
-        outer_r * 2.0 - 1.0,
-        outer_r * 2.0 - 1.0,
-        (outer_r - 0.5).max(0.0),
+        kl + 0.5,
+        kt + 0.5,
+        knob_w - 1.0,
+        knob_h - 1.0,
+        (knob_r - 0.5).max(0.0),
         stroke_w,
         outer_stroke,
     );
+}
 
-    let inner_r = if state == ControlVisualState::Disabled {
-        5.0
+/// macOS Control Center-style 28px sculpted capsule slider with integrated fill pill & grip mark.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn draw_capsule_slider_animated(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fraction: f32,
+    pal: &ThemePalette,
+    dark: bool,
+    state: ControlVisualState,
+    hover_t: f32,
+    press_t: f32,
+) {
+    if w <= 2.0 || h <= 2.0 {
+        return;
+    }
+    let f = fraction.clamp(0.0, 1.0);
+    let ht = if state == ControlVisualState::Disabled { 0.0 } else { hover_t.clamp(0.0, 1.0) };
+    let pt = if state == ControlVisualState::Disabled { 0.0 } else { press_t.clamp(0.0, 1.0) };
+    let interact_t = ht.max(pt);
+    let r = h * 0.5;
+
+    let track_bg = if dark {
+        Rgba::new(255, 255, 255, 0.075 + 0.025 * interact_t)
     } else {
-        (5.0 + 1.6 * ht) * (1.0 - pt) + 4.2 * pt
+        Rgba::new(118, 118, 128, 0.13 + 0.03 * interact_t)
     };
-    fill_round_rect(
-        dc,
-        tx - inner_r,
-        cy - inner_r,
-        inner_r * 2.0,
-        inner_r * 2.0,
-        inner_r,
-        active_col,
-    );
+    let track_rim = if dark {
+        Rgba::new(255, 255, 255, 0.08 + 0.04 * interact_t)
+    } else {
+        Rgba::new(15, 23, 42, 0.055)
+    };
+    fill_round_rect(dc, x, y, w, h, r, track_bg);
+    stroke_round_rect(dc, x + 0.5, y + 0.5, w - 1.0, h - 1.0, (r - 0.5).max(1.0), 1.0, track_rim);
+
+    let pad = 2.0;
+    let inner_h = (h - pad * 2.0).max(4.0);
+    let inner_r = inner_h * 0.5;
+    let max_fw = (w - pad * 2.0).max(inner_h);
+    let fill_w = (max_fw * f).clamp(inner_h, max_fw);
+    let fx = x + pad;
+    let fy = y + pad;
+
+    if dark {
+        let cap_col = pal.accent.with_alpha(0.24 + 0.12 * ht + 0.10 * pt);
+        fill_round_rect(dc, fx, fy, fill_w, inner_h, inner_r, cap_col);
+        stroke_round_rect(
+            dc,
+            fx + 0.5,
+            fy + 0.5,
+            (fill_w - 1.0).max(1.0),
+            (inner_h - 1.0).max(1.0),
+            (inner_r - 0.5).max(1.0),
+            1.0,
+            Rgba::new(255, 255, 255, 0.16 + 0.08 * interact_t),
+        );
+    } else {
+        fill_round_rect(
+            dc,
+            fx,
+            fy + 1.0,
+            fill_w,
+            inner_h,
+            inner_r,
+            Rgba::new(0, 0, 0, 0.09),
+        );
+        let cap_col = Rgba::lerp(
+            Rgba::new(255, 255, 255, 0.98),
+            pal.accent,
+            0.05 + 0.06 * interact_t,
+        );
+        fill_round_rect(dc, fx, fy, fill_w, inner_h, inner_r, cap_col);
+        stroke_round_rect(
+            dc,
+            fx + 0.5,
+            fy + 0.5,
+            (fill_w - 1.0).max(1.0),
+            (inner_h - 1.0).max(1.0),
+            (inner_r - 0.5).max(1.0),
+            1.0,
+            Rgba::new(15, 23, 42, 0.05),
+        );
+    }
+
+    // Precision vertical pill grip mark near right cap of fill
+    let grip_x = (fx + fill_w - 7.5).max(fx + inner_r - 1.5);
+    let grip_h = (inner_h - 10.0).max(8.0);
+    let grip_y = fy + (inner_h - grip_h) * 0.5;
+    let grip_col = if dark {
+        Rgba::new(255, 255, 255, 0.45 + 0.35 * interact_t)
+    } else {
+        pal.accent.with_alpha(0.55 + 0.35 * interact_t)
+    };
+    fill_round_rect(dc, grip_x, grip_y, 2.5, grip_h, 1.25, grip_col);
 }
 
 pub fn draw_fluent_focus_ring(dc: &ID2D1DeviceContext, r: HitRect, outer_r: f32, pal: &ThemePalette) {
@@ -5324,7 +6226,7 @@ pub fn draw_slider(
     );
 }
 
-/// Authentic WinUI 3 40x20 toggle switch without blurry multi-ring shadows.
+/// Tahoe-styled 40x20 toggle switch with neutral track & elevated pure-white dome knob.
 pub fn draw_fluent_toggle(
     dc: &ID2D1DeviceContext,
     x: f32,
@@ -5336,12 +6238,12 @@ pub fn draw_fluent_toggle(
     let w = 40.0;
     let h = 20.0;
     let p = on_progress.clamp(0.0, 1.0);
-    let track_off = if state == ControlVisualState::Hover {
-        pal.card_hover
-    } else if state == ControlVisualState::Pressed {
-        pal.card_active
-    } else {
-        pal.switch_off.with_alpha(0.08)
+    let dark = pal.text_primary.r > 0.6;
+    let off_base = Rgba::new(120, 120, 128, if dark { 0.38 } else { 0.26 });
+    let track_off = match state {
+        ControlVisualState::Hover => Rgba::new(120, 120, 128, if dark { 0.48 } else { 0.33 }),
+        ControlVisualState::Pressed => Rgba::new(120, 120, 128, if dark { 0.54 } else { 0.38 }),
+        _ => off_base,
     };
     let track_on = match state {
         ControlVisualState::Hover => Rgba::lerp(pal.accent, Rgba::new(255, 255, 255, 1.0), 0.10),
@@ -5351,26 +6253,38 @@ pub fn draw_fluent_toggle(
     let track_col = Rgba::lerp(track_off, track_on, p);
     fill_round_rect(dc, x, y, w, h, h * 0.5, track_col);
     if p < 0.85 {
-        let bd = pal.border.with_alpha(((1.0 - p) * (pal.border.a * 2.6)).clamp(0.0, 0.55));
-        stroke_round_rect(dc, x + 0.5, y + 0.5, w - 1.0, h - 1.0, (h - 1.0) * 0.5, 1.0, bd);
+        let rim = if dark {
+            Rgba::new(255, 255, 255, (1.0 - p) * 0.14)
+        } else {
+            Rgba::new(15, 23, 42, (1.0 - p) * 0.12)
+        };
+        stroke_round_rect(dc, x + 0.5, y + 0.5, w - 1.0, h - 1.0, (h - 1.0) * 0.5, 1.0, rim);
     }
 
     let knob_h = match state {
-        ControlVisualState::Hover => 14.0,
-        ControlVisualState::Pressed => 13.0,
-        _ => 12.0,
+        ControlVisualState::Hover => 15.6,
+        ControlVisualState::Pressed => 14.6,
+        _ => 15.0,
     };
     let base_knob_w = match state {
-        ControlVisualState::Pressed => 16.0,
+        ControlVisualState::Pressed => 18.0,
         _ => knob_h,
     };
     let travel_stretch = 4.0 * p * (1.0 - p);
-    let knob_w = base_knob_w + travel_stretch * 3.0;
+    let knob_w = base_knob_w + travel_stretch * 3.2;
     let pad = (h - knob_h) * 0.5;
     let kx = x + pad + (w - pad * 2.0 - knob_w) * p;
     let ky = y + pad;
-    let knob_col = Rgba::lerp(pal.text_secondary, pal.accent_text, p);
-    fill_round_rect(dc, kx, ky, knob_w, knob_h, knob_h * 0.5, knob_col);
+    fill_round_rect(
+        dc,
+        kx,
+        ky + 0.9,
+        knob_w,
+        knob_h,
+        knob_h * 0.5,
+        Rgba::new(0, 0, 0, if dark { 0.28 } else { 0.18 }),
+    );
+    fill_round_rect(dc, kx, ky, knob_w, knob_h, knob_h * 0.5, Rgba::new(255, 255, 255, 0.98));
 }
 
 pub fn draw_toggle_switch(
@@ -5414,7 +6328,7 @@ pub fn draw_tooltip_bubble(
     let th = 26.0;
     let tx = (anchor_cx - tw * 0.5).clamp(min_x, (max_x - tw).max(min_x));
     let ty = if point_down { anchor_y - th - 6.0 } else { anchor_y + 6.0 };
-    let rad = 8.0f32.min(tw * 0.5).min(th * 0.5);
+    let rad = 9.0f32.min(tw * 0.5).min(th * 0.5);
     let (hw, ph) = (5.0f32, 5.0f32);
     let margin = rad + hw + 1.0;
     let (px, hw) = if tw >= 2.0 * margin {
@@ -5422,6 +6336,7 @@ pub fn draw_tooltip_bubble(
     } else {
         (tx + tw * 0.5, (tw * 0.5 - rad - 1.0).max(0.0))
     };
+    draw_soft_shadow(dc, tx, ty, tw, th, rad, 0.45);
     let rect = D2D_RECT_F { left: tx, top: ty, right: tx + tw, bottom: ty + th };
     let inset = D2D_RECT_F {
         left: rect.left + 0.5,
@@ -5591,17 +6506,36 @@ pub fn recover_premul_bgra_from_dual_matte(black_px: &[u8], white_px: &[u8]) -> 
 }
 
 /// Enhances visibility of pure monochrome white icons on light tiles (or pure black on dark tiles)
-/// while leaving multi-color icons completely untouched.
+/// while leaving multi-color icons, colored status badges, and filled app-icon tiles untouched.
 pub fn adapt_monochrome_contrast_for_theme(pixels: &mut [u8], dark: bool) {
+    adapt_monochrome_contrast_for_theme_inner(pixels, None, dark);
+}
+
+/// Dimension-aware variant of `adapt_monochrome_contrast_for_theme` that also guards filled
+/// rounded-square/circular app-icon tiles containing colored interior artwork from inversion.
+pub fn adapt_monochrome_contrast_for_theme_sized(pixels: &mut [u8], w: u32, h: u32, dark: bool) {
+    adapt_monochrome_contrast_for_theme_inner(pixels, Some((w, h)), dark);
+}
+
+fn adapt_monochrome_contrast_for_theme_inner(
+    pixels: &mut [u8],
+    dims: Option<(u32, u32)>,
+    dark: bool,
+) {
     let mut opaque_cnt = 0usize;
-    let mut low_chroma_cnt = 0usize;
-    let mut bright_cnt = 0usize;
-    let mut dark_cnt = 0usize;
-    let mut lum_sum = 0.0f32;
+    let mut neutral_cnt = 0usize;
+    let mut opaque_w = 0.0f32;
+    let mut neutral_w = 0.0f32;
+    let mut bright_w = 0.0f32;
+    let mut dark_w = 0.0f32;
+    let mut neutral_lum_w = 0.0f32;
+    let mut solid_neutral_cnt = 0usize;
+    let mut solid_bright_cnt = 0usize;
+    let mut solid_dark_cnt = 0usize;
 
     for px in pixels.chunks_exact(4) {
         let a = px[3];
-        if a < 64 {
+        if a < 48 {
             continue;
         }
         let af = a as f32 / 255.0;
@@ -5612,32 +6546,127 @@ pub fn adapt_monochrome_contrast_for_theme(pixels: &mut [u8], dark: bool) {
         let min_c = r.min(g).min(b);
         let lum = 0.299 * r + 0.587 * g + 0.114 * b;
         opaque_cnt += 1;
-        if (max_c - min_c) <= 28.0 {
-            low_chroma_cnt += 1;
+        opaque_w += af;
+        if (max_c - min_c) <= 30.0 {
+            neutral_cnt += 1;
+            neutral_w += af;
+            neutral_lum_w += lum * af;
+            if lum >= 180.0 {
+                bright_w += af;
+            } else if lum <= 85.0 {
+                dark_w += af;
+            }
+            if a >= 160 {
+                solid_neutral_cnt += 1;
+                if lum >= 180.0 {
+                    solid_bright_cnt += 1;
+                } else if lum <= 85.0 {
+                    solid_dark_cnt += 1;
+                }
+            }
         }
-        if lum >= 180.0 {
-            bright_cnt += 1;
-        } else if lum <= 85.0 {
-            dark_cnt += 1;
-        }
-        lum_sum += lum;
     }
 
-    if opaque_cnt < 6 || low_chroma_cnt * 10 < opaque_cnt * 9 {
+    if opaque_cnt < 6 || neutral_cnt < 6 || neutral_w <= 0.0 || neutral_w < opaque_w * 0.78 {
         return;
     }
 
-    // Two-tone monochrome badges (e.g. light rounded tile + dark silhouette like Magpie)
-    // already carry their own backdrop contrast and must never be color-inverted.
-    if bright_cnt * 100 >= opaque_cnt * 8 && dark_cnt * 100 >= opaque_cnt * 8 {
+    let colored_frac = (1.0 - neutral_w / opaque_w).clamp(0.0, 1.0);
+    let (bright_frac, dark_frac) = if solid_neutral_cnt >= 6 {
+        (
+            solid_bright_cnt as f32 / solid_neutral_cnt as f32,
+            solid_dark_cnt as f32 / solid_neutral_cnt as f32,
+        )
+    } else {
+        (bright_w / neutral_w, dark_w / neutral_w)
+    };
+
+    // Two-tone monochrome badges (e.g. light rounded tile + dark silhouette like Magpie,
+    // or crisp outlined badges) already carry their own backdrop contrast and must never invert.
+    if bright_frac >= 0.08 && dark_frac >= 0.08 {
         return;
     }
 
-    let avg_lum = lum_sum / opaque_cnt as f32;
-    let invert_white_on_light = !dark && avg_lum >= 205.0 && dark_cnt * 100 < opaque_cnt * 8;
-    let invert_black_on_dark = dark && avg_lum <= 45.0 && bright_cnt * 100 < opaque_cnt * 8;
+    let avg_lum = neutral_lum_w / neutral_w;
+    let invert_white_on_light = !dark && avg_lum >= 168.0 && dark_frac < 0.08;
+    let invert_black_on_dark = dark && avg_lum <= 82.0 && bright_frac < 0.08;
     if !invert_white_on_light && !invert_black_on_dark {
         return;
+    }
+
+    // Preserve filled rounded-square / circular app-icon tiles that surround colored logos
+    // (e.g. white card with a blue logo on light theme, or dark navy card with a green glyph).
+    if let Some((w, h)) = dims {
+        if colored_frac >= 0.04
+            && w >= 8
+            && h >= 8
+            && pixels.len() >= (w as usize * h as usize * 4)
+        {
+            let mut min_x = w;
+            let mut max_x = 0u32;
+            let mut min_y = h;
+            let mut max_y = 0u32;
+            let mut solid_opaque_cnt = 0usize;
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = ((y * w + x) as usize) * 4;
+                    let a = pixels[idx + 3];
+                    if a >= 48 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                        if a >= 160 {
+                            solid_opaque_cnt += 1;
+                        }
+                    }
+                }
+            }
+            if solid_opaque_cnt >= 12 && min_x <= max_x && min_y <= max_y {
+                let bbox_w = max_x - min_x + 1;
+                let bbox_h = max_y - min_y + 1;
+                let bbox_area = (bbox_w as usize * bbox_h as usize).max(1);
+                let bbox_fill = solid_opaque_cnt as f32 / bbox_area as f32;
+                if bbox_fill >= 0.68 {
+                    let rim = (bbox_w.min(bbox_h) / 10).clamp(1, 3);
+                    let mut rim_total = 0usize;
+                    let mut rim_same_polarity = 0usize;
+                    for y in min_y..=max_y {
+                        for x in min_x..=max_x {
+                            if (x - min_x) >= rim
+                                && (max_x - x) >= rim
+                                && (y - min_y) >= rim
+                                && (max_y - y) >= rim
+                            {
+                                continue;
+                            }
+                            let idx = ((y * w + x) as usize) * 4;
+                            let a = pixels[idx + 3];
+                            if a < 160 {
+                                continue;
+                            }
+                            rim_total += 1;
+                            let af = a as f32 / 255.0;
+                            let b = (pixels[idx] as f32 / af).min(255.0);
+                            let g = (pixels[idx + 1] as f32 / af).min(255.0);
+                            let r = (pixels[idx + 2] as f32 / af).min(255.0);
+                            let max_c = r.max(g).max(b);
+                            let min_c = r.min(g).min(b);
+                            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                            if (max_c - min_c) <= 30.0
+                                && ((invert_white_on_light && lum >= 165.0)
+                                    || (invert_black_on_dark && lum <= 95.0))
+                            {
+                                rim_same_polarity += 1;
+                            }
+                        }
+                    }
+                    if rim_total > 0 && (rim_same_polarity as f32 / rim_total as f32) >= 0.55 {
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     for px in pixels.chunks_exact_mut(4) {
@@ -5646,6 +6675,21 @@ pub fn adapt_monochrome_contrast_for_theme(pixels: &mut [u8], dark: bool) {
             continue;
         }
         let af = a as f32 / 255.0;
+        let b = (px[0] as f32 / af).clamp(0.0, 255.0);
+        let g = (px[1] as f32 / af).clamp(0.0, 255.0);
+        let r = (px[2] as f32 / af).clamp(0.0, 255.0);
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        if (max_c - min_c) > 34.0 {
+            continue;
+        }
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        // Preserve soft translucent drop shadows / outer fringes instead of inverting them into bright halos.
+        if (invert_white_on_light && a < 160 && lum <= 115.0)
+            || (invert_black_on_dark && a < 160 && lum >= 165.0)
+        {
+            continue;
+        }
         for ch in px[..3].iter_mut() {
             let unpremul = (*ch as f32 / af).clamp(0.0, 255.0);
             let mapped = if invert_white_on_light {
@@ -5805,7 +6849,7 @@ pub fn bgra_to_d2d_bitmap(
     let src: &[u8] = if let Some(dark) = adapt_theme_dark {
         adapted = {
             let mut v = pixels.to_vec();
-            adapt_monochrome_contrast_for_theme(&mut v, dark);
+            adapt_monochrome_contrast_for_theme_sized(&mut v, w, h, dark);
             v
         };
         &adapted
@@ -6247,8 +7291,8 @@ pub fn compute_popup_glass_blur_sigma(
     }
     let sc = dpi_scale.clamp(1.0, 2.5);
     match material {
-        BackdropMaterial::LiquidGlass => ((6.0 + b.powf(1.05) * 18.0) * sc).clamp(0.0, 48.0),
-        BackdropMaterial::Acrylic => ((10.0 + b * 20.0) * sc).clamp(0.0, 56.0),
+        BackdropMaterial::LiquidGlass => ((2.5 + b.powf(1.20) * 15.0) * sc).clamp(0.0, 44.0),
+        BackdropMaterial::Acrylic => ((6.0 + b.powf(1.12) * 24.0) * sc).clamp(0.0, 54.0),
         BackdropMaterial::Mica | BackdropMaterial::MicaAlt | BackdropMaterial::Solid => 0.0,
     }
 }
@@ -6263,7 +7307,10 @@ pub fn compute_glass_backdrop_opacity(material: BackdropMaterial, glass_blur: f3
         return 0.0;
     }
     match material {
-        BackdropMaterial::LiquidGlass => b.powf(0.85).clamp(0.0, 1.0),
+        BackdropMaterial::LiquidGlass => {
+            let t = ((b - 0.01) / 0.29).clamp(0.0, 1.0);
+            (t * t * (3.0 - 2.0 * t)).clamp(0.0, 1.0)
+        }
         BackdropMaterial::Acrylic => (b * 1.55).clamp(0.0, 1.0),
         BackdropMaterial::Mica | BackdropMaterial::MicaAlt | BackdropMaterial::Solid => 0.0,
     }
@@ -6313,6 +7360,29 @@ pub fn compute_glass_vibrancy_saturation(
         BackdropMaterial::LiquidGlass => 1.0 + 0.24 * hi,
         BackdropMaterial::Acrylic => 1.0 + 0.08 * hi,
         BackdropMaterial::Mica | BackdropMaterial::MicaAlt | BackdropMaterial::Solid => 1.0,
+    }
+}
+
+/// Maps `(material, highlight, liquid_specular, dark)` to a flyout vibrancy saturation factor,
+/// boosting underlying color luminosity on dark glass so blurred backdrops glow instead of turning gray.
+pub fn compute_popup_glass_vibrancy_saturation(
+    material: BackdropMaterial,
+    highlight: f32,
+    liquid_specular: bool,
+    dark: bool,
+) -> f32 {
+    if !liquid_specular {
+        return 1.0;
+    }
+    let hi = highlight.clamp(0.0, 1.0);
+    if dark {
+        match material {
+            BackdropMaterial::LiquidGlass => 1.0 + 0.40 * hi,
+            BackdropMaterial::Acrylic => 1.0 + 0.16 * hi,
+            BackdropMaterial::Mica | BackdropMaterial::MicaAlt | BackdropMaterial::Solid => 1.0,
+        }
+    } else {
+        compute_glass_vibrancy_saturation(material, hi, liquid_specular)
     }
 }
 
@@ -7446,9 +8516,23 @@ impl PopupBackdrop {
         dpi_scale: f32,
         round: bool,
     ) {
+        self.sync_with_dark(hwnd, cfg, cfg.is_dark(), w_px, h_px, dpi_scale, round);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_with_dark(
+        &mut self,
+        hwnd: HWND,
+        cfg: &Config,
+        dark: bool,
+        w_px: i32,
+        h_px: i32,
+        dpi_scale: f32,
+        round: bool,
+    ) {
         self.sync_from_params(
             hwnd,
-            cfg.is_dark(),
+            dark,
             cfg.effective_flyout_material(),
             cfg.effective_flyout_glass_blur(),
             cfg.effective_flyout_glass_opacity(),
@@ -7504,7 +8588,12 @@ impl PopupBackdrop {
 
         if want_winrt {
             let sigma = compute_popup_glass_blur_sigma(material, glass_blur, dpi_scale);
-            let sat = compute_glass_vibrancy_saturation(material, highlight_strength, liquid_specular);
+            let sat = compute_popup_glass_vibrancy_saturation(
+                material,
+                highlight_strength,
+                liquid_specular,
+                dark,
+            );
             let op = compute_popup_glass_backdrop_opacity(material, glass_blur);
             let radius_px = if round { 8.0 * dpi_scale.max(1.0) } else { 0.0 };
 
@@ -7584,6 +8673,348 @@ impl PopupBackdrop {
     }
 }
 
+struct MultiCardSlot {
+    visual: windows::UI::Composition::SpriteVisual,
+    clip: windows::UI::Composition::CompositionGeometricClip,
+    geom: windows::UI::Composition::CompositionRoundedRectangleGeometry,
+    last_rect: (i32, i32, i32, i32, i32, i32),
+}
+
+/// Multi-card WinRT `HostBackdropBrush` host for fixed-canvas popup surfaces.
+/// Each visible card gets its own rounded-clip `SpriteVisual` so DWM live blur tracks
+/// spring-animated card bounds and stacking without resizing the swap chain or HWND.
+pub struct MultiCardWinrtBackdrop {
+    hwnd: HWND,
+    target: Option<windows::UI::Composition::Desktop::DesktopWindowTarget>,
+    root: Option<windows::UI::Composition::ContainerVisual>,
+    slots: Vec<MultiCardSlot>,
+    owned_brush: Option<windows::UI::Composition::CompositionBrush>,
+    owned_factory: Option<windows::UI::Composition::CompositionEffectFactory>,
+    // Declared LAST so every child WinRT object drops before the shared Compositor session.
+    session: std::rc::Rc<WinrtCompositorSession>,
+    sigma: f32,
+    saturation: f32,
+    last_dark: bool,
+    enabled: bool,
+}
+
+impl MultiCardWinrtBackdrop {
+    pub fn new(
+        hwnd: HWND,
+        dark: bool,
+        sigma: f32,
+        saturation: f32,
+    ) -> Result<Self, String> {
+        use windows::Win32::Foundation::BOOL;
+        use windows::Win32::Graphics::Dwm::{
+            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE,
+            DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_HOSTBACKDROPBRUSH, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DONOTROUND,
+        };
+        use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+        use windows::Win32::UI::Controls::MARGINS;
+
+        let caps = crate::native::os_capabilities();
+        if !caps.supports_winrt_host_backdrop || !crate::native::is_dwm_composition_enabled() {
+            return Err("HostBackdropBrush unsupported or DWM composition disabled".into());
+        }
+        unsafe {
+            let margins = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            apply_popup_immersive_dark_mode(hwnd, dark, &caps);
+            if caps.supports_dwm_system_backdrop {
+                let none_sb = DWMSBT_NONE;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &none_sb as *const _ as *const _,
+                    std::mem::size_of_val(&none_sb) as u32,
+                );
+            }
+            if caps.supports_dwm_round_corners {
+                let corner = DWMWCP_DONOTROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &corner as *const _ as *const _,
+                    std::mem::size_of_val(&corner) as u32,
+                );
+            }
+            let host_bd = BOOL::from(true);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                &host_bd as *const _ as *const _,
+                std::mem::size_of_val(&host_bd) as u32,
+            );
+            let no_trans = BOOL::from(true);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED,
+                &no_trans as *const _ as *const _,
+                std::mem::size_of_val(&no_trans) as u32,
+            );
+        }
+
+        let try_attach = |session: &std::rc::Rc<WinrtCompositorSession>| -> Result<Self, String> {
+            let compositor = session
+                .compositor()
+                .ok_or_else(|| "WinRT Compositor session already closed".to_string())?;
+            let host_brush = session
+                .host_brush()
+                .ok_or_else(|| "WinRT HostBackdropBrush already closed".to_string())?;
+            let interop: ICompositorDesktopInterop = compositor
+                .cast()
+                .map_err(|e| format!("cast ICompositorDesktopInterop: {e}"))?;
+            let target = unsafe {
+                interop
+                    .CreateDesktopWindowTarget(hwnd, false)
+                    .map_err(|e| format!("CreateDesktopWindowTarget: {e}"))?
+            };
+            let built = build_backdrop_brush(compositor, host_brush, sigma, saturation)?;
+            let root = compositor
+                .CreateContainerVisual()
+                .map_err(|e| format!("CreateContainerVisual: {e}"))?;
+            let root_vis: windows::UI::Composition::Visual = root
+                .cast()
+                .map_err(|e| format!("cast Visual: {e}"))?;
+            target
+                .SetRoot(&root_vis)
+                .map_err(|e| format!("target.SetRoot: {e}"))?;
+            let host = Self {
+                hwnd,
+                target: Some(target),
+                root: Some(root),
+                slots: Vec::with_capacity(5),
+                owned_brush: built.owned_brush,
+                owned_factory: built.owned_factory,
+                session: std::rc::Rc::clone(session),
+                sigma,
+                saturation: built.active_sat,
+                last_dark: dark,
+                enabled: true,
+            };
+            host.commit_sync();
+            Ok(host)
+        };
+
+        let (session, reused) = acquire_shared_winrt_composition()?;
+        match try_attach(&session) {
+            Ok(host) => Ok(host),
+            Err(first_err) if reused => {
+                reset_shared_winrt_compositor();
+                let (fresh_session, _) = acquire_shared_winrt_composition()
+                    .map_err(|_| first_err.clone())?;
+                try_attach(&fresh_session)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.session.is_retired()
+    }
+
+    pub fn sync_cards(
+        &mut self,
+        enabled: bool,
+        dark: bool,
+        cards: &[(f32, f32, f32, f32, f32, f32)],
+        sigma: f32,
+        saturation: f32,
+    ) -> Result<(), String> {
+        use windows::Foundation::Numerics::{Vector2, Vector3};
+        use windows::UI::Composition::CompositionClip;
+
+        if self.session.is_retired() {
+            return Err("WinRT Compositor session retired".into());
+        }
+        let compositor = self
+            .session
+            .compositor()
+            .ok_or_else(|| "WinRT Compositor closed".to_string())?;
+        let host_brush = self
+            .session
+            .host_brush()
+            .ok_or_else(|| "WinRT HostBackdropBrush closed".to_string())?;
+
+        let mut dirty = false;
+        if self.last_dark != dark {
+            let caps = crate::native::os_capabilities();
+            apply_popup_immersive_dark_mode(self.hwnd, dark, &caps);
+            self.last_dark = dark;
+        }
+        let eff_sat = saturation.clamp(0.5, 1.5);
+        if (self.sigma - sigma).abs() >= 0.25
+            || ((self.sigma >= 0.05) != (sigma >= 0.05))
+            || (self.saturation - eff_sat).abs() >= 0.02
+        {
+            let built = build_backdrop_brush(compositor, host_brush, sigma, eff_sat)?;
+            for slot in &self.slots {
+                let _ = slot.visual.SetBrush(&built.brush);
+            }
+            if let Some(b) = self.owned_brush.take() {
+                let _ = b.Close();
+            }
+            if let Some(f) = self.owned_factory.take() {
+                let _ = f.Close();
+            }
+            self.owned_brush = built.owned_brush;
+            self.owned_factory = built.owned_factory;
+            self.sigma = sigma;
+            self.saturation = built.active_sat;
+            dirty = true;
+        }
+
+        let active_cards = if enabled { cards.len().min(5) } else { 0 };
+        if enabled != self.enabled {
+            self.enabled = enabled;
+            dirty = true;
+        }
+
+        if let Some(root) = &self.root {
+            let children = root
+                .Children()
+                .map_err(|e| format!("ContainerVisual::Children: {e}"))?;
+            let brush_ref = self.owned_brush.as_ref().unwrap_or(host_brush);
+            while self.slots.len() < active_cards {
+                let visual = compositor
+                    .CreateSpriteVisual()
+                    .map_err(|e| format!("CreateSpriteVisual: {e}"))?;
+                let geom = compositor
+                    .CreateRoundedRectangleGeometry()
+                    .map_err(|e| format!("CreateRoundedRectangleGeometry: {e}"))?;
+                let clip = compositor
+                    .CreateGeometricClipWithGeometry(&geom)
+                    .map_err(|e| format!("CreateGeometricClipWithGeometry: {e}"))?;
+                let clip_iface: CompositionClip = clip
+                    .cast()
+                    .map_err(|e| format!("cast CompositionClip: {e}"))?;
+                visual.SetClip(&clip_iface).map_err(|e| format!("SetClip: {e}"))?;
+                visual.SetBrush(brush_ref).map_err(|e| format!("SetBrush: {e}"))?;
+                let vis_iface: windows::UI::Composition::Visual = visual
+                    .cast()
+                    .map_err(|e| format!("cast Visual: {e}"))?;
+                children
+                    .InsertAtTop(&vis_iface)
+                    .map_err(|e| format!("InsertAtTop: {e}"))?;
+                self.slots.push(MultiCardSlot {
+                    visual,
+                    clip,
+                    geom,
+                    last_rect: (i32::MIN, i32::MIN, -1, -1, -1, -1),
+                });
+                dirty = true;
+            }
+
+            for (idx, slot) in self.slots.iter_mut().enumerate() {
+                if idx >= active_cards {
+                    if slot.last_rect.5 != 0 {
+                        let _ = slot.visual.SetOpacity(0.0);
+                        slot.last_rect = (0, 0, 0, 0, 0, 0);
+                        dirty = true;
+                    }
+                    continue;
+                }
+                let (x, y, w, h, r, op) = cards[idx];
+                let cw = w.max(1.0);
+                let ch = h.max(1.0);
+                let cr = r.max(0.0).min(cw * 0.5).min(ch * 0.5);
+                let cop = op.clamp(0.0, 1.0);
+                let key = (
+                    (x * 2.0).round() as i32,
+                    (y * 2.0).round() as i32,
+                    (cw * 2.0).round() as i32,
+                    (ch * 2.0).round() as i32,
+                    (cr * 2.0).round() as i32,
+                    (cop * 1000.0).round() as i32,
+                );
+                if slot.last_rect != key {
+                    let _ = slot.visual.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 });
+                    let _ = slot.visual.SetSize(Vector2 { X: cw, Y: ch });
+                    let _ = slot.visual.SetOpacity(cop);
+                    let _ = slot.geom.SetSize(Vector2 { X: cw, Y: ch });
+                    let _ = slot.geom.SetCornerRadius(Vector2 { X: cr, Y: cr });
+                    slot.last_rect = key;
+                    dirty = true;
+                }
+            }
+        }
+
+        if dirty {
+            self.commit_sync();
+        }
+        Ok(())
+    }
+
+    pub fn commit_sync(&self) {
+        let Some(compositor) = self.session.compositor() else {
+            return;
+        };
+        if let Ok(dev2) = compositor.cast::<IDCompositionDevice2>() {
+            unsafe {
+                let _ = dev2.Commit();
+            }
+        } else {
+            let _ = compositor.RequestCommitAsync();
+        }
+    }
+}
+
+impl Drop for MultiCardWinrtBackdrop {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::BOOL;
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+        if let Some(root) = &self.root {
+            if let Ok(children) = root.Children() {
+                let _ = children.RemoveAll();
+            }
+        }
+        for slot in self.slots.drain(..) {
+            let _ = slot.visual.SetClip(None);
+            let _ = slot.visual.SetBrush(None);
+            let _ = slot.visual.Close();
+            let _ = slot.clip.Close();
+            let _ = slot.geom.Close();
+        }
+        if let Some(target) = self.target.take() {
+            let _ = target.SetRoot(None);
+            let _ = target.Close();
+        }
+        if let Some(root) = self.root.take() {
+            let _ = root.Close();
+        }
+        if let Some(b) = self.owned_brush.take() {
+            let _ = b.Close();
+        }
+        if let Some(f) = self.owned_factory.take() {
+            let _ = f.Close();
+        }
+        let hwnd_alive = unsafe { IsWindow(self.hwnd).as_bool() };
+        if hwnd_alive && crate::native::is_dwm_composition_enabled() {
+            self.commit_sync();
+        }
+        unsafe {
+            if hwnd_alive {
+                let off = BOOL::from(false);
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_USE_HOSTBACKDROPBRUSH,
+                    &off as *const _ as *const _,
+                    std::mem::size_of_val(&off) as u32,
+                );
+            }
+        }
+    }
+}
+
 fn apply_popup_immersive_dark_mode(
     hwnd: HWND,
     dark: bool,
@@ -7614,6 +9045,18 @@ fn apply_popup_immersive_dark_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docked_liquid_glass_skips_bottom_bevel_while_floating_dock_keeps_it() {
+        for edge in [BarEdge::Bottom, BarEdge::Top, BarEdge::Left, BarEdge::Right] {
+            for dark_tint in [false, true] {
+                assert_eq!(liquid_glass_bottom_bevel_alpha(Some(edge), dark_tint, 0.03, 48.0), 0.0);
+            }
+        }
+        assert!(liquid_glass_bottom_bevel_alpha(None, false, 0.03, 48.0) > 0.002);
+        assert!(liquid_glass_bottom_bevel_alpha(None, true, 0.03, 48.0) > 0.002);
+        assert_eq!(liquid_glass_bottom_bevel_alpha(None, true, 0.03, 16.0), 0.0);
+    }
 
     #[test]
     fn linear_gradient_key_encodes_stops_and_count() {
@@ -8350,6 +9793,7 @@ mod tests {
     #[test]
     fn flyout_palette_adds_readability_veil_in_follow_mode_and_honors_independent_override() {
         let mut cfg = Config {
+            theme_mode: crate::config::ThemeMode::Light,
             material: BackdropMaterial::LiquidGlass,
             glass_opacity: 0.4368,
             glass_blur: 0.6934,
@@ -8358,11 +9802,33 @@ mod tests {
         };
 
         let bar_pal = ThemePalette::from_config(&cfg);
+        let follow_light = ThemePalette::for_flyout(&cfg);
+        assert!(
+            follow_light.flyout_tint.a > bar_pal.flyout_tint.a,
+            "light follow mode should strengthen flyout veil: bar={}, follow={}",
+            bar_pal.flyout_tint.a,
+            follow_light.flyout_tint.a
+        );
+        assert!(
+            follow_light.flyout_tint.a < 0.62,
+            "light follow mode flyout should stay close to taskbar transparency, got {}",
+            follow_light.flyout_tint.a
+        );
+        assert!(
+            follow_light.card_bg.r > 0.95
+                && follow_light.card_bg.g > 0.95
+                && follow_light.card_bg.b > 0.95,
+            "light flyout cards should use frosted porcelain white, got {:?}",
+            follow_light.card_bg
+        );
+
+        cfg.theme_mode = crate::config::ThemeMode::Dark;
+        let bar_dark = ThemePalette::from_config(&cfg);
         let follow_pal = ThemePalette::for_flyout(&cfg);
         assert!(
-            follow_pal.flyout_tint.a > bar_pal.flyout_tint.a,
-            "follow mode should strengthen flyout veil: bar={}, follow={}",
-            bar_pal.flyout_tint.a,
+            follow_pal.flyout_tint.a > bar_dark.flyout_tint.a && follow_pal.flyout_tint.a < 0.62,
+            "dark follow mode should gently lift over taskbar ({}) and stay below 0.62 ({})",
+            bar_dark.flyout_tint.a,
             follow_pal.flyout_tint.a
         );
 
@@ -8423,5 +9889,369 @@ mod tests {
             assert!((d(p0, (cx, cy)) - d(p2, (cx, cy))).abs() < 1e-4, "pivot radius deg={deg}");
             assert!((d(p1, (cx, cy)) - size * 0.22).abs() < 1e-4, "apex radius deg={deg}");
         }
+    }
+
+    #[test]
+    fn extract_dominant_accent_rgb_picks_vivid_hue_and_skips_neutral_background() {
+        // 4x4 image: 12 neutral dark gray pixels + 4 vivid cyan-blue pixels
+        let mut bgra = vec![0u8; 16 * 4];
+        for i in 0..12 {
+            let o = i * 4;
+            bgra[o] = 28;
+            bgra[o + 1] = 28;
+            bgra[o + 2] = 30;
+            bgra[o + 3] = 255;
+        }
+        for i in 12..16 {
+            let o = i * 4;
+            bgra[o] = 240; // B
+            bgra[o + 1] = 150; // G
+            bgra[o + 2] = 40; // R
+            bgra[o + 3] = 255;
+        }
+        let acc = extract_dominant_accent_rgb(&bgra, 4, 4).expect("should extract vivid accent");
+        assert!(acc.b > acc.r, "expected blue-dominant accent, got {acc:?}");
+        assert!(extract_dominant_accent_rgb(&[20, 20, 20, 255], 1, 1).is_none());
+    }
+
+    #[test]
+    fn squircle_3seg_geometry_handles_standard_pills_and_tiny_rects() {
+        let engine = RenderEngine::new().unwrap();
+        assert!(create_squircle_geometry(&engine.d2d_factory, 0.0, 0.0, 360.0, 110.0, 18.0).is_some());
+        assert!(create_squircle_geometry(&engine.d2d_factory, 10.0, 12.0, 200.0, 30.0, 15.0).is_some());
+        assert!(create_squircle_geometry(&engine.d2d_factory, 4.0, 4.0, 64.0, 28.0, 10.0).is_some());
+        assert!(create_squircle_geometry(&engine.d2d_factory, 0.0, 0.0, 0.5, 20.0, 4.0).is_none());
+        assert!(create_squircle_geometry(&engine.d2d_factory, 0.0, 0.0, 20.0, 20.0, 0.1).is_none());
+    }
+
+    #[test]
+    fn decode_wallpaper_scaled_bgra_caches_by_file_signature_and_invalidates_on_change() {
+        let dir = std::env::temp_dir().join(format!("batten_wp_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wall.bmp");
+
+        let make_bmp = |b: u8, g: u8, r: u8| -> Vec<u8> {
+            let mut bmp = Vec::with_capacity(54 + 16);
+            // 2x2 32-bit BGRA BMP
+            bmp.extend_from_slice(b"BM");
+            bmp.extend_from_slice(&(70u32).to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&(54u32).to_le_bytes());
+            bmp.extend_from_slice(&(40u32).to_le_bytes());
+            bmp.extend_from_slice(&(2i32).to_le_bytes());
+            bmp.extend_from_slice(&(2i32).to_le_bytes());
+            bmp.extend_from_slice(&(1u16).to_le_bytes());
+            bmp.extend_from_slice(&(32u16).to_le_bytes());
+            bmp.extend_from_slice(&[0u8; 24]);
+            for _ in 0..4 {
+                bmp.extend_from_slice(&[b, g, r, 255]);
+            }
+            bmp
+        };
+
+        std::fs::write(&path, make_bmp(10, 20, 220)).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let (px1, w1, h1) = decode_wallpaper_scaled_bgra(&path_str, 64, 36).expect("decode first");
+        assert_eq!((w1, h1), (2, 2));
+        assert_eq!(px1[2], 220);
+
+        let (px2, w2, h2) = decode_wallpaper_scaled_bgra(&path_str, 64, 36).expect("cache hit");
+        assert_eq!((w2, h2), (2, 2));
+        assert_eq!(px2, px1);
+
+        // Append trailing padding byte + change pixel color so file_len differs immediately
+        let mut updated = make_bmp(240, 15, 5);
+        updated.push(0);
+        std::fs::write(&path, updated).unwrap();
+        let (px3, _, _) = decode_wallpaper_scaled_bgra(&path_str, 64, 36).expect("decode after update");
+        assert_eq!(px3[0], 240);
+        assert_eq!(px3[2], 5);
+
+        clear_render_thread_caches();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adapt_monochrome_contrast_preserves_badges_and_adapts_mid_grays() {
+        let make_pixels = |specs: &[(usize, [u8; 4])]| -> Vec<u8> {
+            let mut out = Vec::new();
+            for &(cnt, px) in specs {
+                for _ in 0..cnt {
+                    out.extend_from_slice(&px);
+                }
+            }
+            out
+        };
+
+        // Pure white on light -> dark; on dark -> untouched
+        let mut white_light = make_pixels(&[(16, [255, 255, 255, 255])]);
+        adapt_monochrome_contrast_for_theme(&mut white_light, false);
+        assert!(white_light[0] < 60 && white_light[2] < 60);
+        let mut white_dark = make_pixels(&[(16, [255, 255, 255, 255])]);
+        adapt_monochrome_contrast_for_theme(&mut white_dark, true);
+        assert_eq!(&white_dark[..4], &[255, 255, 255, 255]);
+
+        // Pure black on dark -> light; on light -> untouched
+        let mut black_dark = make_pixels(&[(16, [0, 0, 0, 255])]);
+        adapt_monochrome_contrast_for_theme(&mut black_dark, true);
+        assert!(black_dark[0] > 210 && black_dark[2] > 210);
+        let mut black_light = make_pixels(&[(16, [0, 0, 0, 255])]);
+        adapt_monochrome_contrast_for_theme(&mut black_light, false);
+        assert_eq!(&black_light[..4], &[0, 0, 0, 255]);
+
+        // Mid-light gray (#C0C0C0) on light -> dark; mid-dark gray (#3C3C3C) on dark -> light
+        let mut gray_light = make_pixels(&[(16, [0xC0, 0xC0, 0xC0, 255])]);
+        adapt_monochrome_contrast_for_theme(&mut gray_light, false);
+        assert!(gray_light[2] < 100);
+        let mut gray_dark = make_pixels(&[(16, [0x3C, 0x3C, 0x3C, 255])]);
+        adapt_monochrome_contrast_for_theme(&mut gray_dark, true);
+        assert!(gray_dark[2] > 180);
+
+        // Monochrome white icon with ~18% red badge (#FF2020) on light: body inverts, badge stays red
+        let mut white_badge = make_pixels(&[
+            (82, [250, 250, 250, 255]),
+            (18, [0x20, 0x20, 0xFF, 255]),
+        ]);
+        adapt_monochrome_contrast_for_theme(&mut white_badge, false);
+        assert!(white_badge[2] < 90, "white body should invert to dark");
+        let badge_off = 82 * 4;
+        assert!(
+            white_badge[badge_off + 2] > 200 && white_badge[badge_off + 1] < 60 && white_badge[badge_off] < 60,
+            "red badge must stay strongly red"
+        );
+
+        // Monochrome black icon with ~15% green badge (#20E040) on dark: body inverts, badge stays green
+        let mut black_badge = make_pixels(&[
+            (85, [15, 15, 15, 255]),
+            (15, [0x40, 0xE0, 0x20, 255]),
+        ]);
+        adapt_monochrome_contrast_for_theme(&mut black_badge, true);
+        assert!(black_badge[2] > 180, "black body should invert to light");
+        let g_off = 85 * 4;
+        assert!(
+            black_badge[g_off + 1] > 200 && black_badge[g_off + 2] < 60,
+            "green badge must stay green"
+        );
+
+        // Two-tone neutral badge (white box + black silhouette) stays untouched in both modes
+        let two_tone = make_pixels(&[(12, [255, 255, 255, 255]), (12, [0, 0, 0, 255])]);
+        let mut tt_l = two_tone.clone();
+        adapt_monochrome_contrast_for_theme(&mut tt_l, false);
+        assert_eq!(tt_l, two_tone);
+        let mut tt_d = two_tone.clone();
+        adapt_monochrome_contrast_for_theme(&mut tt_d, true);
+        assert_eq!(tt_d, two_tone);
+
+        // Multicolor icon (50% blue + 50% orange) stays untouched
+        let multi = make_pixels(&[(12, [240, 120, 20, 255]), (12, [20, 140, 250, 255])]);
+        let mut multi_l = multi.clone();
+        adapt_monochrome_contrast_for_theme(&mut multi_l, false);
+        assert_eq!(multi_l, multi);
+    }
+
+    #[test]
+    fn adapt_monochrome_contrast_handles_soft_drop_shadows_and_light_gray_icons() {
+        let mut out = Vec::new();
+        // 80% pure white body (solid alpha=255)
+        for _ in 0..80 {
+            out.extend_from_slice(&[250, 250, 250, 255]);
+        }
+        // 20% soft dark drop shadow (premultiplied alpha=90, rgb=0)
+        for _ in 0..20 {
+            out.extend_from_slice(&[0, 0, 0, 90]);
+        }
+        adapt_monochrome_contrast_for_theme(&mut out, false);
+        assert!(out[2] < 70, "white body with soft shadow should invert to dark on light bg, got {}", out[2]);
+        let shadow_off = 80 * 4;
+        assert!(
+            out[shadow_off + 2] < 120,
+            "soft dark shadow must not invert to bright white halo, got {}",
+            out[shadow_off + 2]
+        );
+
+        // Light-gray monochrome icon (avg lum ~180, e.g. #B4B4B4) on light bg -> dark
+        let mut light_gray = vec![0u8; 24 * 4];
+        for px in light_gray.chunks_exact_mut(4) {
+            px.copy_from_slice(&[180, 180, 180, 255]);
+        }
+        adapt_monochrome_contrast_for_theme(&mut light_gray, false);
+        assert!(light_gray[2] < 110, "light gray icon should darken on light bg, got {}", light_gray[2]);
+
+        // Dark-gray monochrome icon (#4C4C4C) on dark bg -> light
+        let mut dark_gray = vec![0u8; 24 * 4];
+        for px in dark_gray.chunks_exact_mut(4) {
+            px.copy_from_slice(&[76, 76, 76, 255]);
+        }
+        adapt_monochrome_contrast_for_theme(&mut dark_gray, true);
+        assert!(dark_gray[2] > 175, "dark gray icon should lighten on dark bg, got {}", dark_gray[2]);
+
+        // Solid two-tone outlined icon (solid white fill + 20% solid black outline) -> untouched
+        let mut outlined = Vec::with_capacity(100 * 4);
+        for _ in 0..80 {
+            outlined.extend_from_slice(&[255, 255, 255, 255]);
+        }
+        for _ in 0..20 {
+            outlined.extend_from_slice(&[0, 0, 0, 255]);
+        }
+        let orig = outlined.clone();
+        adapt_monochrome_contrast_for_theme(&mut outlined, false);
+        assert_eq!(outlined, orig);
+        adapt_monochrome_contrast_for_theme(&mut outlined, true);
+        assert_eq!(outlined, orig);
+    }
+
+    #[test]
+    fn liquid_glass_blur_ramp_and_adaptive_dark_flyout_polarity_work() {
+        assert_eq!(compute_glass_backdrop_opacity(BackdropMaterial::LiquidGlass, 0.0), 0.0);
+        assert!(compute_glass_backdrop_opacity(BackdropMaterial::LiquidGlass, 0.05) < 0.12);
+        assert!(compute_glass_backdrop_opacity(BackdropMaterial::LiquidGlass, 0.05) > 0.01);
+        assert!((compute_glass_backdrop_opacity(BackdropMaterial::LiquidGlass, 0.30) - 1.0).abs() < 1e-4);
+        assert!((compute_glass_backdrop_opacity(BackdropMaterial::LiquidGlass, 0.45) - 1.0).abs() < 1e-4);
+
+        let dark_sat = compute_popup_glass_vibrancy_saturation(BackdropMaterial::LiquidGlass, 0.80, true, true);
+        let light_sat = compute_popup_glass_vibrancy_saturation(BackdropMaterial::LiquidGlass, 0.80, true, false);
+        assert!(dark_sat > 1.25 && dark_sat > light_sat);
+
+        let mut cfg = Config {
+            theme_mode: crate::config::ThemeMode::Light,
+            material: BackdropMaterial::LiquidGlass,
+            glass_opacity: 0.05,
+            glass_blur: 0.45,
+            flyout_material_independent: false,
+            ..Config::default()
+        };
+
+        let adapt_dark = resolve_flyout_dark_mode(&cfg, Some(0.22));
+        assert!(adapt_dark, "light low-opacity liquid glass over dark backdrop must adapt to dark polarity");
+        let pal_adapted = ThemePalette::for_flyout_with_dark(&cfg, adapt_dark);
+        assert!(pal_adapted.flyout_tint.r < 0.15 && pal_adapted.flyout_tint.b < 0.20);
+        assert!(pal_adapted.text_primary.r > 0.90);
+        assert!(pal_adapted.card_bg.a < 0.15, "dark glass cards must stay translucent frosted glass");
+
+        // Over bright window in light mode: stays light
+        assert!(!resolve_flyout_dark_mode(&cfg, Some(0.92)));
+
+        // High glass opacity in light mode over dark wallpaper: stays light frosted glass
+        cfg.glass_opacity = 0.70;
+        assert!(!resolve_flyout_dark_mode(&cfg, Some(0.15)));
+
+        // Non-glass materials never flip polarity automatically
+        cfg.glass_opacity = 0.05;
+        cfg.material = BackdropMaterial::Solid;
+        assert!(!resolve_flyout_dark_mode(&cfg, Some(0.10)));
+        cfg.material = BackdropMaterial::Mica;
+        assert!(!resolve_flyout_dark_mode(&cfg, Some(0.10)));
+
+        // Explicit dark theme stays dark even over bright backdrop
+        cfg.theme_mode = crate::config::ThemeMode::Dark;
+        cfg.material = BackdropMaterial::LiquidGlass;
+        assert!(resolve_flyout_dark_mode(&cfg, Some(0.95)));
+    }
+
+    #[test]
+    fn adapt_monochrome_contrast_preserves_filled_app_tiles_with_colored_logos() {
+        let mut px = vec![0u8; 32 * 32 * 4];
+        let set_px = |buf: &mut [u8], x: u32, y: u32, bgra: [u8; 4]| {
+            let i = ((y * 32 + x) as usize) * 4;
+            buf[i..i + 4].copy_from_slice(&bgra);
+        };
+
+        // 1. 32x32 white rounded-square tile (~85% white + ~15% centered blue logo) on light
+        for y in 2..30 {
+            for x in 2..30 {
+                let corner = (x <= 3 || x >= 28) && (y <= 3 || y >= 28);
+                if corner {
+                    continue;
+                }
+                let logo = (10..21).contains(&x) && (10..21).contains(&y);
+                set_px(
+                    &mut px,
+                    x,
+                    y,
+                    if logo { [210, 120, 30, 255] } else { [255, 255, 255, 255] },
+                );
+            }
+        }
+        let orig_white_tile = px.clone();
+        adapt_monochrome_contrast_for_theme_sized(&mut px, 32, 32, false);
+        assert_eq!(px, orig_white_tile, "white rounded tile with blue logo must not invert on light");
+
+        // 2. 32x32 ice-white tile (~74% [246,242,238] + ~26% blue logo) on light
+        px.fill(0);
+        for y in 2..30 {
+            for x in 2..30 {
+                let corner = (x <= 3 || x >= 28) && (y <= 3 || y >= 28);
+                if corner {
+                    continue;
+                }
+                let logo = (8..22).contains(&x) && (8..22).contains(&y);
+                set_px(
+                    &mut px,
+                    x,
+                    y,
+                    if logo { [220, 130, 35, 255] } else { [246, 242, 238, 255] },
+                );
+            }
+        }
+        let orig_ice_tile = px.clone();
+        adapt_monochrome_contrast_for_theme_sized(&mut px, 32, 32, false);
+        assert_eq!(px, orig_ice_tile, "ice-white tile with blue artwork must not invert on light");
+
+        // 3. 32x32 dark navy tile (~72% [29,19,15] + ~28% bright green glyph) on dark
+        px.fill(0);
+        for y in 2..30 {
+            for x in 2..30 {
+                let corner = (x <= 3 || x >= 28) && (y <= 3 || y >= 28);
+                if corner {
+                    continue;
+                }
+                let logo = (8..23).contains(&x) && (8..23).contains(&y);
+                set_px(
+                    &mut px,
+                    x,
+                    y,
+                    if logo { [144, 224, 80, 255] } else { [29, 19, 15, 255] },
+                );
+            }
+        }
+        let orig_dark_tile = px.clone();
+        adapt_monochrome_contrast_for_theme_sized(&mut px, 32, 32, true);
+        assert_eq!(px, orig_dark_tile, "dark navy rounded tile with green glyph must not invert on dark");
+
+        // 4. Sparse white cross glyph (~30% bbox fill) + ~12% red corner badge on light -> still inverts glyph!
+        px.fill(0);
+        for y in 4..28 {
+            for x in 4..28 {
+                let cross = (14..18).contains(&x) || (14..18).contains(&y);
+                if cross {
+                    set_px(&mut px, x, y, [252, 252, 252, 255]);
+                }
+            }
+        }
+        for y in 22..27 {
+            for x in 22..27 {
+                set_px(&mut px, x, y, [32, 32, 240, 255]);
+            }
+        }
+        adapt_monochrome_contrast_for_theme_sized(&mut px, 32, 32, false);
+        let glyph_off = ((16 * 32 + 6) as usize) * 4;
+        let badge_off = ((24 * 32 + 24) as usize) * 4;
+        assert!(px[glyph_off + 2] < 70, "sparse white glyph with red dot should invert to dark");
+        assert!(
+            px[badge_off + 2] > 200 && px[badge_off] < 60,
+            "red corner badge must remain red"
+        );
+
+        // 5. Pure solid white square (0% colored) on light -> still inverts to dark!
+        px.fill(0);
+        for y in 4..28 {
+            for x in 4..28 {
+                set_px(&mut px, x, y, [255, 255, 255, 255]);
+            }
+        }
+        adapt_monochrome_contrast_for_theme_sized(&mut px, 32, 32, false);
+        let solid_off = ((16 * 32 + 16) as usize) * 4;
+        assert!(px[solid_off + 2] < 70, "pure monochrome white square should still invert on light");
     }
 }

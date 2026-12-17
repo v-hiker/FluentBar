@@ -20,6 +20,7 @@ pub(super) enum WifiInputField {
 }
 
 pub(super) struct WifiPageState<'a> {
+    pub(super) active_tab: WifiSubTab,
     pub(super) expanded: &'a Option<WifiExpandedTarget>,
     pub(super) input_focus: WifiInputField,
     pub(super) user_text: &'a str,
@@ -100,36 +101,23 @@ fn draw_input_field(
     pal: &ThemePalette,
 ) {
     let in_bg = if dark {
-        Rgba::new(20, 22, 28, 0.72)
+        Rgba::new(28, 32, 40, if focused { 0.88 } else { 0.64 })
     } else {
-        Rgba::new(255, 255, 255, 0.92)
+        Rgba::new(255, 255, 255, if focused { 0.96 } else { 0.82 })
     };
-    fill_round_rect(dc, r.x, r.y, r.w, r.h, 5.0, in_bg);
+    fill_round_rect(dc, r.x, r.y, r.w, r.h, crate::flyouts::ui::RADIUS_CONTROL, in_bg);
     stroke_round_rect(
         dc,
         r.x + 0.5,
         r.y + 0.5,
         r.w - 1.0,
         r.h - 1.0,
-        5.0,
-        1.0,
+        crate::flyouts::ui::RADIUS_CONTROL - 0.5,
+        if focused { 1.35 } else { 1.0 },
         if focused {
-            pal.accent.with_alpha(0.75)
+            pal.accent.with_alpha(0.68)
         } else {
             pal.border
-        },
-    );
-    fill_round_rect(
-        dc,
-        r.x + 1.0,
-        r.y + r.h - 2.0,
-        r.w - 2.0,
-        2.0,
-        1.0,
-        if focused {
-            pal.accent
-        } else {
-            pal.text_secondary.with_alpha(0.35)
         },
     );
 
@@ -435,6 +423,92 @@ impl QuickSettingsFlyout {
             );
         }
 
+        if sys.wifi_enabled {
+            let avail_cnt = sys.wifi_networks.len();
+            let known_cnt = sys.wifi_saved_profiles.len();
+            let tab_outer = HitRect::new(14.0 + slide_dx, y + 2.0, wf - 28.0, 32.0);
+            let tab_pad = 3.0f32;
+            let tab_w = (tab_outer.w - tab_pad * 2.0) / 2.0;
+            let active_idx = match wst.active_tab {
+                WifiSubTab::Available => 0usize,
+                WifiSubTab::Known => 1usize,
+            };
+            let tab_defs = [
+                (
+                    WifiSubTab::Available,
+                    if avail_cnt > 0 {
+                        if zh {
+                            format!("可用网络 ({avail_cnt})")
+                        } else {
+                            format!("Available ({avail_cnt})")
+                        }
+                    } else if zh {
+                        "可用网络".to_string()
+                    } else {
+                        "Available".to_string()
+                    },
+                ),
+                (
+                    WifiSubTab::Known,
+                    if known_cnt > 0 {
+                        if zh {
+                            format!("已知网络 ({known_cnt})")
+                        } else {
+                            format!("Known ({known_cnt})")
+                        }
+                    } else if zh {
+                        "已知网络".to_string()
+                    } else {
+                        "Known".to_string()
+                    },
+                ),
+            ];
+            let hovered_seg = (0..2).find_map(|ti| {
+                let st = ui.ctrl_state(&QsControlId::WifiTab(ti as u8));
+                (ti != active_idx && st != ControlVisualState::Rest).then(|| {
+                    HitRect::new(
+                        tab_outer.x + tab_pad + ti as f32 * tab_w,
+                        tab_outer.y + tab_pad,
+                        tab_w,
+                        tab_outer.h - tab_pad * 2.0,
+                    )
+                })
+            });
+            crate::flyouts::ui::draw_segmented_track(
+                dc.dc,
+                tab_outer,
+                tab_outer.x + tab_pad + active_idx as f32 * tab_w,
+                tab_w,
+                hovered_seg,
+                pal,
+                dark,
+            );
+            for (ti, (tab_val, tab_lbl)) in tab_defs.into_iter().enumerate() {
+                let seg_r = HitRect::new(
+                    tab_outer.x + tab_pad + ti as f32 * tab_w,
+                    tab_outer.y + tab_pad,
+                    tab_w,
+                    tab_outer.h - tab_pad * 2.0,
+                );
+                let active = ti == active_idx;
+                crate::flyouts::ui::draw_segmented_tab_label(
+                    dc.dc,
+                    engine,
+                    seg_r,
+                    &tab_lbl,
+                    active,
+                    pal,
+                );
+                ui.push_hit(
+                    QsControlId::WifiTab(ti as u8),
+                    seg_r,
+                    Some(QsAction::SetWifiTab(tab_val)),
+                    false,
+                );
+            }
+            y += 38.0;
+        }
+
         let clip_top = y + 2.0;
         let clip_bottom = hf - 46.0;
         let view_h = (clip_bottom - clip_top).max(1.0);
@@ -522,7 +596,7 @@ impl QuickSettingsFlyout {
 
         let pre_wifi_h = if !sys.wifi_enabled {
             36.0
-        } else {
+        } else if wst.active_tab == WifiSubTab::Available {
             let conn_h = if connected_opt.is_some() {
                 conn_card_h + 8.0
             } else {
@@ -533,15 +607,14 @@ impl QuickSettingsFlyout {
             } else {
                 others.iter().map(|n| net_card_height(n) + 6.0).sum()
             };
-            let saved_h: f32 = if sys.wifi_saved_profiles.is_empty() {
-                28.0
-            } else {
-                sys.wifi_saved_profiles
-                    .iter()
-                    .map(|p| saved_card_height(&p.name) + 6.0)
-                    .sum()
-            };
-            conn_h + others_h + (hidden_card_h + 6.0) + 30.0 + saved_h
+            conn_h + others_h + (hidden_card_h + 6.0)
+        } else if sys.wifi_saved_profiles.is_empty() {
+            40.0
+        } else {
+            sys.wifi_saved_profiles
+                .iter()
+                .map(|p| saved_card_height(&p.name) + 6.0)
+                .sum()
         };
         *content_h = pre_wifi_h;
         *scroll_y = (*scroll_y).clamp(0.0, (*content_h - view_h).max(0.0));
@@ -588,7 +661,7 @@ impl QuickSettingsFlyout {
                 );
             }
             cy += 36.0;
-        } else {
+        } else if wst.active_tab == WifiSubTab::Available {
             if let Some(conn) = connected_opt {
                 let card = HitRect::new(14.0 + slide_dx, cy, wf - 28.0, conn_card_h);
                 if card.y + card.h >= clip_top && card.y <= clip_bottom {
@@ -599,27 +672,24 @@ impl QuickSettingsFlyout {
                         || ui.ctrl_state(&id_info) != ControlVisualState::Rest
                         || ui.ctrl_state(&id_disc) != ControlVisualState::Rest;
 
-                    fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, pal.card_active);
+                    let (conn_bg, conn_bd) = crate::flyouts::ui::selection_surface(pal, dark, card_hov);
+                    fill_round_rect(dc, card.x, card.y, card.w, card.h, crate::flyouts::ui::RADIUS_CARD, conn_bg);
                     stroke_round_rect(
                         dc,
                         card.x + 0.5,
                         card.y + 0.5,
                         card.w - 1.0,
                         card.h - 1.0,
-                        8.0,
+                        crate::flyouts::ui::RADIUS_CARD,
                         1.0,
-                        if card_hov {
-                            pal.accent.with_alpha(0.55)
-                        } else {
-                            pal.border
-                        },
+                        conn_bd,
                     );
                     fill_round_rect(
                         dc,
-                        card.x + 2.0,
-                        card.y + 12.0,
+                        card.x + 3.0,
+                        card.y + 13.0,
                         3.0,
-                        (card.h - 24.0).max(20.0),
+                        22.0,
                         1.5,
                         pal.accent,
                     );
@@ -703,7 +773,11 @@ impl QuickSettingsFlyout {
                         r_info.y,
                         r_info.w,
                         r_info.h,
-                        pal.accent,
+                        if st_info != ControlVisualState::Rest {
+                            pal.accent
+                        } else {
+                            pal.text_primary.with_alpha(0.74)
+                        },
                     );
                     Self::push_clipped_hit(
                         &mut ui.hits,
@@ -758,7 +832,7 @@ impl QuickSettingsFlyout {
                     };
 
                     if conn_expanded {
-                        let r_auto = HitRect::new(card.x + 12.0, action_y, card.w - 24.0, 22.0);
+                        let r_auto = HitRect::new(card.x + 48.0, action_y, card.w - 60.0, 22.0);
                         draw_checkbox_row(
                             dc,
                             engine,
@@ -869,29 +943,26 @@ impl QuickSettingsFlyout {
                         let is_conn_busy = sys.wifi_busy_ssid.as_deref() == Some(net.ssid.as_str());
                         let id_row = QsControlId::WifiNetworkRow(net.ssid.clone());
                         let row_hov = ui.ctrl_state(&id_row) != ControlVisualState::Rest;
-                        let row_bg = if is_conn_busy || is_exp {
-                            pal.card_active
-                        } else if row_hov {
-                            pal.card_hover
+                        let (row_bg, row_bd, stroke_w) = if is_conn_busy || is_exp {
+                            let (bg, bd) = crate::flyouts::ui::selection_surface(pal, dark, row_hov);
+                            (bg, bd, if is_exp { 1.2 } else { 1.0 })
                         } else {
-                            pal.card_bg
+                            (
+                                crate::flyouts::ui::card_fill(pal, dark, row_hov, false),
+                                crate::flyouts::ui::card_border(pal, dark, row_hov),
+                                1.0,
+                            )
                         };
-                        fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, row_bg);
+                        fill_round_rect(dc, card.x, card.y, card.w, card.h, crate::flyouts::ui::RADIUS_CARD, row_bg);
                         stroke_round_rect(
                             dc,
                             card.x + 0.5,
                             card.y + 0.5,
                             card.w - 1.0,
                             card.h - 1.0,
-                            8.0,
-                            if is_exp { 1.3 } else { 1.0 },
-                            if is_exp {
-                                pal.accent.with_alpha(0.75)
-                            } else if row_hov {
-                                pal.border.with_alpha((pal.border.a * 1.9).clamp(0.18, 0.45))
-                            } else {
-                                pal.border
-                            },
+                            crate::flyouts::ui::RADIUS_CARD,
+                            stroke_w,
+                            row_bd,
                         );
 
                         Self::push_clipped_hit(
@@ -984,7 +1055,13 @@ impl QuickSettingsFlyout {
 
                         if !is_exp {
                             if net.is_saved && !is_conn_busy && !net.is_enterprise() {
-                                let bx = card.x + 88.0;
+                                let sig_w = engine.measure_text_width(
+                                    &sub,
+                                    &engine.fonts.caption,
+                                    140.0,
+                                    16.0,
+                                );
+                                let bx = card.x + 48.0 + sig_w + 8.0;
                                 let bw = (engine.measure_text_width(
                                     s.wifi_saved_badge,
                                     &engine.fonts.clock_date,
@@ -1000,7 +1077,7 @@ impl QuickSettingsFlyout {
                                         bw,
                                         16.0,
                                         4.0,
-                                        pal.pill_bg,
+                                        pal.accent.with_alpha(if dark { 0.18 } else { 0.11 }),
                                     );
                                     draw_text(
                                         dc,
@@ -1010,7 +1087,7 @@ impl QuickSettingsFlyout {
                                         card.y + 25.0,
                                         bw,
                                         16.0,
-                                        pal.text_secondary,
+                                        pal.accent,
                                     );
                                 }
                             }
@@ -1067,7 +1144,7 @@ impl QuickSettingsFlyout {
                                 } else {
                                     net.ssid.clone()
                                 };
-                                let r_auto = HitRect::new(card.x + 12.0, card.y + 46.0, card.w - 24.0, 22.0);
+                                let r_auto = HitRect::new(card.x + 48.0, card.y + 46.0, card.w - 60.0, 22.0);
                                 draw_checkbox_row(
                                     dc,
                                     engine,
@@ -1357,7 +1434,7 @@ impl QuickSettingsFlyout {
                                 );
                             } else {
                                 // Unsaved open / OWE network
-                                let r_auto = HitRect::new(card.x + 12.0, card.y + 46.0, card.w - 24.0, 22.0);
+                                let r_auto = HitRect::new(card.x + 48.0, card.y + 46.0, card.w - 60.0, 22.0);
                                 draw_checkbox_row(
                                     dc,
                                     engine,
@@ -1422,27 +1499,26 @@ impl QuickSettingsFlyout {
                 if card.y + card.h >= clip_top && card.y <= clip_bottom {
                     let id_row = QsControlId::WifiHiddenRow;
                     let row_hov = ui.ctrl_state(&id_row) != ControlVisualState::Rest;
-                    let bg = if is_hidden_exp {
-                        pal.card_active
-                    } else if row_hov {
-                        pal.card_hover
+                    let (bg, bd, stroke_w) = if is_hidden_exp {
+                        let (sbg, sbd) = crate::flyouts::ui::selection_surface(pal, dark, row_hov);
+                        (sbg, sbd, 1.2)
                     } else {
-                        pal.card_bg
+                        (
+                            crate::flyouts::ui::card_fill(pal, dark, row_hov, false),
+                            crate::flyouts::ui::card_border(pal, dark, row_hov),
+                            1.0,
+                        )
                     };
-                    fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, bg);
+                    fill_round_rect(dc, card.x, card.y, card.w, card.h, crate::flyouts::ui::RADIUS_CARD, bg);
                     stroke_round_rect(
                         dc,
                         card.x + 0.5,
                         card.y + 0.5,
                         card.w - 1.0,
                         card.h - 1.0,
-                        8.0,
-                        if is_hidden_exp { 1.3 } else { 1.0 },
-                        if is_hidden_exp {
-                            pal.accent.with_alpha(0.75)
-                        } else {
-                            pal.border
-                        },
+                        crate::flyouts::ui::RADIUS_CARD,
+                        stroke_w,
+                        bd,
                     );
                     Self::push_clipped_hit(
                         &mut ui.hits,
@@ -1526,9 +1602,9 @@ impl QuickSettingsFlyout {
                             let id_s = QsControlId::WifiHiddenSec(si as u8);
                             let st_s = ui.ctrl_state(&id_s);
                             if selected {
-                                fill_round_rect(dc, sr.x, sr.y, sr.w, sr.h, 5.0, pal.accent);
+                                fill_round_rect(dc, sr.x, sr.y, sr.w, sr.h, crate::flyouts::ui::RADIUS_PILL, pal.accent);
                             } else {
-                                Self::draw_btn(dc, sr, 5.0, pal, st_s);
+                                Self::draw_btn(dc, sr, crate::flyouts::ui::RADIUS_PILL, pal, st_s);
                             }
                             draw_text(
                                 dc,
@@ -1627,36 +1703,21 @@ impl QuickSettingsFlyout {
                 }
                 cy += hidden_card_h + 6.0;
             }
-
-            cy += 6.0;
-            if cy + 20.0 >= clip_top && cy <= clip_bottom {
-                draw_text(
-                    dc,
-                    s.wifi_saved_history,
-                    &engine.fonts.caption_bold,
-                    18.0 + slide_dx,
-                    cy,
-                    wf - 36.0,
-                    20.0,
-                    pal.text_secondary,
-                );
-            }
-            cy += 24.0;
-
+        } else {
             if sys.wifi_saved_profiles.is_empty() {
                 if cy + 24.0 >= clip_top && cy <= clip_bottom {
                     draw_text(
                         dc,
                         s.wifi_no_saved,
-                        &engine.fonts.caption,
+                        &engine.fonts.caption_left,
                         18.0 + slide_dx,
-                        cy + 2.0,
+                        cy + 8.0,
                         wf - 36.0,
                         22.0,
                         pal.text_secondary,
                     );
                 }
-                cy += 28.0;
+                cy += 40.0;
             } else {
                 for prof in &sys.wifi_saved_profiles {
                     let is_saved_exp = matches!(wst.expanded, Some(WifiExpandedTarget::Saved(n)) if n == &prof.name);
@@ -1665,29 +1726,26 @@ impl QuickSettingsFlyout {
                     if card.y + card.h >= clip_top && card.y <= clip_bottom {
                         let id_row = QsControlId::WifiSavedRow(prof.name.clone());
                         let row_hov = ui.ctrl_state(&id_row) != ControlVisualState::Rest;
-                        let row_bg = if prof.connected || is_saved_exp {
-                            pal.card_active
-                        } else if row_hov {
-                            pal.card_hover
+                        let (row_bg, row_bd, stroke_w) = if prof.connected || is_saved_exp {
+                            let (bg, bd) = crate::flyouts::ui::selection_surface(pal, dark, row_hov);
+                            (bg, bd, if is_saved_exp { 1.2 } else { 1.0 })
                         } else {
-                            pal.card_bg
+                            (
+                                crate::flyouts::ui::card_fill(pal, dark, row_hov, false),
+                                crate::flyouts::ui::card_border(pal, dark, row_hov),
+                                1.0,
+                            )
                         };
-                        fill_round_rect(dc, card.x, card.y, card.w, card.h, 8.0, row_bg);
+                        fill_round_rect(dc, card.x, card.y, card.w, card.h, crate::flyouts::ui::RADIUS_CARD, row_bg);
                         stroke_round_rect(
                             dc,
                             card.x + 0.5,
                             card.y + 0.5,
                             card.w - 1.0,
                             card.h - 1.0,
-                            8.0,
-                            if is_saved_exp { 1.3 } else { 1.0 },
-                            if is_saved_exp {
-                                pal.accent.with_alpha(0.75)
-                            } else if row_hov {
-                                pal.border.with_alpha((pal.border.a * 1.9).clamp(0.18, 0.45))
-                            } else {
-                                pal.border
-                            },
+                            crate::flyouts::ui::RADIUS_CARD,
+                            stroke_w,
+                            row_bd,
                         );
                         Self::push_clipped_hit(
                             &mut ui.hits,
@@ -1763,7 +1821,7 @@ impl QuickSettingsFlyout {
                         );
 
                         if is_saved_exp {
-                            let r_auto = HitRect::new(card.x + 12.0, card.y + 44.0, card.w - 24.0, 22.0);
+                            let r_auto = HitRect::new(card.x + 48.0, card.y + 44.0, card.w - 60.0, 22.0);
                             draw_checkbox_row(
                                 dc,
                                 engine,
@@ -1860,7 +1918,7 @@ impl QuickSettingsFlyout {
             r_more.y,
             r_more.w - 12.0,
             r_more.h,
-            pal.text_secondary,
+            pal.text_primary.with_alpha(0.88),
         );
         ui.push_hit(
             id_more,
@@ -2008,7 +2066,7 @@ impl QuickSettingsFlyout {
         act: QsAction,
     ) {
         if busy {
-            fill_round_rect(dc, r_sub.x, r_sub.y, r_sub.w, r_sub.h, 5.0, pal.accent);
+            fill_round_rect(dc, r_sub.x, r_sub.y, r_sub.w, r_sub.h, crate::flyouts::ui::RADIUS_PILL, pal.accent);
             draw_spinner_ring(
                 engine,
                 dc,
@@ -2026,7 +2084,7 @@ impl QuickSettingsFlyout {
                 ControlVisualState::Hover => pal.accent.with_alpha(0.92),
                 _ => pal.accent,
             };
-            fill_round_rect(dc, r_sub.x, r_sub.y, r_sub.w, r_sub.h, 5.0, sub_bg);
+            fill_round_rect(dc, r_sub.x, r_sub.y, r_sub.w, r_sub.h, crate::flyouts::ui::RADIUS_PILL, sub_bg);
             draw_text(
                 dc,
                 label,

@@ -302,117 +302,41 @@ impl SettingsWindow {
                         ],
                     );
                 }
-                Self::draw_card_toggle(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    pal,
-                    fc,
-                    hovered,
-                    pressed,
-                    x,
-                    y,
-                    w,
-                    "\u{E81C}",
-                    s.sec_start_show_recent,
-                    if lang == Lang::ZhCn {
-                        "在开始菜单下半区显示最近添加的应用与最近打开的文件（无广告）"
-                    } else {
-                        "Display recently added apps and recent files in the lower section (ad-free)"
-                    },
-                    cfg.start_show_recent,
-                    SettingAct::ToggleStartShowRecent,
-                );
+                let d_recent = if lang == Lang::ZhCn {
+                    "在开始菜单下半区显示最近添加的应用与最近打开的文件（无广告）"
+                } else {
+                    "Display recently added apps and recent files in the lower section (ad-free)"
+                };
+                let d_recent_files = if lang == Lang::ZhCn {
+                    "推荐区除了新安装应用外，也显示最近打开的文档与文件夹"
+                } else {
+                    "Also include recently opened files and folders alongside new apps"
+                };
+                let d_search_bar = if lang == Lang::ZhCn {
+                    "在开始菜单顶部显示搜索框（关闭后仍可直接打字触发搜索）"
+                } else {
+                    "Display the top search pill (typing still searches even when hidden)"
+                };
+                let d_account = if lang == Lang::ZhCn {
+                    "在开始菜单左下角显示当前 Windows 账户头像与用户名"
+                } else {
+                    "Show your Windows account avatar and name on the bottom left"
+                };
+                let d_folders = if lang == Lang::ZhCn {
+                    "在开始菜单底部右侧显示下载、文档与桌面快捷入口"
+                } else {
+                    "Show Downloads, Documents, and Desktop shortcuts next to Power"
+                };
+                let mut start_toggles = Vec::with_capacity(5);
+                start_toggles.push(("\u{E81C}", s.sec_start_show_recent, d_recent, cfg.start_show_recent, SettingAct::ToggleStartShowRecent));
                 if cfg.start_show_recent {
-                    Self::draw_card_toggle(
-                        hits,
-                        clip,
-                        engine,
-                        dc,
-                        pal,
-                        fc,
-                        hovered,
-                        pressed,
-                        x,
-                        y,
-                        w,
-                        "\u{E8A5}",
-                        s.sec_start_show_recent_files,
-                        if lang == Lang::ZhCn {
-                            "推荐区除了新安装应用外，也显示最近打开的文档与文件夹"
-                        } else {
-                            "Also include recently opened files and folders alongside new apps"
-                        },
-                        cfg.start_show_recent_files,
-                        SettingAct::ToggleStartShowRecentFiles,
-                    );
+                    start_toggles.push(("\u{E8A5}", s.sec_start_show_recent_files, d_recent_files, cfg.start_show_recent_files, SettingAct::ToggleStartShowRecentFiles));
                 }
-                Self::draw_card_toggle(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    pal,
-                    fc,
-                    hovered,
-                    pressed,
-                    x,
-                    y,
-                    w,
-                    "\u{E721}",
-                    s.sec_start_show_search_bar,
-                    if lang == Lang::ZhCn {
-                        "在开始菜单顶部显示搜索框（关闭后仍可直接打字触发搜索）"
-                    } else {
-                        "Display the top search pill (typing still searches even when hidden)"
-                    },
-                    cfg.start_show_search_bar,
-                    SettingAct::ToggleStartShowSearchBar,
-                );
-                Self::draw_card_toggle(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    pal,
-                    fc,
-                    hovered,
-                    pressed,
-                    x,
-                    y,
-                    w,
-                    "\u{E77B}",
-                    s.sec_start_show_account_name,
-                    if lang == Lang::ZhCn {
-                        "在开始菜单左下角显示当前 Windows 账户头像与用户名"
-                    } else {
-                        "Show your Windows account avatar and name on the bottom left"
-                    },
-                    cfg.start_show_account_name,
-                    SettingAct::ToggleStartShowAccountName,
-                );
-                Self::draw_card_toggle(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    pal,
-                    fc,
-                    hovered,
-                    pressed,
-                    x,
-                    y,
-                    w,
-                    "\u{E8B7}",
-                    s.sec_start_show_footer_folders,
-                    if lang == Lang::ZhCn {
-                        "在开始菜单底部右侧显示下载、文档与桌面快捷入口"
-                    } else {
-                        "Show Downloads, Documents, and Desktop shortcuts next to Power"
-                    },
-                    cfg.start_show_footer_folders,
-                    SettingAct::ToggleStartShowFooterFolders,
+                start_toggles.push(("\u{E721}", s.sec_start_show_search_bar, d_search_bar, cfg.start_show_search_bar, SettingAct::ToggleStartShowSearchBar));
+                start_toggles.push(("\u{E77B}", s.sec_start_show_account_name, d_account, cfg.start_show_account_name, SettingAct::ToggleStartShowAccountName));
+                start_toggles.push(("\u{E8B7}", s.sec_start_show_footer_folders, d_folders, cfg.start_show_footer_folders, SettingAct::ToggleStartShowFooterFolders));
+                Self::draw_card_toggle_group(
+                    hits, clip, engine, dc, pal, fc, hovered, pressed, x, y, w, &start_toggles,
                 );
     }
 
@@ -538,6 +462,8 @@ impl SettingsWindow {
                     *y += card_h + 10.0;
                 }
 
+                Self::draw_tray_layout_preview_card(engine, dc, fc, cfg, lang, x, y, w);
+
                 Self::draw_card_slider(
                     hits,
                     clip,
@@ -644,6 +570,191 @@ impl SettingsWindow {
                 );
     }
 
+    pub(in crate::settings_ui) fn compute_tray_preview_grid(
+        layout: TrayOverflowLayout,
+        fixed_count: u8,
+        item_count: usize,
+    ) -> (usize, usize) {
+        let count = fixed_count.clamp(2, 10) as usize;
+        let items = item_count.max(1);
+        match layout {
+            TrayOverflowLayout::FixedColumns => {
+                let cols = count.min(items).max(1);
+                let rows = items.div_ceil(cols).max(1);
+                (cols, rows)
+            }
+            TrayOverflowLayout::FixedRows => {
+                let rows = count.min(items).max(1);
+                let cols = items.div_ceil(rows).max(1);
+                (cols, rows)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tray_layout_preview_card(
+        engine: &RenderEngine,
+        dc: &ID2D1DeviceContext,
+        fc: &FluentColors,
+        cfg: &Config,
+        lang: Lang,
+        x: f32,
+        y: &mut f32,
+        w: f32,
+    ) {
+        let h = 152.0;
+        Self::draw_fluent_card(dc, x, *y, w, h, fc);
+        draw_text(
+            dc,
+            if lang == Lang::ZhCn { "托盘间距与折叠网格实时示例" } else { "Tray spacing & overflow grid preview" },
+            &engine.fonts.body_bold_left,
+            x + 16.0,
+            *y + 10.0,
+            (w - 32.0).max(80.0),
+            20.0,
+            fc.ink_primary,
+        );
+
+        let split_gap = 12.0;
+        let pane_w = ((w - 32.0 - split_gap) * 0.5).max(120.0);
+        let left_x = x + 16.0;
+        let right_x = left_x + pane_w + split_gap;
+        let pane_y = *y + 38.0;
+        let pane_h = h - 50.0;
+
+        // Left pane: tray outer/inner spacing miniature strip
+        let strip_bg = if fc.dark { Rgba::new(18, 22, 30, 0.92) } else { Rgba::new(236, 240, 248, 0.95) };
+        fill_round_rect(dc, left_x, pane_y, pane_w, pane_h, 8.0, strip_bg);
+        stroke_round_rect(dc, left_x + 0.5, pane_y + 0.5, pane_w - 1.0, pane_h - 1.0, 8.0, 1.0, fc.card_border);
+
+        let inner_g = (cfg.tray_inner_gap * 0.72).clamp(1.5, 11.5);
+        let outer_g = (cfg.tray_outer_gap * 0.85).clamp(2.0, 14.0);
+        let icon_s = 14.0;
+        let bar_h = 30.0;
+        let bar_y = pane_y + (pane_h - bar_h) * 0.5 - 8.0;
+        let tray_icons = ["\u{E71B}", "\u{E946}", "\u{E721}", "\u{E7F4}"];
+        let icons_w = tray_icons.len() as f32 * icon_s + (tray_icons.len() - 1) as f32 * inner_g;
+        let sys_w = 58.0;
+        let total_w = 18.0 + inner_g + icons_w + outer_g + sys_w;
+        let mut sx = left_x + ((pane_w - total_w) * 0.5).max(8.0);
+        let bar_x = (sx - 8.0).max(left_x + 6.0);
+        let bar_w = (total_w + 16.0).min(pane_w - 12.0);
+        fill_round_rect(dc, bar_x, bar_y, bar_w, bar_h, 7.0, fc.card_bg);
+        stroke_round_rect(dc, bar_x + 0.5, bar_y + 0.5, bar_w - 1.0, bar_h - 1.0, 7.0, 1.0, fc.card_border);
+
+        draw_text(dc, "\u{E70E}", &engine.fonts.icon_xs, sx, bar_y, 16.0, bar_h, fc.ink_secondary);
+        sx += 16.0 + inner_g;
+        for (ti, glyph) in tray_icons.iter().enumerate() {
+            if sx + icon_s > bar_x + bar_w - sys_w {
+                break;
+            }
+            fill_round_rect(dc, sx, bar_y + (bar_h - 18.0) * 0.5, icon_s, 18.0, 4.0, fc.card_hover);
+            draw_text(dc, glyph, &engine.fonts.icon_xs, sx, bar_y, icon_s, bar_h, fc.ink_primary);
+            if ti + 1 < tray_icons.len() {
+                fill_rect(dc, sx + icon_s, bar_y + 6.0, inner_g.max(1.0), bar_h - 12.0, fc.accent.with_alpha(0.28));
+                sx += icon_s + inner_g;
+            } else {
+                sx += icon_s;
+            }
+        }
+        fill_rect(dc, sx, bar_y + 5.0, outer_g.max(2.0), bar_h - 10.0, Rgba::new(251, 146, 60, 0.36));
+        sx += outer_g;
+        if sx + 48.0 <= bar_x + bar_w {
+            draw_text(dc, "\u{E701}", &engine.fonts.icon_xs, sx, bar_y, 14.0, bar_h, fc.ink_secondary);
+            draw_text(dc, "16:40", &engine.fonts.clock_date, sx + 16.0, bar_y, 38.0, bar_h, fc.ink_primary);
+        }
+        draw_text(
+            dc,
+            &format!(
+                "{} {}px · {} {}px",
+                if lang == Lang::ZhCn { "内" } else { "In" },
+                cfg.tray_inner_gap.round() as i32,
+                if lang == Lang::ZhCn { "外" } else { "Out" },
+                cfg.tray_outer_gap.round() as i32
+            ),
+            &engine.fonts.caption_center,
+            left_x + 6.0,
+            pane_y + pane_h - 22.0,
+            pane_w - 12.0,
+            18.0,
+            fc.ink_secondary,
+        );
+
+        // Right pane: miniature tray overflow popup grid
+        fill_round_rect(dc, right_x, pane_y, pane_w, pane_h, 8.0, strip_bg);
+        stroke_round_rect(dc, right_x + 0.5, pane_y + 0.5, pane_w - 1.0, pane_h - 1.0, 8.0, 1.0, fc.card_border);
+
+        const SAMPLE_ITEMS: usize = 12;
+        let (cols, rows) = Self::compute_tray_preview_grid(
+            cfg.tray_overflow_layout,
+            cfg.tray_overflow_fixed_count,
+            SAMPLE_ITEMS,
+        );
+        let cell = if cols >= 7 || rows >= 5 { 11.0 } else { 14.0 };
+        let cgap = 3.0;
+        let pad = 6.0;
+        let raw_pw = cols as f32 * cell + (cols.saturating_sub(1)) as f32 * cgap + pad * 2.0 + if cfg.tray_overflow_scrollable { 6.0 } else { 0.0 };
+        let raw_ph = rows as f32 * cell + (rows.saturating_sub(1)) as f32 * cgap + pad * 2.0;
+        let max_pw = pane_w - 14.0;
+        let max_ph = pane_h - 28.0;
+        let box_w = raw_pw.clamp(42.0, max_pw);
+        let box_h = raw_ph.clamp(28.0, max_ph);
+        let box_x = right_x + (pane_w - box_w) * 0.5;
+        let box_y = pane_y + 6.0 + ((max_ph - box_h).max(0.0)) * 0.5;
+
+        fill_round_rect(dc, box_x, box_y, box_w, box_h, 7.0, fc.card_bg);
+        stroke_round_rect(dc, box_x + 0.5, box_y + 0.5, box_w - 1.0, box_h - 1.0, 7.0, 1.0, fc.card_border);
+
+        let clip_rc = D2D_RECT_F {
+            left: box_x + 2.0,
+            top: box_y + 2.0,
+            right: box_x + box_w - 2.0,
+            bottom: box_y + box_h - 2.0,
+        };
+        unsafe {
+            dc.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        let cell_colors = [
+            Rgba::new(56, 146, 232, 0.85),
+            Rgba::new(34, 197, 94, 0.85),
+            Rgba::new(245, 158, 11, 0.85),
+            Rgba::new(168, 85, 247, 0.85),
+        ];
+        for idx in 0..SAMPLE_ITEMS {
+            let (r, c) = if cfg.tray_overflow_layout == TrayOverflowLayout::FixedColumns {
+                (idx / cols, idx % cols)
+            } else {
+                (idx % rows, idx / rows)
+            };
+            let cx = box_x + pad + c as f32 * (cell + cgap);
+            let cy = box_y + pad + r as f32 * (cell + cgap);
+            fill_round_rect(dc, cx, cy, cell, cell, 3.5, cell_colors[idx % cell_colors.len()]);
+        }
+        if cfg.tray_overflow_scrollable && raw_ph > box_h + 1.0 {
+            let sb_x = box_x + box_w - 4.5;
+            let sb_h = ((box_h / raw_ph) * (box_h - 10.0)).clamp(10.0, box_h - 10.0);
+            fill_round_rect(dc, sb_x, box_y + 5.0, 2.5, sb_h, 1.25, fc.accent);
+        }
+        unsafe {
+            dc.PopAxisAlignedClip();
+        }
+        draw_text(
+            dc,
+            &format!("{cols}×{rows}{}", if cfg.tray_overflow_scrollable {
+                if lang == Lang::ZhCn { " · 可滚动" } else { " · Scroll" }
+            } else {
+                ""
+            }),
+            &engine.fonts.caption_center,
+            right_x + 6.0,
+            pane_y + pane_h - 22.0,
+            pane_w - 12.0,
+            18.0,
+            fc.ink_secondary,
+        );
+        *y += h + 10.0;
+    }
+
     #[allow(clippy::too_many_arguments, unused_variables)]
     pub(super) fn draw_quick_settings_page(
         hits: &mut Vec<HitItem>,
@@ -690,7 +801,7 @@ impl SettingsWindow {
                     fc.ink_primary,
                 );
                 *y += 30.0;
-                Self::draw_card_toggle(
+                Self::draw_card_toggle_group(
                     hits,
                     clip,
                     engine,
@@ -702,83 +813,13 @@ impl SettingsWindow {
                     x,
                     y,
                     w,
-                    "\u{E701}",
-                    s.comp_wifi,
-                    s.desc_comp_wifi,
-                    cfg.show_bar_wifi,
-                    SettingAct::ToggleBarWifi,
-                );
-                Self::draw_card_toggle(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    pal,
-                    fc,
-                    hovered,
-                    pressed,
-                    x,
-                    y,
-                    w,
-                    "\u{E702}",
-                    s.comp_bluetooth,
-                    s.desc_comp_bt,
-                    cfg.show_bar_bluetooth,
-                    SettingAct::ToggleBarBt,
-                );
-                Self::draw_card_toggle(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    pal,
-                    fc,
-                    hovered,
-                    pressed,
-                    x,
-                    y,
-                    w,
-                    "\u{E767}",
-                    s.comp_volume,
-                    s.desc_comp_vol,
-                    cfg.show_bar_volume,
-                    SettingAct::ToggleBarVol,
-                );
-                Self::draw_card_toggle(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    pal,
-                    fc,
-                    hovered,
-                    pressed,
-                    x,
-                    y,
-                    w,
-                    "\u{E962}",
-                    s.comp_scroll_volume,
-                    s.desc_comp_scroll_volume,
-                    cfg.scroll_volume_enabled,
-                    SettingAct::ToggleScrollVolume,
-                );
-                Self::draw_card_toggle(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    pal,
-                    fc,
-                    hovered,
-                    pressed,
-                    x,
-                    y,
-                    w,
-                    "\u{E83F}",
-                    s.comp_battery,
-                    s.desc_comp_bat,
-                    cfg.show_bar_battery,
-                    SettingAct::ToggleBarBat,
+                    &[
+                        ("\u{E701}", s.comp_wifi, s.desc_comp_wifi, cfg.show_bar_wifi, SettingAct::ToggleBarWifi),
+                        ("\u{E702}", s.comp_bluetooth, s.desc_comp_bt, cfg.show_bar_bluetooth, SettingAct::ToggleBarBt),
+                        ("\u{E767}", s.comp_volume, s.desc_comp_vol, cfg.show_bar_volume, SettingAct::ToggleBarVol),
+                        ("\u{E962}", s.comp_scroll_volume, s.desc_comp_scroll_volume, cfg.scroll_volume_enabled, SettingAct::ToggleScrollVolume),
+                        ("\u{E83F}", s.comp_battery, s.desc_comp_bat, cfg.show_bar_battery, SettingAct::ToggleBarBat),
+                    ],
                 );
                 *y += 8.0;
 
@@ -1493,7 +1534,7 @@ impl SettingsWindow {
                         SettingAct::CalendarMonthMode(CalendarMonthMode::AlignDayOne),
                     ),
                 ];
-                Self::draw_card_combo(
+                Self::draw_card_seg(
                     hits,
                     clip,
                     engine,
@@ -1501,90 +1542,24 @@ impl SettingsWindow {
                     fc,
                     hovered,
                     pressed,
-                    open_combo,
-                    pending_combo,
                     x,
                     y,
                     w,
                     "\u{E787}",
                     s.sec_cal_month_mode,
-                    ComboId::CalendarMonthMode,
                     &month_mode_opts,
                 );
 
-                Self::draw_card_toggle(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    pal,
-                    fc,
-                    hovered,
-                    pressed,
-                    x,
-                    y,
-                    w,
-                    "\u{E8FD}",
-                    s.sec_cal_week_numbers,
-                    s.desc_cal_week_numbers,
-                    cfg.calendar_show_week_numbers,
-                    SettingAct::ToggleCalendarWeekNumbers,
-                );
-                Self::draw_card_toggle(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    pal,
-                    fc,
-                    hovered,
-                    pressed,
-                    x,
-                    y,
-                    w,
-                    "\u{E734}",
-                    s.sec_cal_highlight_weekends,
-                    s.desc_cal_highlight_weekends,
-                    cfg.calendar_highlight_weekends,
-                    SettingAct::ToggleCalendarHighlightWeekends,
-                );
-                Self::draw_card_toggle(
-                    hits,
-                    clip,
-                    engine,
-                    dc,
-                    pal,
-                    fc,
-                    hovered,
-                    pressed,
-                    x,
-                    y,
-                    w,
-                    "\u{E7C1}",
-                    s.sec_cal_show_holidays,
-                    s.desc_cal_show_holidays,
-                    cfg.calendar_show_holidays,
-                    SettingAct::ToggleCalendarHolidays,
-                );
+                let mut cal_toggles = vec![
+                    ("\u{E8FD}", s.sec_cal_week_numbers, s.desc_cal_week_numbers, cfg.calendar_show_week_numbers, SettingAct::ToggleCalendarWeekNumbers),
+                    ("\u{E734}", s.sec_cal_highlight_weekends, s.desc_cal_highlight_weekends, cfg.calendar_highlight_weekends, SettingAct::ToggleCalendarHighlightWeekends),
+                    ("\u{E7C1}", s.sec_cal_show_holidays, s.desc_cal_show_holidays, cfg.calendar_show_holidays, SettingAct::ToggleCalendarHolidays),
+                ];
                 if lang == Lang::ZhCn {
-                    Self::draw_card_toggle(
-                        hits,
-                        clip,
-                        engine,
-                        dc,
-                        pal,
-                        fc,
-                        hovered,
-                        pressed,
-                        x,
-                        y,
-                        w,
-                        "\u{E8A1}",
-                        s.sec_cal_show_lunar,
-                        s.desc_cal_show_lunar,
-                        cfg.calendar_show_lunar,
-                        SettingAct::ToggleCalendarLunar,
-                    );
+                    cal_toggles.push(("\u{E8A1}", s.sec_cal_show_lunar, s.desc_cal_show_lunar, cfg.calendar_show_lunar, SettingAct::ToggleCalendarLunar));
                 }
+                Self::draw_card_toggle_group(
+                    hits, clip, engine, dc, pal, fc, hovered, pressed, x, y, w, &cal_toggles,
+                );
     }
 }

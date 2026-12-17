@@ -533,8 +533,7 @@ impl SettingsWindow {
             *y += lcard_h + 8.0;
         }
 
-        // 2. Auto check updates
-        Self::draw_card_toggle(
+        Self::draw_card_toggle_group(
             hits,
             clip,
             engine,
@@ -546,31 +545,10 @@ impl SettingsWindow {
             x,
             y,
             w,
-            "\u{E916}",
-            s.upd_auto_check_title,
-            s.upd_auto_check_desc,
-            cfg.update_auto_check,
-            SettingAct::ToggleUpdateAutoCheck,
-        );
-
-        // 3. Notify on new version
-        Self::draw_card_toggle(
-            hits,
-            clip,
-            engine,
-            dc,
-            pal,
-            fc,
-            hovered,
-            pressed,
-            x,
-            y,
-            w,
-            "\u{EA8F}",
-            s.upd_notify_title,
-            s.upd_notify_desc,
-            cfg.update_notify_new,
-            SettingAct::ToggleUpdateNotifyNew,
+            &[
+                ("\u{E916}", s.upd_auto_check_title, s.upd_auto_check_desc, cfg.update_auto_check, SettingAct::ToggleUpdateAutoCheck),
+                ("\u{EA8F}", s.upd_notify_title, s.upd_notify_desc, cfg.update_notify_new, SettingAct::ToggleUpdateNotifyNew),
+            ],
         );
 
         // 4. Show release notes after update + "View release notes" button + toggle
@@ -708,8 +686,8 @@ impl SettingsWindow {
             *y += card_h + 8.0;
         }
 
-        // 5. Update channel dropdown card
-        Self::draw_card_combo_desc(
+        // 5. Update channel segmented control
+        Self::draw_card_seg_desc(
             hits,
             clip,
             engine,
@@ -717,15 +695,12 @@ impl SettingsWindow {
             fc,
             hovered,
             pressed,
-            open_combo,
-            pending_combo,
             x,
             y,
             w,
             "\u{E734}",
             s.upd_channel_title,
             s.upd_channel_desc_argus,
-            ComboId::UpdateChannel,
             &[
                 (
                     s.upd_channel_stable,
@@ -740,8 +715,8 @@ impl SettingsWindow {
             ],
         );
 
-        // 6. Download route dropdown card
-        Self::draw_card_combo_desc(
+        // 6. Download route segmented control
+        Self::draw_card_seg_desc(
             hits,
             clip,
             engine,
@@ -749,15 +724,12 @@ impl SettingsWindow {
             fc,
             hovered,
             pressed,
-            open_combo,
-            pending_combo,
             x,
             y,
             w,
             "\u{E774}",
             s.upd_route_title,
             s.upd_route_desc,
-            ComboId::UpdateRoute,
             &[
                 (
                     s.upd_route_auto,

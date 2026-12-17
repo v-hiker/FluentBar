@@ -192,25 +192,29 @@ pub fn lunar_day_label(ld: &LunarDate, gm: i32, gd: i32) -> &'static str {
     DAYS.get((ld.lunar_day - 1) as usize).copied().unwrap_or("")
 }
 
-pub fn lunar_full_string(ld: &LunarDate) -> String {
-    const STEMS: [&str; 10] = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"];
-    const BRANCHES: [&str; 12] = ["子", "丑", "寅", "卯", "辰", "巳", "午", "未", "申", "酉", "戌", "亥"];
-    const ZODIAC: [&str; 12] = ["鼠", "牛", "虎", "兔", "龙", "蛇", "马", "羊", "猴", "鸡", "狗", "猪"];
+pub fn lunar_month_day_string(ld: &LunarDate) -> String {
     const MONTHS: [&str; 12] = ["正", "二", "三", "四", "五", "六", "七", "八", "九", "十", "冬", "腊"];
     const DAYS: [&str; 30] = [
         "初一", "初二", "初三", "初四", "初五", "初六", "初七", "初八", "初九", "初十",
         "十一", "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九", "二十",
         "廿一", "廿二", "廿三", "廿四", "廿五", "廿六", "廿七", "廿八", "廿九", "三十",
     ];
+    let m_str = MONTHS.get((ld.lunar_month - 1) as usize).copied().unwrap_or("正");
+    let d_str = DAYS.get((ld.lunar_day - 1) as usize).copied().unwrap_or("初一");
+    let leap = if ld.is_leap { "闰" } else { "" };
+    format!("{leap}{m_str}月{d_str}")
+}
+
+pub fn lunar_full_string(ld: &LunarDate) -> String {
+    const STEMS: [&str; 10] = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"];
+    const BRANCHES: [&str; 12] = ["子", "丑", "寅", "卯", "辰", "巳", "午", "未", "申", "酉", "戌", "亥"];
+    const ZODIAC: [&str; 12] = ["鼠", "牛", "虎", "兔", "龙", "蛇", "马", "羊", "猴", "鸡", "狗", "猪"];
 
     let idx = (ld.lunar_year - 4).rem_euclid(60) as usize;
     let stem = STEMS[idx % 10];
     let branch = BRANCHES[idx % 12];
     let animal = ZODIAC[idx % 12];
-    let m_str = MONTHS.get((ld.lunar_month - 1) as usize).copied().unwrap_or("正");
-    let d_str = DAYS.get((ld.lunar_day - 1) as usize).copied().unwrap_or("初一");
-    let leap = if ld.is_leap { "闰" } else { "" };
-    format!("{stem}{branch}{animal}年 {leap}{m_str}月{d_str}")
+    format!("{stem}{branch}{animal}年 {}", lunar_month_day_string(ld))
 }
 
 fn iso_week_number(y: i32, m: i32, d: i32) -> u32 {
@@ -364,12 +368,12 @@ pub fn draw_analog_clock(
         radiusY: radius,
     };
     let face_bg = if dark {
-        Rgba::new(255, 255, 255, 0.06)
+        Rgba::new(255, 255, 255, 0.085)
     } else {
         Rgba::new(255, 255, 255, 0.72)
     };
     let rim_col = if dark {
-        Rgba::new(255, 255, 255, 0.22)
+        Rgba::new(255, 255, 255, 0.28)
     } else {
         Rgba::new(0, 0, 0, 0.16)
     };
@@ -897,6 +901,7 @@ enum CalAct {
     PickYear(i32),
     OpenAlmanac,
     OpenAnalogZoom,
+    OpenSelectedDetail,
     BackToCalendar,
     DetailPrevDay,
     DetailNextDay,
@@ -957,6 +962,28 @@ impl CalendarFlyout {
     }
 
     pub fn show(&mut self, engine: &RenderEngine, cfg: &Config, anchor: POINT, mon: &MonitorDesc) {
+        self.show_inner(engine, cfg, anchor, mon, true);
+    }
+
+    pub fn show_preview(&mut self, engine: &RenderEngine, cfg: &Config, anchor: POINT, mon: &MonitorDesc) {
+        if self.host.visible {
+            self.last_anchor = anchor;
+            self.last_mon = Some(mon.clone());
+            self.render(engine, cfg);
+            self.present_after_render(engine, cfg, false, false);
+        } else {
+            self.show_inner(engine, cfg, anchor, mon, false);
+        }
+    }
+
+    fn show_inner(
+        &mut self,
+        engine: &RenderEngine,
+        cfg: &Config,
+        anchor: POINT,
+        mon: &MonitorDesc,
+        activate: bool,
+    ) {
         let st = unsafe { GetLocalTime() };
         self.host.begin_show_round();
         self.today_y = st.wYear as i32;
@@ -974,7 +1001,7 @@ impl CalendarFlyout {
         self.last_anchor = anchor;
         self.last_mon = Some(mon.clone());
         self.render(engine, cfg);
-        self.present_after_render(engine, cfg, true, cfg.animations_enabled);
+        self.present_after_render(engine, cfg, activate, cfg.animations_enabled);
     }
 
     pub fn open_day_detail(&mut self, y: i32, m: i32, d: i32, engine: &RenderEngine, cfg: &Config) {
@@ -1032,9 +1059,9 @@ impl CalendarFlyout {
         } else if self.view == CalView::AnalogClock {
             440
         } else if cfg.calendar_show_analog_clock {
-            450
+            480
         } else {
-            430
+            462
         };
         let pref_w = (base_w + layout_dw).max(320);
         let mut pref_h = (base_h + layout_dh).max(320);
@@ -1051,9 +1078,9 @@ impl CalendarFlyout {
             (pref_w, pref_h)
         };
 
-        let pal = ThemePalette::for_flyout(cfg);
+        let pal = self.host.flyout_palette(cfg);
         let s = strings(lang);
-        let dark = cfg.is_dark();
+        let dark = self.host.effective_dark(cfg);
         self.hits.clear();
         self.day_hit_rects.clear();
 
@@ -1116,7 +1143,8 @@ impl CalendarFlyout {
         let hy = top_h + if ultra { 4.0 } else { 8.0 };
         let wy = hy + nav_h + if ultra { 3.0 } else { 6.0 };
         let grid_top_days = wy + wk_h + if ultra { 1.0 } else { 4.0 };
-        let bot_pad = if ultra { 6.0 } else { 14.0 };
+        let show_footer = self.view == CalView::Days && !compact && !ultra;
+        let bot_pad = if show_footer { 48.0 } else if ultra { 6.0 } else { 14.0 };
 
         // Live Time Header (+ optional Analog Dial & clickable Lunar pill)
         let st = unsafe { GetLocalTime() };
@@ -1135,8 +1163,19 @@ impl CalendarFlyout {
             if ultra { 24.0 } else { 28.0 },
         );
         let hov_s = self.hovered == Some(self.hits.len());
-        fill_round_rect(dc, r_set.x, r_set.y, r_set.w, r_set.h, 7.0, if hov_s { pal.card_hover } else { pal.card_bg });
-        draw_text(dc, "\u{E713}", &engine.fonts.icon_sm, r_set.x, r_set.y, r_set.w, r_set.h, pal.text_secondary);
+        if hov_s {
+            fill_round_rect(dc, r_set.x, r_set.y, r_set.w, r_set.h, 8.0, pal.card_hover);
+        }
+        draw_text(
+            dc,
+            "\u{E713}",
+            &engine.fonts.icon_sm,
+            r_set.x,
+            r_set.y,
+            r_set.w,
+            r_set.h,
+            if hov_s { pal.text_primary } else { pal.text_secondary },
+        );
         self.hits.push((r_set, CalAct::OpenSettings));
 
         let mut text_right_limit = r_set.x - 10.0;
@@ -1174,10 +1213,8 @@ impl CalendarFlyout {
                 &time_str,
                 if ultra {
                     &engine.fonts.body_bold
-                } else if compact || analog_on {
-                    &engine.fonts.title_lg
                 } else {
-                    &engine.fonts.clock_big
+                    &engine.fonts.cal_clock
                 },
                 20.0,
                 if ultra { 4.0 } else if compact { 8.0 } else { 12.0 },
@@ -1197,18 +1234,27 @@ impl CalendarFlyout {
             if show_lunar {
                 let (sy, sm, sd) = self.selected_date;
                 let sel_lunar = solar_to_lunar(sy, sm, sd);
-                let lunar_line = lunar_full_string(&sel_lunar);
+                let lunar_line = format!("{} ›", lunar_full_string(&sel_lunar));
                 let pill_w = (engine.measure_text_width(&lunar_line, &engine.fonts.caption, text_w, 18.0) + 12.0)
                     .clamp(80.0, text_w);
                 let r_lunar = HitRect::new(16.0, date_y + 2.0, pill_w, 22.0);
                 let hov_l = self.hovered == Some(self.hits.len());
                 if hov_l {
-                    fill_round_rect(dc, r_lunar.x, r_lunar.y, r_lunar.w, r_lunar.h, 6.0, pal.card_hover);
+                    fill_round_rect(dc, r_lunar.x, r_lunar.y, r_lunar.w, r_lunar.h, 8.0, pal.card_hover);
                 }
-                draw_text_clipped(dc, &lunar_line, &engine.fonts.caption, r_lunar.x + 4.0, r_lunar.y, r_lunar.w - 8.0, r_lunar.h, pal.accent);
+                draw_text_clipped(
+                    dc,
+                    &lunar_line,
+                    &engine.fonts.caption,
+                    r_lunar.x + 4.0,
+                    r_lunar.y,
+                    r_lunar.w - 8.0,
+                    r_lunar.h,
+                    if hov_l { pal.text_primary } else { pal.text_secondary },
+                );
                 self.hits.push((r_lunar, CalAct::OpenAlmanac));
             } else {
-                draw_text_clipped(dc, &date_sub, &engine.fonts.caption, 20.0, date_y + 2.0, text_w, 20.0, pal.accent);
+                draw_text_clipped(dc, &date_sub, &engine.fonts.caption, 20.0, date_y + 2.0, text_w, 20.0, pal.text_secondary);
             }
         }
 
@@ -1239,40 +1285,78 @@ impl CalendarFlyout {
         let r_title = HitRect::new(18.0, hy, 148.0, nav_h);
         let hov_t = self.hovered == Some(self.hits.len());
         if hov_t {
-            fill_round_rect(dc, r_title.x, r_title.y, r_title.w, r_title.h, 7.0, pal.card_hover);
+            fill_round_rect(dc, r_title.x, r_title.y, r_title.w, r_title.h, 8.0, pal.card_hover);
         }
         draw_text(dc, &title_str, &engine.fonts.title_md, r_title.x + 6.0, r_title.y, r_title.w - 8.0, nav_h, pal.text_primary);
         self.hits.push((r_title, CalAct::DrillUp));
 
+        let away_from_today = self.view != CalView::Days
+            || self.view_year != self.today_y
+            || self.view_month != self.today_m
+            || self.selected_date != (self.today_y, self.today_m, self.today_d);
         let r_today = HitRect::new(wf - 140.0, hy, 62.0, nav_h);
         let r_prev = HitRect::new(wf - 72.0, hy, 26.0, nav_h);
         let r_next = HitRect::new(wf - 42.0, hy, 26.0, nav_h);
 
-        for (r, act, txt, is_icon) in [
-            (r_today, CalAct::Today, s.today, false),
-            (r_prev, CalAct::Prev, "\u{E70E}", true),
-            (r_next, CalAct::Next, "\u{E70D}", true),
-        ] {
-            let hov = self.hovered == Some(self.hits.len());
-            fill_round_rect(dc, r.x, r.y, r.w, r.h, 7.0, if hov { pal.card_hover } else { pal.card_bg });
+        let hov_today = self.hovered == Some(self.hits.len());
+        if away_from_today {
+            let today_bg = pal.accent.with_alpha(if hov_today {
+                if dark { 0.28 } else { 0.18 }
+            } else if dark {
+                0.20
+            } else {
+                0.11
+            });
+            fill_round_rect(dc, r_today.x, r_today.y, r_today.w, r_today.h, 8.0, today_bg);
+            stroke_round_rect(
+                dc,
+                r_today.x + 0.5,
+                r_today.y + 0.5,
+                r_today.w - 1.0,
+                r_today.h - 1.0,
+                8.0,
+                1.0,
+                pal.accent.with_alpha(0.32),
+            );
+            draw_text(dc, s.today, &engine.fonts.caption_bold, r_today.x, r_today.y, r_today.w, r_today.h, pal.accent);
+        } else {
+            if hov_today {
+                fill_round_rect(dc, r_today.x, r_today.y, r_today.w, r_today.h, 8.0, pal.card_hover);
+            }
             draw_text(
                 dc,
-                txt,
-                if is_icon { &engine.fonts.icon_sm } else { &engine.fonts.caption_bold },
+                s.today,
+                &engine.fonts.caption,
+                r_today.x,
+                r_today.y,
+                r_today.w,
+                r_today.h,
+                if hov_today { pal.text_primary } else { pal.text_secondary.with_alpha(0.72) },
+            );
+        }
+        self.hits.push((r_today, CalAct::Today));
+
+        for (r, act, glyph) in [
+            (r_prev, CalAct::Prev, "\u{E76B}"),
+            (r_next, CalAct::Next, "\u{E76C}"),
+        ] {
+            let hov = self.hovered == Some(self.hits.len());
+            if hov {
+                fill_round_rect(dc, r.x, r.y, r.w, r.h, 8.0, pal.card_hover);
+            }
+            draw_text(
+                dc,
+                glyph,
+                &engine.fonts.icon_sm,
                 r.x,
                 r.y,
                 r.w,
                 r.h,
-                pal.text_primary,
+                if hov { pal.text_primary } else { pal.text_secondary },
             );
             self.hits.push((r, act));
         }
 
-        let weekend_col = if dark {
-            Rgba::new(240, 146, 138, 0.95)
-        } else {
-            Rgba::new(196, 62, 54, 0.95)
-        };
         let grid_bottom_limit = (hf - bot_pad).max(grid_top_days + 18.0);
 
         match self.view {
@@ -1286,17 +1370,37 @@ impl CalendarFlyout {
                 let wk_col_w = if cfg.calendar_show_week_numbers { 26.0 } else { 0.0 };
                 let grid_x0 = 16.0 + wk_col_w;
                 let cell_w = ((wf - 16.0 - grid_x0) / 7.0).max(12.0);
+                let wknd_hdr_col = if dark {
+                    Rgba::new(236, 148, 140, 0.72)
+                } else {
+                    Rgba::new(190, 82, 74, 0.72)
+                };
                 for (ci, &wd_idx) in grid.weekday_headers.iter().enumerate() {
                     let is_wknd = cfg.calendar_highlight_weekends && (wd_idx == 0 || wd_idx == 6);
                     draw_text(
                         dc,
                         s.weekdays_short[wd_idx],
-                        &engine.fonts.caption_bold,
+                        &engine.fonts.cal_weekday,
                         grid_x0 + ci as f32 * cell_w,
                         wy,
                         cell_w,
                         wk_h,
-                        if is_wknd { weekend_col } else { pal.text_secondary },
+                        if is_wknd {
+                            wknd_hdr_col
+                        } else {
+                            pal.text_secondary.with_alpha(if dark { 0.78 } else { 0.68 })
+                        },
+                    );
+                }
+                if !ultra {
+                    fill_round_rect(
+                        dc,
+                        grid_x0,
+                        wy + wk_h + 1.0,
+                        (wf - 16.0 - grid_x0).max(12.0),
+                        1.0,
+                        0.5,
+                        pal.border.with_alpha(if dark { 0.08 } else { 0.07 }),
                     );
                 }
 
@@ -1309,7 +1413,6 @@ impl CalendarFlyout {
                 } else {
                     None
                 };
-                let day_fmt = scaled_day_fmt.as_ref().unwrap_or(&engine.fonts.body_center);
 
                 if cfg.calendar_show_week_numbers {
                     for (r, &wk_num) in grid.week_numbers.iter().enumerate() {
@@ -1320,15 +1423,26 @@ impl CalendarFlyout {
                         draw_text_clipped(
                             dc,
                             &format!("{wk_num}"),
-                            &engine.fonts.clock_date,
+                            &engine.fonts.cal_sub,
                             14.0,
                             cy,
                             wk_col_w - 2.0,
                             dr_h,
-                            pal.text_secondary,
+                            pal.text_secondary.with_alpha(if dark { 0.45 } else { 0.48 }),
                         );
                     }
                 }
+
+                let out_col = if dark {
+                    Rgba::new(220, 228, 240, 0.38)
+                } else {
+                    Rgba::new(30, 36, 48, 0.34)
+                };
+                let wknd_day_col = if dark {
+                    Rgba::new(240, 152, 144, 0.88)
+                } else {
+                    Rgba::new(184, 68, 62, 0.86)
+                };
 
                 for (idx, cell) in grid.cells.iter().enumerate() {
                     let Some((dy, dm, dd, in_month)) = *cell else {
@@ -1347,13 +1461,45 @@ impl CalendarFlyout {
                     let is_sel = (dy, dm, dd) == self.selected_date;
                     let hov = self.hovered == Some(self.hits.len());
 
+                    let (badge, badge_r) = if !show_lunar || dr_h < 26.0 {
+                        let sz = (dr.w.min(dr.h) - 2.0).clamp(16.0, 34.0);
+                        (
+                            HitRect::new(dr.x + (dr.w - sz) * 0.5, dr.y + (dr.h - sz) * 0.5, sz, sz),
+                            sz * 0.5,
+                        )
+                    } else {
+                        let bw = (dr.w - 4.0).min(44.0).max(22.0);
+                        let bh = (dr.h - 3.0).max(24.0);
+                        (
+                            HitRect::new(dr.x + (dr.w - bw) * 0.5, dr.y + (dr.h - bh) * 0.5, bw, bh),
+                            9.0,
+                        )
+                    };
+
                     if is_today {
-                        fill_round_rect(dc, dr.x, dr.y, dr.w, dr.h, 8.0, pal.accent);
+                        fill_round_rect(dc, badge.x, badge.y, badge.w, badge.h, badge_r, pal.accent);
                     } else if is_sel {
-                        fill_round_rect(dc, dr.x, dr.y, dr.w, dr.h, 8.0, pal.card_active);
-                        stroke_round_rect(dc, dr.x + 0.5, dr.y + 0.5, dr.w - 1.0, dr.h - 1.0, 8.0, 1.2, pal.accent);
+                        fill_round_rect(
+                            dc,
+                            badge.x,
+                            badge.y,
+                            badge.w,
+                            badge.h,
+                            badge_r,
+                            pal.accent.with_alpha(if dark { 0.18 } else { 0.11 }),
+                        );
+                        stroke_round_rect(
+                            dc,
+                            badge.x + 0.5,
+                            badge.y + 0.5,
+                            badge.w - 1.0,
+                            badge.h - 1.0,
+                            badge_r,
+                            1.25,
+                            pal.accent.with_alpha(if dark { 0.75 } else { 0.68 }),
+                        );
                     } else if hov {
-                        fill_round_rect(dc, dr.x, dr.y, dr.w, dr.h, 8.0, pal.card_hover);
+                        fill_round_rect(dc, badge.x, badge.y, badge.w, badge.h, badge_r, pal.card_hover);
                     }
 
                     let wd = weekday_of(dy, dm, dd);
@@ -1381,56 +1527,174 @@ impl CalendarFlyout {
 
                     let num_col = if is_today {
                         pal.accent_text
-                    } else if is_wknd && in_month {
-                        weekend_col
-                    } else if in_month {
-                        pal.text_primary
+                    } else if is_sel {
+                        if dark { pal.text_primary } else { pal.accent }
+                    } else if !in_month {
+                        out_col
+                    } else if is_wknd {
+                        wknd_day_col
                     } else {
-                        pal.text_secondary
+                        pal.text_primary
+                    };
+
+                    let day_fmt_active = if let Some(ref sf) = scaled_day_fmt {
+                        sf
+                    } else if is_today {
+                        &engine.fonts.cal_day_bold
+                    } else if is_sel {
+                        &engine.fonts.cal_day_medium
+                    } else {
+                        &engine.fonts.cal_day_regular
                     };
 
                     if dr_h < 18.0 || !show_lunar {
-                        let y_off = if fest_opt.is_some() && dr_h >= 28.0 { -4.0 } else { 0.0 };
-                        draw_text_clipped(dc, &dd.to_string(), day_fmt, dr.x, dr.y + y_off, dr.w, dr.h, num_col);
-                        if fest_opt.is_some() && dr_h >= 24.0 {
-                            let dot_col = if is_today { pal.accent_text } else { pal.accent };
-                            fill_round_rect(dc, dr.x + dr.w * 0.5 - 2.0, dr.y + dr.h - 7.0, 4.0, 4.0, 2.0, dot_col);
+                        let show_dot = (in_month || is_sel || is_today) && fest_opt.is_some();
+                        let y_off = if show_dot && dr_h >= 28.0 { -3.5 } else { 0.0 };
+                        draw_text_clipped(dc, &dd.to_string(), day_fmt_active, badge.x, badge.y + y_off, badge.w, badge.h, num_col);
+                        if show_dot && dr_h >= 24.0 {
+                            let dot_col = if is_today { pal.accent_text.with_alpha(0.92) } else { pal.accent };
+                            fill_round_rect(dc, badge.x + badge.w * 0.5 - 2.0, badge.y + badge.h - 6.0, 4.0, 4.0, 2.0, dot_col);
                         }
                     } else {
                         let ld_ref = ld.as_ref().unwrap();
-                        let sub_lbl = fest_opt.unwrap_or_else(|| lunar_day_label(ld_ref, dm, dd));
-                        let sub_col = if is_today {
-                            pal.accent_text
-                        } else if fest_opt.is_some() && in_month {
-                            pal.accent
-                        } else {
-                            pal.text_secondary
-                        };
-                        draw_text_clipped(
-                            dc,
-                            &dd.to_string(),
-                            day_fmt,
-                            cx,
-                            cy + 2.0,
-                            cell_w,
-                            if dr_h >= 26.0 { dr_h * 0.50 } else { dr_h },
-                            num_col,
-                        );
-                        if dr_h >= 26.0 {
+                        let show_sub = in_month || is_sel || is_today;
+                        if show_sub && dr_h >= 26.0 {
+                            let sub_lbl = fest_opt.unwrap_or_else(|| lunar_day_label(ld_ref, dm, dd));
+                            let is_lunar_first = ld_ref.lunar_day == 1;
+                            let sub_fmt = if fest_opt.is_some() || is_lunar_first {
+                                &engine.fonts.cal_sub_bold
+                            } else {
+                                &engine.fonts.cal_sub
+                            };
+                            let sub_col = if is_today {
+                                pal.accent_text.with_alpha(0.88)
+                            } else if fest_opt.is_some() {
+                                pal.accent.with_alpha(0.92)
+                            } else if !in_month {
+                                out_col
+                            } else if is_lunar_first {
+                                pal.text_primary.with_alpha(0.86)
+                            } else if dark {
+                                Rgba::new(214, 222, 236, 0.72)
+                            } else {
+                                Rgba::new(48, 58, 74, 0.68)
+                            };
+                            draw_text_clipped(
+                                dc,
+                                &dd.to_string(),
+                                day_fmt_active,
+                                badge.x,
+                                badge.y + 2.0,
+                                badge.w,
+                                (badge.h * 0.52).max(12.0),
+                                num_col,
+                            );
                             draw_text_clipped(
                                 dc,
                                 sub_lbl,
-                                &engine.fonts.clock_date,
-                                cx,
-                                cy + dr_h * 0.52,
-                                cell_w,
-                                (dr_h * 0.42).max(10.0),
+                                sub_fmt,
+                                badge.x,
+                                badge.y + badge.h * 0.52,
+                                badge.w,
+                                (badge.h * 0.42).max(10.0),
                                 sub_col,
+                            );
+                        } else {
+                            draw_text_clipped(
+                                dc,
+                                &dd.to_string(),
+                                day_fmt_active,
+                                badge.x,
+                                badge.y,
+                                badge.w,
+                                badge.h,
+                                num_col,
                             );
                         }
                     }
                     self.hits.push((dr, CalAct::PickDay(dy, dm, dd)));
                     self.day_hit_rects.push((dr, (dy, dm, dd)));
+                }
+
+                if show_footer {
+                    let footer_r = HitRect::new(16.0, hf - 42.0, (wf - 32.0).max(120.0), 32.0);
+                    let hov_f = self.hovered == Some(self.hits.len());
+                    let footer_bg = if hov_f {
+                        if dark { pal.card_hover } else { Rgba::new(255, 255, 255, 0.78) }
+                    } else {
+                        pal.card_bg
+                    };
+                    fill_round_rect(dc, footer_r.x, footer_r.y, footer_r.w, footer_r.h, 8.0, footer_bg);
+                    stroke_round_rect(
+                        dc,
+                        footer_r.x + 0.5,
+                        footer_r.y + 0.5,
+                        footer_r.w - 1.0,
+                        footer_r.h - 1.0,
+                        8.0,
+                        1.0,
+                        pal.border,
+                    );
+                    let (sy, sm, sd) = self.selected_date;
+                    let wd_sel = weekday_of(sy, sm, sd);
+                    let delta = jdn(sy, sm, sd) - jdn(self.today_y, self.today_m, self.today_d);
+                    let left_summary = if lang == Lang::ZhCn {
+                        if show_lunar {
+                            let ld = solar_to_lunar(sy, sm, sd);
+                            let fest = if cfg.calendar_show_holidays {
+                                festival_label(sy, sm, sd, &ld, true)
+                            } else {
+                                None
+                            };
+                            let lmd = lunar_month_day_string(&ld);
+                            if let Some(f) = fest {
+                                format!("{sm}月{sd}日 周{} · {lmd} · {f}", s.weekdays_short[wd_sel])
+                            } else {
+                                format!("{sm}月{sd}日 周{} · {lmd}", s.weekdays_short[wd_sel])
+                            }
+                        } else {
+                            let rel = match delta {
+                                0 => "今天".to_string(),
+                                1 => "明天".to_string(),
+                                -1 => "昨天".to_string(),
+                                d if d > 0 => format!("{d} 天后"),
+                                d => format!("{} 天前", -d),
+                            };
+                            format!("{sm}月{sd}日 周{} · {rel}", s.weekdays_short[wd_sel])
+                        }
+                    } else {
+                        let rel = match delta {
+                            0 => "Today".to_string(),
+                            1 => "Tomorrow".to_string(),
+                            -1 => "Yesterday".to_string(),
+                            d if d > 0 => format!("In {d} days"),
+                            d => format!("{} days ago", -d),
+                        };
+                        format!("{}, {:02}/{:02} · {rel}", s.weekdays_short[wd_sel], sm, sd)
+                    };
+                    let detail_lbl = if lang == Lang::ZhCn { "详情 ›" } else { "Details ›" };
+                    let detail_w = 56.0f32;
+                    draw_text_clipped(
+                        dc,
+                        &left_summary,
+                        &engine.fonts.caption,
+                        footer_r.x + 11.0,
+                        footer_r.y,
+                        (footer_r.w - detail_w - 18.0).max(40.0),
+                        footer_r.h,
+                        pal.text_secondary,
+                    );
+                    draw_text_clipped(
+                        dc,
+                        detail_lbl,
+                        &engine.fonts.caption_bold,
+                        footer_r.x + footer_r.w - detail_w - 6.0,
+                        footer_r.y,
+                        detail_w,
+                        footer_r.h,
+                        pal.accent,
+                    );
+                    self.hits.push((footer_r, CalAct::OpenSelectedDetail));
                 }
             }
             CalView::Months => {
@@ -1447,12 +1711,36 @@ impl CalendarFlyout {
                     }
                     let active = self.view_month == m;
                     let hov = self.hovered == Some(self.hits.len());
-                    fill_round_rect(dc, mr.x, mr.y, mr.w, mr.h, 10.0, if active { pal.card_active } else if hov { pal.card_hover } else { pal.card_bg });
-                    if active {
-                        stroke_round_rect(dc, mr.x + 0.5, mr.y + 0.5, mr.w - 1.0, mr.h - 1.0, 10.0, 1.2, pal.accent);
-                    }
+                    let (bg, border) = if active {
+                        crate::flyouts::ui::selection_surface(&pal, dark, hov)
+                    } else {
+                        (
+                            crate::flyouts::ui::card_fill(&pal, dark, hov, false),
+                            crate::flyouts::ui::card_border(&pal, dark, hov),
+                        )
+                    };
+                    fill_round_rect(dc, mr.x, mr.y, mr.w, mr.h, crate::flyouts::ui::RADIUS_CARD, bg);
+                    stroke_round_rect(
+                        dc,
+                        mr.x + 0.5,
+                        mr.y + 0.5,
+                        mr.w - 1.0,
+                        mr.h - 1.0,
+                        crate::flyouts::ui::RADIUS_CARD,
+                        1.0,
+                        border,
+                    );
                     let lbl = if lang == Lang::ZhCn { format!("{m} 月") } else { format!("M{m}") };
-                    draw_text_clipped(dc, &lbl, &engine.fonts.body_center, mr.x, mr.y, mr.w, mr.h, if active { pal.accent } else { pal.text_primary });
+                    draw_text_clipped(
+                        dc,
+                        &lbl,
+                        if active { &engine.fonts.cal_day_bold } else { &engine.fonts.cal_day_regular },
+                        mr.x,
+                        mr.y,
+                        mr.w,
+                        mr.h,
+                        if active { pal.accent } else { pal.text_primary },
+                    );
                     self.hits.push((mr, CalAct::PickMonth(m)));
                 }
             }
@@ -1472,11 +1760,35 @@ impl CalendarFlyout {
                     }
                     let active = self.view_year == yy;
                     let hov = self.hovered == Some(self.hits.len());
-                    fill_round_rect(dc, yr.x, yr.y, yr.w, yr.h, 10.0, if active { pal.card_active } else if hov { pal.card_hover } else { pal.card_bg });
-                    if active {
-                        stroke_round_rect(dc, yr.x + 0.5, yr.y + 0.5, yr.w - 1.0, yr.h - 1.0, 10.0, 1.2, pal.accent);
-                    }
-                    draw_text_clipped(dc, &yy.to_string(), &engine.fonts.body_center, yr.x, yr.y, yr.w, yr.h, if active { pal.accent } else { pal.text_primary });
+                    let (bg, border) = if active {
+                        crate::flyouts::ui::selection_surface(&pal, dark, hov)
+                    } else {
+                        (
+                            crate::flyouts::ui::card_fill(&pal, dark, hov, false),
+                            crate::flyouts::ui::card_border(&pal, dark, hov),
+                        )
+                    };
+                    fill_round_rect(dc, yr.x, yr.y, yr.w, yr.h, crate::flyouts::ui::RADIUS_CARD, bg);
+                    stroke_round_rect(
+                        dc,
+                        yr.x + 0.5,
+                        yr.y + 0.5,
+                        yr.w - 1.0,
+                        yr.h - 1.0,
+                        crate::flyouts::ui::RADIUS_CARD,
+                        1.0,
+                        border,
+                    );
+                    draw_text_clipped(
+                        dc,
+                        &yy.to_string(),
+                        if active { &engine.fonts.cal_day_bold } else { &engine.fonts.cal_day_regular },
+                        yr.x,
+                        yr.y,
+                        yr.w,
+                        yr.h,
+                        if active { pal.accent } else { pal.text_primary },
+                    );
                     self.hits.push((yr, CalAct::PickYear(yy)));
                 }
             }
@@ -1513,7 +1825,7 @@ impl CalendarFlyout {
         // Top Bar (Back | < Date > | Today)
         let r_back = HitRect::new(14.0, 12.0, 68.0, 28.0);
         let hov_back = self.hovered == Some(self.hits.len());
-        fill_round_rect(dc, r_back.x, r_back.y, r_back.w, r_back.h, 7.0, if hov_back { pal.card_hover } else { pal.card_bg });
+        crate::flyouts::ui::draw_ghost_btn_bg(dc, r_back, crate::flyouts::ui::RADIUS_CONTROL, false, hov_back, false, pal, dark);
         draw_text(dc, "\u{E72B}", &engine.fonts.icon_xs, r_back.x + 6.0, r_back.y, 16.0, r_back.h, pal.text_primary);
         draw_text(dc, s.cal_almanac_back, &engine.fonts.caption_bold, r_back.x + 22.0, r_back.y, 42.0, r_back.h, pal.text_primary);
         self.hits.push((r_back, CalAct::BackToCalendar));
@@ -1530,7 +1842,7 @@ impl CalendarFlyout {
             (r_today, CalAct::Today, s.cal_today_short, false),
         ] {
             let hov = self.hovered == Some(self.hits.len());
-            fill_round_rect(dc, r.x, r.y, r.w, r.h, 7.0, if hov { pal.card_hover } else { pal.card_bg });
+            crate::flyouts::ui::draw_ghost_btn_bg(dc, r, crate::flyouts::ui::RADIUS_CONTROL, false, hov, false, pal, dark);
             draw_text(dc, txt, if is_icon { &engine.fonts.icon_xs } else { &engine.fonts.caption_bold }, r.x, r.y, r.w, r.h, pal.text_primary);
             self.hits.push((r, act));
         }
@@ -2179,6 +2491,11 @@ impl CalendarFlyout {
                         }
                         CalAct::OpenAnalogZoom => {
                             self.view = CalView::AnalogClock;
+                            self.hovered = None;
+                        }
+                        CalAct::OpenSelectedDetail => {
+                            self.detail_scroll_y = 0.0;
+                            self.view = CalView::DayDetail;
                             self.hovered = None;
                         }
                         CalAct::BackToCalendar => {
