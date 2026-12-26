@@ -12,6 +12,440 @@ pub(super) static WATCHED_EXPLORER_PID: AtomicU32 = AtomicU32::new(0);
 pub(super) static HOTKEY_RESYNC_NEEDED: AtomicBool = AtomicBool::new(false);
 pub(super) static EMERGENCY_RESTORE_SIGNALED: AtomicBool = AtomicBool::new(false);
 pub(super) static TRACKED_NATIVE_TASKBARS: [AtomicIsize; 8] = [const { AtomicIsize::new(0) }; 8];
+pub(super) static READY_EXPLORER_PID: AtomicU32 = AtomicU32::new(0);
+pub(super) static LAST_RESTARTED_EXPLORER_PID: AtomicU32 = AtomicU32::new(0);
+pub(super) static LAST_EXPLORER_RESTART_UNIX: AtomicU64 = AtomicU64::new(0);
+
+const XAML_BRIDGE_CLASS: &str = "Windows.UI.Composition.DesktopWindowContentBridge";
+const EXPLORER_YOUNG_THRESHOLD_MS: u64 = 25_000;
+const TAKEOVER_DEFER_MAX_WAIT_MS: u64 = 20_000;
+const EXPLORER_RESTART_COOLDOWN_SECS: u64 = 60;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NativeTaskbarUiHealth {
+    pub has_xaml_bridge: bool,
+    pub xaml_bridge_non_empty: bool,
+    pub has_visible_classic_layout: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplorerTakeoverReadiness {
+    Ready,
+    WaitingForShellTray,
+    WaitingForXamlBridge {
+        explorer_pid: u32,
+        explorer_age_ms: Option<u64>,
+    },
+    ReadyAfterTimeout {
+        explorer_pid: u32,
+        explorer_age_ms: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ExplorerRestartOutcome {
+    restarted: bool,
+    new_pid: u32,
+    bridge_restored: bool,
+    used_token_fallback: bool,
+    skipped_reason: Option<&'static str>,
+}
+
+pub fn clear_ready_explorer_pid() {
+    READY_EXPLORER_PID.store(0, Ordering::SeqCst);
+}
+
+pub fn pause_native_takeover_for_explorer_restart() {
+    NATIVE_HIDDEN.store(false, Ordering::SeqCst);
+    uninstall_native_taskbar_watcher();
+    invalidate_appbar_registration();
+    clear_ready_explorer_pid();
+    reset_reshow_guard();
+}
+
+pub(super) fn pid_is_explorer_exe(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+            .is_ok();
+        let _ = CloseHandle(h);
+        if !ok || len == 0 {
+            return false;
+        }
+        let path_str = String::from_utf16_lossy(&buf[..len as usize]);
+        Path::new(&path_str)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+    }
+}
+
+pub fn explorer_process_age_ms(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(h);
+        if !ok {
+            return None;
+        }
+        let now = GetSystemTimeAsFileTime();
+        let ft_u64 = |ft: FILETIME| -> u64 {
+            ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+        };
+        let created_100ns = ft_u64(creation);
+        let now_100ns = ft_u64(now);
+        Some(now_100ns.saturating_sub(created_100ns) / 10_000)
+    }
+}
+
+pub fn inspect_native_taskbar_ui_health(hwnd: HWND) -> NativeTaskbarUiHealth {
+    if hwnd.0.is_null() || !unsafe { IsWindow(hwnd).as_bool() } {
+        return NativeTaskbarUiHealth::default();
+    }
+    struct UiHealthScan {
+        root: HWND,
+        health: NativeTaskbarUiHealth,
+    }
+    unsafe extern "system" fn scan_child(ch: HWND, lparam: LPARAM) -> BOOL {
+        let scan = &mut *(lparam.0 as *mut UiHealthScan);
+        let mut cls = [0u16; 96];
+        let len = GetClassNameW(ch, &mut cls);
+        if len <= 0 {
+            return BOOL(1);
+        }
+        let cname = String::from_utf16_lossy(&cls[..len as usize]);
+        if cname == XAML_BRIDGE_CLASS {
+            scan.health.has_xaml_bridge = true;
+            let mut rc = RECT::default();
+            if GetWindowRect(ch, &mut rc).is_ok()
+                && (rc.right - rc.left) > 0
+                && (rc.bottom - rc.top) > 0
+            {
+                scan.health.xaml_bridge_non_empty = true;
+            }
+        } else if (cname == "ReBarWindow32" || cname == "TrayNotifyWnd")
+            && GetParent(ch).ok() == Some(scan.root)
+        {
+            let mut rc = RECT::default();
+            if GetWindowRect(ch, &mut rc).is_ok()
+                && (rc.right - rc.left) > 0
+                && (rc.bottom - rc.top) > 0
+            {
+                scan.health.has_visible_classic_layout = true;
+            }
+        }
+        BOOL(1)
+    }
+    let mut scan = UiHealthScan {
+        root: hwnd,
+        health: NativeTaskbarUiHealth::default(),
+    };
+    unsafe {
+        let _ = EnumChildWindows(
+            hwnd,
+            Some(scan_child),
+            LPARAM(&mut scan as *mut UiHealthScan as isize),
+        );
+    }
+    scan.health
+}
+
+pub(super) fn native_taskbar_is_blank_win11(
+    is_win11: bool,
+    is_visible: bool,
+    health: NativeTaskbarUiHealth,
+) -> bool {
+    is_win11 && is_visible && !health.has_xaml_bridge && !health.has_visible_classic_layout
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_takeover_readiness(
+    is_win11: bool,
+    has_primary_tray: bool,
+    explorer_pid: u32,
+    ready_cached_pid: u32,
+    primary_health: NativeTaskbarUiHealth,
+    secondary_all_have_bridge: bool,
+    explorer_age_ms: Option<u64>,
+    waited_ms: u64,
+) -> ExplorerTakeoverReadiness {
+    if !has_primary_tray {
+        return ExplorerTakeoverReadiness::WaitingForShellTray;
+    }
+    if !is_win11 {
+        return ExplorerTakeoverReadiness::Ready;
+    }
+    if explorer_pid != 0 && explorer_pid == ready_cached_pid {
+        return ExplorerTakeoverReadiness::Ready;
+    }
+    if primary_health.has_xaml_bridge {
+        if primary_health.xaml_bridge_non_empty
+            && (secondary_all_have_bridge || waited_ms >= 1500)
+        {
+            ExplorerTakeoverReadiness::Ready
+        } else if !primary_health.xaml_bridge_non_empty && waited_ms < 2500 {
+            ExplorerTakeoverReadiness::WaitingForXamlBridge {
+                explorer_pid,
+                explorer_age_ms,
+            }
+        } else if !secondary_all_have_bridge && waited_ms < 1500 {
+            ExplorerTakeoverReadiness::WaitingForXamlBridge {
+                explorer_pid,
+                explorer_age_ms,
+            }
+        } else {
+            ExplorerTakeoverReadiness::Ready
+        }
+    } else if primary_health.has_visible_classic_layout
+        && (waited_ms >= 1000 || explorer_age_ms.is_some_and(|age| age >= 5000))
+    {
+        ExplorerTakeoverReadiness::ReadyAfterTimeout {
+            explorer_pid,
+            explorer_age_ms,
+        }
+    } else if waited_ms >= TAKEOVER_DEFER_MAX_WAIT_MS
+        || explorer_age_ms.is_some_and(|age| age >= EXPLORER_YOUNG_THRESHOLD_MS)
+        || (explorer_age_ms.is_none() && waited_ms >= 6000)
+    {
+        ExplorerTakeoverReadiness::ReadyAfterTimeout {
+            explorer_pid,
+            explorer_age_ms,
+        }
+    } else {
+        ExplorerTakeoverReadiness::WaitingForXamlBridge {
+            explorer_pid,
+            explorer_age_ms,
+        }
+    }
+}
+
+pub fn probe_explorer_takeover_readiness(waited_ms: u64) -> ExplorerTakeoverReadiness {
+    let Some(tray) = find_explorer_shell_tray() else {
+        return ExplorerTakeoverReadiness::WaitingForShellTray;
+    };
+    let pid = explorer_tray_pid(tray);
+    let primary_health = inspect_native_taskbar_ui_health(tray);
+    let secondary_all_have_bridge = find_native_taskbars()
+        .into_iter()
+        .filter(|&h| h != tray)
+        .all(|h| inspect_native_taskbar_ui_health(h).has_xaml_bridge);
+    let age_ms = (pid != 0).then(|| explorer_process_age_ms(pid)).flatten();
+    let readiness = evaluate_takeover_readiness(
+        os_capabilities().is_win11,
+        true,
+        pid,
+        READY_EXPLORER_PID.load(Ordering::Acquire),
+        primary_health,
+        secondary_all_have_bridge,
+        age_ms,
+        waited_ms,
+    );
+    if readiness == ExplorerTakeoverReadiness::Ready && pid != 0 {
+        READY_EXPLORER_PID.store(pid, Ordering::Release);
+    }
+    readiness
+}
+
+pub(super) fn should_defer_hiding_native_bar(hwnd: HWND) -> bool {
+    if !os_capabilities().is_win11 {
+        return false;
+    }
+    let pid = explorer_tray_pid(hwnd);
+    if pid != 0 && READY_EXPLORER_PID.load(Ordering::Acquire) == pid {
+        return false;
+    }
+    let health = inspect_native_taskbar_ui_health(hwnd);
+    if health.has_xaml_bridge {
+        if pid != 0 && find_explorer_shell_tray() == Some(hwnd) {
+            READY_EXPLORER_PID.store(pid, Ordering::Release);
+        }
+        return false;
+    }
+    if health.has_visible_classic_layout {
+        return false;
+    }
+    pid != 0 && explorer_process_age_ms(pid).is_some_and(|age| age < EXPLORER_YOUNG_THRESHOLD_MS)
+}
+
+pub(super) fn can_auto_restart_explorer(
+    target_pid: u32,
+    last_restarted_pid: u32,
+    now_unix: u64,
+    last_restart_unix: u64,
+) -> Result<(), &'static str> {
+    if target_pid == 0 {
+        return Err("missing_explorer_pid");
+    }
+    if last_restarted_pid == target_pid {
+        return Err("same_pid_already_restarted");
+    }
+    if last_restart_unix != 0
+        && now_unix.saturating_sub(last_restart_unix) < EXPLORER_RESTART_COOLDOWN_SECS
+    {
+        return Err("cooldown_active");
+    }
+    Ok(())
+}
+
+fn explorer_restart_marker_path() -> PathBuf {
+    crate::config::Config::config_dir().join("explorer-restart.state")
+}
+
+fn read_explorer_restart_marker() -> Option<(u32, u64)> {
+    let text = std::fs::read_to_string(explorer_restart_marker_path()).ok()?;
+    let mut lines = text.lines();
+    let pid = lines.next()?.trim().parse::<u32>().ok()?;
+    let ts = lines.next()?.trim().parse::<u64>().ok()?;
+    Some((pid, ts))
+}
+
+fn write_explorer_restart_marker(pid: u32, unix_secs: u64) {
+    let path = explorer_restart_marker_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, format!("{pid}\n{unix_secs}\n"));
+}
+
+fn restart_explorer_for_blank_taskbar(old_pid: u32) -> ExplorerRestartOutcome {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Err(reason) = can_auto_restart_explorer(
+        old_pid,
+        LAST_RESTARTED_EXPLORER_PID.load(Ordering::Acquire),
+        now_unix,
+        LAST_EXPLORER_RESTART_UNIX.load(Ordering::Acquire),
+    ) {
+        return ExplorerRestartOutcome {
+            skipped_reason: Some(reason),
+            ..Default::default()
+        };
+    }
+    #[cfg(not(test))]
+    if let Some((file_pid, file_ts)) = read_explorer_restart_marker() {
+        if let Err(reason) = can_auto_restart_explorer(old_pid, file_pid, now_unix, file_ts) {
+            return ExplorerRestartOutcome {
+                skipped_reason: Some(reason),
+                ..Default::default()
+            };
+        }
+    }
+    if !pid_is_explorer_exe(old_pid) {
+        return ExplorerRestartOutcome {
+            skipped_reason: Some("not_explorer_exe"),
+            ..Default::default()
+        };
+    }
+    if find_our_shell_tray().is_some() {
+        return ExplorerRestartOutcome {
+            skipped_reason: Some("our_proxy_still_alive"),
+            ..Default::default()
+        };
+    }
+
+    LAST_RESTARTED_EXPLORER_PID.store(old_pid, Ordering::Release);
+    LAST_EXPLORER_RESTART_UNIX.store(now_unix, Ordering::Release);
+    #[cfg(not(test))]
+    write_explorer_restart_marker(old_pid, now_unix);
+
+    let primary_tok = unsafe { shell_exec::duplicate_primary_token_for_pid(old_pid) };
+    let term_ok = unsafe {
+        if let Ok(h_proc) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, old_pid) {
+            let killed = TerminateProcess(h_proc, 1).is_ok();
+            if killed {
+                let _ = WaitForSingleObject(h_proc, 2500);
+            }
+            let _ = CloseHandle(h_proc);
+            killed
+        } else {
+            false
+        }
+    };
+    if !term_ok {
+        if let Some(tok) = primary_tok {
+            close_handle_safe(tok);
+        }
+        return ExplorerRestartOutcome {
+            skipped_reason: Some("terminate_failed"),
+            ..Default::default()
+        };
+    }
+
+    clear_ready_explorer_pid();
+    LAST_SHELL_TRAY.store(0, Ordering::SeqCst);
+
+    let mut auto_spawned = false;
+    for _ in 0..20 {
+        let cur_pid = explorer_shell_pid();
+        if cur_pid != 0 && cur_pid != old_pid && pid_is_explorer_exe(cur_pid) {
+            auto_spawned = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let mut used_token_fallback = false;
+    if !auto_spawned {
+        used_token_fallback = true;
+        let explorer_path = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("explorer.exe");
+        if let Some(tok) = primary_tok {
+            let cmd = format!("\"{}\"", explorer_path.display());
+            let _ = unsafe { shell_exec::create_process_with_primary_token(tok, &cmd) };
+        } else if !shell_exec::is_current_process_elevated() {
+            let _ = std::process::Command::new(&explorer_path).spawn();
+        }
+    }
+    if let Some(tok) = primary_tok {
+        close_handle_safe(tok);
+    }
+
+    let mut new_pid = 0u32;
+    let mut bridge_restored = false;
+    for _ in 0..45 {
+        if let Some(new_tray) = find_explorer_shell_tray() {
+            let cand_pid = explorer_tray_pid(new_tray);
+            if cand_pid != 0 && cand_pid != old_pid {
+                new_pid = cand_pid;
+                let health = inspect_native_taskbar_ui_health(new_tray);
+                if health.has_xaml_bridge || health.has_visible_classic_layout {
+                    bridge_restored = true;
+                    READY_EXPLORER_PID.store(cand_pid, Ordering::SeqCst);
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    ExplorerRestartOutcome {
+        restarted: true,
+        new_pid,
+        bridge_restored,
+        used_token_fallback,
+        skipped_reason: None,
+    }
+}
 
 pub(super) fn sync_tracked_native_taskbars(snap: &[(isize, bool)]) {
     let mut slot = 0usize;
@@ -220,6 +654,9 @@ pub fn uninstall_native_taskbar_watcher() {
 }
 
 pub(super) fn record_and_hide_native_taskbar(hwnd: HWND) {
+    if should_defer_hiding_native_bar(hwnd) {
+        return;
+    }
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
             return;
@@ -313,8 +750,62 @@ pub(super) unsafe fn has_reachable_explorer_shell_tray() -> bool {
     !top.0.is_null() && !is_our_window(top)
 }
 
+pub(super) fn is_secondary_tray_monitor_active(
+    taskbar_monitor_prop: isize,
+    active_monitors: &[isize],
+) -> bool {
+    if taskbar_monitor_prop == 0 || active_monitors.is_empty() {
+        return true;
+    }
+    active_monitors.contains(&taskbar_monitor_prop)
+}
+
+pub(super) fn active_monitor_handles() -> Vec<isize> {
+    let mut list = Vec::<isize>::new();
+    unsafe extern "system" fn cb(hmon: HMONITOR, _hdc: HDC, _rc: *mut RECT, data: LPARAM) -> BOOL {
+        let out = &mut *(data.0 as *mut Vec<isize>);
+        if !hmon.0.is_null() {
+            out.push(hmon.0 as isize);
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(cb),
+            LPARAM(&mut list as *mut Vec<isize> as isize),
+        );
+    }
+    list
+}
+
+pub(super) unsafe fn secondary_tray_is_active(
+    hwnd: HWND,
+    active_monitors: &[isize],
+    treat_visible_as_active: bool,
+) -> bool {
+    if treat_visible_as_active && IsWindowVisible(hwnd).as_bool() {
+        return true;
+    }
+    let prop_w = to_wide("TaskbarMonitor");
+    let prop = GetPropW(hwnd, PCWSTR(prop_w.as_ptr()));
+    is_secondary_tray_monitor_active(prop.0 as isize, active_monitors)
+}
+
+unsafe fn is_stale_secondary_tray(hwnd: HWND, active_monitors: &[isize]) -> bool {
+    let mut cls = [0u16; 48];
+    let len = GetClassNameW(hwnd, &mut cls);
+    if len <= 0 {
+        return false;
+    }
+    let cname = String::from_utf16_lossy(&cls[..len as usize]);
+    cname == "Shell_SecondaryTrayWnd" && !secondary_tray_is_active(hwnd, active_monitors, false)
+}
+
 pub(crate) fn find_native_taskbars() -> Vec<HWND> {
     let mut hwnds = Vec::new();
+    let active_monitors = active_monitor_handles();
     unsafe {
         let primary_cls = to_wide("Shell_TrayWnd");
         let mut cur = HWND::default();
@@ -337,7 +828,7 @@ pub(crate) fn find_native_taskbars() -> Vec<HWND> {
             if scur.0.is_null() {
                 break;
             }
-            if is_explorer_shell_window(scur) {
+            if is_explorer_shell_window(scur) && secondary_tray_is_active(scur, &active_monitors, true) {
                 hwnds.push(scur);
             }
         }
@@ -859,13 +1350,75 @@ pub fn should_preserve_native_workarea(
     )
 }
 
+pub(super) fn merge_takeover_visibility_snap(
+    prev: &[(isize, bool)],
+    current: &[(isize, bool)],
+    primary_raw: Option<isize>,
+) -> Vec<(isize, bool)> {
+    let mut snap = current.to_vec();
+    if !snap.is_empty() && snap.iter().all(|&(_, v)| !v) {
+        // Seamless `--replace-existing` handoff: prior instance already hid Explorer's bars.
+        for (_, v) in &mut snap {
+            *v = true;
+        }
+    }
+    for &(raw, was_vis) in prev {
+        if !was_vis || raw == 0 {
+            continue;
+        }
+        if let Some(entry) = snap.iter_mut().find(|(r, _)| *r == raw) {
+            entry.1 = true;
+        } else {
+            snap.push((raw, true));
+        }
+    }
+    if let Some(primary) = primary_raw {
+        for (raw, vis) in &mut snap {
+            if *raw == primary {
+                *vis = true;
+            }
+        }
+    }
+    snap
+}
+
+pub(super) fn merge_restore_targets(
+    prev_snap: &[(isize, bool)],
+    live_bars: &[isize],
+    primary_raw: Option<isize>,
+    last_tray_raw: isize,
+    force_untracked: bool,
+) -> Vec<isize> {
+    let mut targets = Vec::<isize>::new();
+    let mut push_unique = |raw: isize| {
+        if raw != 0 && !targets.contains(&raw) {
+            targets.push(raw);
+        }
+    };
+    for &(raw, was_vis) in prev_snap {
+        if was_vis {
+            push_unique(raw);
+        }
+    }
+    if force_untracked {
+        for &raw in live_bars {
+            push_unique(raw);
+        }
+        push_unique(last_tray_raw);
+    }
+    if let Some(primary) = primary_raw {
+        push_unique(primary);
+    }
+    targets
+}
+
 pub fn set_native_taskbar_visible(visible: bool) -> bool {
     set_native_taskbar_visible_ex(visible, true)
 }
 
 pub fn set_native_taskbar_visible_ex(visible: bool, enable_autohide: bool) -> bool {
     if visible {
-        return restore_native_taskbar_inner(true);
+        return restore_native_taskbar_inner_ex(true, None, false, true);
     }
     set_last_takeover_error(None);
     reset_reshow_guard();
@@ -879,16 +1432,32 @@ pub fn set_native_taskbar_visible_ex(visible: bool, enable_autohide: bool) -> bo
         return false;
     }
     let primary_tray = find_explorer_shell_tray();
-    let mut snap: Vec<(isize, bool)> = found
+    let active_monitors = active_monitor_handles();
+    let existing_prev: Vec<(isize, bool)> = NATIVE_PREV_VISIBLE
+        .lock()
+        .ok()
+        .map(|g| {
+            g.iter()
+                .copied()
+                .filter(|&(raw, was_vis)| {
+                    if !was_vis || raw == 0 {
+                        return false;
+                    }
+                    let h = HWND(raw as *mut _);
+                    unsafe { IsWindow(h).as_bool() && !is_stale_secondary_tray(h, &active_monitors) }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let raw_snap: Vec<(isize, bool)> = found
         .iter()
         .map(|h| (h.0 as isize, unsafe { IsWindowVisible(*h).as_bool() }))
         .collect();
-    if !snap.is_empty() && snap.iter().all(|&(_, v)| !v) {
-        // Seamless `--replace-existing` handoff: prior instance already hid Explorer's bars.
-        for (_, v) in &mut snap {
-            *v = true;
-        }
-    }
+    let snap = merge_takeover_visibility_snap(
+        &existing_prev,
+        &raw_snap,
+        primary_tray.map(|h| h.0 as isize),
+    );
     if enable_autohide {
         if !set_native_taskbar_autohide(true) {
             return false;
@@ -951,13 +1520,13 @@ pub fn set_native_taskbar_visible_ex(visible: bool, enable_autohide: bool) -> bo
 }
 
 pub(super) fn restore_native_taskbar_inner(force_untracked: bool) -> bool {
-    restore_native_taskbar_inner_ex(force_untracked, None, false)
+    restore_native_taskbar_inner_ex(force_untracked, None, false, false)
 }
 
 pub fn restore_native_taskbar_shielded(shield_bottom_hwnd: Option<HWND>) -> bool {
     let _ = set_native_taskbar_autohide(false);
     let _ = unregister_appbar();
-    restore_native_taskbar_inner_ex(false, shield_bottom_hwnd, shield_bottom_hwnd.is_some())
+    restore_native_taskbar_inner_ex(true, shield_bottom_hwnd, shield_bottom_hwnd.is_some(), true)
 }
 
 pub fn promote_native_taskbars_topmost() {
@@ -1000,61 +1569,117 @@ pub(super) fn native_tray_rect_on_screen(hwnd: HWND) -> bool {
     rc.right > b.left + 20 && rc.left < b.right - 20 && rc.bottom > b.top + 20 && rc.top < b.bottom - 20
 }
 
+pub(super) unsafe fn reveal_window_stage_a(hwnd: HWND, insert_after: HWND) -> u32 {
+    let mut last_gle = 0u32;
+    if !ShowWindowAsync(hwnd, SW_SHOW).as_bool() {
+        let gle = windows::Win32::Foundation::GetLastError().0;
+        if gle != 0 {
+            last_gle = gle;
+        }
+    }
+    if SetWindowPos(
+        hwnd,
+        insert_after,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+    )
+    .is_err()
+    {
+        let gle = windows::Win32::Foundation::GetLastError().0;
+        if gle != 0 {
+            last_gle = gle;
+        }
+    }
+    last_gle
+}
+
+pub(super) unsafe fn reveal_window_stage_b_sync(hwnd: HWND, insert_after: HWND) {
+    if IsWindow(hwnd).as_bool() && !IsWindowVisible(hwnd).as_bool() {
+        let _ = SetWindowPos(
+            hwnd,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+        }
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+    }
+}
+
 pub(super) fn restore_native_taskbar_inner_ex(
     force_untracked: bool,
     shield_bottom_hwnd: Option<HWND>,
     wait_for_xaml_paint: bool,
+    allow_explorer_restart: bool,
 ) -> bool {
     NATIVE_HIDDEN.store(false, Ordering::SeqCst);
     uninstall_native_taskbar_watcher();
-    let prev_snap = NATIVE_PREV_VISIBLE
+    let active_monitors = active_monitor_handles();
+    let prev_snap: Vec<(isize, bool)> = NATIVE_PREV_VISIBLE
         .lock()
         .ok()
         .map(|mut g| std::mem::take(&mut *g))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&(raw, _)| {
+            if raw == 0 {
+                return false;
+            }
+            let h = HWND(raw as *mut _);
+            unsafe { IsWindow(h).as_bool() && !is_stale_secondary_tray(h, &active_monitors) }
+        })
+        .collect();
 
-    let mut targets: Vec<HWND> = Vec::new();
-    if !prev_snap.is_empty() {
-        for &(raw, was_vis) in &prev_snap {
-            if was_vis {
-                let h = HWND(raw as *mut _);
-                if unsafe { IsWindow(h).as_bool() } && !targets.contains(&h) {
-                    targets.push(h);
-                }
-            }
-        }
-    } else if force_untracked {
-        targets = find_native_taskbars();
-        let cached = LAST_SHELL_TRAY.load(Ordering::SeqCst);
-        if cached != 0 {
-            let h = HWND(cached as *mut _);
-            if unsafe { IsWindow(h).as_bool() } && !targets.contains(&h) {
-                targets.push(h);
-            }
-        }
-    }
+    let primary_tray = find_explorer_shell_tray();
+    let live_bars: Vec<isize> = if force_untracked {
+        find_native_taskbars()
+            .into_iter()
+            .map(|h| h.0 as isize)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let hidden_primary_raw = primary_tray
+        .filter(|h| unsafe { IsWindow(*h).as_bool() && !IsWindowVisible(*h).as_bool() })
+        .map(|h| h.0 as isize);
+    let cached_last_tray = LAST_SHELL_TRAY.load(Ordering::SeqCst);
+    let target_raws = merge_restore_targets(
+        &prev_snap,
+        &live_bars,
+        hidden_primary_raw,
+        cached_last_tray,
+        force_untracked,
+    );
+    let targets: Vec<HWND> = target_raws
+        .into_iter()
+        .map(|raw| HWND(raw as *mut _))
+        .filter(|&h| unsafe { IsWindow(h).as_bool() && !is_stale_secondary_tray(h, &active_monitors) })
+        .collect();
 
     // Restore autohide state BEFORE revealing Shell_TrayWnd so Explorer lands on-screen cleanly.
     let auto_ok = set_native_taskbar_autohide(false);
-    let primary_tray = find_explorer_shell_tray();
     let shield = shield_bottom_hwnd.filter(|h| unsafe { !h.0.is_null() && IsWindow(*h).as_bool() });
+    let mut last_gle = 0u32;
 
     for hwnd in &targets {
-        unsafe {
-            let _ = ShowWindowAsync(*hwnd, SW_SHOW);
-            let insert_after = shield.unwrap_or(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST);
-            let _ = SetWindowPos(
-                *hwnd,
-                insert_after,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-            );
+        let insert_after = shield.unwrap_or(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST);
+        let gle = unsafe { reveal_window_stage_a(*hwnd, insert_after) };
+        if gle != 0 {
+            last_gle = gle;
         }
     }
 
+    let mut escalated = false;
     let mut all_bars_ok = true;
     let mut unverified_raws: Vec<isize> = Vec::new();
     if !targets.is_empty() {
@@ -1073,6 +1698,37 @@ pub(super) fn restore_native_taskbar_inner_ex(
             }
             std::thread::sleep(Duration::from_millis(sleep_ms));
         }
+
+        // Stage B bounded synchronous escalation for bars that stayed hidden after Stage A.
+        let pending_raws: Vec<isize> = targets
+            .iter()
+            .filter(|h| unsafe { IsWindow(**h).as_bool() && !IsWindowVisible(**h).as_bool() })
+            .map(|h| h.0 as isize)
+            .collect();
+        if !pending_raws.is_empty() {
+            escalated = true;
+            let shield_raw = shield.map(|h| h.0 as isize).unwrap_or(0);
+            let _ = run_bounded_appbar_op("batten-restore-reveal", 600, move || unsafe {
+                let insert_after = if shield_raw != 0 && IsWindow(HWND(shield_raw as *mut _)).as_bool() {
+                    HWND(shield_raw as *mut _)
+                } else {
+                    windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST
+                };
+                for raw in pending_raws {
+                    reveal_window_stage_b_sync(HWND(raw as *mut _), insert_after);
+                }
+            });
+            for _ in 0..10 {
+                let still_hidden = targets
+                    .iter()
+                    .any(|h| unsafe { IsWindow(*h).as_bool() && !IsWindowVisible(*h).as_bool() });
+                if !still_hidden {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+
         if wait_for_xaml_paint {
             for _ in 0..4 {
                 unsafe {
@@ -1105,10 +1761,97 @@ pub(super) fn restore_native_taskbar_inner_ex(
         }
     }
 
-    if all_bars_ok && auto_ok {
+    let journal_cleared = if all_bars_ok && auto_ok {
         #[cfg(not(test))]
         watchdog::clear_recovery_journal();
+        true
+    } else {
+        false
+    };
+
+    let current_primary = primary_tray.or_else(find_explorer_shell_tray);
+    let mut xaml_bridge_ok = true;
+    let mut explorer_restarted = false;
+    let mut new_explorer_pid = 0u32;
+    let mut restart_used_token_fallback = false;
+    let mut restart_skip: Option<&'static str> = None;
+    let mut blank_win11 = current_primary.is_some_and(|h| unsafe {
+        IsWindow(h).as_bool()
+            && IsWindowVisible(h).as_bool()
+            && native_taskbar_is_blank_win11(
+                os_capabilities().is_win11,
+                true,
+                inspect_native_taskbar_ui_health(h),
+            )
+    });
+    if blank_win11 {
+        xaml_bridge_ok = false;
+        if allow_explorer_restart && all_bars_ok && !cfg!(test) {
+            if let Some(tray_h) = current_primary {
+                let exp_pid = explorer_tray_pid(tray_h);
+                if explorer_process_age_ms(exp_pid).is_some_and(|age| age < 15_000) {
+                    for _ in 0..20 {
+                        let h = inspect_native_taskbar_ui_health(tray_h);
+                        if !native_taskbar_is_blank_win11(
+                            os_capabilities().is_win11,
+                            unsafe { IsWindowVisible(tray_h).as_bool() },
+                            h,
+                        ) {
+                            blank_win11 = false;
+                            xaml_bridge_ok = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                if blank_win11 && find_our_shell_tray().is_none() {
+                    let outcome = restart_explorer_for_blank_taskbar(exp_pid);
+                    explorer_restarted = outcome.restarted;
+                    new_explorer_pid = outcome.new_pid;
+                    restart_used_token_fallback = outcome.used_token_fallback;
+                    restart_skip = outcome.skipped_reason;
+                    if outcome.bridge_restored {
+                        xaml_bridge_ok = true;
+                    }
+                }
+            }
+        }
     }
+
+    #[cfg(not(test))]
+    if !all_bars_ok || !auto_ok || escalated || force_untracked || !xaml_bridge_ok || explorer_restarted {
+        let unverified_hex: Vec<String> =
+            unverified_raws.iter().map(|r| format!("0x{:X}", r)).collect();
+        crash_diag::log_restore_event(&format!(
+            "force_untracked={} shield={} targets={} all_bars_ok={} auto_ok={} escalated={} last_gle={} unverified={:?} journal_cleared={} xaml_bridge={} explorer_restarted={} new_explorer_pid={} token_fallback={} restart_skip={:?}",
+            force_untracked,
+            shield.is_some(),
+            targets.len(),
+            all_bars_ok,
+            auto_ok,
+            escalated,
+            last_gle,
+            unverified_hex,
+            journal_cleared,
+            xaml_bridge_ok,
+            explorer_restarted,
+            new_explorer_pid,
+            restart_used_token_fallback,
+            restart_skip
+        ));
+    }
+    #[cfg(test)]
+    let _ = (
+        last_gle,
+        escalated,
+        journal_cleared,
+        allow_explorer_restart,
+        xaml_bridge_ok,
+        explorer_restarted,
+        new_explorer_pid,
+        restart_used_token_fallback,
+        restart_skip,
+    );
 
     all_bars_ok && auto_ok
 }
@@ -1380,10 +2123,14 @@ pub fn restore_explorer_state_from_watchdog(prev_state: Option<i32>) {
     let _ = NATIVE_PREV_STATE.compare_exchange(-1, sanitized, Ordering::SeqCst, Ordering::SeqCst);
 }
 
-pub fn restore_native_taskbar_now() {
+pub fn restore_native_taskbar_now_verified() -> bool {
     crate::services::notif_takeover::emergency_restore_notif_takeover();
     let _ = unregister_appbar();
-    let _ = restore_native_taskbar_inner(true);
+    restore_native_taskbar_inner_ex(true, None, false, true)
+}
+
+pub fn restore_native_taskbar_now() {
+    let _ = restore_native_taskbar_now_verified();
 }
 
 pub fn restore_native_taskbar_if_taken_over() {
@@ -1434,7 +2181,8 @@ pub fn install_panic_restore_hook() {
     crash_diag::init_crash_log_path();
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore_native_taskbar_now();
+        let _ = unregister_appbar();
+        let _ = restore_native_taskbar_inner_ex(true, None, false, false);
         crash_diag::log_panic_info(info);
         prev(info);
     }));

@@ -202,20 +202,20 @@ pub fn current_version_changelog(lang: Lang) -> (&'static str, &'static [&'stati
         (
             concat!("Batten v", env!("CARGO_PKG_VERSION"), " · 稳定版"),
             &[
-                "• 修复多屏环境下主屏全屏播放视频时，因慢定时器误用全局可见性导致主任务栏被重新拉出并持续遮挡视频的问题。",
-                "• 为全屏隐藏任务栏增加漏显自愈与插件置顶守卫，确保全屏期间宿主栏与第三方组件不会意外浮出。",
-                "• 结合 DWM 可见边框改进保留工作区下的全屏播放器识别，并优化多窗口背景 Z 序扫描计数。",
-                "• 继承 v0.0.10 共享 WinRT Composition 会话、模块化重构及系统稳定性与性能优化。",
+                "• 参考 MIUI 的立体声通知提示音引擎：内置 11 套共 54 段动态不重复轮播预设（含经典默认、宿鸟流萤及雨林/草原/澳洲/极地动物音效），并重做为分组直点可视化音色画廊卡片（一点即播、连点换变体、实时显示试听物种）。",
+                "• 新增任务栏右键「结束任务」Fluent 确认浮窗，展示待结束目标计数并提供可关闭的 confirm_end_task 设置项。",
+                "• 强化 Explorer 启动接管就绪探测（Shell_TrayWnd 与 Win11 XAML Bridge 监测及看门狗安全守卫）以及托盘代理 UIPI 与 SHQueryUserNotificationState 跨权限安全转发。",
+                "• 修复 InputSwitch 输入法模式检测与点击几何误差、补齐竖排任务栏输入法渲染，并改进 Win+X 系统工具与降权启动链路。",
             ],
         )
     } else {
         (
             concat!("Batten v", env!("CARGO_PKG_VERSION"), " · Stable"),
             &[
-                "• Fixed a multi-monitor regression where slow_tick used global bar visibility for the host taskbar watchdog, re-showing the primary taskbar over fullscreen videos.",
-                "• Added self-healing hide enforcement for fullscreen-hidden taskbars and tightened host-visibility guards around third-party plugin Z-order promotion.",
-                "• Improved fullscreen detection for maximized framed players spanning reserved work areas via DWM extended frame bounds and refined background Z-scan budgeting.",
-                "• Includes the shared WinRT Composition session, modular refactor, and stability/performance overhaul from v0.0.10.",
+                "• MIUI-inspired 44.1 kHz stereo notification sound engine with 11 dynamic multi-variant presets (FadeIn, Droplets, Crystal, Pebble, Marimba, Wind Chime, Birds & Fireflies, Rainforest, Savanna, Australia, Arctic) plus a direct-click visual Sound Gallery Card with live variant auditioning.",
+                "• Added a Fluent confirmation popover for taskbar End Task showing live target counts, paired with a configurable confirm_end_task toggle.",
+                "• Hardened Explorer startup takeover readiness probing (Shell_TrayWnd / Win11 XAML bridge monitoring and watchdog safety) and tray proxy UIPI / SHQueryUserNotificationState forwarding.",
+                "• Fixed InputSwitch IME mode detection & click geometry, added vertical taskbar IME rendering, and improved Win+X system tools and de-elevated launch handling.",
             ],
         )
     }

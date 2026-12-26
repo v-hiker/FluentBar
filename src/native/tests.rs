@@ -467,6 +467,66 @@ use super::*;
     }
 
     #[test]
+    fn run_dialog_fallback_and_deelevatable_uri_classification_work() {
+        assert!(is_deelevatable_protocol_uri("ms-settings:appsfeatures"));
+        assert!(is_deelevatable_protocol_uri("  MS-SETTINGS:about "));
+        assert!(is_deelevatable_protocol_uri("https://example.com"));
+        assert!(is_deelevatable_protocol_uri("http://localhost:8080"));
+        assert!(!is_deelevatable_protocol_uri("explorer.exe"));
+        assert!(!is_deelevatable_protocol_uri("taskmgr.exe"));
+        assert!(!is_deelevatable_protocol_uri(r"C:\Windows\System32\taskmgr.exe"));
+
+        if std::env::var_os("SystemRoot").is_some() || std::env::var_os("WINDIR").is_some() {
+            let (rundll32, args) =
+                run_dialog_fallback_command().expect("rundll32 fallback command should resolve");
+            assert!(rundll32.to_ascii_lowercase().ends_with("rundll32.exe"));
+            assert_eq!(args, "shell32.dll,#61");
+            assert!(std::path::Path::new(&rundll32).is_file());
+        }
+    }
+
+    #[test]
+    fn explorer_shell_dispatch_supports_file_run_and_toggle_desktop_interfaces() {
+        use windows::core::PCSTR;
+        use windows::Win32::Foundation::FreeLibrary;
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+        let dll_wide = to_wide("shell32.dll");
+        let hmod = unsafe { LoadLibraryW(PCWSTR(dll_wide.as_ptr())) }
+            .expect("shell32.dll should load for RunFileDlg ordinal check");
+        let ordinal_61 = unsafe { GetProcAddress(hmod, PCSTR(61 as *const u8)) };
+        unsafe {
+            let _ = FreeLibrary(hmod);
+        }
+        assert!(ordinal_61.is_some(), "shell32.dll ordinal #61 (RunFileDlg) must exist");
+
+        assert_eq!(EXPLORER_TRAY_CMD_FILE_RUN, 401);
+
+        if explorer_shell_pid() != 0 {
+            assert!(
+                find_explorer_shell_tray().is_some(),
+                "Shell_TrayWnd should exist when Explorer is running"
+            );
+            unsafe {
+                let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let _com_guard = ComStaGuard(com_hr.is_ok());
+                if let Some(dispatch) = acquire_explorer_shell_dispatch_in_com() {
+                    // Read-only QI verification only; never invoke FileRun(), ToggleDesktop(),
+                    // or PostMessageW(..., 401, 0) in tests.
+                    assert!(
+                        dispatch.cast::<IShellDispatch>().is_ok(),
+                        "IShellDispatch QI should succeed for FileRun"
+                    );
+                    assert!(
+                        dispatch.cast::<IShellDispatch4>().is_ok(),
+                        "IShellDispatch4 QI should succeed for ToggleDesktop"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hotkey_packing_and_ordinary_typing_vk_fast_path_work() {
         assert!(unpack_hotkey_binding(0).is_none());
         let b = HotkeyBinding {
@@ -585,4 +645,316 @@ use super::*;
         assert!(is_remote_control_exe("uuremote.exe"));
         assert!(is_remote_control_exe("todesk.exe"));
         assert!(!is_remote_control_exe("notepad.exe"));
+    }
+
+    #[test]
+    fn secondary_tray_monitor_filter_rejects_disconnected_monitors_and_keeps_live_or_untagged() {
+        let active = [101isize, 202isize];
+        assert!(is_secondary_tray_monitor_active(101, &active));
+        assert!(is_secondary_tray_monitor_active(202, &active));
+        assert!(!is_secondary_tray_monitor_active(999, &active));
+        assert!(is_secondary_tray_monitor_active(0, &active));
+        assert!(is_secondary_tray_monitor_active(999, &[]));
+    }
+
+    #[test]
+    fn merge_takeover_visibility_snap_preserves_prior_visible_and_primary_tray() {
+        let prev = [(10isize, true), (20isize, false)];
+        let current = [(10isize, false), (30isize, true)];
+        let merged = merge_takeover_visibility_snap(&prev, &current, Some(10));
+        assert!(merged.contains(&(10, true)));
+        assert!(merged.contains(&(30, true)));
+        assert!(!merged.iter().any(|&(h, _)| h == 20));
+
+        // Partial hidden primary alongside visible secondary still forces primary=true.
+        let partial = [(10isize, false), (30isize, true)];
+        let merged_partial = merge_takeover_visibility_snap(&[], &partial, Some(10));
+        assert_eq!(merged_partial, vec![(10, true), (30, true)]);
+
+        // All-hidden handoff promotes every bar to true.
+        let all_hidden = [(10isize, false), (30isize, false)];
+        let merged_handoff = merge_takeover_visibility_snap(&[], &all_hidden, None);
+        assert_eq!(merged_handoff, vec![(10, true), (30, true)]);
+    }
+
+    #[test]
+    fn merge_restore_targets_includes_live_bars_even_when_prev_snap_is_non_empty() {
+        let prev_snap = [(10isize, false), (20isize, true)];
+        let live_bars = [10isize, 20isize, 30isize];
+        let forced = merge_restore_targets(&prev_snap, &live_bars, Some(10), 40, true);
+        assert_eq!(forced, vec![20, 10, 30, 40]);
+
+        let unforced = merge_restore_targets(&prev_snap, &live_bars, Some(10), 40, false);
+        assert_eq!(unforced, vec![20, 10]);
+    }
+
+    #[test]
+    fn restore_native_taskbar_reveals_hidden_window_behind_shield() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, PeekMessageW, PM_REMOVE,
+        };
+        unsafe {
+            let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR::null())
+                .unwrap_or_default();
+            let cls = to_wide("STATIC");
+            let shield = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP | windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE,
+                0,
+                0,
+                32,
+                16,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .expect("create shield dummy");
+            let hidden = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                32,
+                16,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .expect("create hidden dummy");
+            assert!(!IsWindowVisible(hidden).as_bool());
+
+            let _ = reveal_window_stage_a(hidden, shield);
+            let mut msg = MSG::default();
+            for _ in 0..15 {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = DispatchMessageW(&msg);
+                }
+                if IsWindowVisible(hidden).as_bool() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !IsWindowVisible(hidden).as_bool() {
+                reveal_window_stage_b_sync(hidden, shield);
+            }
+            assert!(IsWindowVisible(hidden).as_bool());
+
+            let _ = DestroyWindow(hidden);
+            let _ = DestroyWindow(shield);
+        }
+    }
+
+    #[test]
+    fn native_taskbar_is_blank_win11_detects_only_visible_empty_win11_bars() {
+        let blank = NativeTaskbarUiHealth::default();
+        assert!(native_taskbar_is_blank_win11(true, true, blank));
+        assert!(!native_taskbar_is_blank_win11(true, false, blank));
+        assert!(!native_taskbar_is_blank_win11(false, true, blank));
+
+        let healthy = NativeTaskbarUiHealth {
+            has_xaml_bridge: true,
+            xaml_bridge_non_empty: true,
+            has_visible_classic_layout: false,
+        };
+        assert!(!native_taskbar_is_blank_win11(true, true, healthy));
+
+        let classic = NativeTaskbarUiHealth {
+            has_xaml_bridge: false,
+            xaml_bridge_non_empty: false,
+            has_visible_classic_layout: true,
+        };
+        assert!(!native_taskbar_is_blank_win11(true, true, classic));
+    }
+
+    #[test]
+    fn evaluate_takeover_readiness_handles_xaml_bridge_classic_and_timeouts() {
+        let empty = NativeTaskbarUiHealth::default();
+        let non_empty_bridge = NativeTaskbarUiHealth {
+            has_xaml_bridge: true,
+            xaml_bridge_non_empty: true,
+            has_visible_classic_layout: false,
+        };
+        let zero_bridge = NativeTaskbarUiHealth {
+            has_xaml_bridge: true,
+            xaml_bridge_non_empty: false,
+            has_visible_classic_layout: false,
+        };
+        let classic = NativeTaskbarUiHealth {
+            has_xaml_bridge: false,
+            xaml_bridge_non_empty: false,
+            has_visible_classic_layout: true,
+        };
+
+        assert_eq!(
+            evaluate_takeover_readiness(true, false, 100, 0, empty, true, Some(500), 0),
+            ExplorerTakeoverReadiness::WaitingForShellTray
+        );
+        assert_eq!(
+            evaluate_takeover_readiness(false, true, 100, 0, empty, true, Some(500), 0),
+            ExplorerTakeoverReadiness::Ready
+        );
+        assert_eq!(
+            evaluate_takeover_readiness(true, true, 100, 100, empty, false, Some(500), 0),
+            ExplorerTakeoverReadiness::Ready
+        );
+        assert_eq!(
+            evaluate_takeover_readiness(
+                true,
+                true,
+                200,
+                0,
+                empty,
+                true,
+                Some(2_000),
+                500
+            ),
+            ExplorerTakeoverReadiness::WaitingForXamlBridge {
+                explorer_pid: 200,
+                explorer_age_ms: Some(2_000),
+            }
+        );
+        assert_eq!(
+            evaluate_takeover_readiness(
+                true,
+                true,
+                200,
+                0,
+                zero_bridge,
+                true,
+                Some(2_000),
+                500
+            ),
+            ExplorerTakeoverReadiness::WaitingForXamlBridge {
+                explorer_pid: 200,
+                explorer_age_ms: Some(2_000),
+            }
+        );
+        assert_eq!(
+            evaluate_takeover_readiness(
+                true,
+                true,
+                200,
+                0,
+                non_empty_bridge,
+                false,
+                Some(2_000),
+                500
+            ),
+            ExplorerTakeoverReadiness::WaitingForXamlBridge {
+                explorer_pid: 200,
+                explorer_age_ms: Some(2_000),
+            }
+        );
+        assert_eq!(
+            evaluate_takeover_readiness(
+                true,
+                true,
+                200,
+                0,
+                non_empty_bridge,
+                true,
+                Some(2_000),
+                500
+            ),
+            ExplorerTakeoverReadiness::Ready
+        );
+        assert_eq!(
+            evaluate_takeover_readiness(
+                true,
+                true,
+                200,
+                0,
+                classic,
+                false,
+                Some(6_000),
+                0
+            ),
+            ExplorerTakeoverReadiness::ReadyAfterTimeout {
+                explorer_pid: 200,
+                explorer_age_ms: Some(6_000),
+            }
+        );
+        assert_eq!(
+            evaluate_takeover_readiness(
+                true,
+                true,
+                200,
+                0,
+                empty,
+                false,
+                Some(30_000),
+                0
+            ),
+            ExplorerTakeoverReadiness::ReadyAfterTimeout {
+                explorer_pid: 200,
+                explorer_age_ms: Some(30_000),
+            }
+        );
+        assert_eq!(
+            evaluate_takeover_readiness(
+                true,
+                true,
+                200,
+                0,
+                empty,
+                false,
+                Some(2_000),
+                20_000
+            ),
+            ExplorerTakeoverReadiness::ReadyAfterTimeout {
+                explorer_pid: 200,
+                explorer_age_ms: Some(2_000),
+            }
+        );
+    }
+
+    #[test]
+    fn can_auto_restart_explorer_enforces_pid_and_cooldown_guards() {
+        assert_eq!(
+            can_auto_restart_explorer(0, 0, 1_000, 0),
+            Err("missing_explorer_pid")
+        );
+        assert_eq!(
+            can_auto_restart_explorer(4200, 4200, 1_000, 900),
+            Err("same_pid_already_restarted")
+        );
+        assert_eq!(
+            can_auto_restart_explorer(4300, 4200, 1_000, 960),
+            Err("cooldown_active")
+        );
+        assert_eq!(can_auto_restart_explorer(4300, 4200, 1_000, 940), Ok(()));
+        assert_eq!(can_auto_restart_explorer(4300, 0, 1_000, 0), Ok(()));
+    }
+
+    #[test]
+    fn inspect_native_taskbar_ui_health_returns_empty_for_plain_dummy_window() {
+        unsafe {
+            let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR::null())
+                .unwrap_or_default();
+            let cls = to_wide("STATIC");
+            let dummy = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                40,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .expect("create dummy window");
+            let health = inspect_native_taskbar_ui_health(dummy);
+            assert_eq!(health, NativeTaskbarUiHealth::default());
+            let _ = DestroyWindow(dummy);
+        }
     }

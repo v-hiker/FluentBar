@@ -320,25 +320,28 @@ impl QuickSettingsFlyout {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_wifi_page(
-        dc: DrawCtx<'_>,
-        engine: &RenderEngine,
-        cfg: &Config,
-        sys: &SystemState,
-        pal: &ThemePalette,
-        lang: Lang,
-        s: &crate::i18n::Strings,
-        wf: f32,
-        hf: f32,
+        env: &QsRenderEnv<'_>,
         mut y: f32,
-        slide_dx: f32,
-        anim_phase: f32,
         wst: &WifiPageState<'_>,
         ui: &mut QsInteraction,
         scroll_y: &mut f32,
         content_h: &mut f32,
         view_h_out: &mut f32,
     ) {
-        let dark = cfg.is_dark();
+        let QsRenderEnv {
+            dc,
+            engine,
+            cfg: _,
+            sys,
+            pal,
+            s,
+            lang,
+            dark,
+            wf,
+            hf,
+            anim_phase,
+            slide_dx,
+        } = *env;
         let zh = lang == Lang::ZhCn;
 
         let id_back = QsControlId::SubBack;
@@ -714,7 +717,7 @@ impl QuickSettingsFlyout {
                         conn.secured,
                         true,
                         pal.text_primary,
-                        pal.card_active,
+                        conn_bg,
                     );
                     draw_text(
                         dc,
@@ -1123,7 +1126,7 @@ impl QuickSettingsFlyout {
                                     card.y + 45.0,
                                     card.w - 28.0,
                                     16.0,
-                                    Rgba::new(220, 68, 68, 1.0),
+                                    pal.danger,
                                 );
                             }
                         } else {
@@ -1176,7 +1179,7 @@ impl QuickSettingsFlyout {
                                         card.y + 72.0,
                                         card.w - 24.0,
                                         16.0,
-                                        Rgba::new(220, 68, 68, 1.0),
+                                        pal.danger,
                                     );
                                     btn_y = card.y + 92.0;
                                 }
@@ -1291,7 +1294,7 @@ impl QuickSettingsFlyout {
                                         card.y + 145.0,
                                         card.w - 24.0,
                                         16.0,
-                                        Rgba::new(220, 68, 68, 1.0),
+                                        pal.danger,
                                     );
                                     btn_y = card.y + 168.0;
                                 }
@@ -1410,7 +1413,7 @@ impl QuickSettingsFlyout {
                                         card.y + 109.0,
                                         card.w - 24.0,
                                         16.0,
-                                        Rgba::new(220, 68, 68, 1.0),
+                                        pal.danger,
                                     );
                                     btn_row_y = card.y + 132.0;
                                 }
@@ -1463,7 +1466,7 @@ impl QuickSettingsFlyout {
                                         card.y + 72.0,
                                         card.w - 24.0,
                                         16.0,
-                                        Rgba::new(220, 68, 68, 1.0),
+                                        pal.danger,
                                     );
                                     btn_y = card.y + 92.0;
                                 }
@@ -1675,7 +1678,7 @@ impl QuickSettingsFlyout {
                                 next_y,
                                 card.w - 24.0,
                                 16.0,
-                                Rgba::new(220, 68, 68, 1.0),
+                                pal.danger,
                             );
                             btn_y += 18.0;
                         }

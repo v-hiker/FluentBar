@@ -1616,118 +1616,21 @@ impl SettingsWindow {
                     SettingAct::ToggleNotifTakeoverSound,
                 );
                 if cfg.notif_takeover_play_sound {
-                    let sound_preset_desc = if cfg.notif_takeover_sound_preset == NotifSoundPreset::Custom {
-                        if lang == Lang::ZhCn {
-                            "支持选择本地 .wav 音频文件作为接管提示音"
-                        } else {
-                            "Use a local .wav file for incoming takeover notifications"
-                        }
-                    } else if lang == Lang::ZhCn {
-                        "可在 5 套内置合成轻柔音效、系统默认音或自定义 WAV 间切换"
-                    } else {
-                        "Choose from 5 built-in chimes, Windows default sound, or a custom WAV"
-                    };
-                    Self::draw_card_combo_desc(
+                    Self::draw_notif_sound_gallery_card(
                         hits,
                         clip,
                         engine,
                         dc,
                         fc,
+                        cfg,
+                        s,
+                        lang,
                         hovered,
                         pressed,
-                        open_combo,
-                        pending_combo,
                         x,
                         y,
                         w,
-                        "\u{E8D6}",
-                        s.sec_notif_takeover_sound_preset,
-                        sound_preset_desc,
-                        ComboId::NotifSoundPreset,
-                        &[
-                            (s.sound_preset_soft_chime, cfg.notif_takeover_sound_preset == NotifSoundPreset::SoftChime, SettingAct::NotifSoundPreset(NotifSoundPreset::SoftChime)),
-                            (s.sound_preset_crystal, cfg.notif_takeover_sound_preset == NotifSoundPreset::Crystal, SettingAct::NotifSoundPreset(NotifSoundPreset::Crystal)),
-                            (s.sound_preset_marimba, cfg.notif_takeover_sound_preset == NotifSoundPreset::Marimba, SettingAct::NotifSoundPreset(NotifSoundPreset::Marimba)),
-                            (s.sound_preset_double_bell, cfg.notif_takeover_sound_preset == NotifSoundPreset::DoubleBell, SettingAct::NotifSoundPreset(NotifSoundPreset::DoubleBell)),
-                            (s.sound_preset_water_drop, cfg.notif_takeover_sound_preset == NotifSoundPreset::WaterDrop, SettingAct::NotifSoundPreset(NotifSoundPreset::WaterDrop)),
-                            (s.sound_preset_system_default, cfg.notif_takeover_sound_preset == NotifSoundPreset::SystemDefault, SettingAct::NotifSoundPreset(NotifSoundPreset::SystemDefault)),
-                            (s.sound_preset_custom, cfg.notif_takeover_sound_preset == NotifSoundPreset::Custom, SettingAct::NotifSoundPreset(NotifSoundPreset::Custom)),
-                        ],
                     );
-                    if cfg.notif_takeover_sound_preset == NotifSoundPreset::Custom {
-                        let raw_path = cfg.notif_takeover_custom_sound_path.trim();
-                        let file_desc = if raw_path.is_empty() {
-                            if lang == Lang::ZhCn {
-                                "尚未选择文件，当前将回退播放「轻柔双音」".to_string()
-                            } else {
-                                "No file selected yet (falls back to Soft Chime)".to_string()
-                            }
-                        } else {
-                            let p = std::path::Path::new(raw_path);
-                            let base = p.file_name().and_then(|n| n.to_str()).unwrap_or(raw_path);
-                            if crate::services::notif_takeover::is_valid_wav_file(p) {
-                                if lang == Lang::ZhCn {
-                                    format!("当前文件：{base}")
-                                } else {
-                                    format!("Current file: {base}")
-                                }
-                            } else if lang == Lang::ZhCn {
-                                format!("文件不存在或不是有效 WAV：{base}（将回退默认音）")
-                            } else {
-                                format!("Missing or invalid WAV: {base} (falls back to Soft Chime)")
-                            }
-                        };
-                        Self::draw_card_dual_action(
-                            hits,
-                            clip,
-                            engine,
-                            dc,
-                            fc,
-                            hovered,
-                            pressed,
-                            x,
-                            y,
-                            w,
-                            "\u{E8E5}",
-                            s.sec_notif_custom_sound_file,
-                            &file_desc,
-                            (s.btn_pick_custom_sound, ActionBtnStyle::Neutral, SettingAct::PickCustomNotifSound),
-                            (s.btn_preview_sound, ActionBtnStyle::Accent, SettingAct::PreviewNotifSound),
-                        );
-                    } else {
-                        let cur_name = match cfg.notif_takeover_sound_preset {
-                            NotifSoundPreset::SoftChime => s.sound_preset_soft_chime,
-                            NotifSoundPreset::Crystal => s.sound_preset_crystal,
-                            NotifSoundPreset::Marimba => s.sound_preset_marimba,
-                            NotifSoundPreset::DoubleBell => s.sound_preset_double_bell,
-                            NotifSoundPreset::WaterDrop => s.sound_preset_water_drop,
-                            NotifSoundPreset::SystemDefault => s.sound_preset_system_default,
-                            NotifSoundPreset::Custom => s.sound_preset_custom,
-                        };
-                        let preview_desc = if lang == Lang::ZhCn {
-                            format!("当前已选：{cur_name}")
-                        } else {
-                            format!("Selected: {cur_name}")
-                        };
-                        Self::draw_card_action(
-                            hits,
-                            clip,
-                            engine,
-                            dc,
-                            fc,
-                            hovered,
-                            pressed,
-                            x,
-                            y,
-                            w,
-                            "\u{E768}",
-                            s.sec_notif_preview_sound,
-                            &preview_desc,
-                            s.btn_preview_sound,
-                            fc.accent,
-                            SettingAct::PreviewNotifSound,
-                        );
-                    }
                 }
                 Self::draw_card_toggle(
                     hits,
@@ -2005,5 +1908,624 @@ impl SettingsWindow {
                     ComboId::NotifHistoryLimit,
                     &hist_opts,
                 );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_notif_sound_gallery_card(
+        hits: &mut Vec<HitItem>,
+        clip: (f32, f32),
+        engine: &RenderEngine,
+        dc: &ID2D1DeviceContext,
+        fc: &FluentColors,
+        cfg: &Config,
+        s: &Strings,
+        lang: Lang,
+        hovered: Option<usize>,
+        pressed: Option<usize>,
+        x: f32,
+        y: &mut f32,
+        w: f32,
+    ) {
+        let zh = lang == Lang::ZhCn;
+        let cur = cfg.notif_takeover_sound_preset;
+
+        // Stepping ring for compact < / > quick-audition buttons
+        const RING: &[NotifSoundPreset] = &[
+            NotifSoundPreset::SoftChime,
+            NotifSoundPreset::WaterDrop,
+            NotifSoundPreset::Crystal,
+            NotifSoundPreset::Pebble,
+            NotifSoundPreset::Marimba,
+            NotifSoundPreset::DoubleBell,
+            NotifSoundPreset::NatureBirds,
+            NotifSoundPreset::AnimalRainforest,
+            NotifSoundPreset::AnimalSavanna,
+            NotifSoundPreset::AnimalAustralia,
+            NotifSoundPreset::AnimalArctic,
+            NotifSoundPreset::SystemDefault,
+        ];
+        let (prev_preset, next_preset) = match RING.iter().position(|&p| p == cur) {
+            Some(i) => (RING[(i + RING.len() - 1) % RING.len()], RING[(i + 1) % RING.len()]),
+            None => (NotifSoundPreset::SystemDefault, NotifSoundPreset::SoftChime),
+        };
+
+        let last_variant = crate::services::notif_takeover::last_played_variant_info(cur, zh);
+        let (subtitle, subtitle_accent) = if cur == NotifSoundPreset::Custom {
+            let raw_path = cfg.notif_takeover_custom_sound_path.trim();
+            let txt = if raw_path.is_empty() {
+                if zh {
+                    "尚未选择文件，点击下方按钮选择本地 .wav 音频".to_string()
+                } else {
+                    "No file selected yet — click Browse WAV below".to_string()
+                }
+            } else {
+                let p = std::path::Path::new(raw_path);
+                let base = p.file_name().and_then(|n| n.to_str()).unwrap_or(raw_path);
+                if crate::services::notif_takeover::is_valid_wav_file(p) {
+                    if zh {
+                        format!("当前文件：{base}")
+                    } else {
+                        format!("Current file: {base}")
+                    }
+                } else if zh {
+                    format!("文件不存在或不是有效 WAV：{base}（将回退默认音）")
+                } else {
+                    format!("Missing or invalid WAV: {base} (falls back to Soft Chime)")
+                }
+            };
+            (txt, false)
+        } else if let Some((variant_name, idx, total)) = last_variant {
+            let txt = if zh {
+                format!("正在试听：{variant_name} ({idx}/{total}) · 再点卡片可换下一种")
+            } else {
+                format!("Auditioning: {variant_name} ({idx}/{total}) · Click card again for next")
+            };
+            (txt, true)
+        } else if cur == NotifSoundPreset::SystemDefault {
+            let txt = if zh {
+                "当前使用 Windows 系统默认通知音，点任意卡片可即刻切换并试听"
+            } else {
+                "Using Windows default tone; click any card below to switch & preview"
+            };
+            (txt.to_string(), false)
+        } else {
+            let txt = if zh {
+                "点击下方任意音色卡片即可切换并试听；再次点击已选卡片可轮播不同变体"
+            } else {
+                "Click any card below to select & preview; click the active card again to cycle variants"
+            };
+            (txt.to_string(), false)
+        };
+
+        struct SoundTile {
+            preset: NotifSoundPreset,
+            short_title: &'static str,
+            sub_label: &'static str,
+            full_label: &'static str,
+            glyph: &'static str,
+            tint: Rgba,
+        }
+
+        let classic_tiles = [
+            SoundTile {
+                preset: NotifSoundPreset::SoftChime,
+                short_title: if zh { "轻柔渐入" } else { "FadeIn Chime" },
+                sub_label: if zh { "默认 · 4 变体" } else { "Default · 4 var" },
+                full_label: s.sound_preset_soft_chime,
+                glyph: "\u{E8D6}",
+                tint: fc.accent,
+            },
+            SoundTile {
+                preset: NotifSoundPreset::WaterDrop,
+                short_title: if zh { "水滴微变" } else { "Droplets" },
+                sub_label: if zh { "6 音高动态" } else { "6 dynamic pitches" },
+                full_label: s.sound_preset_water_drop,
+                glyph: "\u{E774}",
+                tint: if fc.dark { Rgba::new(72, 188, 250, 1.0) } else { Rgba::new(14, 134, 212, 1.0) },
+            },
+            SoundTile {
+                preset: NotifSoundPreset::Crystal,
+                short_title: if zh { "晶莹水晶" } else { "Crystal" },
+                sub_label: if zh { "清脆 · 4 变体" } else { "Glass · 4 var" },
+                full_label: s.sound_preset_crystal,
+                glyph: "\u{E734}",
+                tint: if fc.dark { Rgba::new(168, 148, 255, 1.0) } else { Rgba::new(112, 82, 214, 1.0) },
+            },
+            SoundTile {
+                preset: NotifSoundPreset::Pebble,
+                short_title: if zh { "清润卵石" } else { "Pebble" },
+                sub_label: if zh { "轻叩 · 4 变体" } else { "Stone · 4 var" },
+                full_label: s.sound_preset_pebble,
+                glyph: "\u{E706}",
+                tint: if fc.dark { Rgba::new(186, 174, 158, 1.0) } else { Rgba::new(118, 102, 84, 1.0) },
+            },
+            SoundTile {
+                preset: NotifSoundPreset::Marimba,
+                short_title: if zh { "温润木琴" } else { "Marimba" },
+                sub_label: if zh { "木质 · 4 变体" } else { "Wood · 4 var" },
+                full_label: s.sound_preset_marimba,
+                glyph: "\u{E767}",
+                tint: if fc.dark { Rgba::new(240, 172, 92, 1.0) } else { Rgba::new(194, 114, 28, 1.0) },
+            },
+            SoundTile {
+                preset: NotifSoundPreset::DoubleBell,
+                short_title: if zh { "清越风铃" } else { "Wind Chime" },
+                sub_label: if zh { "空灵 · 4 变体" } else { "Airy · 4 var" },
+                full_label: s.sound_preset_double_bell,
+                glyph: "\u{EA8F}",
+                tint: if fc.dark { Rgba::new(238, 198, 86, 1.0) } else { Rgba::new(178, 132, 14, 1.0) },
+            },
+        ];
+
+        let animal_tiles = [
+            SoundTile {
+                preset: NotifSoundPreset::NatureBirds,
+                short_title: if zh { "宿鸟流萤" } else { "Birds & Fireflies" },
+                sub_label: if zh { "鸟鸣·蟋蟀 (6)" } else { "6 woodland calls" },
+                full_label: s.sound_preset_nature_birds,
+                glyph: "\u{E706}",
+                tint: if fc.dark { Rgba::new(108, 208, 138, 1.0) } else { Rgba::new(42, 148, 82, 1.0) },
+            },
+            SoundTile {
+                preset: NotifSoundPreset::AnimalRainforest,
+                short_title: if zh { "亚马逊雨林" } else { "Rainforest" },
+                sub_label: if zh { "树蛙·鹦鹉 (6)" } else { "6 species" },
+                full_label: s.sound_preset_animal_rainforest,
+                glyph: "\u{E774}",
+                tint: if fc.dark { Rgba::new(66, 204, 168, 1.0) } else { Rgba::new(22, 142, 114, 1.0) },
+            },
+            SoundTile {
+                preset: NotifSoundPreset::AnimalSavanna,
+                short_title: if zh { "非洲草原" } else { "Savanna" },
+                sub_label: if zh { "狐獴·铃鸟 (5)" } else { "5 species" },
+                full_label: s.sound_preset_animal_savanna,
+                glyph: "\u{E706}",
+                tint: if fc.dark { Rgba::new(238, 166, 84, 1.0) } else { Rgba::new(196, 108, 24, 1.0) },
+            },
+            SoundTile {
+                preset: NotifSoundPreset::AnimalAustralia,
+                short_title: if zh { "澳洲丛林" } else { "Australia" },
+                sub_label: if zh { "钟矿鸟·笑翠鸟 (5)" } else { "5 species" },
+                full_label: s.sound_preset_animal_australia,
+                glyph: "\u{E734}",
+                tint: if fc.dark { Rgba::new(236, 128, 112, 1.0) } else { Rgba::new(196, 78, 62, 1.0) },
+            },
+            SoundTile {
+                preset: NotifSoundPreset::AnimalArctic,
+                short_title: if zh { "极地冰川" } else { "Arctic" },
+                sub_label: if zh { "白鲸·海豹 (5)" } else { "5 species" },
+                full_label: s.sound_preset_animal_arctic,
+                glyph: "\u{E7F4}",
+                tint: if fc.dark { Rgba::new(124, 198, 255, 1.0) } else { Rgba::new(40, 124, 210, 1.0) },
+            },
+        ];
+
+        let sys_tiles = [
+            SoundTile {
+                preset: NotifSoundPreset::SystemDefault,
+                short_title: if zh { "系统默认通知音" } else { "Windows Default" },
+                sub_label: if zh { "跟随 Windows" } else { "OS default tone" },
+                full_label: s.sound_preset_system_default,
+                glyph: "\u{E7F4}",
+                tint: if fc.dark { Rgba::new(168, 180, 200, 1.0) } else { Rgba::new(92, 106, 126, 1.0) },
+            },
+            SoundTile {
+                preset: NotifSoundPreset::Custom,
+                short_title: if zh { "自定义音频 (.wav)" } else { "Custom (.wav)" },
+                sub_label: if zh { "本地 WAV 文件" } else { "Local WAV file" },
+                full_label: s.sound_preset_custom,
+                glyph: "\u{E8E5}",
+                tint: if fc.dark { Rgba::new(178, 162, 224, 1.0) } else { Rgba::new(108, 88, 168, 1.0) },
+            },
+        ];
+
+        let pad_x = 14.0;
+        let inner_w = (w - pad_x * 2.0).max(160.0);
+        let stack_header_actions = w < 500.0;
+        let preview_btn_lbl = format!("\u{25B6}  {}", s.btn_preview_sound);
+        let pick_btn_w = if cur == NotifSoundPreset::Custom {
+            (engine.measure_text_width(
+                s.btn_pick_custom_sound,
+                &engine.fonts.caption_bold_center,
+                160.0,
+                24.0,
+            ) + 20.0)
+                .clamp(80.0, 140.0)
+        } else {
+            0.0
+        };
+        let prev_w = 28.0;
+        let next_w = 28.0;
+        let preview_w = (engine.measure_text_width(
+            &preview_btn_lbl,
+            &engine.fonts.caption_bold_center,
+            140.0,
+            24.0,
+        ) + 22.0)
+            .clamp(74.0, 118.0);
+        let ctrl_group_w = if cur == NotifSoundPreset::Custom {
+            pick_btn_w + 6.0 + prev_w + 6.0 + preview_w + 6.0 + next_w
+        } else {
+            prev_w + 6.0 + preview_w + 6.0 + next_w
+        };
+        let text_w = if stack_header_actions {
+            (w - 64.0).max(80.0)
+        } else {
+            (w - ctrl_group_w - 80.0).max(80.0)
+        };
+        let sub_h = engine
+            .measure_text_height(&subtitle, &engine.fonts.caption_wrap, text_w, 80.0)
+            .clamp(18.0, 56.0);
+        let title_h = 20.0;
+        let header_h = if stack_header_actions {
+            12.0 + title_h + 3.0 + sub_h + 8.0 + 28.0 + 10.0
+        } else {
+            (title_h + 3.0 + sub_h + 20.0).max(52.0)
+        };
+
+        let gap = 6.0;
+        let tile_h = 46.0;
+        let sys_tile_h = 42.0;
+        let grp_lbl_h = 16.0;
+        let grp_lbl_gap = 4.0;
+        let grp_gap = 8.0;
+        let cols = if inner_w >= 460.0 {
+            3
+        } else if inner_w >= 280.0 {
+            2
+        } else {
+            1
+        };
+        let sys_cols = if inner_w >= 300.0 { 2 } else { 1 };
+        let classic_rows = (classic_tiles.len() + cols - 1) / cols;
+        let animal_rows = (animal_tiles.len() + cols - 1) / cols;
+        let sys_rows = (sys_tiles.len() + sys_cols - 1) / sys_cols;
+
+        let classic_h =
+            grp_lbl_h + grp_lbl_gap + classic_rows as f32 * tile_h + (classic_rows - 1) as f32 * gap;
+        let animal_h =
+            grp_lbl_h + grp_lbl_gap + animal_rows as f32 * tile_h + (animal_rows - 1) as f32 * gap;
+        let sys_h =
+            grp_lbl_h + grp_lbl_gap + sys_rows as f32 * sys_tile_h + (sys_rows - 1) as f32 * gap;
+
+        let total_h =
+            header_h + 1.0 + 10.0 + classic_h + grp_gap + animal_h + grp_gap + sys_h + 12.0;
+
+        Self::draw_fluent_card(dc, x, *y, w, total_h, fc);
+
+        // 1. Header icon, title, and live audition subtitle
+        draw_text(
+            dc,
+            "\u{E8D6}",
+            &engine.fonts.icon_md,
+            x + 14.0,
+            *y,
+            26.0,
+            if stack_header_actions { 54.0 } else { header_h },
+            if subtitle_accent { fc.accent } else { fc.ink_secondary },
+        );
+        let top_pad = if stack_header_actions {
+            12.0
+        } else {
+            ((header_h - (title_h + 3.0 + sub_h)) * 0.5).clamp(10.0, 16.0)
+        };
+        draw_text(
+            dc,
+            s.sec_notif_takeover_sound_preset,
+            &engine.fonts.body_bold_left,
+            x + 48.0,
+            *y + top_pad,
+            text_w,
+            title_h,
+            fc.ink_primary,
+        );
+        draw_text(
+            dc,
+            &subtitle,
+            &engine.fonts.caption_wrap,
+            x + 48.0,
+            *y + top_pad + title_h + 3.0,
+            text_w,
+            sub_h + 2.0,
+            if subtitle_accent { fc.accent } else { fc.ink_secondary },
+        );
+
+        // 2. Compact header stepping controls: [选择 WAV...] | < | ▶ 试听 | >
+        let mut cx_btn = if stack_header_actions {
+            x + 48.0
+        } else {
+            x + w - pad_x - ctrl_group_w
+        };
+        let ctrl_y = if stack_header_actions {
+            *y + top_pad + title_h + 3.0 + sub_h + 8.0
+        } else {
+            *y + (header_h - 28.0) * 0.5
+        };
+
+        if cur == NotifSoundPreset::Custom {
+            let r_pick = HitRect::new(cx_btn, ctrl_y, pick_btn_w, 28.0);
+            let st_pick = Self::item_state(hits.len(), hovered, pressed, false);
+            Self::draw_styled_action_btn(
+                engine,
+                dc,
+                fc,
+                r_pick,
+                s.btn_pick_custom_sound,
+                ActionBtnStyle::Neutral,
+                st_pick,
+            );
+            Self::push_named_hit(
+                hits,
+                clip,
+                r_pick,
+                SettingAct::PickCustomNotifSound,
+                s.btn_pick_custom_sound,
+                Role::Button,
+            );
+            cx_btn += pick_btn_w + 6.0;
+        }
+
+        let r_prev = HitRect::new(cx_btn, ctrl_y, prev_w, 28.0);
+        let st_prev = Self::item_state(hits.len(), hovered, pressed, false);
+        Self::draw_fluent_btn(dc, r_prev, 7.0, fc, st_prev);
+        draw_text(
+            dc,
+            "\u{E76B}",
+            &engine.fonts.icon_xs,
+            r_prev.x,
+            r_prev.y,
+            r_prev.w,
+            r_prev.h,
+            fc.ink_primary,
+        );
+        Self::push_named_hit(
+            hits,
+            clip,
+            r_prev,
+            SettingAct::NotifSoundPreset(prev_preset),
+            if zh { "上一个提示音" } else { "Previous sound" },
+            Role::Button,
+        );
+
+        let r_play = HitRect::new(r_prev.x + prev_w + 6.0, ctrl_y, preview_w, 28.0);
+        let st_play = Self::item_state(hits.len(), hovered, pressed, false);
+        Self::draw_styled_action_btn(
+            engine,
+            dc,
+            fc,
+            r_play,
+            &preview_btn_lbl,
+            ActionBtnStyle::Accent,
+            st_play,
+        );
+        Self::push_named_hit(
+            hits,
+            clip,
+            r_play,
+            SettingAct::PreviewNotifSound,
+            s.btn_preview_sound,
+            Role::Button,
+        );
+
+        let r_next = HitRect::new(r_play.x + preview_w + 6.0, ctrl_y, next_w, 28.0);
+        let st_next = Self::item_state(hits.len(), hovered, pressed, false);
+        Self::draw_fluent_btn(dc, r_next, 7.0, fc, st_next);
+        draw_text(
+            dc,
+            "\u{E76C}",
+            &engine.fonts.icon_xs,
+            r_next.x,
+            r_next.y,
+            r_next.w,
+            r_next.h,
+            fc.ink_primary,
+        );
+        Self::push_named_hit(
+            hits,
+            clip,
+            r_next,
+            SettingAct::NotifSoundPreset(next_preset),
+            if zh { "下一个提示音" } else { "Next sound" },
+            Role::Button,
+        );
+
+        let mut cy = *y + header_h;
+        fill_rect(dc, x + pad_x, cy, inner_w, 1.0, fc.divider);
+        cy += 1.0 + 10.0;
+
+        let draw_group = |hits: &mut Vec<HitItem>,
+                          cy: &mut f32,
+                          grp_title: &str,
+                          tiles: &[SoundTile],
+                          g_cols: usize,
+                          th: f32| {
+            draw_text(
+                dc,
+                grp_title,
+                &engine.fonts.caption_bold_left,
+                x + pad_x + 2.0,
+                *cy,
+                inner_w,
+                grp_lbl_h,
+                fc.ink_secondary,
+            );
+            *cy += grp_lbl_h + grp_lbl_gap;
+            let tw_box = ((inner_w - (g_cols.saturating_sub(1) as f32) * gap) / g_cols as f32).max(60.0);
+            let rows = (tiles.len() + g_cols - 1) / g_cols;
+            for (idx, tile) in tiles.iter().enumerate() {
+                let col_i = idx % g_cols;
+                let row_i = idx / g_cols;
+                let r = HitRect::new(
+                    x + pad_x + col_i as f32 * (tw_box + gap),
+                    *cy + row_i as f32 * (th + gap),
+                    tw_box,
+                    th,
+                );
+                let active = cur == tile.preset;
+                let st = Self::item_state(hits.len(), hovered, pressed, false);
+                let bg = if active {
+                    let base = if st == ControlVisualState::Pressed {
+                        fc.ctrl_pressed
+                    } else if st == ControlVisualState::Hover {
+                        fc.ctrl_hover
+                    } else {
+                        fc.ctrl_bg
+                    };
+                    Rgba::lerp(base, tile.tint, if fc.dark { 0.19 } else { 0.11 })
+                } else if st == ControlVisualState::Pressed {
+                    fc.ctrl_pressed
+                } else if st == ControlVisualState::Hover {
+                    fc.ctrl_hover
+                } else {
+                    fc.ctrl_bg
+                };
+                fill_squircle_ctx(dc, r.x, r.y, r.w, r.h, 8.0, bg);
+                let (border_w, border_col) = if active {
+                    (1.5, tile.tint.with_alpha(0.88))
+                } else if st == ControlVisualState::Hover {
+                    (1.0, tile.tint.with_alpha(0.45))
+                } else {
+                    (1.0, fc.card_border)
+                };
+                stroke_squircle_ctx(
+                    dc,
+                    r.x + 0.5,
+                    r.y + 0.5,
+                    (r.w - 1.0).max(1.0),
+                    (r.h - 1.0).max(1.0),
+                    7.5,
+                    border_w,
+                    border_col,
+                );
+
+                if active {
+                    fill_round_rect(
+                        dc,
+                        r.x + 3.0,
+                        r.y + (r.h - 20.0) * 0.5,
+                        3.0,
+                        20.0,
+                        1.5,
+                        tile.tint,
+                    );
+                }
+
+                // Icon badge
+                let badge_s = 28.0;
+                let bx = r.x + 11.0;
+                let by = r.y + (r.h - badge_s) * 0.5;
+                fill_squircle_ctx(
+                    dc,
+                    bx,
+                    by,
+                    badge_s,
+                    badge_s,
+                    7.0,
+                    tile.tint.with_alpha(if fc.dark { 0.22 } else { 0.14 }),
+                );
+                draw_text(
+                    dc,
+                    tile.glyph,
+                    &engine.fonts.icon_sm,
+                    bx,
+                    by,
+                    badge_s,
+                    badge_s,
+                    tile.tint,
+                );
+
+                // Title + sub label
+                let tx = bx + badge_s + 8.0;
+                let text_col_w = (r.w - (tx - r.x) - 22.0).max(24.0);
+                let title_y = r.y + (r.h - 32.0) * 0.5;
+                draw_text(
+                    dc,
+                    tile.short_title,
+                    &engine.fonts.caption_bold_left,
+                    tx,
+                    title_y,
+                    text_col_w,
+                    17.0,
+                    if active { tile.tint } else { fc.ink_primary },
+                );
+                draw_text(
+                    dc,
+                    tile.sub_label,
+                    &engine.fonts.caption,
+                    tx,
+                    title_y + 16.0,
+                    text_col_w,
+                    15.0,
+                    fc.ink_secondary,
+                );
+
+                // Right soundwave (when active at rest) or play glyph (on hover/press)
+                if st == ControlVisualState::Hover || st == ControlVisualState::Pressed {
+                    draw_text(
+                        dc,
+                        "\u{E768}",
+                        &engine.fonts.icon_xs,
+                        r.x + r.w - 22.0,
+                        r.y,
+                        16.0,
+                        r.h,
+                        if active { tile.tint } else { fc.ink_secondary },
+                    );
+                } else if active {
+                    let wx = r.x + r.w - 19.0;
+                    let mid_y = r.y + r.h * 0.5;
+                    fill_round_rect(dc, wx, mid_y - 3.5, 2.5, 7.0, 1.25, tile.tint);
+                    fill_round_rect(dc, wx + 4.5, mid_y - 6.5, 2.5, 13.0, 1.25, tile.tint);
+                    fill_round_rect(dc, wx + 9.0, mid_y - 4.5, 2.5, 9.0, 1.25, tile.tint);
+                }
+
+                Self::push_named_hit(
+                    hits,
+                    clip,
+                    r,
+                    SettingAct::NotifSoundPreset(tile.preset),
+                    tile.full_label,
+                    Role::Toggle(active),
+                );
+            }
+            *cy += rows as f32 * th + (rows - 1) as f32 * gap;
+        };
+
+        draw_group(
+            hits,
+            &mut cy,
+            if zh { "经典默认" } else { "Classic & Default" },
+            &classic_tiles,
+            cols,
+            tile_h,
+        );
+        cy += grp_gap;
+        draw_group(
+            hits,
+            &mut cy,
+            if zh {
+                "自然与动物 · 动态轮播"
+            } else {
+                "Nature & Animals · Dynamic"
+            },
+            &animal_tiles,
+            cols,
+            tile_h,
+        );
+        cy += grp_gap;
+        draw_group(
+            hits,
+            &mut cy,
+            if zh {
+                "系统与自定义"
+            } else {
+                "System & Custom"
+            },
+            &sys_tiles,
+            sys_cols,
+            sys_tile_h,
+        );
+
+        *y += total_h + ui_density().card_gap;
     }
 }

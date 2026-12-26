@@ -51,9 +51,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::Ime::{ImmGetDefaultIMEWnd, ImmIsIME};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardLayout, GetKeyboardLayoutList, LoadKeyboardLayoutW, SendInput, UnloadKeyboardLayout,
-    ACTIVATE_KEYBOARD_LAYOUT_FLAGS, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_LWIN, VK_SHIFT, VK_SPACE,
+    GetKeyboardLayout, GetKeyboardLayoutList, LoadKeyboardLayoutW, MapVirtualKeyW, SendInput,
+    UnloadKeyboardLayout, ACTIVATE_KEYBOARD_LAYOUT_FLAGS, HKL, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_LSHIFT, VK_LWIN,
+    VK_SPACE,
 };
 use windows::Win32::UI::Shell::{ExtractIconExW, SHLoadIndirectString};
 use windows::Win32::UI::TextServices::{
@@ -69,15 +70,16 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu,
-    DispatchMessageW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetTopWindow,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow,
-    IsWindow, IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
-    SendMessageTimeoutW, SetForegroundWindow, SetMenuItemBitmaps, TrackPopupMenu, TranslateMessage,
-    ASFW_ANY, GUITHREADINFO, GWL_EXSTYLE, GW_HWNDNEXT, HICON, HMENU, HWND_BROADCAST, MF_BYCOMMAND,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
-    QS_ALLINPUT, SMTO_ABORTIFHUNG, SMTO_BLOCK, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TPM_VERTICAL, WM_INPUTLANGCHANGEREQUEST,
-    WM_NULL, WM_SETTINGCHANGE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    DispatchMessageW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsHungAppWindow, IsWindow, IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW,
+    PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetMenuItemBitmaps, TrackPopupMenu,
+    TranslateMessage, ASFW_ANY, GUITHREADINFO, GWL_EXSTYLE, GW_HWNDNEXT, HICON, HMENU,
+    HWND_BROADCAST, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
+    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SMTO_BLOCK, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TPM_VERTICAL,
+    WM_INPUTLANGCHANGEREQUEST, WM_NULL, WM_SETTINGCHANGE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 use crate::native::to_wide;

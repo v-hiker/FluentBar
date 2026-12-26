@@ -171,6 +171,8 @@ impl TaskbarManager {
             last_app_switch_at: None,
             last_clock_second_key: (0, 0, 0, 0, 0, 99),
             last_im_flash_at: HashMap::new(),
+            pending_native_takeover_since: None,
+            pending_takeover_for_explorer_restart: false,
             cfg: cfg.clone(),
         });
 
@@ -490,6 +492,173 @@ impl TaskbarManager {
         self.cfg.hide_native_taskbar && self.tray_proxy.is_some()
     }
 
+    pub fn is_native_takeover_pending(&self) -> bool {
+        self.pending_native_takeover_since.is_some()
+    }
+
+    pub fn cancel_pending_native_takeover(&mut self) {
+        self.pending_native_takeover_since = None;
+        self.pending_takeover_for_explorer_restart = false;
+        if !self.main_hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.main_hwnd, TAKEOVER_READY_TIMER_ID);
+            }
+        }
+    }
+
+    fn pause_takeover_while_explorer_restarts(&mut self) {
+        self.native_hide_enforce_until = None;
+        self.pending_workarea_refit_at = None;
+        self.clear_tray_hover_immediately();
+        self.tray_proxy = None;
+        self.last_proxy_geom = None;
+        self.last_proxy_placement = None;
+        self.last_proxy_icon_rects.clear();
+        self.proxy_rebroadcast_after_geom = false;
+        crate::native::pause_native_takeover_for_explorer_restart();
+        for b in &mut self.bars {
+            b.fullscreen_seam.hide();
+            unsafe {
+                enforce_bar_z_order(b, &self.cfg, false, None);
+            }
+        }
+    }
+
+    pub fn begin_or_defer_native_takeover(&mut self, for_explorer_restart: bool) -> TakeoverAttempt {
+        let now = Instant::now();
+        let waited_ms = self
+            .pending_native_takeover_since
+            .map(|since| now.saturating_duration_since(since).as_millis() as u64)
+            .unwrap_or(0);
+        match crate::native::probe_explorer_takeover_readiness(waited_ms) {
+            crate::native::ExplorerTakeoverReadiness::WaitingForShellTray => {
+                if self.pending_native_takeover_since.is_none() {
+                    self.pending_native_takeover_since = Some(now);
+                    self.pending_takeover_for_explorer_restart = for_explorer_restart;
+                    crate::native::crash_diag::log_takeover_event(&format!(
+                        "deferred reason=waiting_shell_tray for_explorer_restart={for_explorer_restart}"
+                    ));
+                } else {
+                    self.pending_takeover_for_explorer_restart |= for_explorer_restart;
+                }
+                if for_explorer_restart {
+                    self.pause_takeover_while_explorer_restarts();
+                }
+                if !self.main_hwnd.0.is_null() {
+                    unsafe {
+                        let _ = SetTimer(
+                            self.main_hwnd,
+                            TAKEOVER_READY_TIMER_ID,
+                            TAKEOVER_READY_POLL_MS,
+                            None,
+                        );
+                    }
+                }
+                TakeoverAttempt::Deferred
+            }
+            crate::native::ExplorerTakeoverReadiness::WaitingForXamlBridge {
+                explorer_pid,
+                explorer_age_ms,
+            } => {
+                if self.pending_native_takeover_since.is_none() {
+                    self.pending_native_takeover_since = Some(now);
+                    self.pending_takeover_for_explorer_restart = for_explorer_restart;
+                    crate::native::crash_diag::log_takeover_event(&format!(
+                        "deferred reason=waiting_xaml_bridge explorer_pid={explorer_pid} age_ms={explorer_age_ms:?} for_explorer_restart={for_explorer_restart}"
+                    ));
+                } else {
+                    self.pending_takeover_for_explorer_restart |= for_explorer_restart;
+                }
+                if for_explorer_restart {
+                    self.pause_takeover_while_explorer_restarts();
+                }
+                if !self.main_hwnd.0.is_null() {
+                    unsafe {
+                        let _ = SetTimer(
+                            self.main_hwnd,
+                            TAKEOVER_READY_TIMER_ID,
+                            TAKEOVER_READY_POLL_MS,
+                            None,
+                        );
+                    }
+                }
+                TakeoverAttempt::Deferred
+            }
+            crate::native::ExplorerTakeoverReadiness::Ready => {
+                if self.pending_native_takeover_since.is_some() {
+                    crate::native::crash_diag::log_takeover_event(&format!(
+                        "ready waited_ms={waited_ms} for_explorer_restart={for_explorer_restart}"
+                    ));
+                }
+                self.cancel_pending_native_takeover();
+                if self.commit_native_takeover(true) {
+                    TakeoverAttempt::Committed
+                } else {
+                    TakeoverAttempt::Failed
+                }
+            }
+            crate::native::ExplorerTakeoverReadiness::ReadyAfterTimeout {
+                explorer_pid,
+                explorer_age_ms,
+            } => {
+                crate::native::crash_diag::log_takeover_event(&format!(
+                    "proceed_after_timeout waited_ms={waited_ms} explorer_pid={explorer_pid} age_ms={explorer_age_ms:?} for_explorer_restart={for_explorer_restart}"
+                ));
+                self.cancel_pending_native_takeover();
+                if self.commit_native_takeover(true) {
+                    TakeoverAttempt::Committed
+                } else {
+                    TakeoverAttempt::Failed
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish_explorer_restart_recovery(&mut self) {
+        self.sync_workarea_for_config(&self.cfg);
+        if let Some(proxy) = &self.tray_proxy {
+            proxy.reset_harvest_for_explorer_restart();
+        }
+        let cfg = self.cfg.clone();
+        self.device_recovery_retries = 0;
+        if self.engine.is_device_lost()
+            || self.engine.is_warp
+            || self.bars.is_empty()
+            || self.monitors_layout_changed(&cfg)
+        {
+            self.queue_deferred_rebuild(false);
+        } else {
+            self.refresh_in_place_after_system_event();
+        }
+        self.pending_cmds.push(BarCommand::ExplorerRestarted);
+    }
+
+    pub(super) fn poll_pending_native_takeover(&mut self) {
+        if !self.is_native_takeover_pending() {
+            if !self.main_hwnd.0.is_null() {
+                unsafe {
+                    let _ = KillTimer(self.main_hwnd, TAKEOVER_READY_TIMER_ID);
+                }
+            }
+            return;
+        }
+        let for_restart = self.pending_takeover_for_explorer_restart;
+        match self.begin_or_defer_native_takeover(for_restart) {
+            TakeoverAttempt::Deferred => {}
+            TakeoverAttempt::Committed => {
+                if for_restart {
+                    self.finish_explorer_restart_recovery();
+                }
+                self.pending_cmds
+                    .push(BarCommand::DeferredTakeoverCompleted(true));
+            }
+            TakeoverAttempt::Failed => {
+                self.pending_cmds
+                    .push(BarCommand::DeferredTakeoverCompleted(false));
+            }
+        }
+    }
+
     pub(super) fn host_overlay_above_anchor(&self) -> Option<HWND> {
         self.tray_proxy
             .as_ref()
@@ -656,6 +825,7 @@ impl TaskbarManager {
         let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         self.last_takeover_error = None;
         if !want_hide {
+            self.cancel_pending_native_takeover();
             if !self.release_hosted_windows() {
                 return false;
             }
@@ -674,9 +844,11 @@ impl TaskbarManager {
             self.last_proxy_placement = None;
             self.last_proxy_icon_rects.clear();
             self.proxy_rebroadcast_after_geom = false;
-            if had_takeover {
-                let _ = restore_native_taskbar_shielded(shield_hwnd);
-            }
+            let mut restore_ok = if had_takeover {
+                restore_native_taskbar_shielded(shield_hwnd)
+            } else {
+                true
+            };
             self.cfg.hide_native_taskbar = false;
             if !self.bars_active() {
                 for b in &mut self.bars {
@@ -687,6 +859,15 @@ impl TaskbarManager {
                 }
                 unsafe {
                     let _ = DwmFlush();
+                }
+            }
+            if had_takeover && !restore_ok {
+                restore_ok = crate::native::restore_native_taskbar_now_verified();
+                if !restore_ok {
+                    self.record_takeover_failure("restore_native_taskbar_failed".to_string());
+                    crate::native::crash_diag::log_restore_event(
+                        "commit_native_takeover(false) unshielded retry still unverified",
+                    );
                 }
             }
             promote_native_taskbars_topmost();
@@ -820,8 +1001,21 @@ impl TaskbarManager {
                 right: 1920,
                 bottom: 1080,
             });
+        let host_initial_vis = self
+            .bars
+            .get(host_idx)
+            .or_else(|| self.bars.first())
+            .is_some_and(|b| {
+                !b.hidden_for_fullscreen && !b.auto_hidden && !self.cfg.is_auto_hide_active()
+            });
         if self.tray_proxy.is_none() {
-            self.tray_proxy = TrayProxy::start(self.main_hwnd, &self.engine, init_rc, self.cfg.bar_edge);
+            self.tray_proxy = TrayProxy::start(
+                self.main_hwnd,
+                &self.engine,
+                init_rc,
+                self.cfg.bar_edge,
+                host_initial_vis,
+            );
             self.sync_tray_blink_replacement();
             self.last_proxy_geom = None;
             self.last_proxy_placement = None;
@@ -1410,7 +1604,7 @@ impl TaskbarManager {
                 }
             }
         }
-        if bars_active && cfg.hide_native_taskbar {
+        if bars_active && cfg.hide_native_taskbar && !self.is_native_takeover_pending() {
             enforce_native_taskbar_hidden();
         }
         let show_ms = t_show.elapsed().as_millis() as u64;
@@ -1812,7 +2006,19 @@ impl TaskbarManager {
                         right: 1920,
                         bottom: 1080,
                     });
-                self.tray_proxy = TrayProxy::start(self.main_hwnd, &self.engine, init_rc, cfg.bar_edge);
+                let host_initial_vis = self.bars_active()
+                    && self
+                        .bars
+                        .get(host_idx)
+                        .or_else(|| self.bars.first())
+                        .is_some_and(|b| bar_is_effectively_visible(b) && !cfg.is_auto_hide_active());
+                self.tray_proxy = TrayProxy::start(
+                    self.main_hwnd,
+                    &self.engine,
+                    init_rc,
+                    cfg.bar_edge,
+                    host_initial_vis,
+                );
                 if let Some((p, host_bar)) = self
                     .tray_proxy
                     .as_ref()

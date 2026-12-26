@@ -1239,15 +1239,42 @@ impl TaskbarManager {
                 right: bar.ov_x + ((bar.ime_mode_rect.x + bar.ime_mode_rect.w) * bar.scale).round() as i32,
                 bottom: bar.ov_y + ((bar.ime_mode_rect.y + bar.ime_mode_rect.h) * bar.scale).round() as i32,
             };
-            let pt = match self.cfg.bar_edge {
-                BarEdge::Top => POINT { x: (icon_rc.left + icon_rc.right) / 2, y: bar.bar_y + bar.bar_h + 4 },
-                BarEdge::Bottom => POINT { x: (icon_rc.left + icon_rc.right) / 2, y: bar.bar_y - 4 },
-                BarEdge::Left => POINT { x: bar.bar_x + bar.bar_w + 4, y: (icon_rc.top + icon_rc.bottom) / 2 },
-                BarEdge::Right => POINT { x: bar.bar_x - 4, y: (icon_rc.top + icon_rc.bottom) / 2 },
+            let pt = POINT {
+                x: (icon_rc.left + icon_rc.right) / 2,
+                y: (icon_rc.top + icon_rc.bottom) / 2,
             };
             let prev_external = self.last_external_fg_hwnd();
             let extra_tid = prev_external
-                .map(|h| unsafe { GetWindowThreadProcessId(h, None) })
+                .map(|h| unsafe {
+                    let top_tid = GetWindowThreadProcessId(h, None);
+                    if top_tid != 0 {
+                        let mut gti = windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO {
+                            cbSize: std::mem::size_of::<
+                                windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO,
+                            >() as u32,
+                            ..Default::default()
+                        };
+                        if windows::Win32::UI::WindowsAndMessaging::GetGUIThreadInfo(
+                            top_tid,
+                            &mut gti,
+                        )
+                        .is_ok()
+                        {
+                            let fh = if !gti.hwndFocus.0.is_null() {
+                                gti.hwndFocus
+                            } else {
+                                gti.hwndActive
+                            };
+                            if !fh.0.is_null() {
+                                let ftid = GetWindowThreadProcessId(fh, None);
+                                if ftid != 0 {
+                                    return ftid;
+                                }
+                            }
+                        }
+                    }
+                    top_tid
+                })
                 .unwrap_or(0);
             self.close_all_open_flyouts();
             let cur_fg = unsafe { GetForegroundWindow() };

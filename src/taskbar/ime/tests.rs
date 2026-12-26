@@ -457,6 +457,9 @@ use super::*;
         assert_eq!(std::mem::size_of::<InputSwitchProfileDataSv2>(), 0x70);
         assert_eq!(std::mem::size_of::<InputSwitchProfileDataLegacy>(), 0x68);
         assert_eq!(std::mem::size_of::<InputSwitchImeModeData>(), 0x28);
+        assert_eq!(std::mem::size_of::<POINT>(), 8);
+        assert_eq!(std::mem::offset_of!(POINT, x), 0);
+        assert_eq!(std::mem::offset_of!(POINT, y), 4);
 
         assert_eq!(std::mem::offset_of!(InputSwitchProfileDataSv2, layout_name), 0x20);
         assert_eq!(std::mem::offset_of!(InputSwitchProfileDataSv2, is_ime), 0x2C);
@@ -661,8 +664,15 @@ use super::*;
             hidden: false,
             glyph: "\u{E97E}".to_string(),
             has_icon: false,
+            icon: None,
         };
         assert_eq!(infer_native_mode_from_input_switch_mode(&en_glyph), Some(false));
+
+        let full_en_glyph = InputSwitchModeSnapshot {
+            glyph: "\u{E97F}".to_string(),
+            ..en_glyph.clone()
+        };
+        assert_eq!(infer_native_mode_from_input_switch_mode(&full_en_glyph), Some(false));
 
         let ja_glyph = InputSwitchModeSnapshot {
             tooltip: String::new(),
@@ -670,8 +680,17 @@ use super::*;
             hidden: false,
             glyph: "\u{E986}".to_string(),
             has_icon: false,
+            icon: None,
         };
         assert_eq!(infer_native_mode_from_input_switch_mode(&ja_glyph), Some(true));
+
+        for ch in ['\u{E97D}', '\u{E981}', '\u{E984}', '\u{E985}', '\u{E98A}'] {
+            let native_glyph = InputSwitchModeSnapshot {
+                glyph: ch.to_string(),
+                ..ja_glyph.clone()
+            };
+            assert_eq!(infer_native_mode_from_input_switch_mode(&native_glyph), Some(true));
+        }
 
         let zh_tooltip = InputSwitchModeSnapshot {
             tooltip: "中文模式".to_string(),
@@ -679,6 +698,7 @@ use super::*;
             hidden: false,
             glyph: String::new(),
             has_icon: true,
+            icon: None,
         };
         assert_eq!(infer_native_mode_from_input_switch_mode(&zh_tooltip), Some(true));
 
@@ -688,11 +708,94 @@ use super::*;
             hidden: false,
             glyph: String::new(),
             has_icon: true,
+            icon: None,
         };
         assert_eq!(
             infer_native_mode_from_input_switch_mode(&ambiguous_tooltip),
             None
         );
+    }
+
+    #[test]
+    fn ime_click_geometry_uses_inside_point_or_rect_center_and_fallback_box() {
+        let icon_rc = RECT {
+            left: 1800,
+            top: 1030,
+            right: 1824,
+            bottom: 1066,
+        };
+        let outside_anchor = POINT { x: 1812, y: 1026 };
+        let (pt, rc) = resolve_ime_click_geometry(icon_rc, outside_anchor, POINT { x: 500, y: 500 });
+        assert_eq!((pt.x, pt.y), (1812, 1048));
+        assert_eq!((rc.left, rc.top, rc.right, rc.bottom), (1800, 1030, 1824, 1066));
+
+        let inside_anchor = POINT { x: 1810, y: 1040 };
+        let (pt2, _) = resolve_ime_click_geometry(icon_rc, inside_anchor, POINT { x: 500, y: 500 });
+        assert_eq!((pt2.x, pt2.y), (1810, 1040));
+
+        let (pt3, rc3) =
+            resolve_ime_click_geometry(RECT::default(), POINT::default(), POINT { x: 900, y: 600 });
+        assert_eq!((pt3.x, pt3.y), (900, 600));
+        assert_eq!((rc3.left, rc3.top, rc3.right, rc3.bottom), (888, 588, 912, 612));
+    }
+
+    #[test]
+    fn ime_toggle_change_detection_and_imm_false_positive_guard() {
+        let mode_en = InputSwitchModeSnapshot {
+            tooltip: "IME".to_string(),
+            disabled: false,
+            hidden: false,
+            glyph: "\u{E97E}".to_string(),
+            has_icon: false,
+            icon: None,
+        };
+        let mode_zh = InputSwitchModeSnapshot {
+            glyph: "\u{E98A}".to_string(),
+            ..mode_en.clone()
+        };
+        let sig_en = ime_mode_change_signature(&mode_en);
+        let sig_zh = ime_mode_change_signature(&mode_zh);
+        assert!(sig_en.is_some());
+        assert_ne!(sig_en, sig_zh);
+
+        assert!(did_ime_mode_change(10, 11, sig_en.as_ref(), sig_en.as_ref(), None, None));
+        assert!(did_ime_mode_change(10, 10, sig_en.as_ref(), sig_zh.as_ref(), None, None));
+        assert!(!did_ime_mode_change(10, 10, sig_en.as_ref(), sig_en.as_ref(), None, None));
+        assert!(did_ime_mode_change(10, 10, None, None, Some(true), Some(false)));
+
+        // Block legacy IMM false positive when InputSwitch mode signature exists and stayed unchanged.
+        assert!(!should_accept_imm_toggle_result(
+            true,
+            10,
+            10,
+            sig_en.as_ref(),
+            sig_en.as_ref(),
+        ));
+        assert!(should_accept_imm_toggle_result(
+            true,
+            10,
+            11,
+            sig_en.as_ref(),
+            sig_en.as_ref(),
+        ));
+        assert!(should_accept_imm_toggle_result(
+            true,
+            10,
+            10,
+            sig_en.as_ref(),
+            sig_zh.as_ref(),
+        ));
+        assert!(should_accept_imm_toggle_result(true, 10, 10, None, None));
+    }
+
+    #[test]
+    fn resolve_ime_is_chinese_mode_prefers_input_switch_hint_over_stale_imm() {
+        assert!(!resolve_ime_is_chinese_mode(false, Some(true), Some(true), Some(true), 0x0804));
+        assert!(!resolve_ime_is_chinese_mode(true, Some(false), Some(true), Some(true), 0x0804));
+        assert!(resolve_ime_is_chinese_mode(true, Some(true), Some(false), Some(false), 0x0804));
+        assert!(!resolve_ime_is_chinese_mode(true, None, Some(false), Some(true), 0x0804));
+        assert!(resolve_ime_is_chinese_mode(true, None, None, Some(true), 0x0804));
+        assert!(resolve_ime_is_chinese_mode(true, None, None, None, 0x0804));
     }
 
     fn mk_test_tip(desc: &str, clsid_u128: u128, prof_u128: u128) -> ImeProfileInfo {

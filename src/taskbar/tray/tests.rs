@@ -1919,3 +1919,186 @@ use super::*;
             let _ = DestroyWindow(hwnd);
         }
     }
+
+    #[test]
+    fn user_notification_state_result_maps_valid_states_and_falls_back_to_busy() {
+        assert_eq!(resolve_user_notification_state_result(Some(5)), 5);
+        assert_eq!(resolve_user_notification_state_result(Some(3)), 3);
+        assert_eq!(resolve_user_notification_state_result(Some(1)), 1);
+        assert_eq!(resolve_user_notification_state_result(None), QUNS_BUSY.0 as isize);
+        assert_eq!(resolve_user_notification_state_result(Some(0)), QUNS_BUSY.0 as isize);
+        if usize::BITS > 32 {
+            assert_eq!(
+                resolve_user_notification_state_result(Some((u32::MAX as usize) + 1)),
+                QUNS_BUSY.0 as isize
+            );
+        }
+    }
+
+    #[test]
+    fn quns_forward_backoff_is_independent_of_display_transition_grace() {
+        let local_quns_slot = AtomicU64::new(0);
+        assert!(deadline_allows_at(&local_quns_slot, 100));
+
+        // Extending the display-transition grace backoff for WM_COPYDATA must not block QUNS queries.
+        let fwd_base = EXPLORER_FWD_BACKOFF_UNTIL_MS.load(Ordering::Acquire);
+        let t0 = fwd_base.saturating_add(100);
+        extend_explorer_forward_backoff_at(t0, 1200);
+        assert!(!explorer_forward_allowed_at(t0));
+        assert!(deadline_allows_at(&local_quns_slot, t0));
+        let quns_now = EXPLORER_QUNS_BACKOFF_UNTIL_MS.load(Ordering::Acquire);
+        assert!(quns_forward_allowed_at(quns_now));
+
+        extend_atomic_deadline(&local_quns_slot, t0, 1500);
+        assert!(!deadline_allows_at(&local_quns_slot, t0));
+        assert!(!deadline_allows_at(&local_quns_slot, t0 + 1499));
+        assert!(deadline_allows_at(&local_quns_slot, t0 + 1500));
+    }
+
+    #[test]
+    fn proxy_uipi_filters_allow_copydata_and_quns_and_forward_quns_safely() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            UnregisterClassW, CHANGEFILTERSTRUCT, HWND_MESSAGE, MSGFLTINFO_ALREADYALLOWED_FORWND,
+        };
+
+        struct MockState {
+            calls: u32,
+            nested_result: Option<Option<usize>>,
+            bad_params: bool,
+            backoff_slot: AtomicU64,
+        }
+
+        unsafe extern "system" fn mock_explorer_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_TRAY_QUERY_USER_NOTIFICATION_STATE {
+                let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MockState;
+                if let Some(st) = state.as_mut() {
+                    if wparam.0 != 0 || lparam.0 != 0 {
+                        st.bad_params = true;
+                    }
+                    st.calls += 1;
+                    if st.calls == 1 {
+                        return LRESULT(5);
+                    }
+                    let nested = forward_user_notification_state_to_explorer_with_backoff(
+                        hwnd,
+                        120,
+                        1500,
+                        &st.backoff_slot,
+                    );
+                    st.nested_result = Some(nested);
+                    return LRESULT(resolve_user_notification_state_result(nested));
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        unsafe {
+            let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+            let static_cls = to_wide("STATIC");
+            let filter_hwnd = CreateWindowExW(
+                Default::default(),
+                PCWSTR(static_cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                hinst,
+                None,
+            )
+            .expect("create temporary filter test window");
+            let filter_guard = HwndGuard::new(filter_hwnd);
+
+            configure_proxy_uipi_filters(filter_hwnd);
+            for &msg in &PROXY_UIPI_ALLOWED_MESSAGES {
+                let mut cfs = CHANGEFILTERSTRUCT {
+                    cbSize: std::mem::size_of::<CHANGEFILTERSTRUCT>() as u32,
+                    ExtStatus: Default::default(),
+                };
+                assert!(ChangeWindowMessageFilterEx(filter_hwnd, msg, MSGFLT_ALLOW, Some(&mut cfs)).is_ok());
+                assert_eq!(
+                    cfs.ExtStatus, MSGFLTINFO_ALREADYALLOWED_FORWND,
+                    "expected message 0x{msg:X} to be allowed for proxy hwnd"
+                );
+            }
+            drop(filter_guard);
+
+            let cls_name = to_wide(&format!("BattenQunsMockExplorer-{}", std::process::id()));
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(mock_explorer_wndproc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(cls_name.as_ptr()),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&wc), 0);
+
+            let mock_hwnd = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls_name.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                hinst,
+                None,
+            )
+            .expect("create mock explorer message window");
+
+            let mut state = MockState {
+                calls: 0,
+                nested_result: None,
+                bad_params: false,
+                backoff_slot: AtomicU64::new(0),
+            };
+            SetWindowLongPtrW(mock_hwnd, GWLP_USERDATA, (&mut state as *mut MockState) as isize);
+
+            // First call forwards fixed (0, 0) and receives QUNS_ACCEPTS_NOTIFICATIONS (5).
+            let first = forward_user_notification_state_to_explorer_with_backoff(
+                mock_hwnd,
+                120,
+                1500,
+                &state.backoff_slot,
+            );
+            assert_eq!(first, Some(5));
+            assert_eq!(resolve_user_notification_state_result(first), 5);
+            assert!(!state.bad_params);
+
+            // Second call triggers re-entrant loopback inside WndProc; guard must return None -> QUNS_BUSY.
+            let second = forward_user_notification_state_to_explorer_with_backoff(
+                mock_hwnd,
+                120,
+                1500,
+                &state.backoff_slot,
+            );
+            assert_eq!(state.calls, 2);
+            assert_eq!(state.nested_result, Some(None));
+            assert_eq!(second, Some(QUNS_BUSY.0 as usize));
+            assert_eq!(resolve_user_notification_state_result(second), QUNS_BUSY.0 as isize);
+
+            let destroyed = mock_hwnd;
+            let _ = DestroyWindow(mock_hwnd);
+            let _ = UnregisterClassW(PCWSTR(cls_name.as_ptr()), hinst);
+
+            // Destroyed / invalid HWND falls back to None -> QUNS_BUSY.
+            let invalid = forward_user_notification_state_to_explorer_with_backoff(
+                destroyed,
+                120,
+                1500,
+                &state.backoff_slot,
+            );
+            assert_eq!(invalid, None);
+            assert_eq!(resolve_user_notification_state_result(invalid), QUNS_BUSY.0 as isize);
+        }
+    }

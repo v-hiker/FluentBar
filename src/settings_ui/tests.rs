@@ -568,6 +568,15 @@
         assert!(!res_mw_en.is_empty());
         assert_eq!(SETTINGS_SEARCH_INDEX[res_mw_en[0]].tab, SettingsTab::Interaction);
 
+        let res_end_zh = SettingsWindow::search_settings_entries("结束任务", Lang::ZhCn);
+        assert!(!res_end_zh.is_empty());
+        assert_eq!(SETTINGS_SEARCH_INDEX[res_end_zh[0]].tab, SettingsTab::Interaction);
+        assert!(SETTINGS_SEARCH_INDEX[res_end_zh[0]].scroll_bottom);
+        let res_end_en = SettingsWindow::search_settings_entries("end task", Lang::EnUs);
+        assert!(!res_end_en.is_empty());
+        assert_eq!(SETTINGS_SEARCH_INDEX[res_end_en[0]].tab, SettingsTab::Interaction);
+        assert!(SETTINGS_SEARCH_INDEX[res_end_en[0]].scroll_bottom);
+
         // Simplified tab name queries
         let res_dh = SettingsWindow::search_settings_entries("动画", Lang::ZhCn);
         assert!(res_dh.iter().any(|&i| SETTINGS_SEARCH_INDEX[i].tab == SettingsTab::Taskbar));
@@ -1075,6 +1084,32 @@
             win.handle_event(SettingsEv::ActivateHit(prev_idx), &engine, &mut cfg),
             SettingsSideEffect::PreviewNotifSound
         ));
+
+        // Direct visual sound gallery tiles should be immediately clickable without a dropdown
+        assert!(win.hits.iter().any(|h| h.act == SettingAct::NotifSoundPreset(NotifSoundPreset::WaterDrop)));
+        let rf_idx = win
+            .hits
+            .iter()
+            .position(|h| h.act == SettingAct::NotifSoundPreset(NotifSoundPreset::AnimalRainforest))
+            .expect("AnimalRainforest tile should render directly on Center subtab");
+        assert!(matches!(
+            win.handle_event(SettingsEv::ActivateHit(rf_idx), &engine, &mut cfg),
+            SettingsSideEffect::ConfigPreviewWithNotifSound
+        ));
+        assert_eq!(cfg.notif_takeover_sound_preset, NotifSoundPreset::AnimalRainforest);
+        assert!(win.render_and_present_checked(&engine, &cfg));
+
+        // Clicking the already-selected tile again should immediately audition the next variant
+        let rf_idx_again = win
+            .hits
+            .iter()
+            .position(|h| h.act == SettingAct::NotifSoundPreset(NotifSoundPreset::AnimalRainforest))
+            .expect("AnimalRainforest tile should stay rendered when active");
+        assert!(matches!(
+            win.handle_event(SettingsEv::ActivateHit(rf_idx_again), &engine, &mut cfg),
+            SettingsSideEffect::ConfigPreviewWithNotifSound
+        ));
+        assert_eq!(cfg.notif_takeover_sound_preset, NotifSoundPreset::AnimalRainforest);
 
         cfg.notif_takeover_sound_preset = NotifSoundPreset::Custom;
         assert!(win.render_and_present_checked(&engine, &cfg));

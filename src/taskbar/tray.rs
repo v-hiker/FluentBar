@@ -53,7 +53,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_RBUTTON, VK_RWIN, VK_TAB,
 };
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::Shell::{SHGetKnownFolderPath, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, KF_FLAG_DEFAULT};
+use windows::Win32::UI::Shell::{
+    SHGetKnownFolderPath, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, KF_FLAG_DEFAULT, QUNS_BUSY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyWindow, EnumWindows, FindWindowW, GetClassNameW, GetCursorPos,

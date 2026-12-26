@@ -43,8 +43,8 @@ use windows::Win32::Devices::Display::{
     SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL, SDC_TOPOLOGY_INTERNAL,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LRESULT,
-    POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    CloseHandle, BOOL, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME, HANDLE, HWND, LPARAM,
+    LRESULT, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
@@ -68,10 +68,12 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
 };
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Threading::{
     AttachThreadInput, CreateEventW, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
-    OpenProcess, QueryFullProcessImageNameW, SetEvent, SetThreadPriority, WaitForSingleObject,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_HIGHEST,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, SetEvent, SetThreadPriority,
+    TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::MARGINS;
@@ -86,8 +88,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_T, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    IShellDispatch2, IShellFolderViewDual, IShellWindows, SHAppBarMessage, ShellExecuteW,
-    ShellWindows, Shell_NotifyIconW, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE,
+    IShellDispatch, IShellDispatch2, IShellDispatch4, IShellFolderViewDual, IShellWindows,
+    SHAppBarMessage, ShellExecuteW, ShellWindows, Shell_NotifyIconW, ABE_BOTTOM, ABE_LEFT,
+    ABE_RIGHT, ABE_TOP, ABM_GETSTATE,
     ABM_NEW, ABM_QUERYPOS,
     ABM_REMOVE, ABM_SETSTATE, ABM_SETPOS, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA, NIF_ICON,
     NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
@@ -96,21 +99,23 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, ChangeWindowMessageFilterEx,
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, EnumWindows, FindWindowExW,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, EnumChildWindows, EnumWindows,
+    FindWindowExW,
     FindWindowW, GetAncestor, GetClassNameW, GetDesktopWindow, GetForegroundWindow,
-    GetLastActivePopup, GetMessageW, GetParent, GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetLastActivePopup, GetMessageW, GetParent, GetPropW, GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsChild, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
     IsZoomed, MsgWaitForMultipleObjectsEx, PeekMessageW,
     PostMessageW, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW,
     SendNotifyMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
-    ShowWindowAsync, SwitchToThisWindow, UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW,
+    ShowWindow, ShowWindowAsync, SwitchToThisWindow, UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW,
     EVENT_OBJECT_SHOW, GA_ROOT, GA_ROOTOWNER, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT,
     GW_OWNER, HICON, HWND_BOTTOM, HWND_BROADCAST, HWND_TOP, HWND_TOPMOST, KBDLLHOOKSTRUCT, MSG,
     MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, OBJID_WINDOW, PM_NOREMOVE, QS_SENDMESSAGE, SC_MINIMIZE,
     SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_FORCEMINIMIZE, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    SWP_SHOWWINDOW, SW_FORCEMINIMIZE, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
+    SW_SHOWNORMAL,
+    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND,
     WM_CONTEXTMENU, WM_COPYDATA, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY,
     WM_QUIT, WM_RBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASSW,
     WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZE,

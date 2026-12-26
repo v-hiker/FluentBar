@@ -196,6 +196,15 @@ impl WatchdogHandle {
         }
     }
 
+    pub fn abandon_for_recovery(&mut self) {
+        if !self.exit_event.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.exit_event);
+            }
+            self.exit_event = HANDLE::default();
+        }
+    }
+
     #[allow(dead_code)]
     pub fn child_pid(&self) -> u32 {
         self.child_pid
@@ -512,5 +521,31 @@ mod tests {
         );
         let bad = vec!["--watchdog".into(), "--parent-pid".into(), "0".into()];
         assert_eq!(parse_watchdog_args(&bad), None);
+    }
+
+    #[test]
+    fn abandon_for_recovery_leaves_exit_event_unsignaled_after_drop() {
+        use windows::Win32::Foundation::WAIT_TIMEOUT;
+        let pid = unsafe { GetCurrentProcessId() };
+        let event_name = format!("Local\\BattenWatchdogTestAbandon_{pid}_{}", std::process::id());
+        let ev_w = to_wide(&event_name);
+        let ev_handle = unsafe {
+            CreateEventW(None, true, false, PCWSTR(ev_w.as_ptr())).expect("create test event")
+        };
+        let observer = unsafe {
+            OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(ev_w.as_ptr()))
+                .expect("open observer event")
+        };
+        let mut wh = WatchdogHandle {
+            exit_event: ev_handle,
+            child_pid: 0,
+        };
+        wh.abandon_for_recovery();
+        drop(wh);
+        let wait_res = unsafe { WaitForSingleObject(observer, 0) };
+        unsafe {
+            let _ = CloseHandle(observer);
+        }
+        assert_eq!(wait_res, WAIT_TIMEOUT);
     }
 }

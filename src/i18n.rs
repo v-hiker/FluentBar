@@ -165,6 +165,10 @@ pub struct Strings {
     pub ctx_pin_taskbar: &'static str,
     pub ctx_unpin_taskbar: &'static str,
     pub ctx_end_task: &'static str,
+    pub end_task_confirm_title: &'static str,
+    pub end_task_confirm_ok: &'static str,
+    pub end_task_confirm_cancel: &'static str,
+    pub end_task_default_app: &'static str,
     pub ctx_close_window: &'static str,
     pub ctx_close_all: &'static str,
     pub ctx_jump_tasks: &'static str,
@@ -796,9 +800,15 @@ pub struct Strings {
     pub sec_notif_takeover_sound_preset: &'static str,
     pub sound_preset_soft_chime: &'static str,
     pub sound_preset_crystal: &'static str,
+    pub sound_preset_pebble: &'static str,
     pub sound_preset_marimba: &'static str,
     pub sound_preset_double_bell: &'static str,
     pub sound_preset_water_drop: &'static str,
+    pub sound_preset_nature_birds: &'static str,
+    pub sound_preset_animal_rainforest: &'static str,
+    pub sound_preset_animal_savanna: &'static str,
+    pub sound_preset_animal_australia: &'static str,
+    pub sound_preset_animal_arctic: &'static str,
     pub sound_preset_system_default: &'static str,
     pub sound_preset_custom: &'static str,
     pub btn_preview_sound: &'static str,
@@ -1003,6 +1013,10 @@ const ZH_CN: Strings = Strings {
     ctx_pin_taskbar: "固定到任务栏",
     ctx_unpin_taskbar: "从任务栏取消固定",
     ctx_end_task: "结束任务",
+    end_task_confirm_title: "结束任务",
+    end_task_confirm_ok: "结束任务",
+    end_task_confirm_cancel: "取消",
+    end_task_default_app: "该应用",
     ctx_close_window: "关闭窗口",
     ctx_close_all: "关闭所有窗口",
     ctx_jump_tasks: "任务",
@@ -1626,11 +1640,17 @@ const ZH_CN: Strings = Strings {
     sec_notif_takeover_sound: "接管时播放提示音",
     desc_notif_takeover_sound: "当原生弹窗声音被专注助手静音时，由 Batten 播放所选提示音",
     sec_notif_takeover_sound_preset: "提示音预设",
-    sound_preset_soft_chime: "轻柔双音（默认）",
-    sound_preset_crystal: "晶莹清响",
+    sound_preset_soft_chime: "轻柔渐入（默认）",
+    sound_preset_crystal: "晶莹水晶",
+    sound_preset_pebble: "清润卵石",
     sound_preset_marimba: "温润木琴",
-    sound_preset_double_bell: "悦耳双铃",
-    sound_preset_water_drop: "水滴轻落",
+    sound_preset_double_bell: "清越风铃",
+    sound_preset_water_drop: "水滴 · 灵动微变",
+    sound_preset_nature_birds: "自然 · 宿鸟流萤",
+    sound_preset_animal_rainforest: "动物 · 亚马逊雨林",
+    sound_preset_animal_savanna: "动物 · 非洲草原",
+    sound_preset_animal_australia: "动物 · 澳洲丛林",
+    sound_preset_animal_arctic: "动物 · 极地冰川",
     sound_preset_system_default: "系统默认通知音",
     sound_preset_custom: "自定义音频 (.wav)",
     btn_preview_sound: "试听",
@@ -1835,6 +1855,10 @@ const EN_US: Strings = Strings {
     ctx_pin_taskbar: "Pin to taskbar",
     ctx_unpin_taskbar: "Unpin from taskbar",
     ctx_end_task: "End task",
+    end_task_confirm_title: "End task",
+    end_task_confirm_ok: "End task",
+    end_task_confirm_cancel: "Cancel",
+    end_task_default_app: "Application",
     ctx_close_window: "Close window",
     ctx_close_all: "Close all windows",
     ctx_jump_tasks: "Tasks",
@@ -2458,11 +2482,17 @@ const EN_US: Strings = Strings {
     sec_notif_takeover_sound: "Play notification chime on takeover",
     desc_notif_takeover_sound: "Plays the selected chime when Focus Assist silences native toast audio",
     sec_notif_takeover_sound_preset: "Notification sound preset",
-    sound_preset_soft_chime: "Soft Chime (Default)",
-    sound_preset_crystal: "Crystal Ping",
+    sound_preset_soft_chime: "FadeIn Chime (Default)",
+    sound_preset_crystal: "Crystal",
+    sound_preset_pebble: "Pebble",
     sound_preset_marimba: "Warm Marimba",
-    sound_preset_double_bell: "Double Bell",
-    sound_preset_water_drop: "Water Drop",
+    sound_preset_double_bell: "Wind Chime",
+    sound_preset_water_drop: "Droplets (Dynamic)",
+    sound_preset_nature_birds: "Nature · Birds & Fireflies",
+    sound_preset_animal_rainforest: "Animals · Amazon Rainforest",
+    sound_preset_animal_savanna: "Animals · African Savanna",
+    sound_preset_animal_australia: "Animals · Australian Bush",
+    sound_preset_animal_arctic: "Animals · Arctic Glacier",
     sound_preset_system_default: "Windows Default",
     sound_preset_custom: "Custom Audio (.wav)",
     btn_preview_sound: "Preview",
@@ -2543,6 +2573,32 @@ pub fn strings(lang: Lang) -> &'static Strings {
     }
 }
 
+pub fn format_end_task_confirm_body(lang: Lang, app_name: &str, process_count: usize) -> String {
+    let s = strings(lang);
+    let trimmed = app_name.trim();
+    let name = if trimmed.is_empty() {
+        s.end_task_default_app
+    } else {
+        trimmed
+    };
+    match lang {
+        Lang::ZhCn => {
+            if process_count <= 1 {
+                format!("确定要强制结束「{name}」吗？未保存的数据可能会丢失。")
+            } else {
+                format!("确定要强制结束「{name}」的 {process_count} 个进程吗？未保存的数据可能会丢失。")
+            }
+        }
+        Lang::EnUs => {
+            if process_count <= 1 {
+                format!("Force end \"{name}\"? Unsaved work may be lost.")
+            } else {
+                format!("Force end all {process_count} processes for \"{name}\"? Unsaved work may be lost.")
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2558,6 +2614,10 @@ mod tests {
             assert!(!s.ctx_run_as_admin.is_empty());
             assert!(!s.ctx_properties.is_empty());
             assert!(!s.ctx_move_to_top.is_empty());
+            assert!(!s.end_task_confirm_title.is_empty());
+            assert!(!s.end_task_confirm_ok.is_empty());
+            assert!(!s.end_task_confirm_cancel.is_empty());
+            assert!(!s.end_task_default_app.is_empty());
             assert!(!s.start_recent_title.is_empty());
             assert!(!s.sec_start_layout.is_empty());
             assert!(!s.sec_notif_panel_width.is_empty());
@@ -2567,5 +2627,33 @@ mod tests {
             assert_eq!(s.weekdays_short.len(), 7);
             assert_eq!(s.weekdays_full.len(), 7);
         }
+    }
+
+    #[test]
+    fn end_task_confirm_body_localizes_counts_and_empty_name() {
+        assert_eq!(
+            format_end_task_confirm_body(Lang::ZhCn, "奇游电竞加速器", 1),
+            "确定要强制结束「奇游电竞加速器」吗？未保存的数据可能会丢失。"
+        );
+        assert_eq!(
+            format_end_task_confirm_body(Lang::ZhCn, "Google Chrome", 4),
+            "确定要强制结束「Google Chrome」的 4 个进程吗？未保存的数据可能会丢失。"
+        );
+        assert_eq!(
+            format_end_task_confirm_body(Lang::ZhCn, "   ", 1),
+            "确定要强制结束「该应用」吗？未保存的数据可能会丢失。"
+        );
+        assert_eq!(
+            format_end_task_confirm_body(Lang::EnUs, "Notepad", 1),
+            "Force end \"Notepad\"? Unsaved work may be lost."
+        );
+        assert_eq!(
+            format_end_task_confirm_body(Lang::EnUs, "Google Chrome", 3),
+            "Force end all 3 processes for \"Google Chrome\"? Unsaved work may be lost."
+        );
+        assert_eq!(
+            format_end_task_confirm_body(Lang::EnUs, "", 2),
+            "Force end all 2 processes for \"Application\"? Unsaved work may be lost."
+        );
     }
 }

@@ -58,6 +58,7 @@ impl SettingsWindow {
                     || cfg.taskbar_multi_window_click != def.taskbar_multi_window_click
                     || cfg.middle_click_thumb_close != def.middle_click_thumb_close
                     || cfg.middle_click_qs_mute != def.middle_click_qs_mute
+                    || cfg.confirm_end_task != def.confirm_end_task
             }
             SettingsTab::StartMenu => {
                 cfg.show_bar_search != def.show_bar_search
@@ -1247,6 +1248,7 @@ impl SettingsWindow {
                     if !matches!(act, SettingAct::ToggleCombo(_)) {
                         self.open_combo = None;
                     }
+                    let mut preview_notif_sound = false;
                     match act {
                         SettingAct::Close => {
                             self.open_combo = None;
@@ -1572,6 +1574,9 @@ impl SettingsWindow {
                         SettingAct::ToggleMiddleClickQsMute => {
                             cfg.middle_click_qs_mute = !cfg.middle_click_qs_mute
                         }
+                        SettingAct::ToggleConfirmEndTask => {
+                            cfg.confirm_end_task = !cfg.confirm_end_task
+                        }
                         SettingAct::ToggleFullscreenAvoid => {
                             cfg.fullscreen_avoidance = !cfg.fullscreen_avoidance
                         }
@@ -1667,6 +1672,11 @@ impl SettingsWindow {
                         }
                         SettingAct::NotifSoundPreset(p) => {
                             cfg.notif_takeover_sound_preset = p;
+                            if p != NotifSoundPreset::Custom
+                                || !cfg.notif_takeover_custom_sound_path.trim().is_empty()
+                            {
+                                preview_notif_sound = true;
+                            }
                         }
                         SettingAct::PreviewNotifSound => {
                             return SettingsSideEffect::PreviewNotifSound;
@@ -2233,6 +2243,7 @@ impl SettingsWindow {
                                     cfg.taskbar_multi_window_click = d.taskbar_multi_window_click;
                                     cfg.middle_click_thumb_close = d.middle_click_thumb_close;
                                     cfg.middle_click_qs_mute = d.middle_click_qs_mute;
+                                    cfg.confirm_end_task = d.confirm_end_task;
                                 }
                                 SettingsTab::StartMenu => {
                                     cfg.show_bar_search = d.show_bar_search;
@@ -2751,7 +2762,11 @@ impl SettingsWindow {
                     if self.visible {
                         self.render_and_present(engine, cfg);
                     }
-                    SettingsSideEffect::ConfigPreview
+                    if preview_notif_sound {
+                        SettingsSideEffect::ConfigPreviewWithNotifSound
+                    } else {
+                        SettingsSideEffect::ConfigPreview
+                    }
             }
         }
     }

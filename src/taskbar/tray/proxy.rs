@@ -414,7 +414,13 @@ pub(super) fn broadcast_taskbar_created_windows(
 }
 
 impl TrayProxy {
-    pub fn start(notify_target: HWND, engine: &RenderEngine, init_rect: RECT, edge: BarEdge) -> Option<Self> {
+    pub fn start(
+        notify_target: HWND,
+        engine: &RenderEngine,
+        init_rect: RECT,
+        edge: BarEdge,
+        initial_visible: bool,
+    ) -> Option<Self> {
         let icons = Arc::new(Mutex::new(Vec::new()));
         let mut init_place = TrayPlacementState::default();
         if init_rect.right > init_rect.left && init_rect.bottom > init_rect.top {
@@ -498,8 +504,7 @@ impl TrayProxy {
                 let _ = engine.dcomp_device.Commit();
             }
 
-            // Allow elevated processes to send WM_COPYDATA across UIPI
-            let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+            configure_proxy_uipi_filters(hwnd);
 
             unsafe extern "system" fn tray_child_def_wndproc(
                 hwnd: HWND,
@@ -694,7 +699,9 @@ impl TrayProxy {
             };
             proxy.sync_taskband_prop();
             proxy.sync_plugin_clip();
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if initial_visible {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
             let _ = proxy.ensure_findwindow_topmost();
             Some(proxy)
         }
@@ -1486,32 +1493,117 @@ impl Drop for TrayProxy {
     }
 }
 
+pub(super) const PROXY_UIPI_ALLOWED_MESSAGES: [u32; 2] = [
+    WM_COPYDATA,
+    WM_TRAY_QUERY_USER_NOTIFICATION_STATE,
+];
+
+/// Allows lower-integrity callers (Medium-IL apps when Batten runs elevated, as well as
+/// Low-IL/AppContainer callers) to deliver tray IPC and read-only notification-state queries
+/// to the `Shell_TrayWnd` proxy across UIPI.
+pub(super) unsafe fn configure_proxy_uipi_filters(hwnd: HWND) {
+    for &msg in &PROXY_UIPI_ALLOWED_MESSAGES {
+        let _ = ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None);
+    }
+}
+
 pub(super) static EXPLORER_FWD_BASE: OnceLock<Instant> = OnceLock::new();
 pub(super) static EXPLORER_FWD_BACKOFF_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+pub(super) static EXPLORER_QUNS_BACKOFF_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn monotonic_ms_now() -> u64 {
     let base = EXPLORER_FWD_BASE.get_or_init(Instant::now);
     base.elapsed().as_millis().min(u64::MAX as u128) as u64
 }
 
-pub(super) fn extend_explorer_forward_backoff_at(now_ms: u64, duration_ms: u64) {
+pub(super) fn extend_atomic_deadline(slot: &AtomicU64, now_ms: u64, duration_ms: u64) {
     let target = now_ms.saturating_add(duration_ms);
-    let mut cur = EXPLORER_FWD_BACKOFF_UNTIL_MS.load(Ordering::Relaxed);
+    let mut cur = slot.load(Ordering::Relaxed);
     while cur < target {
-        match EXPLORER_FWD_BACKOFF_UNTIL_MS.compare_exchange_weak(
-            cur,
-            target,
-            Ordering::Release,
-            Ordering::Relaxed,
-        ) {
+        match slot.compare_exchange_weak(cur, target, Ordering::Release, Ordering::Relaxed) {
             Ok(_) => break,
             Err(actual) => cur = actual,
         }
     }
 }
 
+pub(super) fn deadline_allows_at(slot: &AtomicU64, now_ms: u64) -> bool {
+    now_ms >= slot.load(Ordering::Acquire)
+}
+
+pub(super) fn extend_explorer_forward_backoff_at(now_ms: u64, duration_ms: u64) {
+    extend_atomic_deadline(&EXPLORER_FWD_BACKOFF_UNTIL_MS, now_ms, duration_ms);
+}
+
 pub(super) fn explorer_forward_allowed_at(now_ms: u64) -> bool {
-    now_ms >= EXPLORER_FWD_BACKOFF_UNTIL_MS.load(Ordering::Acquire)
+    deadline_allows_at(&EXPLORER_FWD_BACKOFF_UNTIL_MS, now_ms)
+}
+
+pub(super) fn quns_forward_allowed_at(now_ms: u64) -> bool {
+    deadline_allows_at(&EXPLORER_QUNS_BACKOFF_UNTIL_MS, now_ms)
+}
+
+pub(super) fn resolve_user_notification_state_result(forwarded: Option<usize>) -> isize {
+    match forwarded {
+        Some(state) if state != 0 && state <= u32::MAX as usize => state as isize,
+        _ => QUNS_BUSY.0 as isize,
+    }
+}
+
+pub(super) unsafe fn forward_user_notification_state_to_explorer_with_backoff(
+    exp: HWND,
+    timeout_ms: u32,
+    backoff_ms: u64,
+    backoff_until_ms: &AtomicU64,
+) -> Option<usize> {
+    thread_local! {
+        static QUNS_FORWARDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    struct Guard(&'static std::thread::LocalKey<std::cell::Cell<bool>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.with(|flag| flag.set(false));
+        }
+    }
+    if QUNS_FORWARDING.with(|flag| flag.replace(true)) {
+        return None;
+    }
+    let _guard = Guard(&QUNS_FORWARDING);
+    let now_ms = monotonic_ms_now();
+    if !deadline_allows_at(backoff_until_ms, now_ms) {
+        return None;
+    }
+    let mut res = 0usize;
+    let ok = SendMessageTimeoutW(
+        exp,
+        WM_TRAY_QUERY_USER_NOTIFICATION_STATE,
+        WPARAM(0),
+        LPARAM(0),
+        SMTO_ABORTIFHUNG,
+        timeout_ms,
+        Some(&mut res),
+    )
+    .0 != 0;
+    if !ok {
+        if GetLastError() == ERROR_TIMEOUT {
+            extend_atomic_deadline(backoff_until_ms, monotonic_ms_now(), backoff_ms);
+        }
+        return None;
+    }
+    Some(res)
+}
+
+pub(super) unsafe fn forward_user_notification_state_to_explorer(
+    exp: HWND,
+    timeout_ms: u32,
+    backoff_ms: u64,
+) -> Option<usize> {
+    forward_user_notification_state_to_explorer_with_backoff(
+        exp,
+        timeout_ms,
+        backoff_ms,
+        &EXPLORER_QUNS_BACKOFF_UNTIL_MS,
+    )
 }
 
 /// Suppresses synchronous `WM_COPYDATA` forwarding to Explorer during display topology or DPI transitions
@@ -1630,6 +1722,13 @@ pub(super) unsafe extern "system" fn proxy_wndproc(
             }
         }
         return res;
+    }
+
+    if msg == WM_TRAY_QUERY_USER_NOTIFICATION_STATE {
+        let forwarded = crate::native::find_explorer_shell_tray()
+            .filter(|&exp| exp != hwnd && !exp.0.is_null())
+            .and_then(|exp| forward_user_notification_state_to_explorer(exp, 120, 1500));
+        return LRESULT(resolve_user_notification_state_result(forwarded));
     }
 
     let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)

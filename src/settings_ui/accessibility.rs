@@ -146,10 +146,16 @@ impl SettingsWindow {
                         role = Role::Toggle(cfg.notif_takeover_sound_preset == *p);
                         match p {
                             crate::config::NotifSoundPreset::SoftChime => s.sound_preset_soft_chime.into(),
+                            crate::config::NotifSoundPreset::WaterDrop => s.sound_preset_water_drop.into(),
                             crate::config::NotifSoundPreset::Crystal => s.sound_preset_crystal.into(),
+                            crate::config::NotifSoundPreset::Pebble => s.sound_preset_pebble.into(),
                             crate::config::NotifSoundPreset::Marimba => s.sound_preset_marimba.into(),
                             crate::config::NotifSoundPreset::DoubleBell => s.sound_preset_double_bell.into(),
-                            crate::config::NotifSoundPreset::WaterDrop => s.sound_preset_water_drop.into(),
+                            crate::config::NotifSoundPreset::NatureBirds => s.sound_preset_nature_birds.into(),
+                            crate::config::NotifSoundPreset::AnimalRainforest => s.sound_preset_animal_rainforest.into(),
+                            crate::config::NotifSoundPreset::AnimalSavanna => s.sound_preset_animal_savanna.into(),
+                            crate::config::NotifSoundPreset::AnimalAustralia => s.sound_preset_animal_australia.into(),
+                            crate::config::NotifSoundPreset::AnimalArctic => s.sound_preset_animal_arctic.into(),
                             crate::config::NotifSoundPreset::SystemDefault => s.sound_preset_system_default.into(),
                             crate::config::NotifSoundPreset::Custom => s.sound_preset_custom.into(),
                         }

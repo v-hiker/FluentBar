@@ -48,10 +48,10 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE};
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 
 use crate::config::Config;
@@ -353,11 +353,52 @@ fn checked_row_colors(accent: Rgba, dark: bool, is_pressed: bool, is_hot: bool) 
     (accent.with_alpha(fill_alpha), accent.with_alpha(border_alpha))
 }
 
+const CONFIRM_WIDTH: i32 = 304;
+const CONFIRM_PAD_X: f32 = 16.0;
+const CONFIRM_PAD_TOP: f32 = 14.0;
+const CONFIRM_PAD_BOTTOM: f32 = 14.0;
+const CONFIRM_HEADER_H: f32 = 28.0;
+const CONFIRM_BODY_GAP: f32 = 10.0;
+const CONFIRM_BTN_GAP_Y: f32 = 14.0;
+const CONFIRM_BTN_H: f32 = 32.0;
+const CONFIRM_BTN_GAP_X: f32 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmButton {
+    Confirm,
+    Cancel,
+}
+
+struct ConfirmPromptState {
+    anchor: POINT,
+    align_bottom: bool,
+    target: crate::taskbar::EndTaskTarget,
+    live_count: usize,
+    focused: ConfirmButton,
+    hovered: Option<ConfirmButton>,
+    pressed: Option<ConfirmButton>,
+    confirm_rect: HitRect,
+    cancel_rect: HitRect,
+}
+
+impl ConfirmPromptState {
+    fn hit_test(&self, x: f32, y: f32) -> Option<ConfirmButton> {
+        if self.confirm_rect.contains(x, y) {
+            Some(ConfirmButton::Confirm)
+        } else if self.cancel_rect.contains(x, y) {
+            Some(ConfirmButton::Cancel)
+        } else {
+            None
+        }
+    }
+}
+
 pub struct ModernContextMenu {
     pub host: PopupHost,
     pub sub_host: PopupHost,
     req: Option<ContextMenuRequest>,
     parent_menu: Option<(ContextMenuRequest, f32)>,
+    confirm: Option<ConfirmPromptState>,
     sub_items: Vec<ContextMenuEntry>,
     sub_parent_hit_idx: Option<usize>,
     sub_hits: Vec<(HitRect, usize, bool)>,
@@ -403,6 +444,7 @@ impl ModernContextMenu {
             sub_host,
             req: None,
             parent_menu: None,
+            confirm: None,
             sub_items: Vec::new(),
             sub_parent_hit_idx: None,
             sub_hits: Vec::new(),
@@ -484,6 +526,7 @@ impl ModernContextMenu {
     ) {
         self.close_submenu();
         self.host.begin_show_round();
+        self.confirm = None;
         self.req = Some(req);
         self.parent_menu = None;
         self.hovered = None;
@@ -508,6 +551,7 @@ impl ModernContextMenu {
         let prev_hov = self.hovered;
         let prev_sel = self.selected_idx;
         self.close_submenu();
+        self.confirm = None;
         self.req = Some(req);
         self.parent_menu = None;
         self.scroll_y = prev_scroll;
@@ -584,6 +628,7 @@ impl ModernContextMenu {
     pub fn self_test_finish_hidden(&mut self) {
         self.req = None;
         self.parent_menu = None;
+        self.confirm = None;
         self.self_test_hidden = false;
     }
 
@@ -686,6 +731,10 @@ impl ModernContextMenu {
     }
 
     fn redraw(&mut self, engine: &RenderEngine, cfg: &Config) {
+        if self.confirm.is_some() {
+            self.redraw_confirm(engine, cfg);
+            return;
+        }
         let Some(req) = self.req.as_ref() else {
             return;
         };
@@ -1103,6 +1152,427 @@ impl ModernContextMenu {
         }
     }
 
+    fn build_confirm_body_layout(
+        engine: &RenderEngine,
+        body: &str,
+        content_w: f32,
+        max_body_h: f32,
+    ) -> Option<(IDWriteTextLayout, f32)> {
+        let wide: Vec<u16> = body.encode_utf16().collect();
+        unsafe {
+            let layout = engine
+                .dwrite_factory
+                .CreateTextLayout(&wide, &engine.fonts.body_wrap, content_w.max(1.0), max_body_h.max(1.0))
+                .ok()?;
+            let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+            if let Ok(sign) = engine.dwrite_factory.CreateEllipsisTrimmingSign(&engine.fonts.body_wrap) {
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                };
+                let _ = layout.SetTrimming(&trimming, &sign);
+            }
+            let mut metrics = Default::default();
+            let h = if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.height.ceil().clamp(18.0, max_body_h.max(18.0))
+            } else {
+                36.0
+            };
+            Some((layout, h))
+        }
+    }
+
+    fn render_confirm(&mut self, engine: &RenderEngine, cfg: &Config) {
+        let (anchor, align_bottom, label, live_count) = {
+            let Some(confirm) = self.confirm.as_ref() else {
+                return;
+            };
+            (
+                confirm.anchor,
+                confirm.align_bottom,
+                confirm.target.label.clone(),
+                confirm.live_count,
+            )
+        };
+        let Some(mon) = self.last_mon.clone() else {
+            return;
+        };
+        let (max_w, max_h) = PopupHost::compute_clamped_viewport(i32::MAX, i32::MAX, &mon);
+        let w = CONFIRM_WIDTH.min(max_w).max(220.min(max_w));
+        let content_w = (w as f32 - 2.0 * CONFIRM_PAD_X).max(1.0);
+        let fixed_h = CONFIRM_PAD_TOP
+            + CONFIRM_HEADER_H
+            + CONFIRM_BODY_GAP
+            + CONFIRM_BTN_GAP_Y
+            + CONFIRM_BTN_H
+            + CONFIRM_PAD_BOTTOM;
+        let max_body_h = (max_h as f32 - fixed_h).max(36.0);
+        let lang = crate::i18n::Lang::resolve(cfg.language);
+        let body = crate::i18n::format_end_task_confirm_body(lang, &label, live_count);
+        let body_h = Self::build_confirm_body_layout(engine, &body, content_w, max_body_h)
+            .map_or(36.0, |(_, h)| h);
+        let h = ((fixed_h + body_h).ceil() as i32).min(max_h);
+        self.viewport_w = w;
+        self.viewport_h = h;
+        self.content_h = h as f32;
+        self.max_scroll = 0.0;
+        self.scroll_y = 0.0;
+        self.host
+            .set_size_and_place_menu(w, h, anchor, align_bottom, &mon, cfg);
+        self.redraw_confirm(engine, cfg);
+    }
+
+    fn redraw_confirm(&mut self, engine: &RenderEngine, cfg: &Config) {
+        let Some(confirm) = self.confirm.as_ref() else {
+            return;
+        };
+        let wf = self.viewport_w as f32;
+        let hf = self.viewport_h as f32;
+        let content_w = (wf - 2.0 * CONFIRM_PAD_X).max(1.0);
+        let fixed_h = CONFIRM_PAD_TOP
+            + CONFIRM_HEADER_H
+            + CONFIRM_BODY_GAP
+            + CONFIRM_BTN_GAP_Y
+            + CONFIRM_BTN_H
+            + CONFIRM_PAD_BOTTOM;
+        let max_body_h = (hf - fixed_h).max(18.0);
+        let lang = crate::i18n::Lang::resolve(cfg.language);
+        let s = crate::i18n::strings(lang);
+        let body = crate::i18n::format_end_task_confirm_body(
+            lang,
+            &confirm.target.label,
+            confirm.live_count,
+        );
+        let body_layout = Self::build_confirm_body_layout(engine, &body, content_w, max_body_h);
+        let body_h = body_layout.as_ref().map_or(max_body_h, |(_, h)| *h);
+        let body_y = CONFIRM_PAD_TOP + CONFIRM_HEADER_H + CONFIRM_BODY_GAP;
+        let btn_y = (body_y + body_h + CONFIRM_BTN_GAP_Y)
+            .min((hf - CONFIRM_PAD_BOTTOM - CONFIRM_BTN_H).max(body_y));
+        let left_w = ((content_w - CONFIRM_BTN_GAP_X) * 0.5).floor().max(1.0);
+        let right_w = (content_w - left_w - CONFIRM_BTN_GAP_X).max(1.0);
+        let confirm_rect = HitRect::new(CONFIRM_PAD_X, btn_y, left_w, CONFIRM_BTN_H);
+        let cancel_rect = HitRect::new(
+            CONFIRM_PAD_X + left_w + CONFIRM_BTN_GAP_X,
+            btn_y,
+            right_w,
+            CONFIRM_BTN_H,
+        );
+        let focused = confirm.focused;
+        let hovered = confirm.hovered;
+        let pressed = confirm.pressed;
+        if let Some(c) = self.confirm.as_mut() {
+            c.confirm_rect = confirm_rect;
+            c.cancel_rect = cancel_rect;
+        }
+
+        let pal = self.host.flyout_palette(cfg);
+        let dark = self.host.effective_dark(cfg);
+        self.host.begin_draw();
+        self.host
+            .draw_surface(wf, hf, pal.flyout_tint, &pal, cfg.effective_flyout_material());
+        let dc = &self.host.surface.dc;
+
+        // Warning icon badge
+        fill_round_rect(
+            dc,
+            CONFIRM_PAD_X,
+            CONFIRM_PAD_TOP,
+            28.0,
+            28.0,
+            7.0,
+            pal.danger.with_alpha(if dark { 0.18 } else { 0.12 }),
+        );
+        draw_text(
+            dc,
+            "\u{E7BA}",
+            &engine.fonts.icon_md,
+            CONFIRM_PAD_X,
+            CONFIRM_PAD_TOP,
+            28.0,
+            28.0,
+            pal.danger,
+        );
+        draw_text(
+            dc,
+            s.end_task_confirm_title,
+            &engine.fonts.body_bold_left,
+            CONFIRM_PAD_X + 38.0,
+            CONFIRM_PAD_TOP,
+            (content_w - 38.0).max(1.0),
+            CONFIRM_HEADER_H,
+            pal.text_primary,
+        );
+
+        if let Some((layout, _)) = body_layout.as_ref() {
+            draw_text_layout(dc, layout, CONFIRM_PAD_X, body_y, pal.text_secondary);
+        }
+
+        // Confirm (critical red) button
+        let confirm_hov = hovered == Some(ConfirmButton::Confirm);
+        let confirm_press = pressed == Some(ConfirmButton::Confirm);
+        let red_base = Rgba::new(209, 52, 56, 1.0);
+        let confirm_bg = if confirm_press {
+            Rgba::lerp(red_base, Rgba::new(0, 0, 0, 1.0), 0.16)
+        } else if confirm_hov {
+            Rgba::lerp(red_base, Rgba::new(255, 255, 255, 1.0), 0.10)
+        } else {
+            red_base
+        };
+        fill_round_rect(
+            dc,
+            confirm_rect.x,
+            confirm_rect.y,
+            confirm_rect.w,
+            confirm_rect.h,
+            crate::flyouts::ui::RADIUS_PILL,
+            confirm_bg,
+        );
+        if focused == ConfirmButton::Confirm {
+            stroke_round_rect(
+                dc,
+                confirm_rect.x + 0.75,
+                confirm_rect.y + 0.75,
+                (confirm_rect.w - 1.5).max(1.0),
+                (confirm_rect.h - 1.5).max(1.0),
+                (crate::flyouts::ui::RADIUS_PILL - 0.75).max(0.0),
+                1.5,
+                pal.text_primary.with_alpha(if dark { 0.85 } else { 0.65 }),
+            );
+        }
+        draw_text(
+            dc,
+            s.end_task_confirm_ok,
+            &engine.fonts.body_bold_center,
+            confirm_rect.x,
+            confirm_rect.y,
+            confirm_rect.w,
+            confirm_rect.h,
+            Rgba::new(255, 255, 255, 0.98),
+        );
+
+        // Cancel button (default safe focus)
+        let cancel_hov = hovered == Some(ConfirmButton::Cancel);
+        let cancel_press = pressed == Some(ConfirmButton::Cancel);
+        let cancel_bg = crate::flyouts::ui::card_fill(&pal, dark, cancel_hov, cancel_press);
+        let cancel_focused = focused == ConfirmButton::Cancel;
+        let cancel_border = if cancel_focused {
+            pal.accent.with_alpha(0.85)
+        } else {
+            crate::flyouts::ui::card_border(&pal, dark, cancel_hov)
+        };
+        let cancel_bw = if cancel_focused { 1.5 } else { 1.0 };
+        fill_round_rect(
+            dc,
+            cancel_rect.x,
+            cancel_rect.y,
+            cancel_rect.w,
+            cancel_rect.h,
+            crate::flyouts::ui::RADIUS_PILL,
+            cancel_bg,
+        );
+        stroke_round_rect(
+            dc,
+            cancel_rect.x + cancel_bw * 0.5,
+            cancel_rect.y + cancel_bw * 0.5,
+            (cancel_rect.w - cancel_bw).max(1.0),
+            (cancel_rect.h - cancel_bw).max(1.0),
+            (crate::flyouts::ui::RADIUS_PILL - cancel_bw * 0.5).max(0.0),
+            cancel_bw,
+            cancel_border,
+        );
+        draw_text(
+            dc,
+            s.end_task_confirm_cancel,
+            &engine.fonts.body_center,
+            cancel_rect.x,
+            cancel_rect.y,
+            cancel_rect.w,
+            cancel_rect.h,
+            pal.text_primary,
+        );
+    }
+
+    fn try_begin_end_task_confirm(
+        &mut self,
+        target: crate::taskbar::EndTaskTarget,
+        engine: &RenderEngine,
+        cfg: &Config,
+    ) -> Option<ContextMenuSideEffect> {
+        if !cfg.confirm_end_task {
+            return None;
+        }
+        let live_count = if self.self_test_hidden {
+            target.windows.len()
+        } else {
+            crate::taskbar::count_live_end_task_targets(&target)
+        };
+        if live_count == 0 {
+            return None;
+        }
+        let (anchor, align_bottom) = self
+            .req
+            .as_ref()
+            .map(|r| (r.anchor, r.align_bottom))
+            .or_else(|| self.parent_menu.as_ref().map(|(p, _)| (p.anchor, p.align_bottom)))
+            .unwrap_or((POINT { x: self.host.x, y: self.host.y }, true));
+        self.close_submenu();
+        self.req = None;
+        self.parent_menu = None;
+        self.hits.clear();
+        self.hovered = None;
+        self.pressed = None;
+        self.selected_idx = None;
+        self.confirm = Some(ConfirmPromptState {
+            anchor,
+            align_bottom,
+            target,
+            live_count,
+            focused: ConfirmButton::Cancel,
+            hovered: None,
+            pressed: None,
+            confirm_rect: HitRect::new(0.0, 0.0, 0.0, 0.0),
+            cancel_rect: HitRect::new(0.0, 0.0, 0.0, 0.0),
+        });
+        self.render_confirm(engine, cfg);
+        self.present_after_redraw(engine, cfg);
+        Some(ContextMenuSideEffect::None)
+    }
+
+    fn handle_confirm_event(
+        &mut self,
+        ev: PopupEvent,
+        engine: &RenderEngine,
+        cfg: &Config,
+    ) -> ContextMenuSideEffect {
+        match ev {
+            PopupEvent::KeyDown(vk) if vk == VK_ESCAPE.0 => {
+                self.close_menu();
+                ContextMenuSideEffect::Dismissed
+            }
+            PopupEvent::KeyDown(vk)
+                if vk == VK_LEFT.0
+                    || vk == VK_RIGHT.0
+                    || vk == VK_UP.0
+                    || vk == VK_DOWN.0
+                    || vk == VK_TAB.0 =>
+            {
+                if let Some(c) = self.confirm.as_mut() {
+                    c.focused = match c.focused {
+                        ConfirmButton::Confirm => ConfirmButton::Cancel,
+                        ConfirmButton::Cancel => ConfirmButton::Confirm,
+                    };
+                    c.hovered = None;
+                }
+                self.redraw_confirm(engine, cfg);
+                self.present_after_redraw(engine, cfg);
+                ContextMenuSideEffect::None
+            }
+            PopupEvent::KeyDown(vk) if vk == VK_RETURN.0 || vk == VK_SPACE.0 => {
+                let focused = self.confirm.as_ref().map(|c| c.focused);
+                match focused {
+                    Some(ConfirmButton::Confirm) => {
+                        let target = self.confirm.take().map(|c| c.target);
+                        self.close_menu();
+                        if let Some(t) = target {
+                            ContextMenuSideEffect::Execute(ContextMenuAction::EndAppTask(t))
+                        } else {
+                            ContextMenuSideEffect::Dismissed
+                        }
+                    }
+                    _ => {
+                        self.close_menu();
+                        ContextMenuSideEffect::Dismissed
+                    }
+                }
+            }
+            PopupEvent::Move(x, y) => {
+                let (nh, changed) = {
+                    let Some(c) = self.confirm.as_mut() else {
+                        return ContextMenuSideEffect::None;
+                    };
+                    let nh = c.hit_test(x, y);
+                    let changed = nh != c.hovered;
+                    if changed {
+                        c.hovered = nh;
+                    }
+                    (nh, changed)
+                };
+                self.host
+                    .set_cursor(if nh.is_some() { PopupCursor::Hand } else { PopupCursor::Arrow });
+                if changed {
+                    self.redraw_confirm(engine, cfg);
+                    self.present_after_redraw(engine, cfg);
+                }
+                ContextMenuSideEffect::None
+            }
+            PopupEvent::Down(x, y) => {
+                let changed = {
+                    let Some(c) = self.confirm.as_mut() else {
+                        return ContextMenuSideEffect::None;
+                    };
+                    let np = c.hit_test(x, y);
+                    let changed = np != c.pressed;
+                    if changed {
+                        c.pressed = np;
+                    }
+                    changed
+                };
+                if changed {
+                    self.redraw_confirm(engine, cfg);
+                    self.present_after_redraw(engine, cfg);
+                }
+                ContextMenuSideEffect::None
+            }
+            PopupEvent::Up(x, y) => {
+                let (pressed, hit) = {
+                    let Some(c) = self.confirm.as_mut() else {
+                        return ContextMenuSideEffect::None;
+                    };
+                    let pressed = c.pressed.take();
+                    let hit = c.hit_test(x, y);
+                    (pressed, hit)
+                };
+                if pressed.is_some() && pressed == hit {
+                    match pressed {
+                        Some(ConfirmButton::Confirm) => {
+                            let target = self.confirm.take().map(|c| c.target);
+                            self.close_menu();
+                            if let Some(t) = target {
+                                ContextMenuSideEffect::Execute(ContextMenuAction::EndAppTask(t))
+                            } else {
+                                ContextMenuSideEffect::Dismissed
+                            }
+                        }
+                        Some(ConfirmButton::Cancel) => {
+                            self.close_menu();
+                            ContextMenuSideEffect::Dismissed
+                        }
+                        None => ContextMenuSideEffect::None,
+                    }
+                } else {
+                    if pressed.is_some() {
+                        self.redraw_confirm(engine, cfg);
+                        self.present_after_redraw(engine, cfg);
+                    }
+                    ContextMenuSideEffect::None
+                }
+            }
+            PopupEvent::Leave => {
+                self.host.set_cursor(PopupCursor::Arrow);
+                let changed = self
+                    .confirm
+                    .as_mut()
+                    .is_some_and(|c| c.hovered.take().is_some() || c.pressed.take().is_some());
+                if changed {
+                    self.redraw_confirm(engine, cfg);
+                    self.present_after_redraw(engine, cfg);
+                }
+                ContextMenuSideEffect::None
+            }
+            _ => ContextMenuSideEffect::None,
+        }
+    }
+
     pub fn handle_event(
         &mut self,
         ev: PopupEvent,
@@ -1130,6 +1600,7 @@ impl ModernContextMenu {
                 self.close_menu();
                 ContextMenuSideEffect::Dismissed
             }
+            other if self.confirm.is_some() => self.handle_confirm_event(other, engine, cfg),
             PopupEvent::KeyDown(vk) if vk == VK_ESCAPE.0 => {
                 self.close_menu();
                 ContextMenuSideEffect::Dismissed
@@ -1717,6 +2188,13 @@ impl ModernContextMenu {
             Some(act @ ContextMenuAction::ToggleImeProfile { .. }) => {
                 ContextMenuSideEffect::Execute(act)
             }
+            Some(ContextMenuAction::EndAppTask(target)) => {
+                if let Some(eff) = self.try_begin_end_task_confirm(target.clone(), engine, cfg) {
+                    return eff;
+                }
+                self.close_menu();
+                ContextMenuSideEffect::Execute(ContextMenuAction::EndAppTask(target))
+            }
             Some(act) => {
                 if act.grants_external_foreground() {
                     unsafe {
@@ -1737,6 +2215,7 @@ impl ModernContextMenu {
         self.pressed = None;
         self.req = None;
         self.parent_menu = None;
+        self.confirm = None;
         self.host.hide();
     }
 
@@ -1791,6 +2270,13 @@ impl ModernContextMenu {
                 ContextMenuSideEffect::None
             }
             Some(act @ ContextMenuAction::ToggleImeProfile { .. }) => ContextMenuSideEffect::Execute(act),
+            Some(ContextMenuAction::EndAppTask(target)) => {
+                if let Some(eff) = self.try_begin_end_task_confirm(target.clone(), engine, cfg) {
+                    return eff;
+                }
+                self.close_menu();
+                ContextMenuSideEffect::Execute(ContextMenuAction::EndAppTask(target))
+            }
             Some(act) => {
                 if act.grants_external_foreground() {
                     unsafe {
@@ -1982,6 +2468,88 @@ mod tests {
             ))
         ));
         assert!(menu.req.is_none() && menu.parent_menu.is_none());
+    }
+
+    #[test]
+    fn win_x_run_and_search_items_are_clickable_even_when_menu_scrolls() {
+        let Ok(engine) = RenderEngine::new() else {
+            return;
+        };
+        let cfg = Config::default();
+        unsafe fn noop(_: usize, _: PopupEvent) {}
+        let mut menu = ModernContextMenu::new(&engine, 996, 9960, noop).expect("menu init");
+        let mon = MonitorDesc {
+            handle: 0,
+            bounds: RECT { left: 0, top: 0, right: 550, bottom: 300 },
+            dpi: 96,
+            is_primary: true,
+            device_name: "TEST".into(),
+            refresh_hz: 60,
+        };
+
+        let find_hit_rect = |menu: &ModernContextMenu, target: crate::flyouts::win_x::SystemTool| {
+            (0..menu.hits.len()).find_map(|hi| {
+                match menu.entry_at_hit(hi) {
+                    Some(ContextMenuEntry::Item {
+                        action: ContextMenuAction::OpenSystemTool(tool),
+                        ..
+                    }) if *tool == target => Some(menu.hits[hi].0),
+                    _ => None,
+                }
+            })
+        };
+
+        // 1. Scroll to bottom on a short screen and click Run.
+        menu.self_test_hidden = true;
+        menu.last_mon = Some(mon.clone());
+        menu.req = Some(crate::flyouts::win_x::build_start_context_menu(
+            POINT { x: 16, y: 280 },
+            true,
+            crate::i18n::Lang::EnUs,
+            false,
+        ));
+        menu.render(&engine, &cfg, &mon);
+        for _ in 0..4 {
+            menu.handle_event(PopupEvent::KeyDown(VK_UP.0), &engine, &cfg);
+        }
+        assert!(menu.scroll_y > 0.0);
+        let run_rect = find_hit_rect(&menu, crate::flyouts::win_x::SystemTool::Run)
+            .expect("Run item should appear in visible hits when scrolled");
+        menu.handle_event(PopupEvent::Down(run_rect.x + 2.0, run_rect.y + 2.0), &engine, &cfg);
+        assert!(matches!(
+            menu.handle_event(PopupEvent::Up(run_rect.x + 2.0, run_rect.y + 2.0), &engine, &cfg),
+            ContextMenuSideEffect::Execute(ContextMenuAction::OpenSystemTool(
+                crate::flyouts::win_x::SystemTool::Run
+            ))
+        ));
+        assert!(menu.req.is_none());
+
+        // 2. Reopen in ZhCn with battery tools present, scroll, and click Search.
+        menu.last_mon = Some(mon.clone());
+        menu.req = Some(crate::flyouts::win_x::build_start_context_menu(
+            POINT { x: 16, y: 280 },
+            true,
+            crate::i18n::Lang::ZhCn,
+            true,
+        ));
+        menu.render(&engine, &cfg, &mon);
+        for _ in 0..5 {
+            menu.handle_event(PopupEvent::KeyDown(VK_UP.0), &engine, &cfg);
+        }
+        let search_rect = find_hit_rect(&menu, crate::flyouts::win_x::SystemTool::Search)
+            .expect("Search item should appear in visible hits when scrolled");
+        menu.handle_event(PopupEvent::Down(search_rect.x + 2.0, search_rect.y + 2.0), &engine, &cfg);
+        assert!(matches!(
+            menu.handle_event(
+                PopupEvent::Up(search_rect.x + 2.0, search_rect.y + 2.0),
+                &engine,
+                &cfg,
+            ),
+            ContextMenuSideEffect::Execute(ContextMenuAction::OpenSystemTool(
+                crate::flyouts::win_x::SystemTool::Search
+            ))
+        ));
+        assert!(menu.req.is_none());
     }
 
     #[test]
@@ -2353,5 +2921,207 @@ mod tests {
         assert!(!ContextMenuAction::ToggleDnd.grants_external_foreground());
         assert!(!ContextMenuAction::OpenFluentSettings(SettingsTab::Material).grants_external_foreground());
         assert!(!ContextMenuAction::CloseAppWindows(vec![123]).grants_external_foreground());
+    }
+
+    fn sample_end_task_target(label: &str, count: usize) -> crate::taskbar::EndTaskTarget {
+        crate::taskbar::EndTaskTarget {
+            label: label.to_string(),
+            windows: (0..count)
+                .map(|i| crate::taskbar::EndTaskWindowIdentity {
+                    hwnd: 1000 + i as isize,
+                    pid: 2000 + i as u32,
+                    image: r"c:\test\app.exe".to_string(),
+                    creation_time: 123456 + i as u64,
+                })
+                .collect(),
+        }
+    }
+
+    fn stage_end_task_menu(
+        menu: &mut ModernContextMenu,
+        engine: &RenderEngine,
+        cfg: &Config,
+        mon: &MonitorDesc,
+        target: crate::taskbar::EndTaskTarget,
+    ) -> HitRect {
+        menu.last_mon = Some(mon.clone());
+        menu.req = Some(ContextMenuRequest {
+            anchor: POINT { x: 180, y: 500 },
+            align_bottom: true,
+            items: vec![ContextMenuEntry::Item {
+                label: "结束任务".to_string(),
+                icon: MenuIcon::Glyph("\u{E25B}"),
+                danger: true,
+                checked: false,
+                action: ContextMenuAction::EndAppTask(target),
+            }],
+        });
+        menu.render(engine, cfg, mon);
+        menu.hits[0].0
+    }
+
+    #[test]
+    fn end_task_confirm_defaults_to_cancel_and_dismisses_on_deactivate_escape_or_enter() {
+        let Ok(engine) = RenderEngine::new() else {
+            return;
+        };
+        unsafe fn noop(_: usize, _: PopupEvent) {}
+        let mut menu = ModernContextMenu::new(&engine, 995, 9950, noop).expect("menu init");
+        menu.self_test_hidden = true;
+        let mon = MonitorDesc {
+            handle: 1,
+            bounds: RECT { left: 0, top: 0, right: 1280, bottom: 720 },
+            dpi: 96,
+            is_primary: true,
+            device_name: "DISPLAY1".into(),
+            refresh_hz: 60,
+        };
+        let cfg = Config {
+            language: crate::config::LanguagePref::ZhCn,
+            confirm_end_task: true,
+            ..Config::default()
+        };
+
+        // 1. Clicking End Task enters confirmation card with Cancel focused; Enter cancels.
+        let r = stage_end_task_menu(&mut menu, &engine, &cfg, &mon, sample_end_task_target("奇游电竞加速器", 1));
+        assert!(matches!(menu.handle_event(PopupEvent::Down(r.x + 4.0, r.y + 4.0), &engine, &cfg), ContextMenuSideEffect::None));
+        assert!(matches!(menu.handle_event(PopupEvent::Up(r.x + 4.0, r.y + 4.0), &engine, &cfg), ContextMenuSideEffect::None));
+        let confirm = menu.confirm.as_ref().expect("confirm card should be open");
+        assert_eq!(confirm.focused, ConfirmButton::Cancel);
+        assert!(confirm.pressed.is_none(), "opening Up must not leave button pressed");
+        assert!(matches!(menu.handle_event(PopupEvent::KeyDown(VK_RETURN.0), &engine, &cfg), ContextMenuSideEffect::Dismissed));
+        assert!(menu.confirm.is_none());
+
+        // 2. Deactivate auto-closes confirmation card.
+        let r = stage_end_task_menu(&mut menu, &engine, &cfg, &mon, sample_end_task_target("奇游电竞加速器", 1));
+        menu.handle_event(PopupEvent::Down(r.x + 4.0, r.y + 4.0), &engine, &cfg);
+        menu.handle_event(PopupEvent::Up(r.x + 4.0, r.y + 4.0), &engine, &cfg);
+        assert!(menu.confirm.is_some());
+        assert!(matches!(menu.handle_event(PopupEvent::Deactivate, &engine, &cfg), ContextMenuSideEffect::Dismissed));
+        assert!(menu.confirm.is_none());
+
+        // 3. Escape auto-closes confirmation card.
+        let r = stage_end_task_menu(&mut menu, &engine, &cfg, &mon, sample_end_task_target("奇游电竞加速器", 1));
+        menu.handle_event(PopupEvent::Down(r.x + 4.0, r.y + 4.0), &engine, &cfg);
+        menu.handle_event(PopupEvent::Up(r.x + 4.0, r.y + 4.0), &engine, &cfg);
+        assert!(matches!(menu.handle_event(PopupEvent::KeyDown(VK_ESCAPE.0), &engine, &cfg), ContextMenuSideEffect::Dismissed));
+        assert!(menu.confirm.is_none());
+    }
+
+    #[test]
+    fn end_task_confirm_executes_only_on_explicit_confirm_and_skips_when_disabled() {
+        let Ok(engine) = RenderEngine::new() else {
+            return;
+        };
+        unsafe fn noop(_: usize, _: PopupEvent) {}
+        let mut menu = ModernContextMenu::new(&engine, 994, 9940, noop).expect("menu init");
+        menu.self_test_hidden = true;
+        let mon = MonitorDesc {
+            handle: 1,
+            bounds: RECT { left: 0, top: 0, right: 1280, bottom: 720 },
+            dpi: 96,
+            is_primary: true,
+            device_name: "DISPLAY1".into(),
+            refresh_hz: 60,
+        };
+        let cfg = Config {
+            language: crate::config::LanguagePref::ZhCn,
+            confirm_end_task: true,
+            ..Config::default()
+        };
+
+        // 1. Keyboard toggle focus to Confirm then Enter executes EndAppTask.
+        let r = stage_end_task_menu(&mut menu, &engine, &cfg, &mon, sample_end_task_target("TestApp", 2));
+        menu.handle_event(PopupEvent::Down(r.x + 4.0, r.y + 4.0), &engine, &cfg);
+        menu.handle_event(PopupEvent::Up(r.x + 4.0, r.y + 4.0), &engine, &cfg);
+        menu.handle_event(PopupEvent::KeyDown(VK_TAB.0), &engine, &cfg);
+        assert_eq!(menu.confirm.as_ref().unwrap().focused, ConfirmButton::Confirm);
+        assert!(matches!(
+            menu.handle_event(PopupEvent::KeyDown(VK_RETURN.0), &engine, &cfg),
+            ContextMenuSideEffect::Execute(ContextMenuAction::EndAppTask(t)) if t.windows.len() == 2
+        ));
+        assert!(menu.confirm.is_none());
+
+        // 2. Up without prior Down inside confirm button must NOT execute.
+        let r = stage_end_task_menu(&mut menu, &engine, &cfg, &mon, sample_end_task_target("TestApp", 1));
+        menu.handle_event(PopupEvent::Down(r.x + 4.0, r.y + 4.0), &engine, &cfg);
+        menu.handle_event(PopupEvent::Up(r.x + 4.0, r.y + 4.0), &engine, &cfg);
+        let confirm_rect = menu.confirm.as_ref().unwrap().confirm_rect;
+        assert!(matches!(
+            menu.handle_event(
+                PopupEvent::Up(confirm_rect.x + 4.0, confirm_rect.y + 4.0),
+                &engine,
+                &cfg,
+            ),
+            ContextMenuSideEffect::None
+        ));
+        assert!(menu.confirm.is_some());
+
+        // 3. Explicit Down + Up inside confirm button executes EndAppTask.
+        menu.handle_event(PopupEvent::Down(confirm_rect.x + 4.0, confirm_rect.y + 4.0), &engine, &cfg);
+        assert!(matches!(
+            menu.handle_event(
+                PopupEvent::Up(confirm_rect.x + 4.0, confirm_rect.y + 4.0),
+                &engine,
+                &cfg,
+            ),
+            ContextMenuSideEffect::Execute(ContextMenuAction::EndAppTask(t)) if t.label == "TestApp"
+        ));
+        assert!(menu.confirm.is_none());
+
+        // 4. confirm_end_task = false skips confirmation and executes immediately.
+        let no_prompt_cfg = Config {
+            confirm_end_task: false,
+            ..cfg
+        };
+        let r = stage_end_task_menu(&mut menu, &engine, &no_prompt_cfg, &mon, sample_end_task_target("FastKill", 1));
+        menu.handle_event(PopupEvent::Down(r.x + 4.0, r.y + 4.0), &engine, &no_prompt_cfg);
+        assert!(matches!(
+            menu.handle_event(PopupEvent::Up(r.x + 4.0, r.y + 4.0), &engine, &no_prompt_cfg),
+            ContextMenuSideEffect::Execute(ContextMenuAction::EndAppTask(t)) if t.label == "FastKill"
+        ));
+        assert!(menu.confirm.is_none());
+    }
+
+    #[test]
+    fn end_task_confirm_layout_is_valid_in_zh_and_en_for_long_names() {
+        let Ok(engine) = RenderEngine::new() else {
+            return;
+        };
+        unsafe fn noop(_: usize, _: PopupEvent) {}
+        let mut menu = ModernContextMenu::new(&engine, 993, 9930, noop).expect("menu init");
+        menu.self_test_hidden = true;
+        let mon = MonitorDesc {
+            handle: 1,
+            bounds: RECT { left: 0, top: 0, right: 640, bottom: 360 },
+            dpi: 96,
+            is_primary: true,
+            device_name: "DISPLAY1".into(),
+            refresh_hz: 60,
+        };
+        for lang in [crate::config::LanguagePref::ZhCn, crate::config::LanguagePref::EnUs] {
+            for (name, count) in [
+                ("奇游电竞加速器", 1),
+                ("A Very Long Application Name That Should Wrap Gracefully Without Overflowing Controls", 5),
+            ] {
+                let cfg = Config {
+                    language: lang,
+                    confirm_end_task: true,
+                    ..Config::default()
+                };
+                let r = stage_end_task_menu(&mut menu, &engine, &cfg, &mon, sample_end_task_target(name, count));
+                menu.handle_event(PopupEvent::Down(r.x + 4.0, r.y + 4.0), &engine, &cfg);
+                menu.handle_event(PopupEvent::Up(r.x + 4.0, r.y + 4.0), &engine, &cfg);
+                let c = menu.confirm.as_ref().expect("confirm visible");
+                let wf = menu.viewport_w as f32;
+                let hf = menu.viewport_h as f32;
+                assert!(c.confirm_rect.x >= 0.0 && c.confirm_rect.y >= 0.0);
+                assert!(c.cancel_rect.x + c.cancel_rect.w <= wf + 0.5);
+                assert!(c.confirm_rect.y + c.confirm_rect.h <= hf + 0.5);
+                assert!(c.cancel_rect.y + c.cancel_rect.h <= hf + 0.5);
+                assert!(c.confirm_rect.x + c.confirm_rect.w <= c.cancel_rect.x);
+                menu.close_menu();
+            }
+        }
     }
 }

@@ -172,6 +172,8 @@ const DEVICE_RECOVERY_RETRY_MS: u32 = 600;
 const DEFERRED_REBUILD_COALESCE_TIMER_ID: usize = 13;
 const DEFERRED_REBUILD_COALESCE_MS: u32 = 70;
 const DEFERRED_REBUILD_MAX_COALESCE_MS: u64 = 220;
+const TAKEOVER_READY_TIMER_ID: usize = 14;
+const TAKEOVER_READY_POLL_MS: u32 = 250;
 const APP_SWITCH_SETTLE_TIME: Duration = Duration::from_millis(450);
 const DBT_DEVNODES_CHANGED: usize = 0x0007;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -256,6 +258,13 @@ unsafe extern "system" fn fs_state_win_event_proc(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeoverAttempt {
+    Committed,
+    Deferred,
+    Failed,
+}
+
 #[derive(Debug, Clone)]
 pub enum BarCommand {
     RunTsfRightClick(TsfRightClickRequest),
@@ -307,6 +316,7 @@ pub enum BarCommand {
     ExplorerRestarted,
     SystemResumed,
     FullscreenHookStateChanged(bool),
+    DeferredTakeoverCompleted(bool),
     ImWindowFlashed {
         hwnd: isize,
         exe_name: String,
@@ -773,6 +783,8 @@ pub struct TaskbarManager {
     last_app_switch_at: Option<Instant>,
     last_clock_second_key: (u16, u16, u16, u16, u16, u16),
     last_im_flash_at: HashMap<isize, Instant>,
+    pending_native_takeover_since: Option<Instant>,
+    pending_takeover_for_explorer_restart: bool,
     cfg: Config,
 }
 
@@ -833,6 +845,7 @@ impl Drop for TaskbarManager {
         }
         if !self.main_hwnd.0.is_null() {
             unsafe {
+                let _ = KillTimer(self.main_hwnd, TAKEOVER_READY_TIMER_ID);
                 let _ = DeregisterShellHookWindow(self.main_hwnd);
                 let _ = DestroyWindow(self.main_hwnd);
             }

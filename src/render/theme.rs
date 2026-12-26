@@ -68,6 +68,11 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
+    #[inline]
+    pub fn is_dark(&self) -> bool {
+        self.text_primary.r > 0.5
+    }
+
     pub fn from_config(cfg: &Config) -> Self {
         Self::with_glass_options(
             cfg.is_dark(),

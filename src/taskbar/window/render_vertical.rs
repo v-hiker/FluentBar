@@ -553,14 +553,33 @@ impl TaskbarManager {
                         plate_style,
                         bar.control_anim.plate_level(BarControlKind::ImeMode),
                     );
-                    let ime_txt = if !ime.mode_text.is_empty() {
-                        ime.mode_text.as_str()
-                    } else if ime.is_chinese_mode {
-                        s.ime_zh
+                    if let Some(bmp) = ime
+                        .mode_icon
+                        .as_ref()
+                        .and_then(|ic| bar.ime_icons.get_mode_icon(dc, ic, bar_ink.dark_backdrop))
+                    {
+                        let mx = ir.x + (ir.w - 16.0) * 0.5;
+                        let my = ir.y + (ir.h - 16.0) * 0.5;
+                        draw_bitmap(
+                            dc,
+                            &bmp,
+                            D2D_RECT_F {
+                                left: mx,
+                                top: my,
+                                right: mx + 16.0,
+                                bottom: my + 16.0,
+                            },
+                        );
                     } else {
-                        s.ime_en
-                    };
-                    bar.surface.fast_draw_text(ime_txt, &engine.fonts.clock_date, ir.x, ir.y, ir.w, ir.h, bar_ink.text_primary);
+                        let ime_txt = if !ime.mode_text.is_empty() {
+                            ime.mode_text.as_str()
+                        } else if ime.is_chinese_mode {
+                            s.ime_zh
+                        } else {
+                            s.ime_en
+                        };
+                        bar.surface.fast_draw_text(ime_txt, &engine.fonts.clock_date, ir.x, ir.y, ir.w, ir.h, bar_ink.text_primary);
+                    }
                 } else {
                     bar.ime_brand_rect = ir;
                     bar.ime_mode_rect = HitRect::new(0.0, 0.0, 0.0, 0.0);

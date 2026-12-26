@@ -629,12 +629,35 @@ pub enum NotifBannerMaterial {
 pub enum NotifSoundPreset {
     #[default]
     SoftChime,
+    WaterDrop,
     Crystal,
+    Pebble,
     Marimba,
     DoubleBell,
-    WaterDrop,
+    NatureBirds,
+    AnimalRainforest,
+    AnimalSavanna,
+    AnimalAustralia,
+    AnimalArctic,
     SystemDefault,
     Custom,
+}
+
+impl NotifSoundPreset {
+    #[allow(dead_code)]
+    pub const ALL_BUILT_IN: &'static [Self] = &[
+        Self::SoftChime,
+        Self::WaterDrop,
+        Self::Crystal,
+        Self::Pebble,
+        Self::Marimba,
+        Self::DoubleBell,
+        Self::NatureBirds,
+        Self::AnimalRainforest,
+        Self::AnimalSavanna,
+        Self::AnimalAustralia,
+        Self::AnimalArctic,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -887,6 +910,8 @@ pub struct Config {
     pub middle_click_qs_mute: bool,
     #[serde(default = "default_true")]
     pub scroll_volume_enabled: bool,
+    #[serde(default = "default_true")]
+    pub confirm_end_task: bool,
     pub tray_outer_gap: f32,
     pub tray_inner_gap: f32,
     pub tray_overflow_layout: TrayOverflowLayout,
@@ -1122,6 +1147,7 @@ impl Default for Config {
             middle_click_thumb_close: true,
             middle_click_qs_mute: true,
             scroll_volume_enabled: true,
+            confirm_end_task: true,
             tray_outer_gap: 4.0,
             tray_inner_gap: 6.0,
             tray_overflow_layout: TrayOverflowLayout::FixedColumns,
@@ -1780,6 +1806,7 @@ impl Config {
             && self.middle_click_thumb_close == other.middle_click_thumb_close
             && self.middle_click_qs_mute == other.middle_click_qs_mute
             && self.scroll_volume_enabled == other.scroll_volume_enabled
+            && self.confirm_end_task == other.confirm_end_task
             && self.fullscreen_avoidance == other.fullscreen_avoidance
             && self.auto_hide == other.auto_hide
             && self.auto_hide_mode == other.auto_hide_mode
@@ -2361,15 +2388,21 @@ mod tests {
         assert_eq!(def.taskbar_middle_click, MiddleClickAction::LaunchNew);
         assert!(def.middle_click_thumb_close);
         assert!(def.middle_click_qs_mute);
+        assert!(def.confirm_end_task);
 
         let parsed = assert_modified_roundtrip(&def, |c| {
             c.taskbar_middle_click = MiddleClickAction::MinimizeOrRestore;
             c.middle_click_thumb_close = false;
             c.middle_click_qs_mute = false;
+            c.confirm_end_task = false;
         });
         assert_eq!(parsed.taskbar_middle_click, MiddleClickAction::MinimizeOrRestore);
         assert!(!parsed.middle_click_thumb_close);
         assert!(!parsed.middle_click_qs_mute);
+        assert!(!parsed.confirm_end_task);
+
+        let legacy: Config = toml::from_str("").expect("deserialize legacy config");
+        assert!(legacy.confirm_end_task);
     }
 
     #[test]
@@ -2701,5 +2734,33 @@ mod tests {
         });
         assert_eq!(parsed.notif_takeover_sound_preset, NotifSoundPreset::Custom);
         assert_eq!(parsed.notif_takeover_custom_sound_path, r"C:\Sounds\chime.wav");
+
+        for preset in [
+            NotifSoundPreset::Pebble,
+            NotifSoundPreset::NatureBirds,
+            NotifSoundPreset::AnimalRainforest,
+            NotifSoundPreset::AnimalSavanna,
+            NotifSoundPreset::AnimalAustralia,
+            NotifSoundPreset::AnimalArctic,
+        ] {
+            let rt = assert_modified_roundtrip(&def, |c| {
+                c.notif_takeover_sound_preset = preset;
+            });
+            assert_eq!(rt.notif_takeover_sound_preset, preset);
+        }
+
+        for (raw, expected) in [
+            ("soft_chime", NotifSoundPreset::SoftChime),
+            ("water_drop", NotifSoundPreset::WaterDrop),
+            ("crystal", NotifSoundPreset::Crystal),
+            ("marimba", NotifSoundPreset::Marimba),
+            ("double_bell", NotifSoundPreset::DoubleBell),
+            ("system_default", NotifSoundPreset::SystemDefault),
+            ("custom", NotifSoundPreset::Custom),
+        ] {
+            let toml_str = format!("notif_takeover_sound_preset = \"{raw}\"");
+            let loaded: Config = toml::from_str(&toml_str).expect("legacy preset should parse");
+            assert_eq!(loaded.notif_takeover_sound_preset, expected);
+        }
     }
 }

@@ -1866,7 +1866,10 @@ impl TaskbarManager {
         if self.is_animating {
             return;
         }
-        if !self.cfg.hide_native_taskbar && crate::native::has_active_native_takeover_state() {
+        if !self.cfg.hide_native_taskbar
+            && !self.is_native_takeover_pending()
+            && crate::native::has_active_native_takeover_state()
+        {
             let _ = crate::native::restore_native_taskbar_if_taken_over();
         }
         let screenshot_active = if self.bars_active() {
@@ -1885,7 +1888,7 @@ impl TaskbarManager {
         if self.expire_stale_tray_blinks() {
             need_render = true;
         }
-        if self.cfg.hide_native_taskbar {
+        if self.cfg.hide_native_taskbar && !self.is_native_takeover_pending() {
             enforce_native_taskbar_hidden();
             if !screenshot_active {
                 if let Some(proxy) = &self.tray_proxy {

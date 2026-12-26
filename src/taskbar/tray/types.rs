@@ -3,6 +3,8 @@ use super::*;
 pub(super) const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_APP_OVERFLOW_ACTION: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 21;
 pub(super) const TASKBAND_HWND_PROP: &str = "TaskbandHWND";
+/// Undocumented `Shell_TrayWnd` query sent by `shell32!SHQueryUserNotificationState`.
+pub(super) const WM_TRAY_QUERY_USER_NOTIFICATION_STATE: u32 = 0x04EF;
 
 pub(super) fn choose_taskband_prop_hwnd(
     explorer_taskband: Option<isize>,

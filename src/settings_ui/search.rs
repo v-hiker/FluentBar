@@ -164,6 +164,16 @@ pub(super) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         scroll_bottom: true,
     },
     SettingsSearchEntry {
+        tab: SettingsTab::Interaction,
+        icon: "\u{E25B}",
+        title_zh: "结束任务确认提示",
+        title_en: "End Task Confirmation Prompt",
+        desc_zh: "设置右键点击「结束任务」强制终止进程前是否弹出确认提示",
+        desc_en: "Choose whether right-clicking End task asks for confirmation before terminating processes",
+        keywords: "end task kill terminate process confirm prompt dialog right click 结束任务 强制结束 进程 确认 提示 弹窗 右键",
+        scroll_bottom: true,
+    },
+    SettingsSearchEntry {
         tab: SettingsTab::StartMenu,
         icon: "\u{E71D}",
         title_zh: "开始菜单排版、最近使用、固定网格与底栏入口",
@@ -240,7 +250,7 @@ pub(super) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         title_en: "Takeover Interception, Sound Presets, DND & Notification Center",
         desc_zh: "配置系统弹窗接管、专注助手/高DPI隐藏、全屏副屏避让、内置提示音与自定义 WAV、勿扰、角标及历史条数",
         desc_en: "Configure toast takeover, Focus Assist / high-DPI hide, fullscreen redirect, sound presets or custom WAV, DND, badge & history",
-        keywords: "notification takeover dnd center badge width group image history sound chime wav custom preset fullscreen redirect other screen hdr 通知 接管 拦截 专注助手 勿扰 角标 提示音 音效 自定义 试听 全屏 副屏 避让 面板 宽度 分组 历史",
+        keywords: "notification takeover dnd center badge width group image history sound chime wav custom preset fullscreen redirect other screen hdr miui animal nature bird droplet pebble rainforest savanna australia arctic 通知 接管 拦截 专注助手 勿扰 角标 提示音 音效 自定义 试听 全屏 副屏 避让 面板 宽度 分组 历史 动物 自然 宿鸟流萤 水滴 卵石 雨林 草原 澳洲 极地 树蛙 白鲸 笑翠鸟",
         scroll_bottom: true,
     },
     SettingsSearchEntry {

@@ -48,7 +48,9 @@ pub fn trigger_native_task_view() {
 }
 
 pub fn trigger_show_desktop() {
-    send_key_combo(&[VK_LWIN, VK_D]);
+    if !shell_toggle_desktop() {
+        send_key_combo(&[VK_LWIN, VK_D]);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

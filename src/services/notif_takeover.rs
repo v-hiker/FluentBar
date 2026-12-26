@@ -10,9 +10,6 @@ use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, RPC_E_CH
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::Media::Audio::{
-    PlaySoundW, SND_ALIAS, SND_ASYNC, SND_FILENAME, SND_MEMORY, SND_NODEFAULT,
-};
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
 };
@@ -29,7 +26,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_SKIPOWNPROCESS,
 };
 
-use crate::config::{NotifSoundPreset, NotifTakeoverMode};
+use crate::config::NotifTakeoverMode;
+pub use crate::services::notif_sound::{
+    is_valid_wav_file, last_played_variant_info, play_notif_sound,
+};
 
 /// WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED
 /// Profile values on Windows 10/11: 0 = Off, 1 = PriorityOnly, 2 = AlarmsOnly.
@@ -902,215 +902,11 @@ pub fn emergency_restore_notif_takeover() {
     set_active_engine(ActiveSuppressionEngine::None);
 }
 
-const WAV_SAMPLE_RATE: u32 = 44_100;
-
-fn encode_pcm16_mono_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
-    let data_bytes = (samples.len() * 2) as u32;
-    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-    wav.extend_from_slice(b"WAVE");
-    wav.extend_from_slice(b"fmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&sample_rate.to_le_bytes());
-    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&data_bytes.to_le_bytes());
-    for &pcm in samples {
-        wav.extend_from_slice(&pcm.to_le_bytes());
-    }
-    wav
-}
-
-fn synth_wav(duration_ms: usize, mut sample_fn: impl FnMut(f32) -> f32) -> Vec<u8> {
-    let count = (WAV_SAMPLE_RATE as usize * duration_ms) / 1000;
-    let mut samples = Vec::with_capacity(count);
-    for i in 0..count {
-        let t = i as f32 / WAV_SAMPLE_RATE as f32;
-        let s = sample_fn(t).clamp(-1.0, 1.0);
-        samples.push((s * i16::MAX as f32).round() as i16);
-    }
-    encode_pcm16_mono_wav(WAV_SAMPLE_RATE, &samples)
-}
-
-fn build_subtle_chime_wav() -> Vec<u8> {
-    let two_pi = std::f32::consts::TAU;
-    synth_wav(185, |t| {
-        let note1_env = (t / 0.010).min(1.0) * (-t * 22.0).exp();
-        let note1 = (two_pi * 1046.5 * t).sin() * note1_env * 0.55;
-        let t2 = (t - 0.055).max(0.0);
-        let note2_env = if t >= 0.055 {
-            (t2 / 0.010).min(1.0) * (-t2 * 24.0).exp()
-        } else {
-            0.0
-        };
-        let note2 = (two_pi * 1567.98 * t2).sin() * note2_env * 0.48;
-        (note1 + note2) * 0.22
-    })
-}
-
-fn build_crystal_wav() -> Vec<u8> {
-    let two_pi = std::f32::consts::TAU;
-    synth_wav(240, |t| {
-        let env1 = (t / 0.004).min(1.0) * (-t * 16.0).exp();
-        let p1 = ((two_pi * 1318.51 * t).sin() + 0.22 * (two_pi * 2637.02 * t).sin()) * env1;
-        let t2 = (t - 0.048).max(0.0);
-        let env2 = if t >= 0.048 {
-            (t2 / 0.004).min(1.0) * (-t2 * 18.0).exp()
-        } else {
-            0.0
-        };
-        let p2 = (two_pi * 1975.53 * t2).sin() * env2 * 0.65;
-        (p1 + p2) * 0.19
-    })
-}
-
-fn build_marimba_wav() -> Vec<u8> {
-    let two_pi = std::f32::consts::TAU;
-    synth_wav(220, |t| {
-        let e1 = (t / 0.005).min(1.0) * (-t * 28.0).exp();
-        let n1 = ((two_pi * 698.46 * t).sin()
-            + 0.18 * (two_pi * 2793.83 * t).sin() * (-t * 95.0).exp())
-            * e1;
-        let t2 = (t - 0.070).max(0.0);
-        let e2 = if t >= 0.070 {
-            (t2 / 0.005).min(1.0) * (-t2 * 26.0).exp()
-        } else {
-            0.0
-        };
-        let n2 = ((two_pi * 1046.50 * t2).sin()
-            + 0.16 * (two_pi * 4186.0 * t2).sin() * (-t2 * 95.0).exp())
-            * e2
-            * 0.85;
-        (n1 + n2) * 0.24
-    })
-}
-
-fn build_double_bell_wav() -> Vec<u8> {
-    let two_pi = std::f32::consts::TAU;
-    synth_wav(220, |t| {
-        let e1 = (t / 0.006).min(1.0) * (-t * 24.0).exp();
-        let b1 = ((two_pi * 783.99 * t).sin() + 0.30 * (two_pi * 1567.98 * t).sin()) * e1 * 0.72;
-        let t2 = (t - 0.072).max(0.0);
-        let e2 = if t >= 0.072 {
-            (t2 / 0.006).min(1.0) * (-t2 * 22.0).exp()
-        } else {
-            0.0
-        };
-        let b2 = ((two_pi * 1174.66 * t2).sin() + 0.25 * (two_pi * 2349.32 * t2).sin()) * e2 * 0.82;
-        (b1 + b2) * 0.19
-    })
-}
-
-fn build_water_drop_wav() -> Vec<u8> {
-    let two_pi = std::f32::consts::TAU;
-    synth_wav(145, |t| {
-        let dur = 0.125f32;
-        let u = (t / dur).clamp(0.0, 1.0);
-        let win = if t <= dur {
-            (std::f32::consts::PI * u).sin().powf(0.85)
-        } else {
-            0.0
-        };
-        let phase = two_pi * (560.0 * t + 360.0 * (u * u) * dur);
-        phase.sin() * win * 0.24
-    })
-}
-
-fn preset_wav_bytes(preset: NotifSoundPreset) -> &'static [u8] {
-    static SOFT_CHIME: OnceLock<Vec<u8>> = OnceLock::new();
-    static CRYSTAL: OnceLock<Vec<u8>> = OnceLock::new();
-    static MARIMBA: OnceLock<Vec<u8>> = OnceLock::new();
-    static DOUBLE_BELL: OnceLock<Vec<u8>> = OnceLock::new();
-    static WATER_DROP: OnceLock<Vec<u8>> = OnceLock::new();
-    match preset {
-        NotifSoundPreset::Crystal => CRYSTAL.get_or_init(build_crystal_wav),
-        NotifSoundPreset::Marimba => MARIMBA.get_or_init(build_marimba_wav),
-        NotifSoundPreset::DoubleBell => DOUBLE_BELL.get_or_init(build_double_bell_wav),
-        NotifSoundPreset::WaterDrop => WATER_DROP.get_or_init(build_water_drop_wav),
-        NotifSoundPreset::SoftChime | NotifSoundPreset::SystemDefault | NotifSoundPreset::Custom => {
-            SOFT_CHIME.get_or_init(build_subtle_chime_wav)
-        }
-    }
-}
-
-/// Validates that `path` points to a readable RIFF/WAVE file within a reasonable sound-effect size limit.
-pub fn is_valid_wav_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() || !(44..=16 * 1024 * 1024).contains(&meta.len()) {
-        return false;
-    }
-    let Ok(mut f) = fs::File::open(path) else {
-        return false;
-    };
-    let mut hdr = [0u8; 12];
-    use std::io::Read;
-    f.read_exact(&mut hdr).is_ok() && &hdr[0..4] == b"RIFF" && &hdr[8..12] == b"WAVE"
-}
-
-fn play_wav_memory(wav: &[u8]) {
-    unsafe {
-        let _ = PlaySoundW(
-            PCWSTR(wav.as_ptr() as *const u16),
-            None,
-            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-        );
-    }
-}
-
-/// Plays the configured notification takeover sound (built-in synthesized preset, Windows default, or custom `.wav`).
-pub fn play_notif_sound(preset: NotifSoundPreset, custom_path: &str) {
-    match preset {
-        NotifSoundPreset::SystemDefault => {
-            let ok = unsafe {
-                PlaySoundW(
-                    windows::core::w!("Notification.Default"),
-                    None,
-                    SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
-                )
-                .as_bool()
-            };
-            if !ok {
-                play_wav_memory(preset_wav_bytes(NotifSoundPreset::SoftChime));
-            }
-        }
-        NotifSoundPreset::Custom => {
-            let trimmed = custom_path.trim();
-            if !trimmed.is_empty() && is_valid_wav_file(Path::new(trimmed)) {
-                let wide = crate::native::to_wide(trimmed);
-                let ok = unsafe {
-                    PlaySoundW(
-                        PCWSTR(wide.as_ptr()),
-                        None,
-                        SND_FILENAME | SND_ASYNC | SND_NODEFAULT,
-                    )
-                    .as_bool()
-                };
-                if ok {
-                    return;
-                }
-            }
-            play_wav_memory(preset_wav_bytes(NotifSoundPreset::SoftChime));
-        }
-        other => play_wav_memory(preset_wav_bytes(other)),
-    }
-}
-
-/// Plays a short, non-blocking synthesized notification chime when Focus Assist silences OS toast sound.
-#[allow(dead_code)]
-pub fn play_subtle_notif_chime() {
-    play_notif_sound(NotifSoundPreset::SoftChime, "");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::NotifSoundPreset;
+    use crate::services::notif_sound::{build_subtle_chime_wav, preset_wav_bytes};
 
     #[test]
     fn restore_marker_roundtrip_and_cleanup_work() {
@@ -1297,13 +1093,7 @@ mod tests {
 
     #[test]
     fn subtle_chime_and_all_presets_have_valid_riff_headers_and_wav_validation() {
-        for preset in [
-            NotifSoundPreset::SoftChime,
-            NotifSoundPreset::Crystal,
-            NotifSoundPreset::Marimba,
-            NotifSoundPreset::DoubleBell,
-            NotifSoundPreset::WaterDrop,
-        ] {
+        for &preset in NotifSoundPreset::ALL_BUILT_IN {
             let wav = preset_wav_bytes(preset);
             assert!(wav.len() > 44, "preset {preset:?} too short");
             assert_eq!(&wav[0..4], b"RIFF");

@@ -259,6 +259,40 @@ impl SettingsWindow {
                     cfg.middle_click_qs_mute,
                     SettingAct::ToggleMiddleClickQsMute,
                 );
+                *y += 8.0;
+                draw_text(
+                    dc,
+                    if lang == Lang::ZhCn { "鼠标右键" } else { "Right-Click" },
+                    &engine.fonts.body_bold_left,
+                    x,
+                    *y + 2.0,
+                    w,
+                    22.0,
+                    fc.ink_primary,
+                );
+                *y += 28.0;
+                Self::draw_card_toggle(
+                    hits,
+                    clip,
+                    engine,
+                    dc,
+                    pal,
+                    fc,
+                    hovered,
+                    pressed,
+                    x,
+                    y,
+                    w,
+                    "\u{E25B}",
+                    if lang == Lang::ZhCn { "结束任务前弹出确认提示" } else { "Confirm before ending task" },
+                    if lang == Lang::ZhCn {
+                        "右键点击「结束任务」强制终止进程前显示确认提示；关闭后将直接结束进程"
+                    } else {
+                        "Show a confirmation prompt before force-terminating processes via \"End task\"; turn off to end immediately"
+                    },
+                    cfg.confirm_end_task,
+                    SettingAct::ToggleConfirmEndTask,
+                );
     }
 
     #[allow(clippy::too_many_arguments, unused_variables)]

@@ -1113,34 +1113,37 @@ pub(crate) fn compute_toggled_ime_conversion_mode(open: bool, conv: usize) -> (b
     (need_open, next_conv)
 }
 
-pub(super) unsafe fn send_shift_tap_fallback() {
-    let inputs = [
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_SHIFT,
-                    wScan: 0,
-                    dwFlags: KEYBD_EVENT_FLAGS(0),
-                    time: 0,
-                    dwExtraInfo: crate::native::BATTEN_INJECT_EXTRA_INFO,
-                },
+pub(super) unsafe fn send_shift_tap_fallback(is_stopped: impl Fn() -> bool) {
+    let mapped = MapVirtualKeyW(VK_LSHIFT.0 as u32, MAPVK_VK_TO_VSC) as u16;
+    let scan = if mapped != 0 { mapped } else { 0x2A };
+    let key_down = [INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_LSHIFT,
+                wScan: scan,
+                dwFlags: KEYBD_EVENT_FLAGS(0),
+                time: 0,
+                dwExtraInfo: crate::native::BATTEN_INJECT_EXTRA_INFO,
             },
         },
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_SHIFT,
-                    wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: crate::native::BATTEN_INJECT_EXTRA_INFO,
-                },
+    }];
+    let key_up = [INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_LSHIFT,
+                wScan: scan,
+                dwFlags: KEYEVENTF_KEYUP,
+                time: 0,
+                dwExtraInfo: crate::native::BATTEN_INJECT_EXTRA_INFO,
             },
         },
-    ];
-    SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }];
+    SendInput(&key_down, std::mem::size_of::<INPUT>() as i32);
+    pump_sta_messages_for(Duration::from_millis(10), &is_stopped);
+    // Always emit key-up even if shutdown was requested mid-tap so LShift never stays stuck down.
+    SendInput(&key_up, std::mem::size_of::<INPUT>() as i32);
 }
 
 pub(super) fn try_toggle_ime_via_imm_control(
@@ -1297,9 +1300,9 @@ pub fn toggle_chinese_english_mode_for(fallback_fg_hwnd: Option<HWND>) {
     if try_toggle_ime_via_imm_control(fallback_fg_hwnd, || false) {
         return;
     }
-    // Fallback tap Shift (most Chinese TSF IMEs toggle Zh/En on Shift tap)
+    // Fallback tap Left Shift (most Chinese TSF IMEs toggle Zh/En on Shift tap)
     unsafe {
-        send_shift_tap_fallback();
+        send_shift_tap_fallback(|| false);
     }
 }
 

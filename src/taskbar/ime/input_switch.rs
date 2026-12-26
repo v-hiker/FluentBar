@@ -189,6 +189,7 @@ pub(crate) struct InputSwitchModeSnapshot {
     pub hidden: bool,
     pub glyph: String,
     pub has_icon: bool,
+    pub icon: Option<ImeModeIcon>,
 }
 
 pub(super) static IME_LAST_SWITCH_SNAPSHOT: Mutex<Option<InputSwitchSnapshot>> = Mutex::new(None);
@@ -540,16 +541,42 @@ impl InputSwitchClient {
             let tooltip = take_co_task_pwstr(d.tooltip);
             let glyph = take_co_task_pwstr(d.icon_glyph);
             let has_icon = !d.hicon.0.is_null();
-            if has_icon {
+            let icon = if has_icon {
+                let extracted = extract_hicon_premul_bgra(d.hicon).map(|(w, h, bgra)| {
+                    let hash = hash_bytes_fnv1a(&bgra);
+                    ImeModeIcon {
+                        w,
+                        h,
+                        hash,
+                        text_color_icon: false,
+                        bgra,
+                    }
+                });
                 let _ = DestroyIcon(d.hicon);
-            }
+                extracted
+            } else {
+                None
+            };
             Some(InputSwitchModeSnapshot {
                 tooltip,
                 disabled: d.disabled.as_bool(),
                 hidden: d.hidden.as_bool(),
                 glyph,
                 has_icon,
+                icon,
             })
+        }
+    }
+
+    pub(super) fn click_ime_mode_item(&self, click_type: i32, pt: POINT, rect: &RECT) -> HRESULT {
+        unsafe {
+            if self.is_sv2 {
+                let vtbl = &*(*(self.raw.as_ptr() as *const *const IInputSwitchControlVtblSv2));
+                (vtbl.click_ime_mode_item)(self.raw.as_ptr(), click_type, pt, rect)
+            } else {
+                let vtbl = &*(*(self.raw.as_ptr() as *const *const IInputSwitchControlVtblLegacy));
+                (vtbl.click_ime_mode_item)(self.raw.as_ptr(), click_type, pt, rect)
+            }
         }
     }
 
@@ -854,8 +881,9 @@ pub(crate) fn infer_native_mode_from_input_switch_mode(
 ) -> Option<bool> {
     if let Some(ch) = mode.glyph.chars().next() {
         match ch {
-            '\u{E97E}' => return Some(false),
-            '\u{E986}' | '\u{E987}' | '\u{E988}' | '\u{E989}' | '\u{E98A}' => return Some(true),
+            '\u{E97E}' | '\u{E97F}' => return Some(false),
+            '\u{E97D}' | '\u{E981}' | '\u{E984}' | '\u{E985}'
+            | '\u{E986}' | '\u{E987}' | '\u{E988}' | '\u{E989}' | '\u{E98A}' => return Some(true),
             _ => {}
         }
     }
@@ -1167,6 +1195,73 @@ pub(super) fn foreground_is_chinese_mode(focus_hwnd: HWND, top_hwnd: HWND) -> Op
     }
 }
 
+pub(super) fn resolve_ime_target_windows(fallback_fg_hwnd: Option<HWND>) -> (HWND, HWND) {
+    unsafe {
+        let self_pid = GetCurrentProcessId();
+        let mut top_hwnd = GetForegroundWindow();
+        let top_is_self = if !top_hwnd.0.is_null() {
+            let mut p = 0u32;
+            let _ = GetWindowThreadProcessId(top_hwnd, Some(&mut p));
+            p == self_pid
+        } else {
+            true
+        };
+        if top_is_self {
+            if let Some(fb) = fallback_fg_hwnd {
+                if !fb.0.is_null() && IsWindow(fb).as_bool() {
+                    let mut p = 0u32;
+                    let _ = GetWindowThreadProcessId(fb, Some(&mut p));
+                    if p != self_pid {
+                        top_hwnd = fb;
+                    }
+                }
+            }
+        }
+
+        let top_tid = if !top_hwnd.0.is_null() {
+            GetWindowThreadProcessId(top_hwnd, None)
+        } else {
+            0
+        };
+        let mut focus_hwnd = top_hwnd;
+        if top_tid != 0 {
+            let mut gti = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetGUIThreadInfo(top_tid, &mut gti).is_ok() {
+                if !gti.hwndFocus.0.is_null() {
+                    focus_hwnd = gti.hwndFocus;
+                } else if !gti.hwndActive.0.is_null() {
+                    focus_hwnd = gti.hwndActive;
+                }
+            }
+        }
+        (top_hwnd, focus_hwnd)
+    }
+}
+
+pub(super) fn query_foreground_imm_chinese_mode(fallback_fg_hwnd: Option<HWND>) -> Option<bool> {
+    let (top_hwnd, focus_hwnd) = resolve_ime_target_windows(fallback_fg_hwnd);
+    foreground_is_chinese_mode(focus_hwnd, top_hwnd)
+}
+
+pub(crate) fn resolve_ime_is_chinese_mode(
+    has_mode_button: bool,
+    mode_hint_is_native: Option<bool>,
+    imm_is_chinese: Option<bool>,
+    prev_same_lang_zh: Option<bool>,
+    lang_id: u16,
+) -> bool {
+    if !has_mode_button {
+        return false;
+    }
+    mode_hint_is_native
+        .or(imm_is_chinese)
+        .or(prev_same_lang_zh)
+        .unwrap_or_else(|| is_cjk_lang_id(lang_id))
+}
+
 pub(super) unsafe fn is_usable_tsf_langbar_item(item: &ITfLangBarItem) -> Option<TF_LANGBARITEMINFO> {
     let status = item.GetStatus().unwrap_or(0);
     if (status & (TF_LBI_STATUS_HIDDEN | TF_LBI_STATUS_DISABLED)) != 0 {
@@ -1244,46 +1339,12 @@ pub(super) fn query_ime_status_inner(
     prev_status: Option<&ImeStatus>,
 ) -> ImeStatus {
     unsafe {
-        let self_pid = GetCurrentProcessId();
-        let mut top_hwnd = GetForegroundWindow();
-        let top_is_self = if !top_hwnd.0.is_null() {
-            let mut p = 0u32;
-            let _ = GetWindowThreadProcessId(top_hwnd, Some(&mut p));
-            p == self_pid
-        } else {
-            true
-        };
-        if top_is_self {
-            if let Some(fb) = fallback_fg_hwnd {
-                if !fb.0.is_null() && IsWindow(fb).as_bool() {
-                    let mut p = 0u32;
-                    let _ = GetWindowThreadProcessId(fb, Some(&mut p));
-                    if p != self_pid {
-                        top_hwnd = fb;
-                    }
-                }
-            }
-        }
-
+        let (top_hwnd, focus_hwnd) = resolve_ime_target_windows(fallback_fg_hwnd);
         let top_tid = if !top_hwnd.0.is_null() {
             GetWindowThreadProcessId(top_hwnd, None)
         } else {
             0
         };
-        let mut focus_hwnd = top_hwnd;
-        if top_tid != 0 {
-            let mut gti = GUITHREADINFO {
-                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-                ..Default::default()
-            };
-            if GetGUIThreadInfo(top_tid, &mut gti).is_ok() {
-                if !gti.hwndFocus.0.is_null() {
-                    focus_hwnd = gti.hwndFocus;
-                } else if !gti.hwndActive.0.is_null() {
-                    focus_hwnd = gti.hwndActive;
-                }
-            }
-        }
         let focus_tid = if !focus_hwnd.0.is_null() {
             let t = GetWindowThreadProcessId(focus_hwnd, None);
             if t != 0 { t } else { top_tid }
@@ -1382,6 +1443,9 @@ pub(super) fn query_ime_status_inner(
                     mode_tooltip = ms.tooltip.clone();
                 }
                 mode_hint_is_native = infer_native_mode_from_input_switch_mode(&ms);
+                if !ms.hidden && !ms.disabled && (ms.glyph.is_empty() || mode_hint_is_native.is_none()) {
+                    mode_icon = ms.icon;
+                }
             }
         } else {
             let tsf_clsid = probe_tsf_service_clsid(focus_hwnd, focus_tid, cached_lbm);
@@ -1459,18 +1523,19 @@ pub(super) fn query_ime_status_inner(
             should_show_ime_mode_button(is_tip_profile, hkl_is_imm_ime, lang_id, tsf_probe);
 
         let lang_short = ime_lang_short_code(lang_id);
-        let is_chinese_mode = if has_mode_button {
-            foreground_is_chinese_mode(focus_hwnd, top_hwnd)
-                .or(mode_hint_is_native)
-                .unwrap_or_else(|| {
-                    prev_status
-                        .filter(|prev| prev.has_mode_button && prev.lang_short == lang_short)
-                        .map(|prev| prev.is_chinese_mode)
-                        .unwrap_or_else(|| is_cjk_lang_id(lang_id))
-                })
-        } else {
-            false
-        };
+        let imm_zh = has_mode_button
+            .then(|| foreground_is_chinese_mode(focus_hwnd, top_hwnd))
+            .flatten();
+        let prev_same_lang_zh = prev_status
+            .filter(|prev| prev.has_mode_button && prev.lang_short == lang_short)
+            .map(|prev| prev.is_chinese_mode);
+        let is_chinese_mode = resolve_ime_is_chinese_mode(
+            has_mode_button,
+            mode_hint_is_native,
+            imm_zh,
+            prev_same_lang_zh,
+            lang_id,
+        );
 
         if has_mode_button {
             if mode_text.is_empty() && mode_icon.is_none() {

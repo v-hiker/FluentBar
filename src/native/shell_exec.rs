@@ -321,9 +321,9 @@ pub fn restart_as_standard_user_for_hwnd_with_flags(handoff_hwnd: HWND, extra_fl
     restart_as_standard_user_with_flags(&combine_handoff_flags(handoff_hwnd, extra_flags))
 }
 
-pub fn restart_as_standard_user_with_flags(extra_flags: &str) -> bool {
+pub(super) unsafe fn duplicate_primary_token_for_pid(pid: u32) -> Option<HANDLE> {
     use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
-    use windows::Win32::System::Threading::{OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW};
+    use windows::Win32::System::Threading::OpenProcessToken;
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -335,6 +335,45 @@ pub fn restart_as_standard_user_with_flags(extra_flags: &str) -> bool {
             TokenType: i32,
             phNewToken: *mut HANDLE,
         ) -> BOOL;
+    }
+
+    if pid == 0 {
+        return None;
+    }
+    let Ok(h_proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return None;
+    };
+    let mut h_tok = HANDLE::default();
+    let tok_ok = OpenProcessToken(h_proc, TOKEN_DUPLICATE | TOKEN_QUERY, &mut h_tok).is_ok();
+    let _ = CloseHandle(h_proc);
+    if !tok_ok || h_tok.0.is_null() {
+        return None;
+    }
+    let mut h_primary = HANDLE::default();
+    // TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID
+    let desired = 0x0001 | 0x0002 | 0x0008 | 0x0080 | 0x0100;
+    let dup_ok = DuplicateTokenEx(
+        h_tok,
+        desired,
+        std::ptr::null(),
+        2, // SecurityImpersonation
+        1, // TokenPrimary
+        &mut h_primary,
+    )
+    .as_bool();
+    let _ = CloseHandle(h_tok);
+    if dup_ok && !h_primary.0.is_null() {
+        Some(h_primary)
+    } else {
+        None
+    }
+}
+
+pub(super) unsafe fn create_process_with_primary_token(primary_token: HANDLE, cmdline: &str) -> bool {
+    use windows::Win32::System::Threading::{PROCESS_INFORMATION, STARTUPINFOW};
+
+    #[link(name = "advapi32")]
+    extern "system" {
         fn CreateProcessWithTokenW(
             hToken: HANDLE,
             dwLogonFlags: u32,
@@ -348,6 +387,39 @@ pub fn restart_as_standard_user_with_flags(extra_flags: &str) -> bool {
         ) -> BOOL;
     }
 
+    if primary_token.0.is_null() {
+        return false;
+    }
+    let mut cmd = to_wide(cmdline);
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    let ok = CreateProcessWithTokenW(
+        primary_token,
+        0,
+        PCWSTR::null(),
+        PWSTR(cmd.as_mut_ptr()),
+        0,
+        std::ptr::null(),
+        PCWSTR::null(),
+        &si,
+        &mut pi,
+    )
+    .as_bool();
+    if ok {
+        if !pi.hThread.0.is_null() {
+            let _ = CloseHandle(pi.hThread);
+        }
+        if !pi.hProcess.0.is_null() {
+            let _ = CloseHandle(pi.hProcess);
+        }
+    }
+    ok
+}
+
+pub fn restart_as_standard_user_with_flags(extra_flags: &str) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
@@ -358,34 +430,9 @@ pub fn restart_as_standard_user_with_flags(extra_flags: &str) -> bool {
         }
         let mut shell_pid = 0u32;
         GetWindowThreadProcessId(shell, Some(&mut shell_pid));
-        if shell_pid == 0 {
-            return false;
-        }
-        let Ok(h_proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid) else {
+        let Some(h_primary) = duplicate_primary_token_for_pid(shell_pid) else {
             return false;
         };
-        let mut h_tok = HANDLE::default();
-        let tok_ok = OpenProcessToken(h_proc, TOKEN_DUPLICATE | TOKEN_QUERY, &mut h_tok).is_ok();
-        let _ = CloseHandle(h_proc);
-        if !tok_ok || h_tok.0.is_null() {
-            return false;
-        }
-        let mut h_primary = HANDLE::default();
-        // TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID
-        let desired = 0x0001 | 0x0002 | 0x0008 | 0x0080 | 0x0100;
-        let dup_ok = DuplicateTokenEx(
-            h_tok,
-            desired,
-            std::ptr::null(),
-            2, // SecurityImpersonation
-            1, // TokenPrimary
-            &mut h_primary,
-        )
-        .as_bool();
-        let _ = CloseHandle(h_tok);
-        if !dup_ok || h_primary.0.is_null() {
-            return false;
-        }
         let extra = extra_flags.trim();
         let arg_str = if extra.is_empty() {
             format!("\"{}\" --replace-existing --wait-pid {}", exe.display(), std::process::id())
@@ -397,33 +444,8 @@ pub fn restart_as_standard_user_with_flags(extra_flags: &str) -> bool {
                 extra
             )
         };
-        let mut cmd = to_wide(&arg_str);
-        let si = STARTUPINFOW {
-            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-            ..Default::default()
-        };
-        let mut pi = PROCESS_INFORMATION::default();
-        let ok = CreateProcessWithTokenW(
-            h_primary,
-            0,
-            PCWSTR::null(),
-            PWSTR(cmd.as_mut_ptr()),
-            0,
-            std::ptr::null(),
-            PCWSTR::null(),
-            &si,
-            &mut pi,
-        )
-        .as_bool();
+        let ok = create_process_with_primary_token(h_primary, &arg_str);
         let _ = CloseHandle(h_primary);
-        if ok {
-            if !pi.hThread.0.is_null() {
-                let _ = CloseHandle(pi.hThread);
-            }
-            if !pi.hProcess.0.is_null() {
-                let _ = CloseHandle(pi.hProcess);
-            }
-        }
         ok
     }
 }
@@ -877,22 +899,99 @@ pub fn open_default_file_manager() -> bool {
             .parent()
             .filter(|p| p.is_dir())
             .map(|p| p.to_string_lossy().to_string());
-        if is_current_process_elevated()
+        if (is_current_process_elevated()
             && shell_exec_via_explorer(
                 &ov.exe_path,
                 ov.home_args.as_deref(),
                 dir.as_deref(),
                 None,
-            )
+            ))
+            || try_shell_open_raw(&ov.exe_path, ov.home_args.as_deref())
         {
             return true;
         }
-        return try_shell_open_raw(&ov.exe_path, ov.home_args.as_deref());
     }
     if is_current_process_elevated() && shell_exec_via_explorer("explorer.exe", None, None, None) {
         return true;
     }
     try_shell_open_raw("explorer.exe", None)
+}
+
+pub(crate) fn is_deelevatable_protocol_uri(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    lower.starts_with("ms-")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+}
+
+pub(crate) fn run_dialog_fallback_command() -> Option<(String, &'static str)> {
+    let system_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)?;
+    let rundll32 = system_root.join("System32").join("rundll32.exe");
+    let shell32 = system_root.join("System32").join("shell32.dll");
+    if !rundll32.is_file() || !shell32.is_file() {
+        return None;
+    }
+    // Invoke `shell32.dll,#61` (`RunFileDlg`) via rundll32 directly when Explorer COM is
+    // unavailable so third-party `Folder\shell\open` overrides do not swallow `shell:::{...}`.
+    Some((rundll32.to_string_lossy().into_owned(), "shell32.dll,#61"))
+}
+
+pub(crate) const EXPLORER_TRAY_CMD_FILE_RUN: usize = 401;
+
+fn post_explorer_tray_command(cmd_id: usize) -> bool {
+    let Some(tray_hwnd) = find_explorer_shell_tray() else {
+        return false;
+    };
+    unsafe {
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(tray_hwnd, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        PostMessageW(tray_hwnd, WM_COMMAND, WPARAM(cmd_id), LPARAM(0)).is_ok()
+    }
+}
+
+fn with_explorer_shell_dispatch<T: windows::core::Interface>(
+    f: impl FnOnce(&T) -> bool,
+) -> bool {
+    if find_explorer_shell_tray().is_none() {
+        return false;
+    }
+    unsafe {
+        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com_guard = ComStaGuard(com_hr.is_ok());
+        // Only use genuine out-of-proc Explorer COM; an in-proc CLSID_Shell fallback under
+        // elevation returns S_OK without performing FileRun/ToggleDesktop.
+        acquire_explorer_shell_dispatch_in_com()
+            .and_then(|d| d.cast::<T>().ok())
+            .is_some_and(|iface| f(&iface))
+    }
+}
+
+/// Opens the native Windows Run (`Win+R`) dialog via Explorer tray `WM_COMMAND`,
+/// falling back to Explorer COM (`IShellDispatch::FileRun`) or de-elevated `rundll32.exe shell32.dll,#61`.
+pub fn shell_open_run_dialog() -> bool {
+    if post_explorer_tray_command(EXPLORER_TRAY_CMD_FILE_RUN) {
+        return true;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    if with_explorer_shell_dispatch::<IShellDispatch>(|d| unsafe { d.FileRun() }.is_ok()) {
+        return true;
+    }
+    run_dialog_fallback_command()
+        .is_some_and(|(exe, args)| shell_open_deelevated(&exe, Some(args)))
+}
+
+/// Toggles the desktop via Explorer COM (`IShellDispatch4::ToggleDesktop`), returning `false`
+/// if Explorer's tray or COM interface is unavailable.
+pub fn shell_toggle_desktop() -> bool {
+    with_explorer_shell_dispatch::<IShellDispatch4>(|d4| unsafe { d4.ToggleDesktop() }.is_ok())
 }
 
 /// Launches a protocol URI (`ntqq-notification://...`, `ms-settings:...`, etc.) at Medium IL
@@ -1024,6 +1123,9 @@ pub(super) fn try_shell_open_raw_in_dir_with_show(
 pub fn try_shell_open(target: &str, args: Option<&str>) -> bool {
     if args.is_none() && is_file_explorer_shortcut_path(target) {
         return open_default_file_manager();
+    }
+    if args.is_none() && is_deelevatable_protocol_uri(target) {
+        return shell_open_uri_deelevated(target);
     }
     try_shell_open_raw(target, args)
 }

@@ -548,6 +548,9 @@ pub(super) const IID_IINPUT_SWITCH_CALLBACK: GUID =
 
 pub(super) const ISCT_IDL_DESKTOP: i32 = 0;
 pub(super) const ISCT_IDL_DESKTOP_XAML: i32 = 7;
+pub(super) const INPUT_SWITCH_IME_CLICK_LEFT: i32 = 0;
+#[allow(dead_code)]
+pub(super) const INPUT_SWITCH_IME_CLICK_RIGHT: i32 = 1;
 
 pub(crate) const fn input_switch_uses_sv2_abi(major: u32, build: u32) -> bool {
     major > 10 || (major == 10 && build >= 22621)

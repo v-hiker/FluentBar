@@ -11,7 +11,8 @@ pub const RADIUS_PILL: f32 = 7.0;
 pub const RADIUS_INNER: f32 = 6.0;
 
 #[inline]
-pub fn card_fill(pal: &ThemePalette, dark: bool, hovered: bool, pressed: bool) -> Rgba {
+pub fn card_fill(pal: &ThemePalette, _dark: bool, hovered: bool, pressed: bool) -> Rgba {
+    let dark = pal.is_dark();
     if dark {
         if pressed {
             pal.card_active
@@ -30,7 +31,8 @@ pub fn card_fill(pal: &ThemePalette, dark: bool, hovered: bool, pressed: bool) -
 }
 
 #[inline]
-pub fn card_border(pal: &ThemePalette, dark: bool, hovered: bool) -> Rgba {
+pub fn card_border(pal: &ThemePalette, _dark: bool, hovered: bool) -> Rgba {
+    let dark = pal.is_dark();
     if hovered {
         if dark {
             Rgba::new(255, 255, 255, 0.18)
@@ -43,7 +45,8 @@ pub fn card_border(pal: &ThemePalette, dark: bool, hovered: bool) -> Rgba {
 }
 
 #[inline]
-pub fn selection_surface(pal: &ThemePalette, dark: bool, hovered: bool) -> (Rgba, Rgba) {
+pub fn selection_surface(pal: &ThemePalette, _dark: bool, hovered: bool) -> (Rgba, Rgba) {
+    let dark = pal.is_dark();
     let bg = if dark {
         Rgba::lerp(pal.card_active, pal.accent, if hovered { 0.14 } else { 0.08 })
     } else {
@@ -68,8 +71,9 @@ pub fn draw_ghost_btn_bg(
     hovered: bool,
     pressed: bool,
     pal: &ThemePalette,
-    dark: bool,
+    _dark: bool,
 ) {
+    let dark = pal.is_dark();
     if active {
         let bg = if pressed {
             Rgba::lerp(pal.accent, Rgba::new(0, 0, 0, 1.0), 0.14)
@@ -134,6 +138,22 @@ pub fn draw_ghost_btn_bg(
     }
 }
 
+#[inline]
+pub(crate) fn segmented_thumb_surface(pal: &ThemePalette, _dark: bool) -> (Rgba, Rgba) {
+    let dark = pal.is_dark();
+    let thumb_bg = if dark {
+        Rgba::new(255, 255, 255, 0.19)
+    } else {
+        Rgba::new(255, 255, 255, 0.95)
+    };
+    let thumb_border = if dark {
+        Rgba::new(255, 255, 255, 0.24)
+    } else {
+        Rgba::new(15, 23, 42, 0.11)
+    };
+    (thumb_bg, thumb_border)
+}
+
 pub fn draw_segmented_track(
     dc: &ID2D1DeviceContext,
     outer: HitRect,
@@ -141,8 +161,9 @@ pub fn draw_segmented_track(
     thumb_w: f32,
     hovered_seg: Option<HitRect>,
     pal: &ThemePalette,
-    dark: bool,
+    _dark: bool,
 ) {
+    let dark = pal.is_dark();
     let track_bg = if dark {
         Rgba::new(255, 255, 255, 0.08)
     } else {
@@ -179,40 +200,18 @@ pub fn draw_segmented_track(
     let ty = outer.y + pad;
     let th = (outer.h - pad * 2.0).max(12.0);
     let thumb_r = (th * 0.22).clamp(6.0, 7.5);
-    let thumb_bg = if dark {
-        Rgba::new(255, 255, 255, 0.19)
-    } else {
-        Rgba::new(255, 255, 255, 0.95)
-    };
-    let thumb_border = if dark {
-        Rgba::new(255, 255, 255, 0.24)
-    } else {
-        Rgba::new(15, 23, 42, 0.11)
-    };
+    let (thumb_bg, thumb_border) = segmented_thumb_surface(pal, dark);
     fill_round_rect(dc, thumb_x, ty, thumb_w, th, thumb_r, thumb_bg);
-    if dark && pal.specular.a > 0.01 {
-        stroke_round_rect(
-            dc,
-            thumb_x + 0.5,
-            ty + 0.5,
-            (thumb_w - 1.0).max(1.0),
-            (th - 1.0).max(1.0),
-            (thumb_r - 0.5).max(1.0),
-            1.0,
-            thumb_border,
-        );
-    } else {
-        stroke_round_rect(
-            dc,
-            thumb_x + 0.5,
-            ty + 0.5,
-            (thumb_w - 1.0).max(1.0),
-            (th - 1.0).max(1.0),
-            (thumb_r - 0.5).max(1.0),
-            1.0,
-            thumb_border,
-        );
-    }
+    stroke_round_rect(
+        dc,
+        thumb_x + 0.5,
+        ty + 0.5,
+        (thumb_w - 1.0).max(1.0),
+        (th - 1.0).max(1.0),
+        (thumb_r - 0.5).max(1.0),
+        1.0,
+        thumb_border,
+    );
 }
 
 pub fn draw_segmented_tab_label(
@@ -247,11 +246,12 @@ pub fn draw_search_box(
     dc: &ID2D1DeviceContext,
     rect: HitRect,
     radius: f32,
-    dark: bool,
+    _dark: bool,
     focused: bool,
     hovered: bool,
     pal: &ThemePalette,
 ) -> Rgba {
+    let dark = pal.is_dark();
     let raw_bg = match (focused, hovered, dark) {
         (true, _, true) => Rgba::new(16, 20, 28, 0.72),
         (true, _, false) => Rgba::new(255, 255, 255, 0.97),
@@ -293,9 +293,10 @@ pub fn draw_count_pill(
     label: &str,
     hovered: bool,
     pal: &ThemePalette,
-    dark: bool,
+    _dark: bool,
     chevron_deg: Option<f32>,
 ) {
+    let dark = pal.is_dark();
     let r = (rect.h * 0.5).min(12.0);
     fill_round_rect(dc, rect.x, rect.y, rect.w, rect.h, r, card_fill(pal, dark, hovered, false));
     stroke_round_rect(
@@ -368,5 +369,26 @@ mod tests {
         let pal_dark = ThemePalette::for_flyout(&dark_cfg);
         let (_, sel_border_d) = selection_surface(&pal_dark, true, false);
         assert!(sel_border_d.a <= 0.5);
+    }
+
+    #[test]
+    fn adapted_dark_flyout_palette_never_produces_white_selection_hover_or_tab_thumb() {
+        let cfg = Config {
+            theme_mode: crate::config::ThemeMode::Light,
+            material: crate::config::BackdropMaterial::LiquidGlass,
+            glass_opacity: 0.05,
+            ..Config::default()
+        };
+
+        let pal_adapted = ThemePalette::for_flyout_with_dark(&cfg, true);
+        assert!(pal_adapted.is_dark());
+        assert!(selection_surface(&pal_adapted, false, false).0.a < 0.5);
+        assert!(card_fill(&pal_adapted, false, true, false).a < 0.3);
+        assert!(segmented_thumb_surface(&pal_adapted, false).0.a < 0.35);
+
+        let pal_light = ThemePalette::for_flyout_with_dark(&cfg, false);
+        assert!(!pal_light.is_dark());
+        assert!(selection_surface(&pal_light, true, false).0.a > 0.8);
+        assert!(segmented_thumb_surface(&pal_light, true).0.a > 0.9);
     }
 }

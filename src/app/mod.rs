@@ -506,7 +506,8 @@ impl AppRuntime {
 
     pub(super) fn effective_taskbar_cfg(&self) -> Config {
         let mut c = self.cfg.clone();
-        c.hide_native_taskbar = self.effective_hide_native();
+        c.hide_native_taskbar =
+            self.effective_hide_native() && !self.taskbar.is_native_takeover_pending();
         c
     }
 
@@ -626,6 +627,12 @@ impl AppRuntime {
     pub(super) fn disarm_watchdog_for_clean_exit(&mut self) {
         if let Some(mut wh) = self.watchdog_handle.take() {
             wh.signal_clean_exit();
+        }
+    }
+
+    pub(super) fn abandon_watchdog_for_recovery(&mut self) {
+        if let Some(mut wh) = self.watchdog_handle.take() {
+            wh.abandon_for_recovery();
         }
     }
 
@@ -778,10 +785,16 @@ impl AppRuntime {
     }
 
     pub(super) fn request_restore_and_exit(&mut self) {
-        self.disarm_watchdog_for_clean_exit();
         if !self.taskbar.commit_native_takeover(false) {
             self.sync_watchdog();
             return;
+        }
+        if !crate::native::has_active_native_takeover_state() {
+            self.disarm_watchdog_for_clean_exit();
+        } else {
+            crate::native::crash_diag::log_restore_event(
+                "request_restore_and_exit: takeover state still active after commit_native_takeover(false); keeping watchdog armed",
+            );
         }
         self.expected_user_exit = true;
         services::stop_all_service_delivery();
@@ -1085,7 +1098,6 @@ pub(super) enum PendingModalAction {
     TsfRightClick(TsfRightClickRequest),
     PickLocalUpdate { owner_hwnd: HWND, zh: bool },
     PickCustomNotifSound { owner_hwnd: HWND, zh: bool },
-    EndAppTask(taskbar::EndTaskTarget),
     PickStartShortcut { owner_hwnd: HWND },
 }
 
@@ -1294,20 +1306,6 @@ pub(super) unsafe fn drain_pending_modal_actions() {
                                 }
                                 TsfPreparedRightClick::NativePopup(_) => unreachable!(),
                             }
-                        }
-                    }
-                });
-            }
-            PendingModalAction::EndAppTask(target) => {
-                taskbar::terminate_entry_processes(&target);
-                if handle_pending_handoff_quit() {
-                    break;
-                }
-                RUNTIME.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut() {
-                        if let Some(app) = guard.as_mut() {
-                            app.taskbar.refresh_entries();
-                            app.taskbar.render_all();
                         }
                     }
                 });
@@ -1728,7 +1726,7 @@ pub(super) unsafe fn handle_popup_event_inner(app: &mut AppRuntime, tag: usize, 
                     if let Some(monitor_panel) = &mut app.monitor_panel {
                         monitor_panel.host.hide();
                     }
-                    shell_open("taskmgr.exe", None);
+                    let _ = crate::native::shell_open_deelevated("taskmgr.exe", None);
                 }
                 MonitorPanelSideEffect::HideMonitor => {
                     if let Some(monitor_panel) = &mut app.monitor_panel {
@@ -1816,8 +1814,11 @@ pub(super) unsafe fn apply_settings_side_effect(app: &mut AppRuntime, eff: Setti
         }
         SettingsSideEffect::None => {}
         SettingsSideEffect::ConfigPreview
+        | SettingsSideEffect::ConfigPreviewWithNotifSound
         | SettingsSideEffect::ConfigSaved
         | SettingsSideEffect::PartialSaved(_) => {
+            let preview_notif_sound =
+                matches!(eff, SettingsSideEffect::ConfigPreviewWithNotifSound);
             let prev_persisted_hist_limit = app.persisted_cfg.notif_history_limit;
             let saved_commit = match eff {
                 SettingsSideEffect::ConfigSaved => {
@@ -1863,8 +1864,17 @@ pub(super) unsafe fn apply_settings_side_effect(app: &mut AppRuntime, eff: Setti
             }
             if hide_native_changed {
                 let want = app.effective_hide_native();
-                if want != app.taskbar.is_native_taken_over() {
-                    if !app.taskbar.commit_native_takeover(want) {
+                if want != app.taskbar.is_native_taken_over()
+                    || (!want && app.taskbar.is_native_takeover_pending())
+                {
+                    let attempt = if want {
+                        app.taskbar.begin_or_defer_native_takeover(false)
+                    } else if app.taskbar.commit_native_takeover(false) {
+                        taskbar::window::TakeoverAttempt::Committed
+                    } else {
+                        taskbar::window::TakeoverAttempt::Failed
+                    };
+                    if attempt == taskbar::window::TakeoverAttempt::Failed {
                         app.cfg.hide_native_taskbar = app.taskbar.is_native_taken_over();
                         let detail = app.taskbar.last_takeover_error().map(str::to_string);
                         let msg = app.format_takeover_error_msg(detail.as_deref());
@@ -1875,7 +1885,10 @@ pub(super) unsafe fn apply_settings_side_effect(app: &mut AppRuntime, eff: Setti
                         if let Some(settings) = &mut app.settings_win {
                             settings.set_save_error_and_redraw(None, &app.engine, &app.cfg);
                         }
-                        if want && (app.cfg.bar_style == BarStyle::FloatingDock || app.cfg.is_auto_hide_active()) {
+                        if want
+                            && attempt == taskbar::window::TakeoverAttempt::Committed
+                            && (app.cfg.bar_style == BarStyle::FloatingDock || app.cfg.is_auto_hide_active())
+                        {
                             app.taskbar.schedule_workarea_release_refit();
                         }
                     }
@@ -1977,6 +1990,17 @@ pub(super) unsafe fn apply_settings_side_effect(app: &mut AppRuntime, eff: Setti
                 app.open_or_refresh_live_panel_preview(kind);
                 if let Some(settings) = &mut app.settings_win {
                     settings.sync_live_panel_preview(Some(kind), &app.engine, &app.cfg);
+                }
+            }
+            if preview_notif_sound && app.cfg.notif_takeover_play_sound {
+                services::notif_takeover::play_notif_sound(
+                    app.cfg.notif_takeover_sound_preset,
+                    &app.cfg.notif_takeover_custom_sound_path,
+                );
+                if let Some(settings) = &mut app.settings_win {
+                    if settings.visible {
+                        settings.render_and_present(&app.engine, &app.cfg);
+                    }
                 }
             }
         }
@@ -2085,6 +2109,11 @@ pub(super) unsafe fn apply_settings_side_effect(app: &mut AppRuntime, eff: Setti
                 app.cfg.notif_takeover_sound_preset,
                 &app.cfg.notif_takeover_custom_sound_path,
             );
+            if let Some(settings) = &mut app.settings_win {
+                if settings.visible {
+                    settings.render_and_present(&app.engine, &app.cfg);
+                }
+            }
         }
         SettingsSideEffect::PickCustomNotifSound => {
             if let Some(settings) = &app.settings_win {

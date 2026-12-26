@@ -1712,18 +1712,11 @@ pub fn capture_end_task_target(entry: &TaskbarEntry) -> EndTaskTarget {
             creation_time,
         });
     }
-    let label = if entry.label.trim().is_empty() {
-        "Application".to_string()
-    } else {
-        entry.label.trim().to_string()
-    };
+    let label = entry.label.trim().to_string();
     EndTaskTarget { label, windows }
 }
 
-pub fn terminate_entry_processes(target: &EndTaskTarget) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
-    };
+fn collect_live_end_task_targets<'a>(target: &'a EndTaskTarget) -> Vec<&'a EndTaskWindowIdentity> {
     let mut confirmed: Vec<&EndTaskWindowIdentity> = Vec::new();
     for t in &target.windows {
         let h = HWND(t.hwnd as *mut _);
@@ -1745,25 +1738,16 @@ pub fn terminate_entry_processes(target: &EndTaskTarget) {
         }
         confirmed.push(t);
     }
-    if confirmed.is_empty() {
-        return;
-    }
+    confirmed
+}
 
-    let app_name = target.label.as_str();
-    let prompt_w = crate::native::to_wide(&format!(
-        "End all processes for \"{app_name}\" ({} PID)? Unsaved work may be lost.",
-        confirmed.len()
-    ));
-    let title_w = crate::native::to_wide("End Task");
-    let choice = unsafe {
-        MessageBoxW(
-            HWND::default(),
-            PCWSTR(prompt_w.as_ptr()),
-            PCWSTR(title_w.as_ptr()),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-        )
-    };
-    if choice != IDYES {
+pub fn count_live_end_task_targets(target: &EndTaskTarget) -> usize {
+    collect_live_end_task_targets(target).len()
+}
+
+pub fn terminate_entry_processes(target: &EndTaskTarget) {
+    let confirmed = collect_live_end_task_targets(target);
+    if confirmed.is_empty() {
         return;
     }
 

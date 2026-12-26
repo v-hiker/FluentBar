@@ -1000,31 +1000,28 @@ impl TaskbarManager {
                         let _ = RegisterShellHookWindow(self.main_hwnd);
                     }
                 }
-                if self.is_native_taken_over() {
+                if self.is_native_taken_over() || self.is_native_takeover_pending() {
                     crate::native::invalidate_appbar_registration();
+                    crate::native::clear_ready_explorer_pid();
                     let has_visible_native = crate::native::find_native_taskbars()
                         .iter()
                         .any(|&b| unsafe { IsWindowVisible(b).as_bool() });
-                    if has_visible_native {
-                        let _ = self.commit_native_takeover(true);
-                    }
-                    self.sync_workarea_for_config(&self.cfg);
-                    if let Some(proxy) = &self.tray_proxy {
-                        proxy.reset_harvest_for_explorer_restart();
-                    }
-                    let cfg = self.cfg.clone();
-                    self.device_recovery_retries = 0;
-                    if self.engine.is_device_lost()
-                        || self.engine.is_warp
-                        || self.bars.is_empty()
-                        || self.monitors_layout_changed(&cfg)
-                    {
-                        self.queue_deferred_rebuild(false);
+                    if has_visible_native || self.is_native_takeover_pending() {
+                        match self.begin_or_defer_native_takeover(true) {
+                            TakeoverAttempt::Committed => self.finish_explorer_restart_recovery(),
+                            TakeoverAttempt::Deferred => return Some(LRESULT(0)),
+                            TakeoverAttempt::Failed => {
+                                self.pending_cmds
+                                    .push(BarCommand::DeferredTakeoverCompleted(false));
+                                return Some(LRESULT(0));
+                            }
+                        }
                     } else {
-                        self.refresh_in_place_after_system_event();
+                        self.finish_explorer_restart_recovery();
                     }
+                } else {
+                    self.pending_cmds.push(BarCommand::ExplorerRestarted);
                 }
-                self.pending_cmds.push(BarCommand::ExplorerRestarted);
             }
             return Some(LRESULT(0));
         }
@@ -1430,6 +1427,8 @@ impl TaskbarManager {
                     } else {
                         self.queue_deferred_rebuild(true);
                     }
+                } else if wparam.0 == TAKEOVER_READY_TIMER_ID {
+                    self.poll_pending_native_takeover();
                 }
                 Some(LRESULT(0))
             }

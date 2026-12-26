@@ -5,17 +5,17 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Power::{GetPwrCapabilities, SYSTEM_POWER_CAPABILITIES};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL};
 
 use super::context_menu::{ContextMenuAction, ContextMenuEntry, ContextMenuRequest, MenuIcon};
 use crate::i18n::{strings, Lang};
 use crate::native::power::PowerAction;
 use crate::native::{
-    is_current_process_elevated, shell_exec_via_explorer, shell_open_deelevated, to_wide,
-    try_shell_open,
+    shell_open_deelevated, shell_open_deelevated_in_dir, shell_open_run_dialog, to_wide,
+    trigger_native_search,
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SystemTool {
     Open(&'static str),
     Terminal { administrator: bool },
@@ -160,62 +160,129 @@ fn power_menu_option(name: PCWSTR, default: bool) -> bool {
 }
 
 pub(crate) fn launch_system_tool(tool: SystemTool) -> bool {
-    let Some(windows) = std::env::var_os("SystemRoot").map(PathBuf::from) else {
+    match tool {
+        SystemTool::Run => return shell_open_run_dialog(),
+        SystemTool::Search => {
+            trigger_native_search();
+            return true;
+        }
+        SystemTool::Open(_) | SystemTool::Terminal { .. } => {}
+    }
+
+    let Some(windows) = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+    else {
         return false;
     };
     let system = windows.join("System32");
-    let explorer = windows.join("explorer.exe");
     match tool {
-        SystemTool::Open(exe) => shell_open_deelevated(&system.join(exe).to_string_lossy(), None),
+        SystemTool::Open(exe) => launch_open_tool(&system, exe),
         SystemTool::Terminal { administrator } => launch_terminal(&system, administrator),
-        // These are the shell destinations of Windows' own Win+X shortcuts.
-        SystemTool::Search => shell_open_deelevated(
-            &explorer.to_string_lossy(),
-            Some("shell:::{2559a1f8-21d7-11d4-bdaf-00c04f60b9f0}"),
-        ),
-        SystemTool::Run => shell_open_deelevated(
-            &explorer.to_string_lossy(),
-            Some("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
-        ),
+        SystemTool::Search | SystemTool::Run => unreachable!(),
     }
 }
 
-fn launch_terminal(system: &Path, administrator: bool) -> bool {
-    let (terminal, is_windows_terminal) = std::env::var_os("LOCALAPPDATA")
+fn resolve_system_tool_path(system: &Path, exe: &str) -> PathBuf {
+    system.join(exe)
+}
+
+fn is_mmc_snapin(exe: &str) -> bool {
+    exe.trim().to_ascii_lowercase().ends_with(".msc")
+}
+
+fn format_mmc_snapin_args(snapin_path: &Path) -> String {
+    format!("\"{}\"", snapin_path.to_string_lossy())
+}
+
+fn launch_open_tool(system: &Path, exe: &str) -> bool {
+    let path = resolve_system_tool_path(system, exe);
+    if shell_open_deelevated(&path.to_string_lossy(), None) {
+        return true;
+    }
+    if is_mmc_snapin(exe) {
+        let mmc = system.join("mmc.exe");
+        let args = format_mmc_snapin_args(&path);
+        return shell_open_deelevated(&mmc.to_string_lossy(), Some(&args));
+    }
+    false
+}
+
+fn should_fallback_elevated_terminal(shell_execute_code: isize) -> bool {
+    // 5 = SE_ERR_ACCESSDENIED (user cancelled UAC prompt); do not prompt a second time.
+    shell_execute_code <= 32 && shell_execute_code != 5
+}
+
+fn terminal_candidates_with(
+    system: &Path,
+    wt_path: Option<PathBuf>,
+    wt_available: bool,
+) -> Vec<PathBuf> {
+    let mut list = Vec::with_capacity(2);
+    if wt_available {
+        if let Some(wt) = wt_path {
+            list.push(wt);
+        }
+    }
+    list.push(system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
+    list
+}
+
+fn resolve_terminal_candidates(system: &Path) -> Vec<PathBuf> {
+    let wt = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .map(|dir| dir.join(r"Microsoft\WindowsApps\wt.exe"))
-        .filter(|alias| alias.exists())
-        .map(|alias| (alias, true))
-        .unwrap_or_else(|| (
-            system.join(r"WindowsPowerShell\v1.0\powershell.exe"),
-            false,
-        ));
+        .map(|dir| dir.join(r"Microsoft\WindowsApps\wt.exe"));
+    let wt_available = wt.as_ref().is_some_and(|p| p.exists());
+    terminal_candidates_with(system, wt, wt_available)
+}
+
+fn launch_terminal(system: &Path, administrator: bool) -> bool {
+    let candidates = resolve_terminal_candidates(system);
+    let user_profile = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_string_lossy().into_owned());
+
     if administrator {
-        let path = to_wide(&terminal.to_string_lossy());
-        let result = unsafe {
-            ShellExecuteW(
-                HWND::default(),
-                w!("runas"),
-                PCWSTR(path.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        return result.0 as isize > 32;
+        let dir_wide = user_profile.as_deref().map(to_wide);
+        let dir_ptr = dir_wide.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+        for candidate in &candidates {
+            let path = to_wide(&candidate.to_string_lossy());
+            let code = unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                ShellExecuteW(
+                    HWND::default(),
+                    w!("runas"),
+                    PCWSTR(path.as_ptr()),
+                    PCWSTR::null(),
+                    dir_ptr,
+                    SW_SHOWNORMAL,
+                )
+                .0 as isize
+            };
+            if code > 32 {
+                return true;
+            }
+            if !should_fallback_elevated_terminal(code) {
+                return false;
+            }
+        }
+        return false;
     }
 
-    let elevated = is_current_process_elevated();
-    let open = |path: &Path| {
-        let target = path.to_string_lossy();
-        if elevated {
-            shell_exec_via_explorer(&target, None, None, None)
-        } else {
-            try_shell_open(&target, None)
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    for candidate in &candidates {
+        if shell_open_deelevated_in_dir(
+            &candidate.to_string_lossy(),
+            None,
+            user_profile.as_deref(),
+        ) {
+            return true;
         }
-    };
-    open(&terminal)
-        || (is_windows_terminal && open(&system.join(r"WindowsPowerShell\v1.0\powershell.exe")))
+    }
+    false
 }
 
 #[cfg(test)]
@@ -279,5 +346,104 @@ mod tests {
                 PowerAction::Shutdown, PowerAction::Restart, PowerAction::Lock,
             ],
         );
+    }
+
+    #[test]
+    fn win_x_menu_entries_have_valid_targets_and_both_locales() {
+        let collect_actions = |items: Vec<ContextMenuEntry>| -> Vec<ContextMenuAction> {
+            items
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    ContextMenuEntry::Item { action, .. } => Some(action),
+                    ContextMenuEntry::Separator
+                    | ContextMenuEntry::ToggleItem { .. }
+                    | ContextMenuEntry::Header(_) => None,
+                })
+                .collect()
+        };
+
+        for lang in [Lang::ZhCn, Lang::EnUs] {
+            let items = menu_items(lang, true, true, true);
+            assert!(!items.is_empty());
+            let actions = collect_actions(items);
+
+            assert!(actions.iter().any(|a| matches!(a, ContextMenuAction::OpenSystemTool(SystemTool::Run))));
+            assert!(actions.iter().any(|a| matches!(a, ContextMenuAction::OpenSystemTool(SystemTool::Search))));
+            assert!(actions.iter().any(|a| matches!(
+                a,
+                ContextMenuAction::OpenSystemTool(SystemTool::Terminal { administrator: false })
+            )));
+            assert!(actions.iter().any(|a| matches!(
+                a,
+                ContextMenuAction::OpenSystemTool(SystemTool::Terminal { administrator: true })
+            )));
+            assert!(actions.iter().any(|a| matches!(a, ContextMenuAction::OpenCmd("explorer.exe"))));
+            assert!(actions.iter().any(|a| matches!(a, ContextMenuAction::ShowDesktop)));
+
+            for action in &actions {
+                match action {
+                    ContextMenuAction::OpenUri(uri) => {
+                        assert!(uri.starts_with("ms-settings:"), "unexpected URI: {uri}");
+                        assert!(action.grants_external_foreground());
+                    }
+                    ContextMenuAction::OpenSystemTool(_) | ContextMenuAction::OpenCmd(_) => {
+                        assert!(action.grants_external_foreground());
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(sys_root) = std::env::var_os("SystemRoot").map(PathBuf::from) {
+                let sys32 = sys_root.join("System32");
+                if sys32.is_dir() {
+                    for action in &actions {
+                        if let ContextMenuAction::OpenSystemTool(SystemTool::Open(exe)) = action {
+                            let target = resolve_system_tool_path(&sys32, exe);
+                            assert!(target.is_file(), "missing System32 tool: {}", target.display());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn system_tool_path_and_mmc_fallback_resolution_works() {
+        let sys = Path::new(r"C:\Windows\System32");
+        assert_eq!(
+            resolve_system_tool_path(sys, "devmgmt.msc"),
+            PathBuf::from(r"C:\Windows\System32\devmgmt.msc")
+        );
+        assert!(is_mmc_snapin("devmgmt.msc"));
+        assert!(is_mmc_snapin("DiskMgmt.MSC"));
+        assert!(!is_mmc_snapin("taskmgr.exe"));
+
+        let spaced = Path::new(r"C:\Program Files\Custom\snapin.msc");
+        assert_eq!(
+            format_mmc_snapin_args(spaced),
+            "\"C:\\Program Files\\Custom\\snapin.msc\""
+        );
+    }
+
+    #[test]
+    fn terminal_candidates_and_uac_cancel_fallback_policy_work() {
+        let sys = Path::new(r"C:\Windows\System32");
+        let wt = PathBuf::from(r"C:\Users\demo\AppData\Local\Microsoft\WindowsApps\wt.exe");
+        let ps = sys.join(r"WindowsPowerShell\v1.0\powershell.exe");
+
+        assert_eq!(
+            terminal_candidates_with(sys, Some(wt.clone()), true),
+            vec![wt.clone(), ps.clone()]
+        );
+        assert_eq!(
+            terminal_candidates_with(sys, Some(wt), false),
+            vec![ps.clone()]
+        );
+        assert_eq!(terminal_candidates_with(sys, None, true), vec![ps]);
+
+        assert!(!should_fallback_elevated_terminal(5)); // UAC cancel
+        assert!(should_fallback_elevated_terminal(2)); // ERROR_FILE_NOT_FOUND
+        assert!(should_fallback_elevated_terminal(31)); // SE_ERR_NOASSOC
+        assert!(!should_fallback_elevated_terminal(33)); // success (> 32)
     }
 }

@@ -356,6 +356,48 @@ pub fn log_watchdog_event(msg: &str) {
     append_crash_log_text_to(&crash_log_path(), buf.as_str());
 }
 
+pub(crate) fn format_restore_log_line(pid: u32, tid: u32, msg: &str) -> String {
+    let mut buf = StackBuf::<512>::new();
+    write_timestamp_prefix(&mut buf);
+    let _ = writeln!(
+        buf,
+        "[RESTORE] ver={} pid={} tid={} {}",
+        env!("CARGO_PKG_VERSION"),
+        pid,
+        tid,
+        msg
+    );
+    buf.as_str().to_string()
+}
+
+pub fn log_restore_event(msg: &str) {
+    let pid = unsafe { GetCurrentProcessId() };
+    let tid = unsafe { GetCurrentThreadId() };
+    let line = format_restore_log_line(pid, tid, msg);
+    append_crash_log_text_to(&crash_log_path(), &line);
+}
+
+pub(crate) fn format_takeover_log_line(pid: u32, tid: u32, msg: &str) -> String {
+    let mut buf = StackBuf::<512>::new();
+    write_timestamp_prefix(&mut buf);
+    let _ = writeln!(
+        buf,
+        "[TAKEOVER] ver={} pid={} tid={} {}",
+        env!("CARGO_PKG_VERSION"),
+        pid,
+        tid,
+        msg
+    );
+    buf.as_str().to_string()
+}
+
+pub fn log_takeover_event(msg: &str) {
+    let pid = unsafe { GetCurrentProcessId() };
+    let tid = unsafe { GetCurrentThreadId() };
+    let line = format_takeover_log_line(pid, tid, msg);
+    append_crash_log_text_to(&crash_log_path(), &line);
+}
+
 pub(super) fn log_panic_info(info: &std::panic::PanicHookInfo<'_>) {
     let now_ms = unsafe { GetTickCount64() };
     let pid = unsafe { GetCurrentProcessId() };
@@ -563,5 +605,28 @@ mod tests {
         let final_text = fs::read_to_string(&path).expect("read rotated crash log");
         assert!(final_text.contains("newest-marker-entry"));
         assert!(!final_text.contains("first-line"));
+    }
+
+    #[test]
+    fn format_restore_log_line_includes_restore_tag_and_appends_cleanly() {
+        let dir = crate::test_support::TempTestDir::new("batten-restore-diag-test");
+        let path = dir.path().join("crash.log");
+
+        let line = format_restore_log_line(4242, 77, "all_bars_ok=true auto_ok=true");
+        assert!(line.contains("[RESTORE] ver="));
+        assert!(line.contains("pid=4242 tid=77 all_bars_ok=true auto_ok=true"));
+        assert!(line.ends_with('\n'));
+
+        append_crash_log_text_to(&path, &line);
+        let written = fs::read_to_string(&path).expect("read restore diag log");
+        assert_eq!(written, line);
+    }
+
+    #[test]
+    fn format_takeover_log_line_includes_takeover_tag() {
+        let line = format_takeover_log_line(1234, 56, "deferred reason=waiting_xaml_bridge");
+        assert!(line.contains("[TAKEOVER] ver="));
+        assert!(line.contains("pid=1234 tid=56 deferred reason=waiting_xaml_bridge"));
+        assert!(line.ends_with('\n'));
     }
 }

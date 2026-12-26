@@ -103,6 +103,96 @@ pub(crate) fn compute_ime_watcher_wait_ms(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImeModeChangeSig {
+    pub glyph: String,
+    pub tooltip: String,
+    pub icon_hash: Option<u64>,
+}
+
+pub(crate) fn ime_mode_change_signature(mode: &InputSwitchModeSnapshot) -> Option<ImeModeChangeSig> {
+    if mode.disabled || mode.hidden {
+        return None;
+    }
+    let icon_hash = mode.icon.as_ref().map(|ic| ic.hash);
+    if mode.glyph.is_empty() && mode.tooltip.is_empty() && icon_hash.is_none() {
+        return None;
+    }
+    Some(ImeModeChangeSig {
+        glyph: mode.glyph.clone(),
+        tooltip: mode.tooltip.clone(),
+        icon_hash,
+    })
+}
+
+pub(crate) fn resolve_ime_click_geometry(
+    icon_rect: RECT,
+    anchor_pt: POINT,
+    fallback_cursor: POINT,
+) -> (POINT, RECT) {
+    if icon_rect.right > icon_rect.left && icon_rect.bottom > icon_rect.top {
+        let pt_inside = anchor_pt.x >= icon_rect.left
+            && anchor_pt.x < icon_rect.right
+            && anchor_pt.y >= icon_rect.top
+            && anchor_pt.y < icon_rect.bottom;
+        let click_pt = if pt_inside {
+            anchor_pt
+        } else {
+            POINT {
+                x: (icon_rect.left + icon_rect.right) / 2,
+                y: (icon_rect.top + icon_rect.bottom) / 2,
+            }
+        };
+        (click_pt, icon_rect)
+    } else {
+        let click_pt = if anchor_pt.x != 0 || anchor_pt.y != 0 {
+            anchor_pt
+        } else {
+            fallback_cursor
+        };
+        let click_rc = RECT {
+            left: click_pt.x - 12,
+            top: click_pt.y - 12,
+            right: click_pt.x + 12,
+            bottom: click_pt.y + 12,
+        };
+        (click_pt, click_rc)
+    }
+}
+
+pub(crate) fn did_ime_mode_change(
+    before_is_seq: u64,
+    after_is_seq: u64,
+    before_mode: Option<&ImeModeChangeSig>,
+    after_mode: Option<&ImeModeChangeSig>,
+    before_imm_zh: Option<bool>,
+    after_imm_zh: Option<bool>,
+) -> bool {
+    if after_is_seq != before_is_seq {
+        return true;
+    }
+    if before_mode.is_some() && after_mode.is_some() && after_mode != before_mode {
+        return true;
+    }
+    before_imm_zh.is_some() && after_imm_zh.is_some() && after_imm_zh != before_imm_zh
+}
+
+pub(crate) fn should_accept_imm_toggle_result(
+    imm_ok: bool,
+    before_is_seq: u64,
+    after_is_seq: u64,
+    before_mode: Option<&ImeModeChangeSig>,
+    after_mode: Option<&ImeModeChangeSig>,
+) -> bool {
+    if !imm_ok {
+        return false;
+    }
+    if before_mode.is_none() {
+        return true;
+    }
+    after_is_seq != before_is_seq || (after_mode.is_some() && after_mode != before_mode)
+}
+
 pub(super) fn get_or_init_ime_wake_event() -> Option<HANDLE> {
     let raw = *IME_WAKE_EVENT.get_or_init(|| unsafe {
         CreateEventW(None, false, false, PCWSTR::null())
@@ -441,31 +531,149 @@ pub(super) fn run_ime_watcher_loop(state: Arc<ImeWatcherRunState>, ev_raw: isize
         }
         if let Some(tog) = pending_toggle {
             let fb_hwnd = (tog.fallback_fg != 0).then(|| HWND(tog.fallback_fg as *mut _));
-            let toggled_sync = try_toggle_ime_via_imm_control(fb_hwnd, || state.is_stopped());
+            if restore_external_foreground_for_ime_switch(fb_hwnd) {
+                pump_sta_messages_for(Duration::from_millis(15), || state.is_stopped());
+            }
             if state.is_stopped() {
                 break;
             }
-            if !toggled_sync {
-                let clicked = if tog.icon_rect.right > tog.icon_rect.left {
-                    try_native_tsf_left_click_with_com(
-                        tog.icon_rect,
-                        tog.anchor_pt,
-                        tog.extra_tid,
-                        lbm.as_ref(),
-                        || state.is_stopped(),
-                    )
-                } else {
-                    false
-                };
+            let fallback_cursor = if !(tog.icon_rect.right > tog.icon_rect.left
+                && tog.icon_rect.bottom > tog.icon_rect.top)
+                && tog.anchor_pt.x == 0
+                && tog.anchor_pt.y == 0
+            {
+                let mut cur = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut cur);
+                }
+                cur
+            } else {
+                POINT::default()
+            };
+            let (click_pt, click_rc) =
+                resolve_ime_click_geometry(tog.icon_rect, tog.anchor_pt, fallback_cursor);
+
+            let before_is_seq = IME_INPUT_SWITCH_EVENT_SEQ.load(Ordering::Acquire);
+            let before_mode = input_switch.as_ref().and_then(|sw| sw.get_current_ime_mode_item());
+            let before_mode_sig = before_mode.as_ref().and_then(ime_mode_change_signature);
+            let before_imm_zh = query_foreground_imm_chinese_mode(fb_hwnd);
+            let mut toggled = false;
+
+            if let Some(sw) = input_switch.as_ref() {
+                if !before_mode.as_ref().is_some_and(|m| m.disabled || m.hidden) {
+                    let hr = sw.click_ime_mode_item(INPUT_SWITCH_IME_CLICK_LEFT, click_pt, &click_rc);
+                    if hr == S_OK {
+                        pump_sta_messages_for(Duration::from_millis(120), || {
+                            state.is_stopped()
+                                || IME_INPUT_SWITCH_EVENT_SEQ.load(Ordering::Acquire) != before_is_seq
+                        });
+                        drain_sta_messages(&|| state.is_stopped());
+                        if state.is_stopped() {
+                            break;
+                        }
+                        let after_is_seq = IME_INPUT_SWITCH_EVENT_SEQ.load(Ordering::Acquire);
+                        let after_mode_sig = sw
+                            .get_current_ime_mode_item()
+                            .as_ref()
+                            .and_then(ime_mode_change_signature);
+                        let after_imm_zh = query_foreground_imm_chinese_mode(fb_hwnd);
+                        toggled = did_ime_mode_change(
+                            before_is_seq,
+                            after_is_seq,
+                            before_mode_sig.as_ref(),
+                            after_mode_sig.as_ref(),
+                            before_imm_zh,
+                            after_imm_zh,
+                        );
+                    }
+                }
+            }
+
+            if !toggled && !state.is_stopped() {
+                let tsf_ok = try_native_tsf_left_click_with_com(
+                    click_rc,
+                    click_pt,
+                    tog.extra_tid,
+                    lbm.as_ref(),
+                    || state.is_stopped(),
+                );
                 if state.is_stopped() {
                     break;
                 }
-                if !clicked {
-                    unsafe {
-                        send_shift_tap_fallback();
+                if tsf_ok {
+                    pump_sta_messages_for(Duration::from_millis(60), || {
+                        state.is_stopped()
+                            || IME_INPUT_SWITCH_EVENT_SEQ.load(Ordering::Acquire) != before_is_seq
+                    });
+                    drain_sta_messages(&|| state.is_stopped());
+                    if state.is_stopped() {
+                        break;
+                    }
+                    if input_switch.is_none() && before_imm_zh.is_none() {
+                        toggled = true;
+                    } else {
+                        let after_is_seq = IME_INPUT_SWITCH_EVENT_SEQ.load(Ordering::Acquire);
+                        let after_mode_sig = input_switch
+                            .as_ref()
+                            .and_then(|sw| sw.get_current_ime_mode_item())
+                            .as_ref()
+                            .and_then(ime_mode_change_signature);
+                        let after_imm_zh = query_foreground_imm_chinese_mode(fb_hwnd);
+                        toggled = did_ime_mode_change(
+                            before_is_seq,
+                            after_is_seq,
+                            before_mode_sig.as_ref(),
+                            after_mode_sig.as_ref(),
+                            before_imm_zh,
+                            after_imm_zh,
+                        );
                     }
                 }
-                pump_sta_messages_for(Duration::from_millis(12), || state.is_stopped());
+            }
+
+            if !toggled && !state.is_stopped() {
+                let imm_ok = try_toggle_ime_via_imm_control(fb_hwnd, || state.is_stopped());
+                if state.is_stopped() {
+                    break;
+                }
+                if imm_ok {
+                    if before_mode_sig.is_some() {
+                        pump_sta_messages_for(Duration::from_millis(60), || {
+                            state.is_stopped()
+                                || IME_INPUT_SWITCH_EVENT_SEQ.load(Ordering::Acquire) != before_is_seq
+                        });
+                        drain_sta_messages(&|| state.is_stopped());
+                        if state.is_stopped() {
+                            break;
+                        }
+                        let after_is_seq = IME_INPUT_SWITCH_EVENT_SEQ.load(Ordering::Acquire);
+                        let after_mode_sig = input_switch
+                            .as_ref()
+                            .and_then(|sw| sw.get_current_ime_mode_item())
+                            .as_ref()
+                            .and_then(ime_mode_change_signature);
+                        toggled = should_accept_imm_toggle_result(
+                            true,
+                            before_is_seq,
+                            after_is_seq,
+                            before_mode_sig.as_ref(),
+                            after_mode_sig.as_ref(),
+                        );
+                    } else {
+                        toggled = true;
+                    }
+                }
+            }
+
+            if !toggled && !state.is_stopped() {
+                unsafe {
+                    send_shift_tap_fallback(|| state.is_stopped());
+                }
+                pump_sta_messages_for(Duration::from_millis(50), || {
+                    state.is_stopped()
+                        || IME_INPUT_SWITCH_EVENT_SEQ.load(Ordering::Acquire) != before_is_seq
+                });
+                drain_sta_messages(&|| state.is_stopped());
                 if state.is_stopped() {
                     break;
                 }

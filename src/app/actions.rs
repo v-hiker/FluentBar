@@ -96,25 +96,38 @@ impl AppRuntime {
                 self.taskbar.render_all();
             }
             ContextMenuAction::EndAppTask(target) => {
-                PENDING_MODAL_ACTIONS.with(|q| {
-                    q.borrow_mut().push_back(PendingModalAction::EndAppTask(target));
-                });
+                taskbar::terminate_entry_processes(&target);
+                self.taskbar.refresh_entries();
+                self.taskbar.render_all();
             }
             ContextMenuAction::OpenUri(uri) => {
                 self.hide_all_flyouts_except(0);
-                shell_open(uri, None);
+                let _ = native::shell_open_uri_deelevated(uri);
             }
             ContextMenuAction::OpenCmd(cmd) => {
                 self.hide_all_flyouts_except(0);
                 if cmd.eq_ignore_ascii_case("explorer.exe") {
                     let _ = open_default_file_manager();
                 } else {
-                    shell_open(cmd, None);
+                    let _ = native::shell_open_deelevated(cmd, None);
                 }
             }
             ContextMenuAction::ShowDesktop => {
                 self.hide_all_flyouts_except(0);
                 trigger_show_desktop();
+            }
+            ContextMenuAction::OpenSystemTool(flyouts::win_x::SystemTool::Search) => {
+                self.hide_all_flyouts_except(0);
+                if self.cfg.custom_search {
+                    let mon = self.hotkey_target_monitor();
+                    let anchor = self.taskbar.control_anchor_on_monitor(
+                        &mon,
+                        taskbar::window::BarControlKind::Search,
+                    );
+                    self.toggle_launcher(Some(anchor));
+                } else {
+                    let _ = flyouts::win_x::launch_system_tool(flyouts::win_x::SystemTool::Search);
+                }
             }
             ContextMenuAction::OpenSystemTool(tool) => {
                 self.hide_all_flyouts_except(0);
@@ -136,7 +149,14 @@ impl AppRuntime {
                     let prev = self.persisted_cfg.hide_native_taskbar;
                     let want = !prev;
                     if self.commit_persisted_field(|c| c.hide_native_taskbar = want) {
-                        if !self.taskbar.commit_native_takeover(want) {
+                        let attempt = if want {
+                            self.taskbar.begin_or_defer_native_takeover(false)
+                        } else if self.taskbar.commit_native_takeover(false) {
+                            taskbar::window::TakeoverAttempt::Committed
+                        } else {
+                            taskbar::window::TakeoverAttempt::Failed
+                        };
+                        if attempt == taskbar::window::TakeoverAttempt::Failed {
                             let detail = self.taskbar.last_takeover_error().map(str::to_string);
                             let _ = self.commit_persisted_field(|c| c.hide_native_taskbar = prev);
                             let msg = self.format_takeover_error_msg(detail.as_deref());
@@ -150,7 +170,10 @@ impl AppRuntime {
                             if let Some(settings) = &mut self.settings_win {
                                 settings.set_save_error_and_redraw(None, &self.engine, &self.cfg);
                             }
-                            if want && (self.cfg.bar_style == BarStyle::FloatingDock || self.cfg.is_auto_hide_active()) {
+                            if want
+                                && attempt == taskbar::window::TakeoverAttempt::Committed
+                                && (self.cfg.bar_style == BarStyle::FloatingDock || self.cfg.is_auto_hide_active())
+                            {
                                 self.taskbar.schedule_workarea_release_refit();
                             }
                         }
@@ -819,7 +842,7 @@ impl AppRuntime {
                     }
                 }
                 BarCommand::OpenTaskManager => {
-                    shell_open("taskmgr.exe", None);
+                    let _ = native::shell_open_deelevated("taskmgr.exe", None);
                 }
                 BarCommand::ClockSecondTick => {
                     if let Some(calendar) = &mut self.calendar {
@@ -900,6 +923,24 @@ impl AppRuntime {
                     let _ = set_win_key_wake_enabled(self.wants_win_key_wake());
                     sync_global_hotkey_hook(self.taskbar.main_hwnd, &self.effective_hotkeys());
                     self.taskbar.sync_ime_watcher_flags();
+                }
+                BarCommand::DeferredTakeoverCompleted(ok) => {
+                    if ok {
+                        self.sync_watchdog();
+                        if self.cfg.bar_style == BarStyle::FloatingDock || self.cfg.is_auto_hide_active() {
+                            self.taskbar.schedule_workarea_release_refit();
+                        }
+                        self.sync_display_layout();
+                        self.sync_self_tray();
+                        let _ = set_win_key_wake_enabled(self.wants_win_key_wake());
+                        sync_global_hotkey_hook(self.taskbar.main_hwnd, &self.effective_hotkeys());
+                        self.taskbar.sync_ime_watcher_flags();
+                    } else {
+                        self.cfg.hide_native_taskbar = false;
+                        self.last_applied_cfg.hide_native_taskbar = false;
+                        self.sync_watchdog();
+                        self.sync_self_tray();
+                    }
                 }
                 BarCommand::ImWindowFlashed {
                     hwnd,

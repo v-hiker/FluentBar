@@ -64,7 +64,7 @@ use i18n::{strings, Lang};
 use native::{
     enumerate_monitors, force_activate_window, init_dpi_awareness, install_panic_restore_hook,
     open_default_file_manager, restore_native_taskbar_if_taken_over, restore_native_taskbar_now,
-    set_win_key_wake_enabled, shell_open, shell_reveal_in_file_manager, stop_global_hotkey_hook,
+    set_win_key_wake_enabled, shell_reveal_in_file_manager, stop_global_hotkey_hook,
     sync_global_hotkey_hook, to_wide, trigger_show_desktop, try_is_autostart_enabled,
     uninstall_native_taskbar_watcher, AppTrayIcon, MonitorDesc, NativeTaskbarGuard,
     WM_APP_CONFIG_CHANGED, WM_APP_EMERGENCY_RESTORE, WM_APP_HANDOFF_QUIT, WM_APP_IME_SWITCH_CANCEL,
@@ -765,13 +765,17 @@ fn main() {
         if let Some(app) = guard.as_mut() {
             app.taskbar.render_all();
             if app.effective_hide_native() {
-                if !app.taskbar.commit_native_takeover(true) {
-                    app.cfg.hide_native_taskbar = false;
-                    app.last_applied_cfg.hide_native_taskbar = false;
-                } else {
-                    app.sync_watchdog();
-                    if app.cfg.bar_style == BarStyle::FloatingDock || app.cfg.is_auto_hide_active() {
-                        app.taskbar.schedule_workarea_release_refit();
+                match app.taskbar.begin_or_defer_native_takeover(false) {
+                    taskbar::window::TakeoverAttempt::Committed => {
+                        app.sync_watchdog();
+                        if app.cfg.bar_style == BarStyle::FloatingDock || app.cfg.is_auto_hide_active() {
+                            app.taskbar.schedule_workarea_release_refit();
+                        }
+                    }
+                    taskbar::window::TakeoverAttempt::Deferred => {}
+                    taskbar::window::TakeoverAttempt::Failed => {
+                        app.cfg.hide_native_taskbar = false;
+                        app.last_applied_cfg.hide_native_taskbar = false;
                     }
                 }
             }
@@ -783,7 +787,11 @@ fn main() {
                     settings.open_updates_changelog(&app.engine, &app.cfg);
                 }
                 app.sync_open_flyouts_to_taskbar();
-            } else if force_settings || (!is_autostart && !app.taskbar.bars_active()) {
+            } else if force_settings
+                || (!is_autostart
+                    && !app.taskbar.bars_active()
+                    && !app.taskbar.is_native_takeover_pending())
+            {
                 app.open_settings_window(SettingsTab::Material);
             }
             app.sync_telemetry_sampling();
@@ -1365,7 +1373,9 @@ fn main() {
     }
     services::stop_all_service_delivery();
     DEFERRED_EVENTS.with(|q| q.borrow_mut().clear());
-    if emergency_exit {
+    if emergency_exit
+        || (expected_user_exit && crate::native::has_active_native_takeover_state())
+    {
         restore_native_taskbar_now();
     } else if !clean_handoff_restart {
         restore_native_taskbar_if_taken_over();
@@ -1373,10 +1383,14 @@ fn main() {
     RUNTIME.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
             if let Some(app) = guard.as_mut() {
-                app.disarm_watchdog_for_clean_exit();
                 app.hub.shutdown();
                 if !clean_handoff_restart && app.taskbar.is_native_taken_over() {
                     let _ = app.taskbar.commit_native_takeover(false);
+                }
+                if clean_handoff_restart || !crate::native::has_active_native_takeover_state() {
+                    app.disarm_watchdog_for_clean_exit();
+                } else {
+                    app.abandon_watchdog_for_recovery();
                 }
                 if let Some(mut st) = app.self_tray.take() {
                     st.remove();
@@ -1385,7 +1399,9 @@ fn main() {
         }
         *cell.borrow_mut() = None;
     });
-    if emergency_exit {
+    if emergency_exit
+        || (expected_user_exit && crate::native::has_active_native_takeover_state())
+    {
         restore_native_taskbar_now();
     } else if !clean_handoff_restart {
         restore_native_taskbar_if_taken_over();

@@ -4,6 +4,7 @@ pub mod brightness;
 pub mod indexer;
 pub mod install;
 pub mod media;
+pub mod notif_sound;
 pub mod notif_takeover;
 pub mod notifications;
 pub mod peripherals;
