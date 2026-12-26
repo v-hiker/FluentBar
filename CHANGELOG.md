@@ -4,6 +4,18 @@
 
 > 发布工作流说明：推送 `v0.0.x` 标签时，GitHub Actions 会自动从本文件提取对应的 `## [v0.0.x]` 章节作为发布说明；若尚未手动编写，则会按自上一个标签以来的提交记录自动归类生成。
 
+## [v0.0.20]
+
+### ✨ 新增功能
+- **参考 MIUI 的立体声通知提示音引擎与直点音色画廊**：重构为独立零依赖 44.1 kHz 立体声物理/生物声学合成模块（`src/services/notif_sound.rs`），内置 11 套共 54 段动态不重复轮播预设（经典默认：轻柔渐入 / 水滴微变 / 晶莹水晶 / 清润卵石 / 温润木琴 / 清越风铃；自然与动物：宿鸟流萤 / 亚马逊雨林 / 非洲草原 / 澳洲丛林 / 极地冰川），保留系统默认与自定义 `.wav`；将设置页下拉框重做为分组可视化音色画廊卡片，支持一点即选即播、再点切换下一变体、顶部 `< / 试听 / >` 步进盲听与实时物种名称提示。
+- **右键「结束任务」确认浮窗**：在任务栏右键结束任务流程新增轻量 Fluent 确认弹窗（`src/flyouts/context_menu.rs`），展示待结束目标计数并支持键盘确认/取消，同步在设置页「行为」提供 `confirm_end_task` 开关（默认开启）。
+
+### 🐛 稳定性与问题修复
+- **Explorer 就绪探测与原生任务栏接管守护**：在 `src/native/takeover.rs`、`src/taskbar/window/lifecycle.rs` 与 `src/native/watchdog.rs` 新增 `ExplorerTakeoverReadiness` / `NativeTaskbarUiHealth` 检测，支持等待 `Shell_TrayWnd` 与 Win11 XAML Bridge 初始化完成并超时兜底，补充接管/恢复诊断日志（`crash_diag`），退出时若仍残留接管状态则继续保持看门狗守护。
+- **托盘代理 UIPI 放行与 `SHQueryUserNotificationState` 转发加固**：为 `Shell_TrayWnd` 代理配置跨完整性级 UIPI 过滤器并安全转发 `0x04EF` 通知状态查询（带防重入守卫、独立退避与 `QUNS_BUSY` 回退），避免高权限运行或显示切换期间阻塞系统通知判定。
+- **输入法中英模式同步与竖排显示修复**：优化 `InputSwitch` 模式项点击几何与变更签名检测，优先采信 `InputSwitch` 提示以屏蔽过时 IMM 状态误报并确保左 Shift 兜底抬键不卡键；补齐竖排任务栏输入法模式图标与文本渲染。
+- **Win+X 系统工具与降权启动改进**：完善 `.msc` 管理单元、运行/搜索对话框触发及降权主令牌复制链路（`duplicate_primary_token_for_pid`），并统一 Wi-Fi / 主题错误警示色。
+
 ## [v0.0.19]
 
 ### 🏗️ 架构与重构
