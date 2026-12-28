@@ -1268,6 +1268,17 @@ impl TaskbarManager {
             .tray_overflow
             .as_ref()
             .is_some_and(|popup| popup.visible && !popup.pending_click_close);
+        if !screenshot_active && !self.open_flyouts.ctx && self.bars_active() {
+            if let Some(tt) = &self.tray_tooltip {
+                tt.ensure_above_layers(|hwnd| {
+                    self.tray_overflow.as_ref().is_some_and(|popup| hwnd == popup.hwnd)
+                        || self
+                            .bars
+                            .iter()
+                            .any(|bar| hwnd == bar.overlay_hwnd || hwnd == bar.backdrop_hwnd)
+                });
+            }
+        }
         sync_tray_popup_layers(
             !screenshot_active && self.bars_active(),
             tray_hover_popup,

@@ -54,6 +54,23 @@ pub(crate) fn compute_tooltip_window_pos(
     (card_x - shadow_pad_px, card_y - shadow_pad_px)
 }
 
+pub(super) unsafe fn hwnd_is_behind_any_visible(
+    hwnd: HWND,
+    is_layer: &impl Fn(HWND) -> bool,
+) -> bool {
+    let mut preceding = hwnd;
+    for _ in 0..128 {
+        preceding = GetWindow(preceding, GW_HWNDPREV).unwrap_or_default();
+        if preceding.0.is_null() {
+            break;
+        }
+        if is_layer(preceding) && IsWindowVisible(preceding).as_bool() {
+            return true;
+        }
+    }
+    false
+}
+
 pub struct TrayTooltipPopup {
     pub hwnd: HWND,
     overflow_hwnd: HWND,
@@ -175,6 +192,7 @@ impl TrayTooltipPopup {
             && self.last_key.as_ref() == Some(&cache_key)
             && self.surface.device_generation == self.surface_gen
         {
+            self.ensure_above_layers(|h| !self.overflow_hwnd.0.is_null() && h == self.overflow_hwnd);
             return;
         }
 
@@ -290,23 +308,36 @@ impl TrayTooltipPopup {
             gap_px,
         );
         unsafe {
-            let insert_after = find_lowest_protected_topmost_above_except(
-                self.hwnd,
-                mon_bounds,
-                self.overflow_hwnd,
-            )
-            .unwrap_or(HWND_TOPMOST);
             let _ = SetWindowPos(
                 self.hwnd,
-                insert_after,
+                HWND_TOPMOST,
                 wx,
                 wy,
                 win_w_px,
                 win_h_px,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
             );
         }
         self.visible = true;
+    }
+
+    pub fn ensure_above_layers(&self, is_anchor_layer: impl Fn(HWND) -> bool) {
+        if !self.visible || self.hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            if !is_topmost(self.hwnd) || hwnd_is_behind_any_visible(self.hwnd, &is_anchor_layer) {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
     }
 
     pub fn hide(&mut self) {

@@ -82,9 +82,8 @@ use crate::config::{BackdropMaterial, BarEdge, Config, TrayNotificationEffect, T
 use super::attention::{AttentionFrame, AttentionPulses};
 use crate::i18n::{strings, Lang};
 use crate::native::{
-    enter_wndproc_lock, find_lowest_protected_topmost_above,
-    find_lowest_protected_topmost_above_except, monitor_bounds_for_rect, os_capabilities, to_wide,
-    try_enter_wndproc_lock, MonitorDesc, WM_APP_TRAY_UPDATED,
+    enter_wndproc_lock, find_lowest_protected_topmost_above, monitor_bounds_for_rect,
+    os_capabilities, to_wide, try_enter_wndproc_lock, MonitorDesc, WM_APP_TRAY_UPDATED,
 };
 use crate::render::motion::Spring;
 use crate::render::{

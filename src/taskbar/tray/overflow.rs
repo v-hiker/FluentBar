@@ -27,6 +27,22 @@ pub(super) fn overflow_cell_rect(index: usize, cols: usize, cw: f32, ch: f32) ->
     )
 }
 
+pub(crate) fn overflow_reposition_swp_flags(
+    already_visible: bool,
+    activate: bool,
+) -> SET_WINDOW_POS_FLAGS {
+    let mut flags = SWP_SHOWWINDOW
+        | if activate {
+            SET_WINDOW_POS_FLAGS(0)
+        } else {
+            SWP_NOACTIVATE
+        };
+    if already_visible && !activate {
+        flags |= SWP_NOZORDER;
+    }
+    flags
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IncomingDragZone {
     InsidePanel,
@@ -1678,7 +1694,7 @@ impl TrayOverflowPopup {
                     py,
                     w_px,
                     h_px,
-                    SWP_SHOWWINDOW | if activate { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOACTIVATE },
+                    overflow_reposition_swp_flags(self.visible, activate),
                 );
             }
             if activate && unsafe { GetForegroundWindow() != self.hwnd } {

@@ -2102,3 +2102,87 @@ use super::*;
             assert_eq!(resolve_user_notification_state_result(invalid), QUNS_BUSY.0 as isize);
         }
     }
+
+    #[test]
+    fn overflow_reposition_swp_flags_preserves_z_order_when_already_visible_without_activate() {
+        assert_eq!(
+            overflow_reposition_swp_flags(false, true),
+            SWP_SHOWWINDOW
+        );
+        assert_eq!(
+            overflow_reposition_swp_flags(true, true),
+            SWP_SHOWWINDOW
+        );
+        assert_eq!(
+            overflow_reposition_swp_flags(false, false),
+            SWP_SHOWWINDOW | SWP_NOACTIVATE
+        );
+        assert_eq!(
+            overflow_reposition_swp_flags(true, false),
+            SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER
+        );
+    }
+
+    #[test]
+    fn tooltip_z_order_check_detects_visible_layer_above_and_clears_after_retop() {
+        struct TempHwndGuard(HWND);
+        impl Drop for TempHwndGuard {
+            fn drop(&mut self) {
+                if !self.0.0.is_null() {
+                    unsafe {
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+        }
+
+        unsafe {
+            let hinst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+            let cls = to_wide("STATIC");
+            let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+            let anchor = TempHwndGuard(
+                CreateWindowExW(
+                    ex,
+                    PCWSTR(cls.as_ptr()),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    -32000,
+                    -32000,
+                    1,
+                    1,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+                .expect("create offscreen anchor test window"),
+            );
+            let tooltip = TempHwndGuard(
+                CreateWindowExW(
+                    ex,
+                    PCWSTR(cls.as_ptr()),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    -32000,
+                    -32000,
+                    1,
+                    1,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+                .expect("create offscreen tooltip test window"),
+            );
+
+            let swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER;
+            let _ = SetWindowPos(tooltip.0, HWND_TOPMOST, 0, 0, 0, 0, swp_flags);
+            let _ = SetWindowPos(anchor.0, HWND_TOPMOST, 0, 0, 0, 0, swp_flags);
+
+            assert!(hwnd_is_behind_any_visible(tooltip.0, &|h| h == anchor.0));
+
+            let _ = SetWindowPos(tooltip.0, HWND_TOPMOST, 0, 0, 0, 0, swp_flags);
+
+            assert!(!hwnd_is_behind_any_visible(tooltip.0, &|h| h == anchor.0));
+        }
+    }

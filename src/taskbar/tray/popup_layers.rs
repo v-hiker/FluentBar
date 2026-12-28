@@ -137,6 +137,7 @@ pub(super) struct ActiveTrayPopupLayer {
     pid: u32,
     tid: u32,
     restore_non_topmost: bool,
+    allow_tooltips: bool,
 }
 
 #[derive(Default)]
@@ -557,7 +558,12 @@ pub(crate) fn sync_tray_popup_layers(
                 return false;
             }
             let still_popup = is_classic_tray_menu(popup.hwnd)
-                || is_candidate_tray_popup(popup.hwnd, HWND::default(), popup.pid);
+                || is_candidate_tray_popup_with_tooltips(
+                    popup.hwnd,
+                    HWND::default(),
+                    popup.pid,
+                    !popup.allow_tooltips,
+                );
             if enabled
                 && still_popup
                 && IsWindowVisible(popup.hwnd).as_bool()
@@ -610,7 +616,10 @@ pub(crate) fn sync_tray_popup_layers(
             find_matching_owner_hover_popup(owner_hwnd, before, None, Some(anchor))
         });
 
-        for hwnd in [click_hwnd, hover_hwnd].into_iter().flatten() {
+        for (hwnd, allow_tooltips) in [(click_hwnd, false), (hover_hwnd, true)] {
+            let Some(hwnd) = hwnd else {
+                continue;
+            };
             unsafe {
                 let mut pid = 0;
                 let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -631,6 +640,7 @@ pub(crate) fn sync_tray_popup_layers(
                             pid,
                             tid,
                             restore_non_topmost: !was_topmost,
+                            allow_tooltips,
                         });
                     }
                 } else if was_topmost {
@@ -639,6 +649,7 @@ pub(crate) fn sync_tray_popup_layers(
                         pid,
                         tid,
                         restore_non_topmost: false,
+                        allow_tooltips,
                     });
                 }
             }
@@ -772,7 +783,12 @@ pub(crate) fn is_tray_popup_window_style_and_bounds(
     true
 }
 
-pub(super) unsafe fn is_candidate_tray_popup(w: HWND, pop_hwnd: HWND, owner_pid: u32) -> bool {
+pub(super) unsafe fn is_candidate_tray_popup_with_tooltips(
+    w: HWND,
+    pop_hwnd: HWND,
+    owner_pid: u32,
+    exclude_tooltips: bool,
+) -> bool {
     if w.0.is_null()
         || w == pop_hwnd
         || !IsWindowVisible(w).as_bool()
@@ -798,7 +814,19 @@ pub(super) unsafe fn is_candidate_tray_popup(w: HWND, pop_hwnd: HWND, owner_pid:
     }
     let maximized = IsZoomed(w).as_bool();
     let work_area = monitor_work_area_for_rect(rc);
-    is_tray_popup_window_style_and_bounds(style, ex, maximized, rc, work_area, &cname, true)
+    is_tray_popup_window_style_and_bounds(
+        style,
+        ex,
+        maximized,
+        rc,
+        work_area,
+        &cname,
+        exclude_tooltips,
+    )
+}
+
+pub(super) unsafe fn is_candidate_tray_popup(w: HWND, pop_hwnd: HWND, owner_pid: u32) -> bool {
+    is_candidate_tray_popup_with_tooltips(w, pop_hwnd, owner_pid, true)
 }
 
 pub(super) unsafe fn snapshot_process_popups(pop_hwnd: HWND, owner_pid: u32) -> HashSet<isize> {

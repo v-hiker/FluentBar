@@ -1039,14 +1039,6 @@ pub(super) unsafe fn cur_eq_fg_or_owned(hwnd: HWND, fg: HWND) -> bool {
 }
 
 pub fn find_lowest_protected_topmost_above(our_hwnd: HWND, scope_rect: RECT) -> Option<HWND> {
-    find_lowest_protected_topmost_above_except(our_hwnd, scope_rect, HWND::default())
-}
-
-pub(crate) fn find_lowest_protected_topmost_above_except(
-    our_hwnd: HWND,
-    scope_rect: RECT,
-    excluded: HWND,
-) -> Option<HWND> {
     unsafe {
         let mut cur = GetTopWindow(None).unwrap_or_default();
         let mut lowest: Option<HWND> = None;
@@ -1054,7 +1046,7 @@ pub(crate) fn find_lowest_protected_topmost_above_except(
             if cur.0.is_null() {
                 break;
             }
-            if cur == our_hwnd || cur == excluded {
+            if cur == our_hwnd {
                 cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
                 continue;
             }
