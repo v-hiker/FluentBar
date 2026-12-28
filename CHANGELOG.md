@@ -4,6 +4,12 @@
 
 > 发布工作流说明：推送 `v0.0.x` 标签时，GitHub Actions 会自动从本文件提取对应的 `## [v0.0.x]` 章节作为发布说明；若尚未手动编写，则会按自上一个标签以来的提交记录自动归类生成。
 
+## [v0.0.21]
+
+### 🐛 问题修复
+- **托盘悬浮提示（`BattenTooltip`）被溢出面板与任务栏遮挡修复**：移除 `TrayTooltipPopup::show_or_update` 中会穿透 `BattenTrayOverflow` 向下扫描整屏受保护置顶窗的 `find_lowest_protected_topmost_above_except` 定位逻辑，改用与其他瞬态弹窗一致的 `HWND_TOPMOST`（配合 `SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER`），并在缓存命中分支及交互定时器（`sync_tray_popup_layers` 之前）补充 `ensure_above_layers` 层级自愈，解决桌面存在火绒网速悬浮窗、腾讯会议悬浮工具条等常驻置顶小窗时提示框落到溢出面板后面的问题。
+- **溢出面板后台刷新与第三方 `tooltips_class32` 悬浮层加固**：为 `TrayOverflowPopup::redraw_positioned_inner` 在已可见且非激活重定位场景补充 `SWP_NOZORDER`，避免后台托盘图标变动将溢出面板抬到提示框或右键菜单之上；为 `ActiveTrayPopupLayer` 增加 `allow_tooltips` 标记，防止 `sync_tray_popup_layers` 次帧将已提升的第三方 `tooltips_class32` 悬浮窗误降回 `HWND_NOTOPMOST`。
+
 ## [v0.0.20]
 
 ### ✨ 新增功能
