@@ -965,7 +965,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-pub(super) fn extract_hicon_premul_bgra_with_limit(
+pub fn extract_hicon_premul_bgra_with_limit(
     hicon: HICON,
     limit: i32,
 ) -> Option<(u32, u32, Vec<u8>)> {

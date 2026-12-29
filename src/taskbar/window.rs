@@ -174,6 +174,9 @@ const DEFERRED_REBUILD_COALESCE_MS: u32 = 70;
 const DEFERRED_REBUILD_MAX_COALESCE_MS: u64 = 220;
 const TAKEOVER_READY_TIMER_ID: usize = 14;
 const TAKEOVER_READY_POLL_MS: u32 = 250;
+const ICON_REFRESH_COALESCE_TIMER_ID: usize = 15;
+const ICON_REFRESH_COALESCE_MS: u32 = 250;
+const ICON_SIG_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 const APP_SWITCH_SETTLE_TIME: Duration = Duration::from_millis(450);
 const DBT_DEVNODES_CHANGED: usize = 0x0007;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -786,7 +789,59 @@ pub struct TaskbarManager {
     pending_native_takeover_since: Option<Instant>,
     pending_takeover_for_explorer_restart: bool,
     live_backdrop_luma_rx: Option<std::sync::mpsc::Receiver<Vec<crate::render::LiveBarLumaSample>>>,
+    shell_notify_id: u32,
+    pinned_dir_stop: Option<Arc<StopEventGuard>>,
+    seen_process_starts: HashMap<String, (u32, u64)>,
+    window_icon_handles: HashMap<isize, (usize, usize)>,
+    last_icon_sig_sweep_at: Instant,
+    icon_refresh_coalesce_armed: bool,
     cfg: Config,
+}
+
+pub(super) struct StopEventGuard(isize);
+
+unsafe impl Send for StopEventGuard {}
+unsafe impl Sync for StopEventGuard {}
+
+impl StopEventGuard {
+    pub(super) fn new() -> Option<Self> {
+        let h = unsafe {
+            windows::Win32::System::Threading::CreateEventW(
+                None,
+                true,
+                false,
+                PCWSTR::null(),
+            )
+            .ok()?
+        };
+        if h.is_invalid() || h.0.is_null() {
+            return None;
+        }
+        Some(Self(h.0 as isize))
+    }
+
+    pub(super) fn handle(&self) -> windows::Win32::Foundation::HANDLE {
+        windows::Win32::Foundation::HANDLE(self.0 as *mut _)
+    }
+
+    pub(super) fn signal(&self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetEvent(self.handle());
+            }
+        }
+    }
+}
+
+impl Drop for StopEventGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.handle());
+            }
+            self.0 = 0;
+        }
+    }
 }
 
 static MANAGER_PTR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -801,6 +856,15 @@ impl Drop for TaskbarManager {
     fn drop(&mut self) {
         let _lock = crate::native::compat::enter_wndproc_lock(&OVERLAY_LOCK);
         stop_ime_watcher();
+        if self.shell_notify_id != 0 {
+            unsafe {
+                let _ = windows::Win32::UI::Shell::SHChangeNotifyDeregister(self.shell_notify_id);
+            }
+            self.shell_notify_id = 0;
+        }
+        if let Some(stop) = self.pinned_dir_stop.take() {
+            stop.signal();
+        }
         sync_tray_popup_layers(false, None, None, false, |_| false);
         FG_NOTIFY_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
         if self.wts_registered && !self.main_hwnd.0.is_null() {
@@ -847,6 +911,7 @@ impl Drop for TaskbarManager {
         if !self.main_hwnd.0.is_null() {
             unsafe {
                 let _ = KillTimer(self.main_hwnd, TAKEOVER_READY_TIMER_ID);
+                let _ = KillTimer(self.main_hwnd, ICON_REFRESH_COALESCE_TIMER_ID);
                 let _ = DeregisterShellHookWindow(self.main_hwnd);
                 let _ = DestroyWindow(self.main_hwnd);
             }
@@ -871,6 +936,8 @@ struct BarGeom {
 
 pub const WM_APP_DEFERRED_REBUILD: u32 = WM_APP + 53;
 pub(crate) const WM_APP_BACKDROP_LUMA_READY: u32 = WM_APP + 55;
+pub(crate) const WM_APP_SHELL_NOTIFY: u32 = WM_APP + 56;
+pub(crate) const WM_APP_PINNED_DIR_CHANGED: u32 = WM_APP + 57;
 
 thread_local! {
     static OVERLAY_LOCK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };

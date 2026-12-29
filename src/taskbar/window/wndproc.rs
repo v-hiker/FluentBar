@@ -844,6 +844,22 @@ impl TaskbarManager {
             if any_dirty {
                 self.wake_vsync();
             }
+            if shared_ready {
+                if let Some(t) = &mut self.thumbnails {
+                    t.redraw_if_visible();
+                }
+                if let Some(p) = &mut self.app_overflow {
+                    p.redraw_if_visible();
+                }
+            }
+            return Some(LRESULT(0));
+        }
+        if msg == WM_APP_SHELL_NOTIFY {
+            self.handle_shell_notify_message(wparam, lparam);
+            return Some(LRESULT(0));
+        }
+        if msg == WM_APP_PINNED_DIR_CHANGED {
+            self.handle_pinned_dir_changed();
             return Some(LRESULT(0));
         }
         if msg == WM_APP_BACKDROP_LUMA_READY {
@@ -1005,6 +1021,8 @@ impl TaskbarManager {
                     unsafe {
                         let _ = RegisterShellHookWindow(self.main_hwnd);
                     }
+                    self.register_shell_icon_notify();
+                    self.queue_global_icon_refresh_coalesced();
                 }
                 if self.is_native_taken_over() || self.is_native_takeover_pending() {
                     crate::native::invalidate_appbar_registration();
@@ -1151,7 +1169,22 @@ impl TaskbarManager {
                 }
                 self.render_all();
             } else if code == HSHELL_REDRAW {
-                if !self.app_switch_is_settling() || self.redraw_changed_window_metadata(lparam.0) {
+                let icon_changed = self.check_window_icon_change(lparam.0);
+                if icon_changed {
+                    for bar in &mut self.bars {
+                        if bar.entries.iter().any(|e| e.windows.iter().any(|w| w.hwnd == lparam.0)) {
+                            bar.needs_render = true;
+                        }
+                    }
+                    if let Some(t) = &mut self.thumbnails {
+                        t.redraw_if_visible();
+                    }
+                    if let Some(p) = &mut self.app_overflow {
+                        p.redraw_if_visible();
+                    }
+                    self.wake_vsync();
+                    self.queue_window_list_refresh();
+                } else if !self.app_switch_is_settling() || self.redraw_changed_window_metadata(lparam.0) {
                     self.queue_window_list_refresh();
                 }
             } else if matches!(
@@ -1179,6 +1212,8 @@ impl TaskbarManager {
                 }
                 if code == HSHELL_WINDOWDESTROYED {
                     self.flashing.remove(&lparam.0);
+                    self.window_icon_handles.remove(&lparam.0);
+                    crate::taskbar::prune_hwnd_icon_state(lparam.0);
                     let was_tracked_fs = self.known_fullscreen_monitors.remove(&lparam.0).is_some()
                         || self
                             .bars
@@ -1212,6 +1247,10 @@ impl TaskbarManager {
                 if hwnd == self.main_hwnd && wparam.0 == DISPLAY_TOPOLOGY_TIMER_ID {
                     unsafe { let _ = KillTimer(hwnd, DISPLAY_TOPOLOGY_TIMER_ID); }
                     self.pending_cmds.push(BarCommand::DisplayTopologyChanged);
+                } else if hwnd == self.main_hwnd && wparam.0 == ICON_REFRESH_COALESCE_TIMER_ID {
+                    unsafe { let _ = KillTimer(hwnd, ICON_REFRESH_COALESCE_TIMER_ID); }
+                    self.icon_refresh_coalesce_armed = false;
+                    self.trigger_global_icon_refresh();
                 } else if wparam.0 == SLOW_TIMER_ID {
                     self.slow_tick();
                 } else if wparam.0 == CLOCK_TIMER_ID {
@@ -1589,8 +1628,26 @@ impl TaskbarManager {
                 if hwnd != self.main_hwnd {
                     return Some(LRESULT(0));
                 }
-                if msg == WM_SETTINGCHANGE && self.keep_native_preview {
-                    self.queue_deferred_rebuild(false);
+                if msg == WM_SETTINGCHANGE {
+                    let is_icons_change = wparam.0
+                        == windows::Win32::UI::WindowsAndMessaging::SPI_SETICONS.0 as usize
+                        || (wparam.0 == 0 && lparam.0 == 0)
+                        || (lparam.0 != 0 && unsafe {
+                            let ptr = lparam.0 as *const u16;
+                            let mut len = 0usize;
+                            while len < 64 && *ptr.add(len) != 0 {
+                                len += 1;
+                            }
+                            let name = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                            name.eq_ignore_ascii_case("WindowMetrics")
+                                || name.eq_ignore_ascii_case("IconMetrics")
+                        });
+                    if is_icons_change {
+                        self.queue_global_icon_refresh_coalesced();
+                    }
+                    if self.keep_native_preview {
+                        self.queue_deferred_rebuild(false);
+                    }
                 }
                 self.pending_cmds.push(BarCommand::ThemeChanged);
                 Some(LRESULT(0))
@@ -1605,6 +1662,187 @@ impl TaskbarManager {
                 Some(LRESULT(0))
             }
             _ => None,
+        }
+    }
+
+    pub(super) fn queue_global_icon_refresh_coalesced(&mut self) {
+        if self.main_hwnd.0.is_null() || self.icon_refresh_coalesce_armed {
+            return;
+        }
+        unsafe {
+            if SetTimer(
+                self.main_hwnd,
+                ICON_REFRESH_COALESCE_TIMER_ID,
+                ICON_REFRESH_COALESCE_MS,
+                None,
+            ) != 0
+            {
+                self.icon_refresh_coalesce_armed = true;
+            }
+        }
+    }
+
+    pub(super) fn trigger_global_icon_refresh(&mut self) {
+        crate::taskbar::invalidate_all_icon_caches();
+        for bar in &mut self.bars {
+            if !bar.hidden_for_fullscreen
+                && !bar.auto_hidden
+                && bar.pre_hidden_for_fullscreen_until.is_none()
+            {
+                bar.needs_render = true;
+            }
+        }
+        if let Some(t) = &mut self.thumbnails {
+            t.redraw_if_visible();
+        }
+        if let Some(p) = &mut self.app_overflow {
+            p.redraw_if_visible();
+        }
+        self.wake_vsync();
+    }
+
+    pub(super) fn handle_shell_notify_message(&mut self, wparam: WPARAM, lparam: LPARAM) {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+        use windows::Win32::UI::Shell::{
+            SHChangeNotification_Lock, SHChangeNotification_Unlock, SHGetPathFromIDListW,
+            SHCNE_ASSOCCHANGED, SHCNE_UPDATEIMAGE, SHCNE_UPDATEITEM,
+        };
+
+        let mut pidls: *mut *mut ITEMIDLIST = std::ptr::null_mut();
+        let mut event_id: i32 = 0;
+        let hlock = unsafe {
+            SHChangeNotification_Lock(
+                HANDLE(wparam.0 as *mut _),
+                lparam.0 as u32,
+                Some(&mut pidls),
+                Some(&mut event_id),
+            )
+        };
+        if hlock.is_invalid() || hlock.0.is_null() {
+            return;
+        }
+        let ev = event_id as u32;
+        let mut item_path = String::new();
+        unsafe {
+            if !pidls.is_null() && !(*pidls).is_null() {
+                let mut buf = [0u16; 260];
+                if SHGetPathFromIDListW(*pidls, &mut buf).as_bool() {
+                    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    item_path = String::from_utf16_lossy(&buf[..len]);
+                }
+            }
+            let _ = SHChangeNotification_Unlock(hlock);
+        }
+
+        if (ev & (SHCNE_ASSOCCHANGED.0 | SHCNE_UPDATEIMAGE.0)) != 0 {
+            self.queue_global_icon_refresh_coalesced();
+            return;
+        }
+        if (ev & SHCNE_UPDATEITEM.0) != 0 && !item_path.is_empty() {
+            let norm = crate::taskbar::normalize_icon_path_key(&item_path);
+            if norm.contains("\\user pinned\\taskbar\\") {
+                self.handle_pinned_dir_changed();
+                return;
+            }
+            let mut matched = false;
+            let mut probes: Vec<(String, Option<String>)> = Vec::new();
+            for p in &self.pinned {
+                let lnk_str = p.lnk_path.to_string_lossy().to_string();
+                let lnk_norm = crate::taskbar::normalize_icon_path_key(&lnk_str);
+                let target_norm = crate::taskbar::normalize_icon_path_key(&p.target_exe);
+                if (!lnk_norm.is_empty() && lnk_norm == norm)
+                    || (!target_norm.is_empty() && target_norm == norm)
+                {
+                    matched = true;
+                    if !lnk_str.is_empty() {
+                        crate::taskbar::bump_path_icon_revision(&lnk_str);
+                    }
+                    if !p.target_exe.is_empty() {
+                        crate::taskbar::bump_path_icon_revision(&p.target_exe);
+                    }
+                    probes.push((
+                        item_path.clone(),
+                        (!lnk_str.is_empty()).then_some(lnk_str),
+                    ));
+                }
+            }
+            if self
+                .live_windows
+                .iter()
+                .any(|w| crate::taskbar::normalize_icon_path_key(&w.exe_path) == norm)
+            {
+                matched = true;
+                crate::taskbar::bump_path_icon_revision(&item_path);
+                probes.push((item_path.clone(), None));
+            }
+            if matched {
+                if !probes.is_empty() {
+                    self.icons.probe_paths(probes);
+                }
+                for bar in &mut self.bars {
+                    bar.needs_render = true;
+                }
+                if let Some(t) = &mut self.thumbnails {
+                    t.redraw_if_visible();
+                }
+                if let Some(p) = &mut self.app_overflow {
+                    p.redraw_if_visible();
+                }
+                self.wake_vsync();
+            }
+        }
+    }
+
+    pub(super) fn handle_pinned_dir_changed(&mut self) {
+        self.pinned = scan_pinned_apps(&self.cfg.pinned_order);
+        let mut pairs: Vec<(String, Option<String>)> = Vec::with_capacity(self.pinned.len() * 2);
+        for p in &self.pinned {
+            let lnk = p.lnk_path.to_string_lossy().to_string();
+            if !lnk.is_empty() {
+                pairs.push((lnk.clone(), None));
+            }
+            if !p.target_exe.is_empty() {
+                pairs.push((p.target_exe.clone(), (!lnk.is_empty()).then_some(lnk)));
+            }
+        }
+        if !pairs.is_empty() {
+            self.icons.probe_paths(pairs);
+        }
+        self.refresh_entries();
+        if !self.is_animating {
+            self.render_dirty_bars();
+        }
+    }
+
+    pub(super) fn queue_icon_signature_sweep(&mut self) {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut pairs: Vec<(String, Option<String>)> = Vec::new();
+        for p in &self.pinned {
+            let lnk = p.lnk_path.to_string_lossy().to_string();
+            if !lnk.is_empty() {
+                let norm = crate::taskbar::normalize_icon_path_key(&lnk);
+                if seen.insert(norm) {
+                    pairs.push((lnk.clone(), None));
+                }
+            }
+            if !p.target_exe.is_empty() {
+                let norm = crate::taskbar::normalize_icon_path_key(&p.target_exe);
+                if seen.insert(norm) {
+                    pairs.push((p.target_exe.clone(), (!lnk.is_empty()).then_some(lnk)));
+                }
+            }
+        }
+        for w in &self.live_windows {
+            if !w.exe_path.is_empty() {
+                let norm = crate::taskbar::normalize_icon_path_key(&w.exe_path);
+                if seen.insert(norm) {
+                    pairs.push((w.exe_path.clone(), None));
+                }
+            }
+        }
+        if !pairs.is_empty() {
+            self.icons.probe_paths(pairs);
         }
     }
 }
@@ -1651,6 +1889,8 @@ pub(crate) fn should_forward_overlay_wndproc_message(
         || msg == WM_APP_BAR_CB
         || msg == WM_APP_DEFERRED_REBUILD
         || msg == WM_APP_BACKDROP_LUMA_READY
+        || msg == WM_APP_SHELL_NOTIFY
+        || msg == WM_APP_PINNED_DIR_CHANGED
         || msg == crate::taskbar::WM_APP_ICON_CACHE_READY
         || (msg == shell_hook_msg && shell_hook_msg != 0)
         || (msg == taskbar_created_msg && taskbar_created_msg != 0)

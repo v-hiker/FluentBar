@@ -895,6 +895,12 @@ impl ThumbnailPopup {
         presented_ok
     }
 
+    pub fn redraw_if_visible(&mut self) {
+        if self.visible {
+            let _ = self.redraw_cards();
+        }
+    }
+
     pub fn invalidate_backdrop(&mut self) {
         let _lock = enter_wndproc_lock(&THUMB_LOCK);
         self.backdrop.invalidate();

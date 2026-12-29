@@ -174,6 +174,12 @@ impl TaskbarManager {
             pending_native_takeover_since: None,
             pending_takeover_for_explorer_restart: false,
             live_backdrop_luma_rx: None,
+            shell_notify_id: 0,
+            pinned_dir_stop: None,
+            seen_process_starts: HashMap::new(),
+            window_icon_handles: HashMap::new(),
+            last_icon_sig_sweep_at: Instant::now(),
+            icon_refresh_coalesce_armed: false,
             cfg: cfg.clone(),
         });
 
@@ -266,6 +272,8 @@ impl TaskbarManager {
                 SetTimer(mgr.main_hwnd, SLOW_TIMER_ID, 1200, None);
                 mgr.schedule_next_clock_timer();
             }
+            mgr.register_shell_icon_notify();
+            mgr.start_pinned_dir_watcher();
             mgr.sync_interact_timer();
         }
         start_ime_watcher(mgr.main_hwnd);
@@ -615,7 +623,128 @@ impl TaskbarManager {
         }
     }
 
+    pub(super) fn register_shell_icon_notify(&mut self) {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::UI::Shell::{
+            FOLDERID_Desktop, ILFree, SHChangeNotifyDeregister, SHChangeNotifyEntry,
+            SHChangeNotifyRegister, SHGetKnownFolderIDList, SHCNE_ASSOCCHANGED, SHCNE_UPDATEIMAGE,
+            SHCNE_UPDATEITEM, SHCNRF_NewDelivery, SHCNRF_ShellLevel,
+        };
+        if self.main_hwnd.0.is_null() {
+            return;
+        }
+        if self.shell_notify_id != 0 {
+            unsafe {
+                let _ = SHChangeNotifyDeregister(self.shell_notify_id);
+            }
+            self.shell_notify_id = 0;
+        }
+        let _ = allow_uipi_window_message(self.main_hwnd, WM_APP_SHELL_NOTIFY);
+        unsafe {
+            let pidl = SHGetKnownFolderIDList(&FOLDERID_Desktop, 0, HANDLE::default())
+                .unwrap_or(std::ptr::null_mut());
+            let entry = SHChangeNotifyEntry {
+                pidl,
+                fRecursive: BOOL(1),
+            };
+            let events = (SHCNE_ASSOCCHANGED.0 | SHCNE_UPDATEIMAGE.0 | SHCNE_UPDATEITEM.0) as i32;
+            let id = SHChangeNotifyRegister(
+                self.main_hwnd,
+                SHCNRF_ShellLevel | SHCNRF_NewDelivery,
+                events,
+                WM_APP_SHELL_NOTIFY,
+                1,
+                &entry,
+            );
+            if !pidl.is_null() {
+                ILFree(Some(pidl));
+            }
+            self.shell_notify_id = id;
+        }
+    }
+
+    pub(super) fn start_pinned_dir_watcher(&mut self) {
+        use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::Storage::FileSystem::{
+            FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+            FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        };
+        use windows::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject, INFINITE};
+
+        if self.main_hwnd.0.is_null() || self.pinned_dir_stop.is_some() {
+            return;
+        }
+        let Some(ad) = std::env::var_os("APPDATA").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let dir = ad
+            .join("Microsoft")
+            .join("Internet Explorer")
+            .join("Quick Launch")
+            .join("User Pinned")
+            .join("TaskBar");
+        if !dir.is_dir() {
+            return;
+        }
+        let Some(stop) = StopEventGuard::new().map(Arc::new) else {
+            return;
+        };
+        let stop_thread = Arc::clone(&stop);
+        let notify_raw = self.main_hwnd.0 as isize;
+        let spawned = std::thread::Builder::new()
+            .name("batten-pinned-watch".into())
+            .spawn(move || {
+                let wide = to_wide(&dir.to_string_lossy());
+                let flags = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
+                let dir_handle = unsafe {
+                    FindFirstChangeNotificationW(PCWSTR(wide.as_ptr()), false, flags)
+                };
+                let Ok(dir_handle) = dir_handle else {
+                    return;
+                };
+                if dir_handle.is_invalid() {
+                    return;
+                }
+                let stop_handle = stop_thread.handle();
+                loop {
+                    let wait = unsafe {
+                        WaitForMultipleObjects(&[stop_handle, dir_handle], false, INFINITE)
+                    };
+                    if wait == WAIT_OBJECT_0 {
+                        break;
+                    }
+                    if wait.0 == WAIT_OBJECT_0.0 + 1 {
+                        // Coalesce rapid installer shortcut writes while staying responsive to stop.
+                        if unsafe { WaitForSingleObject(stop_handle, 200) } != WAIT_TIMEOUT {
+                            break;
+                        }
+                        if unsafe { FindNextChangeNotification(dir_handle) }.is_err() {
+                            break;
+                        }
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(notify_raw as *mut _),
+                                WM_APP_PINNED_DIR_CHANGED,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                unsafe {
+                    let _ = FindCloseChangeNotification(dir_handle);
+                }
+            });
+        if spawned.is_ok() {
+            self.pinned_dir_stop = Some(stop);
+        }
+    }
+
     pub(super) fn finish_explorer_restart_recovery(&mut self) {
+        self.register_shell_icon_notify();
+        self.queue_global_icon_refresh_coalesced();
         self.sync_workarea_for_config(&self.cfg);
         if let Some(proxy) = &self.tray_proxy {
             proxy.reset_harvest_for_explorer_restart();

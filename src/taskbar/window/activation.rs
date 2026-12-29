@@ -1498,6 +1498,87 @@ impl TaskbarManager {
                 .collect();
             self.app_attention.retain_keys(|k| live_entry_keys.contains(k));
         }
+
+        let live_hwnds: HashSet<isize> = self.live_windows.iter().map(|w| w.hwnd).collect();
+        let stale_hwnds: Vec<isize> = self
+            .window_icon_handles
+            .keys()
+            .copied()
+            .filter(|h| !live_hwnds.contains(h))
+            .collect();
+        for h in stale_hwnds {
+            self.window_icon_handles.remove(&h);
+            crate::taskbar::prune_hwnd_icon_state(h);
+        }
+
+        let mut probe_pairs: Vec<(String, Option<String>)> = Vec::new();
+        for win in &self.live_windows {
+            if !self.window_icon_handles.contains_key(&win.hwnd) {
+                self.window_icon_handles
+                    .insert(win.hwnd, crate::taskbar::query_window_icon_signature(win.hwnd));
+            }
+            let exe_norm = crate::taskbar::normalize_icon_path_key(&win.exe_path);
+            if !exe_norm.is_empty()
+                && self.seen_process_starts.get(&exe_norm).copied()
+                    != Some((win.pid, win.process_creation_time))
+            {
+                self.seen_process_starts
+                    .insert(exe_norm.clone(), (win.pid, win.process_creation_time));
+                let linked_lnk = self
+                    .pinned
+                    .iter()
+                    .find(|p| crate::taskbar::normalize_icon_path_key(&p.target_exe) == exe_norm)
+                    .map(|p| p.lnk_path.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty());
+                probe_pairs.push((win.exe_path.clone(), linked_lnk.clone()));
+                if let Some(lnk) = linked_lnk {
+                    probe_pairs.push((lnk, None));
+                }
+            }
+        }
+        if self.seen_process_starts.len() > 512 {
+            let mut keep: HashSet<String> = self
+                .live_windows
+                .iter()
+                .map(|w| crate::taskbar::normalize_icon_path_key(&w.exe_path))
+                .collect();
+            for p in &self.pinned {
+                keep.insert(crate::taskbar::normalize_icon_path_key(&p.target_exe));
+            }
+            self.seen_process_starts.retain(|k, _| keep.contains(k));
+        }
+        if !probe_pairs.is_empty() {
+            self.icons.probe_paths(probe_pairs);
+        }
+    }
+
+    pub(super) fn check_window_icon_change(&mut self, hwnd_raw: isize) -> bool {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        let tracked = self.live_windows.iter().any(|w| w.hwnd == hwnd_raw);
+        if !tracked {
+            return false;
+        }
+        let new_sig = crate::taskbar::query_window_icon_signature(hwnd_raw);
+        let prev_sig = self.window_icon_handles.get(&hwnd_raw).copied();
+        if prev_sig == Some(new_sig) {
+            return false;
+        }
+        self.window_icon_handles.insert(hwnd_raw, new_sig);
+        if new_sig != (0, 0) {
+            crate::taskbar::mark_hwnd_dynamic_icon(hwnd_raw);
+        }
+        crate::taskbar::bump_hwnd_icon_revision(hwnd_raw);
+        for entry in self.bars.iter().flat_map(|b| &b.entries) {
+            if entry.windows.iter().any(|w| w.hwnd == hwnd_raw) {
+                crate::taskbar::bump_key_icon_revision(&entry.key);
+                if !entry.icon_source.is_empty() {
+                    crate::taskbar::bump_path_icon_revision(&entry.icon_source);
+                }
+            }
+        }
+        true
     }
 
     pub(super) fn sync_cached_app_state(&mut self, foreground: Option<HWND>) {

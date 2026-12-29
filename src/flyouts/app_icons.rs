@@ -30,18 +30,23 @@ const ICON_MAX_PX: u32 = 64;
 
 struct Request {
     generation: u64,
+    global_epoch: u64,
     paths: VecDeque<PathBuf>,
     replace: bool,
 }
 
 struct LoadedIcon {
     generation: u64,
+    global_epoch: u64,
+    path_rev: u64,
     path: PathBuf,
     pixels: Option<IconPixels>,
 }
 
 struct CachedIcon {
     bitmap: Option<ID2D1Bitmap>,
+    global_epoch: u64,
+    path_rev: u64,
     last_used: u64,
 }
 
@@ -93,10 +98,13 @@ impl SharedAppIcons {
                         let Some(path) = batch.paths.pop_front() else {
                             break;
                         };
+                        let path_rev = crate::taskbar::path_icon_revision(&path.to_string_lossy());
                         let pixels = com.then(|| extract_app_icon_pixels_64(&path)).flatten();
                         if sender
                             .send(LoadedIcon {
                                 generation: batch.generation,
+                                global_epoch: batch.global_epoch,
+                                path_rev,
                                 path,
                                 pixels,
                             })
@@ -131,13 +139,30 @@ impl SharedAppIcons {
         self.access_count = 0;
     }
 
+    #[cfg(test)]
     fn cache_icon(&mut self, path: PathBuf, bitmap: Option<ID2D1Bitmap>) {
-        self.trim_to(MAX_CACHED - 1);
+        let global_epoch = crate::taskbar::global_icon_epoch();
+        let path_rev = crate::taskbar::path_icon_revision(&path.to_string_lossy());
+        self.cache_icon_versioned(path, bitmap, global_epoch, path_rev);
+    }
+
+    fn cache_icon_versioned(
+        &mut self,
+        path: PathBuf,
+        bitmap: Option<ID2D1Bitmap>,
+        global_epoch: u64,
+        path_rev: u64,
+    ) {
+        if !self.cache.contains_key(&path) {
+            self.trim_to(MAX_CACHED - 1);
+        }
         self.access_count = self.access_count.wrapping_add(1);
         self.cache.insert(
             path,
             CachedIcon {
                 bitmap,
+                global_epoch,
+                path_rev,
                 last_used: self.access_count,
             },
         );
@@ -168,6 +193,7 @@ impl SharedAppIcons {
         self.idle_since = None;
         let _ = self.request.send(Request {
             generation: self.generation,
+            global_epoch: crate::taskbar::global_icon_epoch(),
             paths: VecDeque::new(),
             replace: true,
         });
@@ -230,12 +256,20 @@ impl AppIcons {
 
     pub fn prefetch(&mut self, paths: Vec<PathBuf>) {
         let mut shared = self.shared.borrow_mut();
+        let cur_epoch = crate::taskbar::global_icon_epoch();
         let mut queue = VecDeque::new();
         for path in paths {
             if path.as_os_str().is_empty()
-                || shared.cache.contains_key(&path)
                 || queue.iter().any(|existing| existing == &path)
             {
+                continue;
+            }
+            let cur_rev = crate::taskbar::path_icon_revision(&path.to_string_lossy());
+            let is_fresh = shared
+                .cache
+                .get(&path)
+                .is_some_and(|icon| icon.global_epoch == cur_epoch && icon.path_rev == cur_rev);
+            if is_fresh {
                 continue;
             }
             queue.push_back(path);
@@ -249,6 +283,7 @@ impl AppIcons {
         }
         let _ = shared.request.send(Request {
             generation: shared.generation,
+            global_epoch: cur_epoch,
             paths: queue,
             replace: false,
         });
@@ -297,12 +332,21 @@ impl AppIcons {
     }
 
     pub fn get(&mut self, path: &Path) -> Option<ID2D1Bitmap> {
+        let cur_epoch = crate::taskbar::global_icon_epoch();
+        let cur_rev = crate::taskbar::path_icon_revision(&path.to_string_lossy());
         let mut shared = self.shared.borrow_mut();
         let next_access = shared.access_count.wrapping_add(1);
         if let Some(icon) = shared.cache.get_mut(path) {
             icon.last_used = next_access;
             let bitmap = icon.bitmap.clone();
+            let is_fresh = icon.global_epoch == cur_epoch && icon.path_rev == cur_rev;
             shared.access_count = next_access;
+            if is_fresh {
+                return bitmap;
+            }
+            if !self.wanted.iter().any(|wanted| wanted == path) {
+                self.wanted.push_back(path.to_owned());
+            }
             return bitmap;
         }
         if !self.wanted.iter().any(|wanted| wanted == path) {
@@ -325,6 +369,7 @@ impl AppIcons {
             .request
             .send(Request {
                 generation: shared.generation,
+                global_epoch: crate::taskbar::global_icon_epoch(),
                 paths: self.requested.clone(),
                 replace: shared.active_clients <= 1,
             })
@@ -357,12 +402,24 @@ impl AppIcons {
             self.wanted.clear();
             self.requested.clear();
         }
+        let cur_epoch = crate::taskbar::global_icon_epoch();
         let before = self.requested.len();
-        self.requested
-            .retain(|path| !shared.cache.contains_key(path));
+        self.requested.retain(|path| {
+            let cur_rev = crate::taskbar::path_icon_revision(&path.to_string_lossy());
+            !shared
+                .cache
+                .get(path)
+                .is_some_and(|icon| icon.global_epoch == cur_epoch && icon.path_rev == cur_rev)
+        });
         changed |= self.requested.len() != before;
         while let Ok(icon) = shared.loaded.try_recv() {
-            if icon.generation != shared.generation || shared.cache.contains_key(&icon.path) {
+            if icon.generation != shared.generation {
+                continue;
+            }
+            let already_fresh = shared.cache.get(&icon.path).is_some_and(|existing| {
+                existing.global_epoch == icon.global_epoch && existing.path_rev == icon.path_rev
+            });
+            if already_fresh {
                 continue;
             }
             changed |= self.requested.contains(&icon.path);
@@ -370,7 +427,7 @@ impl AppIcons {
             let bitmap = icon.pixels.and_then(|(width, height, pixels)| {
                 bgra_to_d2d_bitmap(dc, width, height, &pixels, None)
             });
-            shared.cache_icon(icon.path, bitmap);
+            shared.cache_icon_versioned(icon.path, bitmap, icon.global_epoch, icon.path_rev);
         }
         changed
     }
@@ -428,6 +485,13 @@ fn extract_app_icon_pixels_64(path: &Path) -> Option<IconPixels> {
                 if let Some(pixels) = pixels.and_then(limit) {
                     return Some(pixels);
                 }
+            }
+        }
+        if !apps_folder {
+            if let Some(pixels) =
+                crate::taskbar::extract_direct_file_icon_pixels(&source, size).and_then(limit)
+            {
+                return Some(pixels);
             }
         }
         let wide = to_wide(&source);

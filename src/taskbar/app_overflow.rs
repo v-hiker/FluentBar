@@ -475,6 +475,12 @@ impl AppOverflowPopup {
         self.emit_action(AppOverflowAction::VisibilityChanged);
     }
 
+    pub fn redraw_if_visible(&mut self) {
+        if self.visible {
+            let _ = self.redraw(false, false);
+        }
+    }
+
     pub fn update_entries_if_visible(&mut self, bar_idx: usize, entries: &[TaskbarEntry]) {
         if !self.visible || self.owner_bar_idx != Some(bar_idx) {
             return;

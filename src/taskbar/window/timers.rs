@@ -2042,6 +2042,10 @@ impl TaskbarManager {
         if !self.app_switch_is_settling() {
             self.refresh_entries();
         }
+        if self.last_icon_sig_sweep_at.elapsed() >= ICON_SIG_SWEEP_INTERVAL {
+            self.last_icon_sig_sweep_at = Instant::now();
+            self.queue_icon_signature_sweep();
+        }
         let entries_ms = t_entries.elapsed().as_millis() as u64;
         let t_tray = Instant::now();
         self.sync_tray_partition();

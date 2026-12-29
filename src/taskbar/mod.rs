@@ -12,8 +12,9 @@ pub mod win_anim;
 pub mod window;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use windows::core::{GUID, Interface, PCWSTR};
 use windows::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, RECT, SIZE, WPARAM};
@@ -48,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, DestroyIcon, EnumWindows, GetAncestor, GetClassLongPtrW,
     GetClassNameW, GetForegroundWindow, GetIconInfo, GetLayeredWindowAttributes, GetSystemMetrics, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW, ShowWindow, GA_ROOTOWNER,
+    IsWindow, IsWindowVisible, PostMessageW, PrivateExtractIconsW, SendMessageTimeoutW, ShowWindow, GA_ROOTOWNER,
     GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GW_OWNER, HICON, ICONINFO, ICON_BIG, ICON_SMALL2, LWA_ALPHA,
     SC_CLOSE, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SW_RESTORE, WM_APP, WM_CLOSE, WM_GETICON, WM_LBUTTONUP, WM_SYSCOMMAND,
@@ -62,7 +63,8 @@ use crate::native::{
 };
 use crate::render::motion::Spring;
 use crate::render::{
-    bgra_to_d2d_bitmap, create_batten_app_hicon, extract_hicon_premul_bgra, hbitmap_to_premul_bgra,
+    bgra_to_d2d_bitmap, create_batten_app_hicon, extract_hicon_premul_bgra,
+    extract_hicon_premul_bgra_with_limit, hbitmap_to_premul_bgra,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -853,9 +855,7 @@ unsafe fn read_window_prop_strings_cached(
     if hwnd == 0 {
         return WindowAppProps::default();
     }
-    static WINDOW_PROPS_CACHE: OnceLock<Mutex<HashMap<(isize, u32, u64), WindowAppProps>>> =
-        OnceLock::new();
-    let cache = WINDOW_PROPS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = window_props_cache();
     let key = (hwnd, pid, creation_time);
     if pid != 0 && creation_time != 0 {
         if let Ok(g) = cache.lock() {
@@ -947,10 +947,8 @@ pub(crate) fn resolve_window_app_display_name_with_props(
         if cname == "FluentBarSettingsV3" {
             return if window_title.trim().is_empty() { "Batten" } else { window_title }.to_owned();
         }
-        static HWND_NAME_CACHE: OnceLock<Mutex<HashMap<(isize, u32, u64, String), Option<String>>>> =
-            OnceLock::new();
-        let hcache = HWND_NAME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let ck = (hwnd, pid, creation_time, exe_path.to_ascii_lowercase());
+        let hcache = hwnd_name_cache();
+        let ck = (hwnd, pid, creation_time, normalize_icon_path_key(exe_path));
         let prop_name = if let Ok(g) = hcache.lock() {
             g.get(&ck).cloned()
         } else {
@@ -990,9 +988,8 @@ pub(crate) fn resolve_window_app_display_name_with_props(
         _ => {}
     }
 
-    static PE_NAME_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    let cache = PE_NAME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key_l = exe_path.to_ascii_lowercase();
+    let cache = pe_name_cache();
+    let key_l = normalize_icon_path_key(exe_path);
     if let Ok(g) = cache.lock() {
         if let Some(cached) = g.get(&key_l) {
             return cached.clone();
@@ -2366,9 +2363,390 @@ pub fn activate_or_launch_app_by_id(
 }
 
 const MAX_ICON_CACHE_ENTRIES: usize = 256;
+const MAX_PATH_ICON_REVS: usize = 2048;
+const MAX_KEY_ICON_REVS: usize = 1024;
+const MAX_HWND_ICON_REVS: usize = 1024;
+const MAX_FILE_SIG_ENTRIES: usize = 2048;
 pub const WM_APP_ICON_CACHE_READY: u32 = WM_APP + 52;
 
 type IconPixels = (u32, u32, Vec<u8>);
+
+static GLOBAL_ICON_EPOCH: AtomicU64 = AtomicU64::new(0);
+static NEXT_ICON_REV: AtomicU64 = AtomicU64::new(1);
+
+fn path_icon_revs() -> &'static Mutex<HashMap<String, u64>> {
+    static MAP: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn key_icon_revs() -> &'static Mutex<HashMap<String, u64>> {
+    static MAP: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn hwnd_icon_revs() -> &'static Mutex<HashMap<isize, u64>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, u64>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn dynamic_icon_hwnds() -> &'static Mutex<HashSet<isize>> {
+    static SET: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn file_sig_cache() -> &'static Mutex<HashMap<String, Option<(u64, u64)>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Option<(u64, u64)>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pe_name_cache() -> &'static Mutex<HashMap<String, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn window_props_cache() -> &'static Mutex<HashMap<(isize, u32, u64), WindowAppProps>> {
+    static CACHE: OnceLock<Mutex<HashMap<(isize, u32, u64), WindowAppProps>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn hwnd_name_cache() -> &'static Mutex<HashMap<(isize, u32, u64, String), Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(isize, u32, u64, String), Option<String>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn normalize_icon_path_key(path: &str) -> String {
+    let trimmed = path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let replaced = trimmed.replace('/', "\\");
+    let bytes = replaced.as_bytes();
+    let is_drive_root =
+        bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    let norm = if is_drive_root {
+        replaced.as_str()
+    } else {
+        replaced.trim_end_matches('\\')
+    };
+    norm.to_ascii_lowercase()
+}
+
+pub fn global_icon_epoch() -> u64 {
+    GLOBAL_ICON_EPOCH.load(Ordering::Acquire)
+}
+
+pub fn invalidate_all_icon_caches() -> u64 {
+    let next = GLOBAL_ICON_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    if let Ok(mut g) = pe_name_cache().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = window_props_cache().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = hwnd_name_cache().lock() {
+        g.clear();
+    }
+    next
+}
+
+pub fn bump_path_icon_revision(path: &str) -> u64 {
+    let norm = normalize_icon_path_key(path);
+    if norm.is_empty() {
+        return 0;
+    }
+    let rev = NEXT_ICON_REV.fetch_add(1, Ordering::AcqRel);
+    let overflowed = if let Ok(mut g) = path_icon_revs().lock() {
+        let ov = g.len() >= MAX_PATH_ICON_REVS && !g.contains_key(&norm);
+        if ov {
+            g.clear();
+        }
+        g.insert(norm.clone(), rev);
+        ov
+    } else {
+        false
+    };
+    if overflowed {
+        GLOBAL_ICON_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+    if let Ok(mut g) = pe_name_cache().lock() {
+        g.remove(&norm);
+    }
+    rev
+}
+
+pub fn bump_key_icon_revision(key: &str) -> u64 {
+    let norm = key.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return 0;
+    }
+    let rev = NEXT_ICON_REV.fetch_add(1, Ordering::AcqRel);
+    let overflowed = if let Ok(mut g) = key_icon_revs().lock() {
+        let ov = g.len() >= MAX_KEY_ICON_REVS && !g.contains_key(&norm);
+        if ov {
+            g.clear();
+        }
+        g.insert(norm, rev);
+        ov
+    } else {
+        false
+    };
+    if overflowed {
+        GLOBAL_ICON_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+    rev
+}
+
+pub fn bump_hwnd_icon_revision(hwnd: isize) -> u64 {
+    if hwnd == 0 {
+        return 0;
+    }
+    let rev = NEXT_ICON_REV.fetch_add(1, Ordering::AcqRel);
+    let overflowed = if let Ok(mut g) = hwnd_icon_revs().lock() {
+        let ov = g.len() >= MAX_HWND_ICON_REVS && !g.contains_key(&hwnd);
+        if ov {
+            g.clear();
+        }
+        g.insert(hwnd, rev);
+        ov
+    } else {
+        false
+    };
+    if overflowed {
+        GLOBAL_ICON_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+    if let Ok(mut g) = window_props_cache().lock() {
+        g.retain(|k, _| k.0 != hwnd);
+    }
+    if let Ok(mut g) = hwnd_name_cache().lock() {
+        g.retain(|k, _| k.0 != hwnd);
+    }
+    rev
+}
+
+pub fn mark_hwnd_dynamic_icon(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    if let Ok(mut g) = dynamic_icon_hwnds().lock() {
+        if g.len() >= MAX_HWND_ICON_REVS && !g.contains(&hwnd) {
+            g.clear();
+        }
+        g.insert(hwnd);
+    }
+}
+
+pub fn has_hwnd_dynamic_icon(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    dynamic_icon_hwnds()
+        .lock()
+        .map(|g| g.contains(&hwnd))
+        .unwrap_or(false)
+}
+
+pub fn prune_hwnd_icon_state(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    if let Ok(mut g) = dynamic_icon_hwnds().lock() {
+        g.remove(&hwnd);
+    }
+    if let Ok(mut g) = hwnd_icon_revs().lock() {
+        g.remove(&hwnd);
+    }
+    if let Ok(mut g) = window_props_cache().lock() {
+        g.retain(|k, _| k.0 != hwnd);
+    }
+    if let Ok(mut g) = hwnd_name_cache().lock() {
+        g.retain(|k, _| k.0 != hwnd);
+    }
+}
+
+pub fn path_icon_revision(path: &str) -> u64 {
+    let norm = normalize_icon_path_key(path);
+    if norm.is_empty() {
+        return 0;
+    }
+    path_icon_revs()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&norm).copied())
+        .unwrap_or(0)
+}
+
+fn key_icon_revision(key: &str) -> u64 {
+    let norm = key.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return 0;
+    }
+    key_icon_revs()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&norm).copied())
+        .unwrap_or(0)
+}
+
+fn hwnd_icon_revision(hwnd: isize) -> u64 {
+    if hwnd == 0 {
+        return 0;
+    }
+    hwnd_icon_revs()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&hwnd).copied())
+        .unwrap_or(0)
+}
+
+fn mix_revisions(parts: &[u64]) -> u64 {
+    if parts.iter().all(|&p| p == 0) {
+        return 0;
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for (idx, &p) in parts.iter().enumerate() {
+        h ^= p.rotate_left(((idx * 17) % 64) as u32);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        h ^= (idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+fn current_icon_revision(key: &str, source_path: &str, hwnd: isize) -> u64 {
+    mix_revisions(&[
+        path_icon_revision(source_path),
+        key_icon_revision(key),
+        hwnd_icon_revision(hwnd),
+    ])
+}
+
+fn current_resource_icon_revision(
+    key: &str,
+    icon_path: &str,
+    fallback_path: &str,
+    hwnd: isize,
+) -> u64 {
+    mix_revisions(&[
+        key_icon_revision(key),
+        path_icon_revision(icon_path),
+        path_icon_revision(fallback_path),
+        hwnd_icon_revision(hwnd),
+    ])
+}
+
+fn read_local_file_signature(path: &str) -> Option<(u64, u64)> {
+    let cleaned = path.trim().trim_matches('"');
+    if cleaned.is_empty()
+        || cleaned.starts_with("appsfolder:")
+        || jumplist::is_remote_path(cleaned)
+    {
+        return None;
+    }
+    let meta = std::fs::metadata(cleaned).ok()?;
+    Some((meta.len(), meta.last_write_time()))
+}
+
+fn seed_file_signature_if_missing(path: &str) {
+    let cleaned = path.trim().trim_matches('"');
+    if cleaned.is_empty()
+        || cleaned.starts_with("appsfolder:")
+        || jumplist::is_remote_path(cleaned)
+    {
+        return;
+    }
+    let norm = normalize_icon_path_key(cleaned);
+    if norm.is_empty() {
+        return;
+    }
+    let already_present = file_sig_cache()
+        .lock()
+        .map(|g| g.contains_key(&norm))
+        .unwrap_or(true);
+    if already_present {
+        return;
+    }
+    let sig = read_local_file_signature(cleaned);
+    if let Ok(mut g) = file_sig_cache().lock() {
+        if g.len() >= MAX_FILE_SIG_ENTRIES && !g.contains_key(&norm) {
+            g.clear();
+        }
+        g.entry(norm).or_insert(sig);
+    }
+}
+
+pub fn probe_and_invalidate_if_file_changed(path: &str) -> bool {
+    let cleaned = path.trim().trim_matches('"');
+    if cleaned.is_empty()
+        || cleaned.starts_with("appsfolder:")
+        || jumplist::is_remote_path(cleaned)
+    {
+        return false;
+    }
+    let norm = normalize_icon_path_key(cleaned);
+    if norm.is_empty() {
+        return false;
+    }
+    let new_sig = read_local_file_signature(cleaned);
+    let changed = if let Ok(mut g) = file_sig_cache().lock() {
+        match g.get(&norm).copied() {
+            None => {
+                if g.len() >= MAX_FILE_SIG_ENTRIES {
+                    g.clear();
+                }
+                g.insert(norm, new_sig);
+                false
+            }
+            Some(prev) if prev == new_sig => false,
+            Some(_) => {
+                g.insert(norm, new_sig);
+                true
+            }
+        }
+    } else {
+        false
+    };
+    if changed {
+        bump_path_icon_revision(cleaned);
+    }
+    changed
+}
+
+pub fn query_window_icon_signature(hwnd: isize) -> (usize, usize) {
+    let h = HWND(hwnd as *mut _);
+    if hwnd == 0 || !unsafe { IsWindow(h).as_bool() } {
+        return (0, 0);
+    }
+    unsafe {
+        let mut wm_icon = 0usize;
+        for icon_ty in [ICON_BIG, ICON_SMALL2] {
+            let mut res = 0usize;
+            if SendMessageTimeoutW(
+                h,
+                WM_GETICON,
+                WPARAM(icon_ty as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                25,
+                Some(&mut res),
+            )
+            .0 != 0
+                && res != 0
+            {
+                wm_icon = res;
+                break;
+            }
+        }
+        let mut cls_icon = GetClassLongPtrW(h, GCLP_HICON) as usize;
+        if cls_icon == 0 {
+            cls_icon = GetClassLongPtrW(h, GCLP_HICONSM) as usize;
+        }
+        (wm_icon, cls_icon)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct IconKey(u64, u64);
@@ -2409,47 +2787,92 @@ impl IconKey {
     }
 }
 
+#[derive(Clone)]
+struct CachedIconEntry {
+    bitmap: Option<ID2D1Bitmap>,
+    global_epoch: u64,
+    source_rev: u64,
+}
+
+enum IconWorkerCommand {
+    Extract(IconWorkerRequest),
+    ProbePaths(Vec<(String, Option<String>)>),
+}
+
 struct IconWorkerRequest {
     generation: u64,
     key: IconKey,
     source_path: String,
     hwnd: isize,
+    global_epoch: u64,
+    source_rev: u64,
 }
 
-struct IconWorkerResult {
-    generation: u64,
-    key: IconKey,
-    pixels: Option<IconPixels>,
+enum IconWorkerResult {
+    Extracted {
+        generation: u64,
+        key: IconKey,
+        global_epoch: u64,
+        source_rev: u64,
+        pixels: Option<IconPixels>,
+    },
+    ProbeInvalidated,
 }
 
 struct IconWorker {
-    req_tx: mpsc::SyncSender<IconWorkerRequest>,
+    req_tx: mpsc::SyncSender<IconWorkerCommand>,
     res_rx: mpsc::Receiver<IconWorkerResult>,
 }
 
 impl IconWorker {
     fn spawn(wake_pending: Arc<AtomicBool>, notify_target: Arc<(AtomicIsize, AtomicU32)>) -> Option<Self> {
         // Both queues stay bounded even if the device changes before the UI drains results.
-        let (req_tx, req_rx) = mpsc::sync_channel::<IconWorkerRequest>(MAX_ICON_CACHE_ENTRIES);
+        let (req_tx, req_rx) = mpsc::sync_channel::<IconWorkerCommand>(MAX_ICON_CACHE_ENTRIES);
         let (res_tx, res_rx) = mpsc::sync_channel(MAX_ICON_CACHE_ENTRIES);
         std::thread::Builder::new()
             .name("taskbar-icon-loader".into())
             .spawn(move || {
                 let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-                while let Ok(req) = req_rx.recv() {
-                    let pixels = if com {
-                        extract_d2d_icon_pixels(&req.source_path, req.hwnd)
-                    } else {
-                        unsafe { extract_hwnd_window_icon_pixels(req.hwnd) }
-                    };
-                    if res_tx.send(IconWorkerResult {
-                        generation: req.generation,
-                        key: req.key,
-                        pixels,
-                    }).is_err() {
-                        break;
+                while let Ok(cmd) = req_rx.recv() {
+                    match cmd {
+                        IconWorkerCommand::Extract(req) => {
+                            let pixels = if com {
+                                extract_d2d_icon_pixels(&req.source_path, req.hwnd)
+                            } else {
+                                unsafe { extract_hwnd_window_icon_pixels(req.hwnd) }
+                            };
+                            if res_tx
+                                .send(IconWorkerResult::Extracted {
+                                    generation: req.generation,
+                                    key: req.key,
+                                    global_epoch: req.global_epoch,
+                                    source_rev: req.source_rev,
+                                    pixels,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            post_icon_cache_wake(&wake_pending, &notify_target);
+                        }
+                        IconWorkerCommand::ProbePaths(pairs) => {
+                            let mut any_changed = false;
+                            for (file, linked_lnk) in pairs {
+                                if probe_and_invalidate_if_file_changed(&file) {
+                                    if let Some(lnk) = linked_lnk {
+                                        bump_path_icon_revision(&lnk);
+                                    }
+                                    any_changed = true;
+                                }
+                            }
+                            if any_changed {
+                                if res_tx.send(IconWorkerResult::ProbeInvalidated).is_err() {
+                                    break;
+                                }
+                                post_icon_cache_wake(&wake_pending, &notify_target);
+                            }
+                        }
                     }
-                    post_icon_cache_wake(&wake_pending, &notify_target);
                 }
                 if com {
                     unsafe { CoUninitialize() };
@@ -2471,7 +2894,7 @@ fn post_icon_cache_wake(wake_pending: &AtomicBool, notify_target: &(AtomicIsize,
 }
 
 pub struct IconCache {
-    bitmaps: HashMap<IconKey, Option<ID2D1Bitmap>>,
+    bitmaps: HashMap<IconKey, CachedIconEntry>,
     order: VecDeque<IconKey>,
     in_flight: HashSet<IconKey>,
     device_generation: u64,
@@ -2544,46 +2967,71 @@ impl IconCache {
         !self.in_flight.is_empty()
     }
 
+    pub fn probe_paths(&mut self, pairs: Vec<(String, Option<String>)>) {
+        if pairs.is_empty() {
+            return;
+        }
+        if self.worker.is_none() {
+            self.worker = IconWorker::spawn(Arc::clone(&self.wake_pending), Arc::clone(&self.notify_target));
+        }
+        if let Some(worker) = &self.worker {
+            let _ = worker.req_tx.try_send(IconWorkerCommand::ProbePaths(pairs));
+        }
+    }
+
     pub fn get_cached(&self, key: &str, source_path: &str, hwnd: isize) -> Option<Option<ID2D1Bitmap>> {
-        self.bitmaps.get(&IconKey::for_app(key, source_path, hwnd != 0)).cloned()
+        let entry = self.bitmaps.get(&IconKey::for_app(key, source_path, hwnd != 0))?;
+        let cur_epoch = global_icon_epoch();
+        let cur_rev = current_icon_revision(key, source_path, hwnd);
+        (entry.global_epoch == cur_epoch && entry.source_rev == cur_rev)
+            .then(|| entry.bitmap.clone())
     }
 
     pub fn get_or_enqueue(&mut self, key: &str, source_path: &str, hwnd: isize) -> Option<ID2D1Bitmap> {
-        let key = IconKey::for_app(key, source_path, hwnd != 0);
-        if let Some(cached) = self.bitmaps.get(&key) {
-            return cached.clone();
-        }
+        let cache_key = IconKey::for_app(key, source_path, hwnd != 0);
+        let cur_epoch = global_icon_epoch();
+        let cur_rev = current_icon_revision(key, source_path, hwnd);
+        let stale_fallback = if let Some(cached) = self.bitmaps.get(&cache_key) {
+            if cached.global_epoch == cur_epoch && cached.source_rev == cur_rev {
+                return cached.bitmap.clone();
+            }
+            cached.bitmap.clone()
+        } else {
+            None
+        };
         if source_path.is_empty() && hwnd == 0 {
-            self.insert_bounded(key, None);
+            self.insert_bounded_versioned(cache_key, None, cur_epoch, cur_rev);
             return None;
         }
-        if self.in_flight.len() >= MAX_ICON_CACHE_ENTRIES || !self.in_flight.insert(key) {
-            return None;
+        if self.in_flight.len() >= MAX_ICON_CACHE_ENTRIES || !self.in_flight.insert(cache_key) {
+            return stale_fallback;
         }
 
         if self.worker.is_none() {
             self.worker = IconWorker::spawn(Arc::clone(&self.wake_pending), Arc::clone(&self.notify_target));
         }
         let Some(worker) = &self.worker else {
-            self.in_flight.remove(&key);
-            return None;
+            self.in_flight.remove(&cache_key);
+            return stale_fallback;
         };
-        match worker.req_tx.try_send(IconWorkerRequest {
+        match worker.req_tx.try_send(IconWorkerCommand::Extract(IconWorkerRequest {
             generation: self.worker_gen,
-            key,
+            key: cache_key,
             source_path: source_path.to_owned(),
             hwnd,
-        }) {
+            global_epoch: cur_epoch,
+            source_rev: cur_rev,
+        })) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(_)) => {
-                self.in_flight.remove(&key);
+                self.in_flight.remove(&cache_key);
             }
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 self.worker = None;
                 self.clear();
             }
         }
-        None
+        stale_fallback
     }
 
     pub fn get_or_enqueue_for_generation(
@@ -2602,12 +3050,25 @@ impl IconCache {
         self.wake_pending.store(false, Ordering::Release);
         let mut changed = false;
         while let Some(Ok(result)) = self.worker.as_ref().map(|worker| worker.res_rx.try_recv()) {
-            if result.generation != self.worker_gen || !self.in_flight.remove(&result.key) {
-                continue;
+            match result {
+                IconWorkerResult::Extracted {
+                    generation,
+                    key,
+                    global_epoch,
+                    source_rev,
+                    pixels,
+                } => {
+                    if generation != self.worker_gen || !self.in_flight.remove(&key) {
+                        continue;
+                    }
+                    let bmp = pixels.and_then(|(w, h, px)| bgra_to_d2d_bitmap(dc, w, h, &px, None));
+                    self.insert_bounded_versioned(key, bmp, global_epoch, source_rev);
+                    changed = true;
+                }
+                IconWorkerResult::ProbeInvalidated => {
+                    changed = true;
+                }
             }
-            let bmp = result.pixels.and_then(|(w, h, px)| bgra_to_d2d_bitmap(dc, w, h, &px, None));
-            self.insert_bounded(result.key, bmp);
-            changed = true;
         }
         changed
     }
@@ -2617,19 +3078,38 @@ impl IconCache {
         self.drain_ready(dc)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn insert_bounded(&mut self, cache_key: IconKey, bmp: Option<ID2D1Bitmap>) {
-        self.insert_bounded_with_cap(cache_key, bmp, MAX_ICON_CACHE_ENTRIES);
+        self.insert_bounded_versioned(cache_key, bmp, global_icon_epoch(), 0);
+    }
+
+    fn insert_bounded_versioned(
+        &mut self,
+        cache_key: IconKey,
+        bmp: Option<ID2D1Bitmap>,
+        global_epoch: u64,
+        source_rev: u64,
+    ) {
+        self.insert_bounded_with_cap(
+            cache_key,
+            CachedIconEntry {
+                bitmap: bmp,
+                global_epoch,
+                source_rev,
+            },
+            MAX_ICON_CACHE_ENTRIES,
+        );
     }
 
     fn insert_bounded_with_cap(
         &mut self,
         cache_key: IconKey,
-        bmp: Option<ID2D1Bitmap>,
+        entry: CachedIconEntry,
         cap: usize,
     ) {
         let cap = cap.max(1);
         if let Some(slot) = self.bitmaps.get_mut(&cache_key) {
-            *slot = bmp;
+            *slot = entry;
             return;
         }
         while self.bitmaps.len() >= cap {
@@ -2640,7 +3120,7 @@ impl IconCache {
             self.bitmaps.remove(&oldest);
         }
         self.order.push_back(cache_key);
-        self.bitmaps.insert(cache_key, bmp);
+        self.bitmaps.insert(cache_key, entry);
     }
 
     pub fn get_or_extract(
@@ -2651,12 +3131,16 @@ impl IconCache {
         hwnd: isize,
     ) -> Option<ID2D1Bitmap> {
         let cache_key = IconKey::for_app(key, source_path, hwnd != 0);
+        let cur_epoch = global_icon_epoch();
+        let cur_rev = current_icon_revision(key, source_path, hwnd);
         self.in_flight.remove(&cache_key);
         if let Some(cached) = self.bitmaps.get(&cache_key) {
-            return cached.clone();
+            if cached.global_epoch == cur_epoch && cached.source_rev == cur_rev {
+                return cached.bitmap.clone();
+            }
         }
         let bmp = extract_d2d_icon(dc, source_path, hwnd);
-        self.insert_bounded(cache_key, bmp.clone());
+        self.insert_bounded_versioned(cache_key, bmp.clone(), cur_epoch, cur_rev);
         bmp
     }
 
@@ -2685,8 +3169,12 @@ impl IconCache {
         let cache_key = IconKey::for_resource(
             key, icon_path, icon_index, fallback_path, fallback_hwnd != 0, is_folder,
         );
+        let cur_epoch = global_icon_epoch();
+        let cur_rev = current_resource_icon_revision(key, icon_path, fallback_path, fallback_hwnd);
         if let Some(cached) = self.bitmaps.get(&cache_key) {
-            return cached.clone();
+            if cached.global_epoch == cur_epoch && cached.source_rev == cur_rev {
+                return cached.bitmap.clone();
+            }
         }
         let mut bmp = if !icon_path.trim().is_empty() {
             extract_icon_at_index(dc, icon_path, icon_index)
@@ -2719,7 +3207,7 @@ impl IconCache {
                 }
             }
         }
-        self.insert_bounded(cache_key, bmp.clone());
+        self.insert_bounded_versioned(cache_key, bmp.clone(), cur_epoch, cur_rev);
         bmp
     }
 }
@@ -2764,6 +3252,104 @@ pub fn extract_icon_at_index(
         .and_then(|(w, h, px)| bgra_to_d2d_bitmap(dc, w, h, &px, None))
 }
 
+unsafe fn private_extract_icon_pixels(path: &str, icon_index: i32, size: i32) -> Option<IconPixels> {
+    let cleaned = path.trim().trim_matches('"');
+    if cleaned.is_empty() || jumplist::is_remote_path(cleaned) {
+        return None;
+    }
+    let wide = to_wide(cleaned);
+    if wide.len() > 260 {
+        return None;
+    }
+    let mut buf = [0u16; 260];
+    buf[..wide.len()].copy_from_slice(&wide);
+    let mut icons = [HICON::default(); 1];
+    let mut icon_id = 0u32;
+    let count = PrivateExtractIconsW(
+        &buf,
+        icon_index,
+        size,
+        size,
+        Some(&mut icons),
+        Some(&mut icon_id),
+        0,
+    );
+    if count == 0 || count == u32::MAX || icons[0].0.is_null() {
+        return None;
+    }
+    extract_hicon_pixels_with_limit(icons[0], true, size)
+}
+
+fn should_prefer_direct_pe_icon(path_lower: &str) -> bool {
+    (path_lower.ends_with(".exe") || path_lower.ends_with(".ico"))
+        && !path_lower.contains("\\windowsapps\\")
+        && !path_lower.ends_with("\\applicationframehost.exe")
+}
+
+unsafe fn resolve_lnk_icon_target(lnk: &Path) -> Option<(String, i32)> {
+    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+    let persist: IPersistFile = link.cast().ok()?;
+    let wide = to_wide(&lnk.to_string_lossy());
+    persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+
+    let mut icon_buf = [0u16; 520];
+    let mut icon_idx = 0i32;
+    if link.GetIconLocation(&mut icon_buf, &mut icon_idx).is_ok() {
+        let len = icon_buf.iter().position(|&c| c == 0).unwrap_or(icon_buf.len());
+        let raw = String::from_utf16_lossy(&icon_buf[..len]);
+        let expanded = expand_env_vars(raw.trim().trim_matches('"')).replace('/', "\\");
+        let expanded = expanded.trim().trim_matches('"');
+        let lower = expanded.to_ascii_lowercase();
+        if !expanded.is_empty()
+            && !jumplist::is_remote_path(expanded)
+            && !lower.contains("\\windowsapps\\")
+            && Path::new(expanded).exists()
+        {
+            return Some((expanded.to_string(), icon_idx));
+        }
+    }
+
+    let mut target_buf = [0u16; 520];
+    let mut fd = Default::default();
+    if link.GetPath(&mut target_buf, &mut fd, SLGP_RAWPATH.0 as u32).is_ok() {
+        let len = target_buf.iter().position(|&c| c == 0).unwrap_or(target_buf.len());
+        let raw = String::from_utf16_lossy(&target_buf[..len]);
+        let expanded = expand_env_vars(raw.trim().trim_matches('"')).replace('/', "\\");
+        let expanded = expanded.trim().trim_matches('"');
+        let lower = expanded.to_ascii_lowercase();
+        if !expanded.is_empty()
+            && lower.ends_with(".exe")
+            && !lower.ends_with("\\explorer.exe")
+            && !lower.contains("\\windowsapps\\")
+            && !jumplist::is_remote_path(expanded)
+            && Path::new(expanded).exists()
+        {
+            return Some((expanded.to_string(), 0));
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_direct_file_icon_pixels(source: &str, size: i32) -> Option<IconPixels> {
+    let cleaned = source.trim().trim_matches('"');
+    if cleaned.is_empty() || jumplist::is_remote_path(cleaned) {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if should_prefer_direct_pe_icon(&lower) {
+        seed_file_signature_if_missing(cleaned);
+        return unsafe { private_extract_icon_pixels(cleaned, 0, size) };
+    }
+    if lower.ends_with(".lnk") {
+        seed_file_signature_if_missing(cleaned);
+        if let Some((target, idx)) = unsafe { resolve_lnk_icon_target(Path::new(cleaned)) } {
+            seed_file_signature_if_missing(&target);
+            return unsafe { private_extract_icon_pixels(&target, idx, size) };
+        }
+    }
+    None
+}
+
 fn extract_icon_at_index_pixels(raw_path: &str, icon_index: i32) -> Option<IconPixels> {
     let cleaned = raw_path.trim().trim_matches('"');
     let cleaned = cleaned.strip_prefix('@').unwrap_or(cleaned).trim();
@@ -2774,6 +3360,15 @@ fn extract_icon_at_index_pixels(raw_path: &str, icon_index: i32) -> Option<IconP
     let expanded = expanded.trim().trim_matches('"');
     if expanded.is_empty() || jumplist::is_remote_path(expanded) || !Path::new(expanded).exists() {
         return None;
+    }
+    seed_file_signature_if_missing(expanded);
+    let lower = expanded.to_ascii_lowercase();
+    if (lower.ends_with(".exe") || lower.ends_with(".dll") || lower.ends_with(".ico"))
+        && !lower.contains("\\windowsapps\\")
+    {
+        if let Some(pixels) = unsafe { private_extract_icon_pixels(expanded, icon_index, 128) } {
+            return Some(pixels);
+        }
     }
     if icon_index == 0 {
         if let Some(pixels) = unsafe { shell_icon_pixels(expanded, false) } {
@@ -2797,7 +3392,7 @@ fn extract_icon_at_index_pixels(raw_path: &str, icon_index: i32) -> Option<IconP
             small
         };
         let pixels = if got > 0 {
-            extract_hicon_pixels(chosen, false)
+            extract_hicon_pixels_with_limit(chosen, false, 128)
         } else {
             None
         };
@@ -2886,10 +3481,18 @@ pub(crate) fn extract_start_app_icon_pixels(path: &Path) -> Option<(u32, u32, Ve
 }
 
 unsafe fn extract_hicon_pixels(hicon: HICON, destroy_after: bool) -> Option<IconPixels> {
+    extract_hicon_pixels_with_limit(hicon, destroy_after, 64)
+}
+
+unsafe fn extract_hicon_pixels_with_limit(
+    hicon: HICON,
+    destroy_after: bool,
+    limit: i32,
+) -> Option<IconPixels> {
     if hicon.0.is_null() {
         return None;
     }
-    let pixels = extract_hicon_premul_bgra(hicon).or_else(|| {
+    let pixels = extract_hicon_premul_bgra_with_limit(hicon, limit).or_else(|| {
         let mut info = ICONINFO::default();
         GetIconInfo(hicon, &mut info).ok()?;
         let bitmap = if info.hbmColor.0.is_null() { info.hbmMask } else { info.hbmColor };
@@ -2927,14 +3530,14 @@ unsafe fn extract_hwnd_window_icon_pixels(hwnd: isize) -> Option<IconPixels> {
         .0 != 0
             && res != 0
         {
-            if let Some(pixels) = extract_hicon_pixels(HICON(res as *mut _), false) {
+            if let Some(pixels) = extract_hicon_pixels_with_limit(HICON(res as *mut _), false, 128) {
                 return Some(pixels);
             }
         }
     }
     for class_icon in [GCLP_HICON, GCLP_HICONSM] {
         let icon = HICON(GetClassLongPtrW(h, class_icon) as *mut _);
-        if let Some(pixels) = extract_hicon_pixels(icon, false) {
+        if let Some(pixels) = extract_hicon_pixels_with_limit(icon, false, 128) {
             return Some(pixels);
         }
     }
@@ -3009,6 +3612,9 @@ pub(crate) fn extract_d2d_icon_pixels(source_path: &str, hwnd: isize) -> Option<
     } else {
         source_path.replace('/', "\\")
     };
+    if !norm_path.is_empty() && !jumplist::is_remote_path(&norm_path) {
+        seed_file_signature_if_missing(&norm_path);
+    }
     let lower = norm_path.to_ascii_lowercase();
     let is_batten_exe = is_batten_icon_source(&norm_path);
     let is_self_hwnd = is_own_icon_window(hwnd);
@@ -3040,6 +3646,11 @@ pub(crate) fn extract_d2d_icon_pixels(source_path: &str, hwnd: isize) -> Option<
                 }
             }
         }
+        if has_hwnd_dynamic_icon(hwnd) {
+            if let Some(pixels) = unsafe { extract_hwnd_window_icon_pixels(hwnd) } {
+                return Some(pixels);
+            }
+        }
         if props.aumid.as_deref().is_some_and(|a| !a.is_empty()) {
             if let Some(pixels) = unsafe { extract_hwnd_window_icon_pixels(hwnd) } {
                 return Some(pixels);
@@ -3055,7 +3666,10 @@ pub(crate) fn extract_d2d_icon_pixels(source_path: &str, hwnd: isize) -> Option<
             .map(|p| p.join("windhawk.exe"))
         {
             if wh_exe.exists() {
-                if let Some(pixels) = unsafe { shell_icon_pixels(&wh_exe.to_string_lossy(), false) } {
+                let wh_str = wh_exe.to_string_lossy();
+                if let Some(pixels) = unsafe { private_extract_icon_pixels(&wh_str, 0, 128) }
+                    .or_else(|| unsafe { shell_icon_pixels(&wh_str, false) })
+                {
                     return Some(pixels);
                 }
             }
@@ -3069,6 +3683,14 @@ pub(crate) fn extract_d2d_icon_pixels(source_path: &str, hwnd: isize) -> Option<
     }
 
     if !norm_path.is_empty() {
+        if let Some(pixels) = extract_direct_file_icon_pixels(&norm_path, 128) {
+            return Some(pixels);
+        }
+        if should_prefer_direct_pe_icon(&lower) && hwnd != 0 && !is_self_hwnd {
+            if let Some(pixels) = unsafe { extract_hwnd_window_icon_pixels(hwnd) } {
+                return Some(pixels);
+            }
+        }
         if let Some(pixels) = unsafe { shell_icon_pixels(&norm_path, false) } {
             return Some(pixels);
         }
@@ -4552,7 +5174,10 @@ mod tests {
         assert!(cache.get_or_enqueue("app", "fixture.exe", 0).is_none());
         assert!(cache.has_pending());
         assert_eq!(cache.in_flight.len(), 1);
-        let first = req_rx.try_recv().unwrap();
+        let first = match req_rx.try_recv().unwrap() {
+            IconWorkerCommand::Extract(req) => req,
+            IconWorkerCommand::ProbePaths(_) => panic!("expected Extract command"),
+        };
         assert_eq!(first.key, IconKey::for_app("app", "fixture.exe", false));
         assert!(matches!(req_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
@@ -4560,10 +5185,109 @@ mod tests {
         assert!(!cache.has_pending());
         assert!(cache.get_cached("empty", "", 0).is_none());
         assert!(cache.get_or_enqueue("app", "fixture.exe", 0).is_none());
-        let next = req_rx.try_recv().unwrap();
+        let next = match req_rx.try_recv().unwrap() {
+            IconWorkerCommand::Extract(req) => req,
+            IconWorkerCommand::ProbePaths(_) => panic!("expected Extract command"),
+        };
         assert_eq!(first.key, next.key);
         assert_ne!(first.generation, next.generation);
         assert_eq!(next.generation, cache.worker_gen);
+    }
+
+    #[test]
+    fn icon_cache_revalidates_stale_entries_without_dropping_placeholder() {
+        let engine = crate::render::RenderEngine::new().unwrap();
+        let dc = unsafe { engine.d2d_device.CreateDeviceContext(Default::default()) }.unwrap();
+        let old_bmp = bgra_to_d2d_bitmap(&dc, 2, 2, &[255; 16], None).unwrap();
+
+        let src = r"C:\NonExistent\stale_revalidate_test.exe";
+        let key_name = "stale_revalidate_test";
+        let cache_key = IconKey::for_app(key_name, src, false);
+
+        let mut cache = IconCache::new_async(HWND::default(), WM_APP_ICON_CACHE_READY);
+        let (req_tx, req_rx) = mpsc::sync_channel(4);
+        let (res_tx, res_rx) = mpsc::sync_channel(4);
+        cache.worker = Some(IconWorker { req_tx, res_rx });
+
+        let initial_epoch = global_icon_epoch();
+        let initial_rev = current_icon_revision(key_name, src, 0);
+        cache.insert_bounded_versioned(cache_key, Some(old_bmp), initial_epoch, initial_rev);
+        assert!(matches!(cache.get_cached(key_name, src, 0), Some(Some(_))));
+
+        // Path revision bump marks the entry stale while keeping the placeholder bitmap visible.
+        bump_path_icon_revision(src);
+        assert!(cache.get_cached(key_name, src, 0).is_none());
+        assert!(cache.get_or_enqueue(key_name, src, 0).is_some());
+        let req1 = match req_rx.try_recv().unwrap() {
+            IconWorkerCommand::Extract(req) => req,
+            IconWorkerCommand::ProbePaths(_) => panic!("expected Extract command"),
+        };
+        assert_eq!(req1.global_epoch, initial_epoch);
+        assert_ne!(req1.source_rev, initial_rev);
+
+        res_tx
+            .send(IconWorkerResult::Extracted {
+                generation: req1.generation,
+                key: req1.key,
+                global_epoch: req1.global_epoch,
+                source_rev: req1.source_rev,
+                pixels: Some((2, 2, vec![128; 16])),
+            })
+            .unwrap();
+        assert!(cache.drain_ready(&dc));
+        assert!(matches!(cache.get_cached(key_name, src, 0), Some(Some(_))));
+        assert!(cache.get_or_enqueue(key_name, src, 0).is_some());
+        assert!(matches!(req_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        // Global epoch bump also triggers non-flickering revalidation.
+        let prev_epoch = global_icon_epoch();
+        let next_epoch = invalidate_all_icon_caches();
+        assert!(next_epoch > prev_epoch);
+        assert!(cache.get_cached(key_name, src, 0).is_none());
+        assert!(cache.get_or_enqueue(key_name, src, 0).is_some());
+        let req2 = match req_rx.try_recv().unwrap() {
+            IconWorkerCommand::Extract(req) => req,
+            IconWorkerCommand::ProbePaths(_) => panic!("expected Extract command"),
+        };
+        assert_eq!(req2.global_epoch, next_epoch);
+    }
+
+    #[test]
+    fn file_signature_probe_detects_in_place_overwrite_and_bumps_revision() {
+        let dir = crate::test_support::TempTestDir::new("icon-sig-probe");
+        let file = dir.path().join("sample_app.exe");
+        std::fs::write(&file, b"v1").unwrap();
+        let path_str = file.to_string_lossy().to_string();
+
+        assert!(!probe_and_invalidate_if_file_changed(&path_str));
+        let rev_before = path_icon_revision(&path_str);
+        assert!(!probe_and_invalidate_if_file_changed(&path_str));
+        assert_eq!(path_icon_revision(&path_str), rev_before);
+
+        std::fs::write(&file, b"v2-larger-payload").unwrap();
+        assert!(probe_and_invalidate_if_file_changed(&path_str));
+        let rev_after = path_icon_revision(&path_str);
+        assert!(rev_after > rev_before);
+
+        assert!(!probe_and_invalidate_if_file_changed(&path_str));
+        assert_eq!(path_icon_revision(&path_str), rev_after);
+    }
+
+    #[test]
+    fn private_extract_icon_pixels_reads_real_windows_exe_icon() {
+        let explorer = r"C:\Windows\explorer.exe";
+        if Path::new(explorer).exists() {
+            let (w, h, px) = unsafe { private_extract_icon_pixels(explorer, 0, 64) }
+                .expect("explorer.exe should expose an embedded icon via PrivateExtractIconsW");
+            assert!(w > 0 && h > 0);
+            assert_eq!(px.len(), (w * h * 4) as usize);
+            assert!(px.chunks_exact(4).any(|p| p[3] >= 12));
+        }
+
+        let dir = crate::test_support::TempTestDir::new("private-extract-empty");
+        let dummy = dir.path().join("not_an_exe.txt");
+        std::fs::write(&dummy, b"hello").unwrap();
+        assert!(unsafe { private_extract_icon_pixels(&dummy.to_string_lossy(), 0, 64) }.is_none());
     }
 
     #[test]
