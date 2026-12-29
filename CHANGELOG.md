@@ -4,6 +4,15 @@
 
 > 发布工作流说明：推送 `v0.0.x` 标签时，GitHub Actions 会自动从本文件提取对应的 `## [v0.0.x]` 章节作为发布说明；若尚未手动编写，则会按自上一个标签以来的提交记录自动归类生成。
 
+## [v0.0.22]
+
+### ✨ 新增功能
+- **应用图标自动刷新与重新识别**：建立全局图标代次、路径/窗口修订号与本地文件指纹（大小与修改时间）追踪，覆盖主任务栏、悬停缩略图、应用溢出栏、任务视图、右键菜单、通知面板/横幅、快捷设置、设置预览与开始菜单/启动器共享缓存；原地覆盖 `.exe`/`.lnk` 后无需重启 Batten 或刷新系统图标缓存，即自动按 Stale-While-Revalidate 无闪烁重绘新图标。普通 `.exe`/`.ico`/`.lnk` 优先通过 `PrivateExtractIconsW` 直提 PE 资源节绕过 Windows Shell 旧缓存；接入 `SHChangeNotifyRegister`（`SHCNE_ASSOCCHANGED` / `SHCNE_UPDATEIMAGE` / `SHCNE_UPDATEITEM`）、`TaskbarCreated`、`WM_SETTINGCHANGE`（`SPI_SETICONS` / `WindowMetrics` / `IconMetrics`）、`HSHELL_REDRAW` 动态窗口图标变更检测及 `User Pinned\TaskBar` 目录热监听，并同步清理 `PE_NAME_CACHE` / `WINDOW_PROPS_CACHE`。
+
+### 🐛 问题修复与优化
+- **多位数验证码（OTP）高精度提取重构**：重写 `extract_otp_code`，支持 4–8 位纯数字、字母数字混合、Steam 5 位单数字验证码、Google `G-` 前缀、连字符/空格分隔码（如 `482-916`、`123 456`、`4829-1638`）、W3C WebOTP（`@domain #code`）、全角数字与 Toast ` · ` 分段文本；采用词边界关键词匹配、首尾发送方签名与 URL/邮箱/日期/掩码手机号屏蔽、局部子句负向过滤、显式位数提示与邻近度权重评分，避免将 `shipping`/`pinned`/`VS Code`/`error code`、客服热线、银行卡尾号、订单号与链接数字误识别为验证码。
+- **异步桌面背景亮度采样与主循环卡顿诊断**：将桌面实时亮度采样（`sample_live_rect_luma` 与任务栏亮度条批采样 `WM_APP_BACKDROP_LUMA_READY`）迁移至带超时保护的后台线程，并在 `slow_tick` 与 `dwm_flush` 耗时 ≥ 500 ms 时输出 `[STALL]` 分段诊断日志。
+
 ## [v0.0.21]
 
 ### 🐛 问题修复
