@@ -2605,59 +2605,1131 @@ fn extract_toast_actions(xml: &str) -> Vec<ToastAction> {
     actions
 }
 
-/// Extracts a 4–8 character verification/OTP code when explicit OTP context keywords appear nearby.
-pub fn extract_otp_code(title: &str, body: &str) -> Option<String> {
-    let combined = format!("{title}\n{body}");
+#[derive(Clone, Copy, Debug)]
+struct OtpKeywordSpan {
+    start: usize,
+    end: usize,
+    strong: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OtpCandKind {
+    PrefixedGoogle,
+    GroupedNumeric,
+    Numeric,
+    AlnumUpper,
+    AlnumMixed,
+}
+
+#[derive(Clone, Debug)]
+struct OtpCandidate {
+    start: usize,
+    end: usize,
+    code: String,
+    kind: OtpCandKind,
+}
+
+fn normalize_otp_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\u{FF10}'..='\u{FF19}' => {
+                out.push((b'0' + (ch as u32 - 0xFF10) as u8) as char);
+            }
+            '\u{FF21}'..='\u{FF3A}' => {
+                out.push((b'A' + (ch as u32 - 0xFF21) as u8) as char);
+            }
+            '\u{FF41}'..='\u{FF5A}' => {
+                out.push((b'a' + (ch as u32 - 0xFF41) as u8) as char);
+            }
+            '\u{FF0D}' | '\u{2013}' | '\u{2014}' | '\u{2212}' => out.push('-'),
+            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => {
+                out.push(' ');
+            }
+            '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_ascii_word_boundary_before(s: &str, idx: usize) -> bool {
+    s[..idx]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_ascii_alphanumeric())
+}
+
+fn is_ascii_word_boundary_after(s: &str, idx: usize) -> bool {
+    s[idx..]
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_ascii_alphanumeric())
+}
+
+fn extract_webotp_code(text: &str) -> Option<String> {
+    for seg in text.split(['\n', '·']) {
+        let bytes = seg.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'@'
+                && (i == 0 || seg[..i].chars().next_back().is_some_and(|c| c.is_whitespace()))
+            {
+                let dom_start = i + 1;
+                let mut d = dom_start;
+                while d < bytes.len()
+                    && (bytes[d].is_ascii_alphanumeric() || matches!(bytes[d], b'.' | b'-'))
+                {
+                    d += 1;
+                }
+                let domain = &seg[dom_start..d];
+                let valid_domain = domain.contains('.')
+                    && !domain.starts_with('.')
+                    && !domain.ends_with('.')
+                    && domain
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|tld| !tld.is_empty() && tld.bytes().any(|b| b.is_ascii_alphabetic()));
+                if valid_domain {
+                    let mut k = d;
+                    let mut saw_ws = false;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        saw_ws = true;
+                        k += 1;
+                    }
+                    if saw_ws && k < bytes.len() && bytes[k] == b'#' {
+                        let c_start = k + 1;
+                        let mut c_end = c_start;
+                        while c_end < bytes.len()
+                            && (bytes[c_end].is_ascii_alphanumeric() || bytes[c_end] == b'-')
+                        {
+                            c_end += 1;
+                        }
+                        if c_end < bytes.len() && bytes[c_end].is_ascii_alphanumeric() {
+                            i += 1;
+                            continue;
+                        }
+                        let raw = &seg[c_start..c_end];
+                        let code: String = raw.chars().filter(|&c| c != '-').collect();
+                        if (4..=8).contains(&code.len())
+                            && code.bytes().all(|b| b.is_ascii_alphanumeric())
+                            && code.bytes().any(|b| b.is_ascii_digit())
+                        {
+                            return Some(code);
+                        }
+                    }
+                }
+            }
+            let ch = seg[i..].chars().next().unwrap_or('\0');
+            i += ch.len_utf8().max(1);
+        }
+    }
+    None
+}
+
+fn preceding_ascii_word(lower: &str, before_idx: usize) -> Option<&str> {
+    let slice = &lower[..before_idx];
+    let trimmed = slice.trim_end_matches(|c: char| c.is_whitespace() || c == '-');
+    let start = trimmed
+        .rfind(|c: char| !c.is_ascii_alphanumeric())
+        .map(|pos| {
+            let ch = trimmed[pos..].chars().next().unwrap_or('\0');
+            pos + ch.len_utf8()
+        })
+        .unwrap_or(0);
+    let word = &trimmed[start..];
+    (!word.is_empty() && before_idx - trimmed.len() <= 24).then_some(word)
+}
+
+fn is_negative_code_context(lower: &str, start: usize) -> bool {
+    const NEG_BEFORE_CODE: &[&str] = &[
+        "error", "err", "exit", "status", "http", "return", "response", "zip", "postal", "area",
+        "country", "promo", "coupon", "discount", "referral", "invite", "qr", "bar", "source",
+        "vs", "studio", "claude", "color", "hex", "product", "item", "tracking", "flight",
+        "airport", "currency", "swift", "sort", "routing",
+    ];
+    let prefix = lower[..start]
+        .chars()
+        .rev()
+        .take(24)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect::<String>();
+    if let Some(word) = preceding_ascii_word(lower, start) {
+        if NEG_BEFORE_CODE.contains(&word) {
+            return true;
+        }
+    }
+    // Check two-word negative prefixes like "vs code", "error code", "promo code"
+    let p_trim = prefix.trim_end_matches(|c: char| c.is_whitespace() || c == '-');
+    NEG_BEFORE_CODE.iter().any(|&neg| {
+        p_trim.ends_with(neg)
+            && is_ascii_word_boundary_before(p_trim, p_trim.len() - neg.len())
+    })
+}
+
+fn is_negative_pin_context(lower: &str, start: usize, end: usize) -> bool {
+    const NEG_BEFORE_PIN: &[&str] = &[
+        "map", "drop", "bowling", "safety", "hair", "rolling", "push",
+    ];
+    if let Some(word) = preceding_ascii_word(lower, start) {
+        if NEG_BEFORE_PIN.contains(&word) {
+            return true;
+        }
+    }
+    let after = &lower[end..];
+    after.starts_with(" to ") || after.starts_with(" this ") || after.starts_with(" message")
+}
+
+fn find_otp_keyword_spans(combined: &str) -> Vec<OtpKeywordSpan> {
+    const STRONG_CJK: &[&str] = &[
+        "验证码", "校验码", "动态码", "动态密码", "动态口令", "安全码", "登录码", "短信码",
+        "确认码", "认证码", "随机码", "激活码", "授权码", "一次性密码", "一次性口令",
+        "安全口令", "验证口令", "交易码", "支付码", "取件码", "提货码", "提现码", "绑定码",
+        "注册码", "找回码", "重置码", "解锁码", "身份码", "登录凭证", "验证代码", "校验代码",
+        "安全代码", "登录代码", "apple id 代码", "apple 账户代码",
+    ];
+    const STRONG_EN_PHRASES: &[&str] = &[
+        "verification code", "security code", "login code", "log-in code", "sign-in code",
+        "sign in code", "signin code", "one-time code", "one time code", "one-time password",
+        "one time password", "one-time passcode", "one time passcode", "confirmation code",
+        "authentication code", "auth code", "access code", "reset code", "recovery code",
+        "2fa code", "mfa code", "sms code", "steam guard code", "verification pin",
+        "security pin", "login pin", "otp code",
+    ];
+    const STRONG_EN_WORDS: &[&str] = &["otp", "passcode", "totp", "2fa"];
+    const WEAK_EN_WORDS: &[&str] = &["verify", "verification", "authenticate", "authentication"];
+
     let lower = combined.to_ascii_lowercase();
-    let has_context = [
-        "验证码", "校验码", "动态码", "安全码", "登录码", "短信码", "确认码", "取件码",
-        "code", "otp", "verification", "passcode", "verify", "pin",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw) || combined.contains(kw));
-    if !has_context {
-        return None;
+    let mut spans = Vec::new();
+
+    let push_if_uncovered = |spans: &mut Vec<OtpKeywordSpan>, start: usize, end: usize, strong: bool| {
+        if spans
+            .iter()
+            .any(|s| s.start <= start && s.end >= end && (s.strong || !strong))
+        {
+            return;
+        }
+        spans.push(OtpKeywordSpan { start, end, strong });
+    };
+
+    for &kw in STRONG_CJK {
+        let mut off = 0usize;
+        while let Some(pos) = lower[off..].find(kw) {
+            let start = off + pos;
+            let end = start + kw.len();
+            push_if_uncovered(&mut spans, start, end, true);
+            off = end;
+        }
     }
 
+    for &phrase in STRONG_EN_PHRASES {
+        let mut off = 0usize;
+        while let Some(pos) = lower[off..].find(phrase) {
+            let start = off + pos;
+            let end = start + phrase.len();
+            if is_ascii_word_boundary_before(&lower, start)
+                && is_ascii_word_boundary_after(&lower, end)
+            {
+                push_if_uncovered(&mut spans, start, end, true);
+            }
+            off = end;
+        }
+    }
+
+    for &word in STRONG_EN_WORDS {
+        let mut off = 0usize;
+        while let Some(pos) = lower[off..].find(word) {
+            let start = off + pos;
+            let end = start + word.len();
+            if is_ascii_word_boundary_before(&lower, start)
+                && is_ascii_word_boundary_after(&lower, end)
+            {
+                push_if_uncovered(&mut spans, start, end, true);
+            }
+            off = end;
+        }
+    }
+
+    // Guarded single-word "code"
+    {
+        let word = "code";
+        let mut off = 0usize;
+        while let Some(pos) = lower[off..].find(word) {
+            let start = off + pos;
+            let end = start + word.len();
+            if is_ascii_word_boundary_before(&lower, start)
+                && is_ascii_word_boundary_after(&lower, end)
+                && !is_negative_code_context(&lower, start)
+            {
+                push_if_uncovered(&mut spans, start, end, false);
+            }
+            off = end;
+        }
+    }
+
+    // Guarded single-word "pin"
+    {
+        let word = "pin";
+        let mut off = 0usize;
+        while let Some(pos) = lower[off..].find(word) {
+            let start = off + pos;
+            let end = start + word.len();
+            if is_ascii_word_boundary_before(&lower, start)
+                && is_ascii_word_boundary_after(&lower, end)
+                && !is_negative_pin_context(&lower, start, end)
+            {
+                push_if_uncovered(&mut spans, start, end, false);
+            }
+            off = end;
+        }
+    }
+
+    for &word in WEAK_EN_WORDS {
+        let mut off = 0usize;
+        while let Some(pos) = lower[off..].find(word) {
+            let start = off + pos;
+            let end = start + word.len();
+            if is_ascii_word_boundary_before(&lower, start)
+                && is_ascii_word_boundary_after(&lower, end)
+            {
+                push_if_uncovered(&mut spans, start, end, false);
+            }
+            off = end;
+        }
+    }
+
+    spans
+}
+
+fn find_explicit_digit_hint(combined: &str, keywords: &[OtpKeywordSpan]) -> Option<usize> {
+    let lower = combined.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len() {
+        let d = bytes[i];
+        if !(b'4'..=b'8').contains(&d) {
+            continue;
+        }
+        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let n = (d - b'0') as usize;
+        let rest = &lower[i + 1..];
+        if let Some(after) = rest.strip_prefix("位") {
+            let after_trim = after.trim_start();
+            if after_trim.starts_with("数字")
+                || after_trim.starts_with("字符")
+                || after_trim.starts_with("字母")
+                || keywords.iter().any(|kw| {
+                    kw.start >= i + 1 + "位".len()
+                        && kw.start - (i + 1 + "位".len()) <= 12
+                })
+            {
+                return Some(n);
+            }
+        }
+        if rest.starts_with("-digit") || rest.starts_with(" digit") {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn is_url_terminator(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '，' | '。' | '！' | '？' | '；' | '：' | '（' | '）' | '【' | '】' | '<' | '>' | '"' | '\'' | '“' | '”' | '·'
+        )
+}
+
+fn has_otp_keyword_inside(text: &str) -> bool {
+    const KWS: &[&str] = &[
+        "验证码", "校验码", "动态码", "安全码", "登录码", "确认码", "otp", "code", "pin",
+        "passcode", "verify",
+    ];
+    let lower = text.to_ascii_lowercase();
+    KWS.iter().any(|k| lower.contains(k))
+}
+
+fn collect_noise_spans(combined: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let lower = combined.to_ascii_lowercase();
     let bytes = combined.as_bytes();
-    let mut best: Option<(i32, String)> = None;
+
+    // 1. Sender signature tags at start or end of a segment (e.g. 【招商银行】 or 【12306】)
+    let mut seg_start = 0usize;
+    for raw_seg in combined.split(['\n', '·']) {
+        let seg_end = seg_start + raw_seg.len();
+        let lead_ws = raw_seg.len() - raw_seg.trim_start().len();
+        let s = raw_seg.trim_start();
+        for (open, close) in [('【', '】'), ('[', ']')] {
+            if let Some(after_open) = s.strip_prefix(open) {
+                if let Some(close_rel) = after_open.find(close) {
+                    let inner = &after_open[..close_rel];
+                    let tag_start = seg_start + lead_ws;
+                    let tag_end = tag_start + open.len_utf8() + close_rel + close.len_utf8();
+                    let trailing = after_open[close_rel + close.len_utf8()..].trim();
+                    let has_more_content = !trailing.is_empty();
+                    if has_more_content && !has_otp_keyword_inside(inner) {
+                        spans.push((tag_start, tag_end));
+                    }
+                }
+            }
+            let r_trim = raw_seg.trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '。' | '!' | '！' | '.' | '，' | ',')
+            });
+            if let Some(before_close) = r_trim.strip_suffix(close) {
+                if let Some(open_rel) = before_close.rfind(open) {
+                    let inner = &before_close[open_rel + open.len_utf8()..];
+                    let tag_start = seg_start + open_rel;
+                    let tag_end = seg_start + r_trim.len();
+                    let before_tag = raw_seg[..open_rel].trim_end();
+                    let preceded_by_connector = before_tag.ends_with(':')
+                        || before_tag.ends_with('：')
+                        || before_tag.ends_with('为')
+                        || before_tag.ends_with('是')
+                        || before_tag.to_ascii_lowercase().ends_with("is")
+                        || before_tag.is_empty();
+                    if !preceded_by_connector && !has_otp_keyword_inside(inner) {
+                        spans.push((tag_start, tag_end));
+                    }
+                }
+            }
+        }
+        seg_start = seg_end;
+        if seg_start < bytes.len() {
+            let sep = combined[seg_start..].chars().next().unwrap_or('\n');
+            seg_start += sep.len_utf8();
+        }
+    }
+
+    // 2. URLs
+    for prefix in ["https://", "http://", "www."] {
+        let mut off = 0usize;
+        while let Some(pos) = lower[off..].find(prefix) {
+            let start = off + pos;
+            let mut end = start + prefix.len();
+            while end < bytes.len() {
+                let ch = combined[end..].chars().next().unwrap_or(' ');
+                if is_url_terminator(ch) {
+                    break;
+                }
+                end += ch.len_utf8();
+            }
+            spans.push((start, end));
+            off = end;
+        }
+    }
+
+    // 3. Email addresses
     let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let mut l = i;
+            while l > 0
+                && (bytes[l - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[l - 1], b'.' | b'_' | b'-' | b'+'))
+            {
+                l -= 1;
+            }
+            let mut r = i + 1;
+            while r < bytes.len()
+                && (bytes[r].is_ascii_alphanumeric() || matches!(bytes[r], b'.' | b'-'))
+            {
+                r += 1;
+            }
+            if l < i && r > i + 3 && combined[i + 1..r].contains('.') {
+                spans.push((l, r));
+            }
+        }
+        i += 1;
+    }
+
+    // 4. Masked phones / accounts (e.g. 138****5678, ****1234)
+    i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'*' {
+            let mut star_end = i;
+            while star_end < bytes.len() && bytes[star_end] == b'*' {
+                star_end += 1;
+            }
+            if star_end - i >= 2 {
+                let mut l = i;
+                while l > 0 && bytes[l - 1].is_ascii_digit() {
+                    l -= 1;
+                }
+                let mut r = star_end;
+                while r < bytes.len() && bytes[r].is_ascii_digit() {
+                    r += 1;
+                }
+                if r > star_end || l < i {
+                    spans.push((l, r));
+                }
+            }
+            i = star_end;
+            continue;
+        }
+        i += 1;
+    }
+
+    // 5. Dates (YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD / YYYYMMDD / MM/DD/YYYY), Times (HH:MM[:SS]),
+    //    IPv4, SemVer, and hyphenated phone numbers (400-xxx-xxxx / 0xx-xxxxxxxx).
+    i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            // Scan dash/slash/dot/colon chained numeric run
+            let start = i;
+            let mut j = i;
+            let mut seps = Vec::new();
+            let mut seg_lens = Vec::new();
+            let mut cur_len = 0usize;
+            while j < bytes.len() {
+                if bytes[j].is_ascii_digit() {
+                    cur_len += 1;
+                    j += 1;
+                } else if matches!(bytes[j], b'-' | b'/' | b'.' | b':')
+                    && j + 1 < bytes.len()
+                    && bytes[j + 1].is_ascii_digit()
+                {
+                    seg_lens.push(cur_len);
+                    seps.push(bytes[j]);
+                    cur_len = 0;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            seg_lens.push(cur_len);
+
+            if seps.len() == 1 && seps[0] == b':' && seg_lens[0] <= 2 && seg_lens[1] == 2 {
+                spans.push((start, j)); // HH:MM
+            } else if seps.len() == 2
+                && seps[0] == b':'
+                && seps[1] == b':'
+                && seg_lens[0] <= 2
+                && seg_lens[1] == 2
+                && seg_lens[2] == 2
+            {
+                spans.push((start, j)); // HH:MM:SS
+            } else if seps.len() == 2 && (seps[0] == seps[1]) {
+                let is_date = matches!(seps[0], b'-' | b'/' | b'.')
+                    && ((seg_lens[0] == 4
+                        && (1..=2).contains(&seg_lens[1])
+                        && (1..=2).contains(&seg_lens[2])
+                        && (combined[start..start + 4].starts_with("19")
+                            || combined[start..start + 4].starts_with("20")))
+                        || ((1..=2).contains(&seg_lens[0])
+                            && (1..=2).contains(&seg_lens[1])
+                            && seg_lens[2] == 4));
+                let is_hyphen_phone = seps[0] == b'-'
+                    && ((combined[start..].starts_with("400-")
+                        || combined[start..].starts_with("800-"))
+                        || (seg_lens[0] >= 2 && seg_lens[1] >= 3 && seg_lens[2] >= 4));
+                if is_date || is_hyphen_phone {
+                    spans.push((start, j));
+                }
+            } else if seps.len() == 1
+                && seps[0] == b'-'
+                && seg_lens[0] >= 3
+                && seg_lens[0] <= 4
+                && combined[start..].starts_with('0')
+                && seg_lens[1] >= 7
+            {
+                spans.push((start, j)); // Landline 0xx-xxxxxxx
+            } else if seps.len() == 3 && seps.iter().all(|&s| s == b'.') {
+                spans.push((start, j)); // IPv4
+            } else if seps.len() == 2 && seps.iter().all(|&s| s == b'.') {
+                spans.push((start, j)); // SemVer x.y.z
+            } else if seps.is_empty() && seg_lens[0] == 8 {
+                let tok = &combined[start..j];
+                if let (Ok(y), Ok(m), Ok(d)) = (
+                    tok[0..4].parse::<u32>(),
+                    tok[4..6].parse::<u32>(),
+                    tok[6..8].parse::<u32>(),
+                ) {
+                    if (1900..=2099).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d)
+                    {
+                        spans.push((start, j)); // YYYYMMDD
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+
+    spans
+}
+
+fn overlaps_any(start: usize, end: usize, spans: &[(usize, usize)]) -> bool {
+    spans.iter().any(|&(s, e)| start < e && end > s)
+}
+
+fn is_disallowed_alnum_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("0x") {
+        return true;
+    }
+    if (lower.starts_with('v') || lower.starts_with('q'))
+        && lower.len() >= 2
+        && lower[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    const KNOWN_TECH: &[&str] = &[
+        "utf8", "utf16", "utf32", "sha1", "sha256", "sha512", "md5", "base64", "base32", "http2",
+        "http3", "ipv4", "ipv6", "tls12", "tls13", "h264", "h265", "x264", "x265", "mp4", "mp3",
+        "win10", "win11", "x86_64", "arm64", "aarch64", "oauth2", "es2020", "es2021", "es2022",
+        "es2023", "es2024", "es2025", "es2026",
+    ];
+    if KNOWN_TECH.contains(&lower.as_str()) {
+        return true;
+    }
+    const UNIT_SUFFIXES: &[&str] = &[
+        "px", "kb", "mb", "gb", "tb", "ms", "hz", "ghz", "mhz", "min", "mins", "sec", "secs",
+        "hr", "hrs", "am", "pm", "fps", "dpi", "p", "k",
+    ];
+    for &suf in UNIT_SUFFIXES {
+        if let Some(num) = lower.strip_suffix(suf) {
+            if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    // e.g. 2026q4
+    if lower.len() == 6
+        && lower[..4].bytes().all(|b| b.is_ascii_digit())
+        && lower.as_bytes()[4] == b'q'
+        && (b'1'..=b'4').contains(&lower.as_bytes()[5])
+    {
+        return true;
+    }
+    false
+}
+
+fn extract_otp_candidates(combined: &str, noise: &[(usize, usize)]) -> Vec<OtpCandidate> {
+    let bytes = combined.as_bytes();
+    let mut cands: Vec<OtpCandidate> = Vec::new();
+    let mut occupied: Vec<(usize, usize)> = Vec::new();
+
+    // 1. Google-style G-xxxxxx / G-xxx-xxx / G-xxx xxx
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        if matches!(bytes[i], b'G' | b'g')
+            && bytes[i + 1] == b'-'
+            && is_ascii_word_boundary_before(combined, i)
+        {
+            let mut k = i + 2;
+            if k < bytes.len() && bytes[k] == b' ' {
+                k += 1;
+            }
+            let mut digits = String::new();
+            let mut end = k;
+            let mut valid = false;
+            if k + 6 <= bytes.len() && bytes[k..k + 6].iter().all(|b| b.is_ascii_digit()) {
+                digits.push_str(&combined[k..k + 6]);
+                end = k + 6;
+                valid = is_ascii_word_boundary_after(combined, end);
+            } else if k + 7 <= bytes.len()
+                && bytes[k..k + 3].iter().all(|b| b.is_ascii_digit())
+                && matches!(bytes[k + 3], b'-' | b' ')
+                && bytes[k + 4..k + 7].iter().all(|b| b.is_ascii_digit())
+            {
+                digits.push_str(&combined[k..k + 3]);
+                digits.push_str(&combined[k + 4..k + 7]);
+                end = k + 7;
+                valid = is_ascii_word_boundary_after(combined, end);
+            }
+            if valid && !overlaps_any(i, end, noise) {
+                cands.push(OtpCandidate {
+                    start: i,
+                    end,
+                    code: digits,
+                    kind: OtpCandKind::PrefixedGoogle,
+                });
+                occupied.push((i, end));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Grouped numeric codes: DDD-DDD, DDDD-DDDD, DD-DD-DD, DDD-DDDD, DDD DDD, DDDD DDDD
+    i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && is_ascii_word_boundary_before(combined, i) {
+            let prev_ch = combined[..i].chars().next_back();
+            if matches!(prev_ch, Some('-' | '.' | '/' | ':' | '$' | '¥' | '￥' | '€' | '£' | '*')) {
+                i += 1;
+                continue;
+            }
+            let mut matched_end: Option<(usize, String)> = None;
+            let seg = &bytes[i..];
+            let check_group = |lens: &[usize], sep: u8| -> Option<(usize, String)> {
+                let mut pos = 0usize;
+                let mut code = String::new();
+                for (gi, &len) in lens.iter().enumerate() {
+                    if gi > 0 {
+                        if pos >= seg.len() || seg[pos] != sep {
+                            return None;
+                        }
+                        pos += 1;
+                    }
+                    if pos + len > seg.len() || !seg[pos..pos + len].iter().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    code.push_str(std::str::from_utf8(&seg[pos..pos + len]).ok()?);
+                    pos += len;
+                }
+                let abs_end = i + pos;
+                if !is_ascii_word_boundary_after(combined, abs_end) {
+                    return None;
+                }
+                let next_ch = combined[abs_end..].chars().next();
+                if matches!(next_ch, Some('-' | '.'))
+                    && combined[abs_end + 1..].chars().next().is_some_and(|c| c.is_ascii_digit())
+                {
+                    return None;
+                }
+                if sep == b' ' {
+                    // Reject 3-group space-separated numbers such as "138 1234 5678".
+                    if combined[abs_end..]
+                        .strip_prefix(' ')
+                        .and_then(|r| r.chars().next())
+                        .is_some_and(|c| c.is_ascii_digit())
+                    {
+                        return None;
+                    }
+                    if combined[..i]
+                        .strip_suffix(' ')
+                        .and_then(|l| l.chars().next_back())
+                        .is_some_and(|c| c.is_ascii_digit())
+                    {
+                        return None;
+                    }
+                }
+                Some((abs_end, code))
+            };
+            for &(lens, sep) in &[
+                (&[4usize, 4][..], b'-'),
+                (&[3, 4][..], b'-'),
+                (&[3, 3][..], b'-'),
+                (&[2, 2, 2][..], b'-'),
+                (&[4, 4][..], b' '),
+                (&[3, 3][..], b' '),
+            ] {
+                if let Some(m) = check_group(lens, sep) {
+                    matched_end = Some(m);
+                    break;
+                }
+            }
+            if let Some((end, code)) = matched_end {
+                if !overlaps_any(i, end, noise) && !overlaps_any(i, end, &occupied) {
+                    cands.push(OtpCandidate {
+                        start: i,
+                        end,
+                        code,
+                        kind: OtpCandKind::GroupedNumeric,
+                    });
+                    occupied.push((i, end));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // 3. Standard contiguous 4–8 char ASCII alphanumeric tokens
+    i = 0;
     while i < bytes.len() {
         if bytes[i].is_ascii_alphanumeric() {
             let start = i;
             while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
                 i += 1;
             }
-            let token = &combined[start..i];
+            let end = i;
+            if overlaps_any(start, end, noise) || overlaps_any(start, end, &occupied) {
+                continue;
+            }
+            let token = &combined[start..end];
             let len = token.len();
-            if (4..=8).contains(&len) {
-                let digit_count = token.bytes().filter(|b| b.is_ascii_digit()).count();
-                let all_digits = digit_count == len;
-                let has_digit = digit_count >= 2;
-                let prev_ch = combined[..start].chars().next_back();
-                let next_ch = combined[i..].chars().next();
-                let boundary_ok = !matches!(prev_ch, Some('.' | '/' | '-'))
-                    && !matches!(next_ch, Some('.' | '/' | '%'));
-                // Reject obvious calendar years / phone fragments / timestamps
-                let is_year_like = len == 4 && (token.starts_with("19") || token.starts_with("20"))
-                    && matches!(next_ch, Some('年' | '-' | '/'));
-                if boundary_ok && (all_digits || (has_digit && token.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))) && !is_year_like {
-                    let score = if all_digits {
-                        if (5..=6).contains(&len) { 40 } else { 25 }
-                    } else {
-                        15
-                    };
-                    if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
-                        best = Some((score, token.to_string()));
-                    }
+            if !(4..=8).contains(&len) {
+                continue;
+            }
+            let prev_ch = combined[..start].chars().next_back();
+            let next_ch = combined[end..].chars().next();
+            if matches!(
+                prev_ch,
+                Some('.' | '/' | '$' | '¥' | '￥' | '€' | '£' | '@' | '*' | '_')
+            ) {
+                continue;
+            }
+            if prev_ch == Some(':') {
+                let before_colon = combined[..start - 1].chars().next_back();
+                if before_colon.is_some_and(|c| c.is_ascii_alphanumeric() || c == '.') {
+                    continue;
                 }
             }
+            if prev_ch == Some('-') {
+                let before_dash = combined[..start - 1].chars().next_back();
+                if before_dash.is_some_and(|c| !c.is_whitespace()) {
+                    continue;
+                }
+            }
+            if matches!(next_ch, Some('%' | '°' | '/' | '_')) {
+                continue;
+            }
+            if next_ch == Some('.')
+                && combined[end + 1..].chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
+
+            let digit_count = token.bytes().filter(|b| b.is_ascii_digit()).count();
+            let alpha_count = token.bytes().filter(|b| b.is_ascii_alphabetic()).count();
+            let kind = if digit_count == len {
+                OtpCandKind::Numeric
+            } else if digit_count >= 1 && alpha_count >= 1 {
+                if is_disallowed_alnum_token(token) {
+                    continue;
+                }
+                if token.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+                    OtpCandKind::AlnumUpper
+                } else {
+                    OtpCandKind::AlnumMixed
+                }
+            } else {
+                continue;
+            };
+            cands.push(OtpCandidate {
+                start,
+                end,
+                code: token.to_string(),
+                kind,
+            });
         } else {
             let ch = combined[i..].chars().next().unwrap_or('\0');
             i += ch.len_utf8().max(1);
         }
     }
-    best.map(|(_, code)| code)
+
+    cands
+}
+
+fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
+    let mut off = 0usize;
+    while let Some(pos) = haystack[off..].find(needle) {
+        let start = off + pos;
+        let end = start + needle.len();
+        if is_ascii_word_boundary_before(haystack, start)
+            && is_ascii_word_boundary_after(haystack, end)
+        {
+            return true;
+        }
+        off = end;
+    }
+    false
+}
+
+fn is_hotline_pattern(code: &str) -> bool {
+    if !code.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    (code.len() == 5
+        && (code.starts_with("95")
+            || code.starts_with("96")
+            || code.starts_with("100")
+            || code.starts_with("123")))
+        || ((code.len() == 7 || code.len() == 8)
+            && (code.starts_with("400") || code.starts_with("800")))
+}
+
+fn has_local_negative_left(combined: &str, cand_start: usize, keywords: &[OtpKeywordSpan]) -> bool {
+    // Walk backwards up to 16 chars, stopping at clause separators or a prior digit.
+    let mut slice_start = cand_start;
+    let mut taken = 0usize;
+    for (idx, ch) in combined[..cand_start].char_indices().rev() {
+        if taken >= 16
+            || matches!(ch, '\n' | '·' | '。' | '！' | '？' | '，' | ',' | '；' | ';')
+            || ch.is_ascii_digit()
+        {
+            break;
+        }
+        slice_start = idx;
+        taken += 1;
+    }
+    // If an OTP keyword appears strictly inside [slice_start..cand_start], only inspect text AFTER it.
+    if let Some(last_kw_end) = keywords
+        .iter()
+        .filter(|kw| kw.start >= slice_start && kw.end <= cand_start)
+        .map(|kw| kw.end)
+        .max()
+    {
+        slice_start = last_kw_end;
+    }
+    let left_raw = &combined[slice_start..cand_start];
+    let left = left_raw.to_ascii_lowercase();
+    if left_raw.trim_end().ends_with('#') {
+        return true;
+    }
+    const NEG_LEFT_CJK: &[&str] = &[
+        "尾号", "尾数", "末四位", "后四位", "后六位", "卡号", "账号", "账户", "订单", "单号",
+        "运单", "流水", "交易号", "工单", "编号", "序号", "房间", "会议室", "座位", "车次",
+        "航班", "客服", "热线", "电话", "致电", "拨打", "咨询", "投诉", "手机", "号码",
+        "余额", "消费", "支出", "入账", "转入", "转出", "转账", "付款", "金额", "合计",
+        "总计", "实付", "应付", "欠费", "话费", "充值", "扣款", "退款", "积分", "里程",
+        "电量", "端口", "版本", "错误码", "状态码", "返回码", "邮编", "区号", "身份证",
+    ];
+    if NEG_LEFT_CJK.iter().any(|&neg| left_raw.contains(neg)) {
+        return true;
+    }
+    const NEG_LEFT_EN: &[&str] = &[
+        "ending in", "last 4", "card", "acct", "account", "order", "invoice", "receipt",
+        "ticket", "tracking", "ref", "reference", "tel", "phone", "call", "dial", "ext",
+        "port", "error", "exit", "status", "http", "zip", "postal", "amount", "total",
+        "balance", "paid", "price", "cost", "room", "flight", "issue", "pr",
+    ];
+    NEG_LEFT_EN.iter().any(|&neg| contains_ascii_word(&left, neg))
+}
+
+fn has_local_negative_right(combined: &str, cand_end: usize) -> bool {
+    let rest_raw = combined[cand_end..].strip_prefix(' ').unwrap_or(&combined[cand_end..]);
+    let rest = rest_raw.to_ascii_lowercase();
+    const NEG_RIGHT_CJK: &[&str] = &[
+        "年", "月", "日", "时", "分钟", "分", "秒", "小时", "天", "周", "元", "块", "角", "圆",
+        "万", "千", "百", "亿", "个", "条", "次", "件", "份", "人", "折", "倍", "积分", "币",
+        "点", "度", "公里", "米", "千克", "克", "斤", "楼", "层", "室", "栋", "单元", "座",
+        "路", "街",
+    ];
+    if NEG_RIGHT_CJK.iter().any(|&u| rest_raw.starts_with(u)) {
+        return true;
+    }
+    if let Some(after_wei) = rest_raw.strip_prefix("位") {
+        let after_trim = after_wei.trim_start();
+        if !has_otp_keyword_inside(after_trim.chars().take(6).collect::<String>().as_str()) {
+            return true;
+        }
+    }
+    const NEG_RIGHT_EN: &[&str] = &[
+        "minutes", "minute", "mins", "min", "seconds", "second", "secs", "sec", "hours", "hour",
+        "hrs", "hr", "days", "day", "kb", "mb", "gb", "tb", "ms", "ghz", "mhz", "hz", "px",
+        "dpi", "usd", "cny", "rmb", "eur", "gbp", "am", "pm",
+    ];
+    NEG_RIGHT_EN.iter().any(|&u| {
+        rest.starts_with(u) && is_ascii_word_boundary_after(&rest, u.len())
+    })
+}
+
+fn is_wrapped_in_brackets_or_quotes(combined: &str, start: usize, end: usize) -> bool {
+    let prev = combined[..start].chars().next_back();
+    let next = combined[end..].chars().next();
+    matches!(
+        (prev, next),
+        (Some('【'), Some('】'))
+            | (Some('['), Some(']'))
+            | (Some('「'), Some('」'))
+            | (Some('“'), Some('”'))
+            | (Some('"'), Some('"'))
+            | (Some('\''), Some('\''))
+            | (Some('`'), Some('`'))
+    )
+}
+
+fn is_standalone_segment(combined: &str, start: usize, end: usize) -> bool {
+    let seg_start = combined[..start]
+        .rfind(['\n', '·'])
+        .map(|p| p + combined[p..].chars().next().unwrap_or('\n').len_utf8())
+        .unwrap_or(0);
+    let seg_end = combined[end..]
+        .find(['\n', '·'])
+        .map(|p| end + p)
+        .unwrap_or(combined.len());
+    let seg = combined[seg_start..seg_end].trim();
+    let trimmed = seg.trim_matches(|c: char| {
+        matches!(c, '【' | '】' | '[' | ']' | '「' | '」' | '“' | '”' | '"' | '\'' | '`')
+    });
+    trimmed == &combined[start..end]
+}
+
+fn score_otp_candidate(
+    combined: &str,
+    title_byte_end: usize,
+    cand: &OtpCandidate,
+    keywords: &[OtpKeywordSpan],
+    explicit_len_hint: Option<usize>,
+) -> Option<i32> {
+    if has_local_negative_left(combined, cand.start, keywords)
+        || has_local_negative_right(combined, cand.end)
+    {
+        return None;
+    }
+
+    let mut best_kw_score = i32::MIN;
+    let mut directly_bound = false;
+    let mut has_explicit_connector = false;
+    for kw in keywords {
+        if kw.end <= cand.start {
+            let between = &combined[kw.end..cand.start];
+            let dist_chars = between.chars().count() as i32;
+            let has_hard_break = between.chars().any(|c| matches!(c, '。' | '！' | '？' | ';' | '；'));
+            let has_intervening_digits = between.bytes().any(|b| b.is_ascii_digit());
+            let between_lower = between.to_ascii_lowercase();
+            let has_connector = between.contains(':')
+                || between.contains('：')
+                || between.contains('=')
+                || between.contains('是')
+                || between.contains('为')
+                || contains_ascii_word(&between_lower, "is");
+            let title_to_body = kw.end <= title_byte_end && cand.start > title_byte_end;
+            let s = if !has_hard_break && !has_intervening_digits && dist_chars <= 14 {
+                if dist_chars <= 10 || has_connector {
+                    directly_bound = true;
+                }
+                if has_connector {
+                    has_explicit_connector = true;
+                }
+                120 - dist_chars * 3
+                    + if has_connector { 20 } else { 0 }
+                    + if kw.strong { 15 } else { 0 }
+            } else if title_to_body && !has_intervening_digits {
+                let body_offset = combined[title_byte_end + 1..cand.start].chars().count() as i32;
+                if body_offset <= 6 {
+                    directly_bound = true;
+                }
+                (85 - body_offset.min(50)) + if kw.strong { 15 } else { 0 }
+            } else if !has_hard_break && dist_chars <= 42 {
+                72 - dist_chars
+                    - if has_intervening_digits { 25 } else { 0 }
+                    + if kw.strong { 10 } else { 0 }
+            } else {
+                (30 - (dist_chars / 4).min(25)).max(5)
+            };
+            if s > best_kw_score {
+                best_kw_score = s;
+            }
+        } else if cand.end <= kw.start {
+            let between = &combined[cand.end..kw.start];
+            let dist_chars = between.chars().count() as i32;
+            let has_hard_break = between.chars().any(|c| matches!(c, '。' | '！' | '？' | ';' | '；'));
+            let has_intervening_digits = between.bytes().any(|b| b.is_ascii_digit());
+            let between_lower = between.to_ascii_lowercase();
+            let has_connector = between.contains('是')
+                || between.contains('为')
+                || between.contains('（')
+                || between.contains('(')
+                || contains_ascii_word(&between_lower, "is");
+            let s = if !has_hard_break && !has_intervening_digits && dist_chars <= 22 {
+                if dist_chars <= 16 {
+                    directly_bound = true;
+                }
+                if has_connector {
+                    has_explicit_connector = true;
+                }
+                110 - dist_chars * 3
+                    + if has_connector { 15 } else { 0 }
+                    + if kw.strong { 15 } else { 0 }
+            } else if !has_hard_break && dist_chars <= 42 {
+                64 - dist_chars
+                    - if has_intervening_digits { 25 } else { 0 }
+                    + if kw.strong { 10 } else { 0 }
+            } else {
+                (25 - (dist_chars / 4).min(20)).max(5)
+            };
+            if s > best_kw_score {
+                best_kw_score = s;
+            }
+        }
+    }
+    if best_kw_score == i32::MIN {
+        return None;
+    }
+
+    if cand.kind == OtpCandKind::AlnumMixed && !directly_bound {
+        return None;
+    }
+    let digit_count = cand.code.bytes().filter(|b| b.is_ascii_digit()).count();
+    if cand.kind == OtpCandKind::AlnumUpper && digit_count == 1 && !directly_bound {
+        return None;
+    }
+
+    let mut score = best_kw_score;
+    if directly_bound && is_wrapped_in_brackets_or_quotes(combined, cand.start, cand.end) {
+        score += 15;
+    }
+    if is_standalone_segment(combined, cand.start, cand.end) {
+        score += 35;
+    }
+    if let Some(hint) = explicit_len_hint {
+        score += if cand.code.len() == hint { 45 } else { -15 };
+    }
+
+    score += match cand.kind {
+        OtpCandKind::PrefixedGoogle => 90,
+        OtpCandKind::GroupedNumeric => 26,
+        OtpCandKind::Numeric => match cand.code.len() {
+            6 => 22,
+            4 => 18,
+            8 => 15,
+            5 => 14,
+            7 => 12,
+            _ => 10,
+        },
+        OtpCandKind::AlnumUpper => 14,
+        OtpCandKind::AlnumMixed => 6,
+    };
+
+    if !(directly_bound && has_explicit_connector) {
+        if is_hotline_pattern(&cand.code) {
+            score -= 85;
+        }
+        if cand.code.len() == 4
+            && cand.code.bytes().all(|b| b.is_ascii_digit())
+            && (cand.code.starts_with("19") || cand.code.starts_with("20"))
+        {
+            score -= 40;
+        }
+    }
+    let first_b = cand.code.as_bytes()[0];
+    if cand.code.len() >= 4 && cand.code.bytes().all(|b| b == first_b) {
+        score -= 20;
+    }
+
+    (score >= 55).then_some(score)
+}
+
+/// Extracts a 4–8 character verification/OTP code using keyword proximity, format normalization,
+/// and clause-scoped false-positive filtering.
+pub fn extract_otp_code(title: &str, body: &str) -> Option<String> {
+    let norm_title = normalize_otp_text(title);
+    let norm_body = normalize_otp_text(body);
+    let title_byte_end = norm_title.len();
+    let combined = format!("{norm_title}\n{norm_body}");
+
+    if let Some(code) = extract_webotp_code(&combined) {
+        return Some(code);
+    }
+
+    let keywords = find_otp_keyword_spans(&combined);
+    if keywords.is_empty() {
+        return None;
+    }
+    let explicit_len_hint = find_explicit_digit_hint(&combined, &keywords);
+    let noise = collect_noise_spans(&combined);
+    let candidates = extract_otp_candidates(&combined, &noise);
+
+    candidates
+        .iter()
+        .filter_map(|cand| {
+            score_otp_candidate(&combined, title_byte_end, cand, &keywords, explicit_len_hint)
+                .map(|score| (score, cand.code.clone()))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, code)| code)
 }
 
 pub fn parse_toast_payload(xml: &str) -> ParsedToast {
@@ -5493,6 +6565,7 @@ mod tests {
 
     #[test]
     fn extract_otp_code_detects_codes_with_context_and_rejects_noise() {
+        // Basic 4–8 digit numeric & alphanumeric codes
         assert_eq!(
             extract_otp_code("安全登录", "您的验证码是 482916，5分钟内有效"),
             Some("482916".to_string())
@@ -5505,13 +6578,109 @@ mod tests {
             extract_otp_code("登录提醒", "动态码 A7B92C 请勿泄露"),
             Some("A7B92C".to_string())
         );
-        // Reject year / non-OTP numbers / unrelated messages
         assert_eq!(
-            extract_otp_code("账单通知", "2026年12月消费 1280 元"),
+            extract_otp_code("校验码", "您的5位校验码为 83921，10分钟内有效"),
+            Some("83921".to_string())
+        );
+        assert_eq!(
+            extract_otp_code("验证", "您的7位安全码是 4829107"),
+            Some("4829107".to_string())
+        );
+
+        // Bank SMS with card tail + 4-digit OTP + 5-digit hotline
+        assert_eq!(
+            extract_otp_code(
+                "招商银行",
+                "【招商银行】您尾号8824的信用卡验证码：4921，客服热线95555"
+            ),
+            Some("4921".to_string())
+        );
+        // Leading numeric sender tag + explicit length hint + order number
+        assert_eq!(
+            extract_otp_code(
+                "顺丰",
+                "【12306】您的4位验证码：7382，订单号 684920"
+            ),
+            Some("7382".to_string())
+        );
+        // 8-digit OTP competing with 5-digit hotline
+        assert_eq!(
+            extract_otp_code(
+                "中国工商银行",
+                "您的动态验证码为18492034，如有疑问致电95588"
+            ),
+            Some("18492034".to_string())
+        );
+        // Google G- prefix, hyphenated, spaced, and WebOTP formats
+        assert_eq!(
+            extract_otp_code("Google", "G-482916 是您的 Google 验证码。"),
+            Some("482916".to_string())
+        );
+        assert_eq!(
+            extract_otp_code("OpenAI", "Your ChatGPT verification code is 482-916"),
+            Some("482916".to_string())
+        );
+        assert_eq!(
+            extract_otp_code("Apple", "Apple ID 代码：123 456"),
+            Some("123456".to_string())
+        );
+        assert_eq!(
+            extract_otp_code("Enterprise", "Your login code is 4829-1638"),
+            Some("48291638".to_string())
+        );
+        assert_eq!(
+            extract_otp_code("GitHub", "Your code is 918273.\n@github.com #918273"),
+            Some("918273".to_string())
+        );
+        // Steam 5-char single-digit alphanumeric & alphanumeric vs hotline
+        assert_eq!(
+            extract_otp_code("Steam", "Your Steam Guard code is: K7M2P"),
+            Some("K7M2P".to_string())
+        );
+        assert_eq!(
+            extract_otp_code("登录提醒", "动态码 A7B92C，客服 95588"),
+            Some("A7B92C".to_string())
+        );
+        // Code before keyword
+        assert_eq!(
+            extract_otp_code("微信", "【微信】5821（登录验证码，5分钟内有效）"),
+            Some("5821".to_string())
+        );
+        assert_eq!(
+            extract_otp_code("Microsoft", "48291638 is your Microsoft security code"),
+            Some("48291638".to_string())
+        );
+        // Full-width digits, Toast " · " separator, and bracketed OTP
+        assert_eq!(
+            extract_otp_code("安全中心", "验证码：４８２９１６"),
+            Some("482916".to_string())
+        );
+        assert_eq!(
+            extract_otp_code("登录验证", "您的验证码为 · 【6391】"),
+            Some("6391".to_string())
+        );
+
+        // False-positive rejections
+        assert_eq!(extract_otp_code("VS Code", "Build exited with error code 1024"), None);
+        assert_eq!(extract_otp_code("Amazon", "Your shipping order #849201 arrives in 2026"), None);
+        assert_eq!(extract_otp_code("GitHub", "Pinned issue #4829 in repo"), None);
+        assert_eq!(extract_otp_code("Promo", "Use promo code SAVE2026 for 20% off"), None);
+        assert_eq!(extract_otp_code("账单通知", "2026年12月消费 1280 元"), None);
+        assert_eq!(extract_otp_code("会议提醒", "会议室 402 将在 15:30 开始"), None);
+        assert_eq!(
+            extract_otp_code("银行提醒", "您尾号 8824 账户收到转账 5000 元，客服电话 95588"),
             None
         );
         assert_eq!(
-            extract_otp_code("会议提醒", "会议室 402 将在 15:30 开始"),
+            extract_otp_code("系统告警", "服务返回错误码 5003，端口 8080 异常"),
+            None
+        );
+        assert_eq!(
+            extract_otp_code("验证码通知", "请点击链接 https://example.com/verify/482916 完成验证"),
+            None
+        );
+        assert_eq!(
+            extract_otp_code("安全验证", "请核对您的手机号 138****5678 后点击确认"),
             None
         );
     }
