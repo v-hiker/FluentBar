@@ -216,6 +216,7 @@ fn overlay_wndproc_forwards_ime_updated_and_fg_messages() {
     assert!(should_forward_overlay_wndproc_message(WM_APP_FG_CHANGED, 0, 0));
     assert!(should_forward_overlay_wndproc_message(WM_APP_FS_STATE_HINT, 0, 0));
     assert!(should_forward_overlay_wndproc_message(WM_APP_DEFERRED_REBUILD, 0, 0));
+    assert!(should_forward_overlay_wndproc_message(WM_APP_BACKDROP_LUMA_READY, 0, 0));
     assert!(should_forward_overlay_wndproc_message(crate::taskbar::WM_APP_ICON_CACHE_READY, 0, 0));
     assert!(!should_forward_overlay_wndproc_message(WM_APP + 99, 0, 0));
 }

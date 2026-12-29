@@ -1275,8 +1275,17 @@ fn main() {
                     let frame_elapsed = last_vsync_frame_at.replace(flush_started)
                         .map(|last| flush_started.duration_since(last));
                     let dwm_ok = DwmFlush().is_ok();
+                    let flush_elapsed_dur = flush_started.elapsed();
+                    let flush_ms = flush_elapsed_dur.as_millis() as u64;
+                    if flush_ms >= crate::native::crash_diag::SLOW_OP_LOG_THRESHOLD_MS {
+                        crate::native::crash_diag::log_slow_op_event(
+                            "dwm_flush",
+                            flush_ms,
+                            if dwm_ok { "ok=true" } else { "ok=false" },
+                        );
+                    }
                     if should_sleep_after_dwm_flush(
-                        dwm_ok, flush_started.elapsed(), frame_elapsed, frame_interval, &mut consecutive_fast_dwm_flush,
+                        dwm_ok, flush_elapsed_dur, frame_elapsed, frame_interval, &mut consecutive_fast_dwm_flush,
                     ) {
                         std::thread::sleep(Duration::from_millis(vsync_fallback_ms));
                     }

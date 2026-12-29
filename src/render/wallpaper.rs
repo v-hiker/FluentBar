@@ -232,7 +232,7 @@ thread_local! {
 }
 
 /// Samples the average Rec.709 luminance of the live desktop rectangle before a flyout shows.
-pub fn sample_live_rect_luma(x_px: i32, y_px: i32, w_px: i32, h_px: i32) -> Option<f32> {
+pub(crate) fn sample_live_rect_luma_sync(x_px: i32, y_px: i32, w_px: i32, h_px: i32) -> Option<f32> {
     if w_px < 16 || h_px < 16 {
         return None;
     }
@@ -278,6 +278,202 @@ pub fn sample_live_rect_luma(x_px: i32, y_px: i32, w_px: i32, h_px: i32) -> Opti
             Some((sum / samples as f32).clamp(0.0, 1.0))
         }
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveBarLumaRequest {
+    pub mon_handle: isize,
+    pub x_px: i32,
+    pub y_px: i32,
+    pub w_px: i32,
+    pub h_px: i32,
+    pub tint_luma: f32,
+    pub tint_a: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveBarLumaSample {
+    pub mon_handle: isize,
+    pub tint_luma: f32,
+    pub tint_a: f32,
+    pub strip: Vec<f32>,
+}
+
+const LIVE_RECT_LUMA_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(30);
+
+struct InFlightGuard(&'static std::sync::atomic::AtomicBool);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(crate) fn run_bounded_inflight_request<Req, Resp, F>(
+    in_flight: &std::sync::atomic::AtomicBool,
+    worker_tx: &std::sync::mpsc::Sender<(Req, std::sync::mpsc::SyncSender<Resp>)>,
+    req: Req,
+    timeout: std::time::Duration,
+    on_send_fail: F,
+) -> Option<Resp>
+where
+    F: FnOnce(),
+{
+    if in_flight.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return None;
+    }
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+    if worker_tx.send((req, reply_tx)).is_err() {
+        in_flight.store(false, std::sync::atomic::Ordering::Release);
+        on_send_fail();
+        return None;
+    }
+    reply_rx.recv_timeout(timeout).ok()
+}
+
+struct BarLumaJob {
+    requests: Vec<LiveBarLumaRequest>,
+    notify_hwnd_raw: isize,
+    notify_msg: u32,
+    reply_tx: std::sync::mpsc::SyncSender<Vec<LiveBarLumaSample>>,
+}
+
+/// Schedules an asynchronous off-thread strip luminance sample batch for all requested monitors.
+/// Returns `None` immediately if a previous batch is still in flight or `requests` is empty.
+pub fn request_live_bar_strip_luma_batch(
+    requests: Vec<LiveBarLumaRequest>,
+    notify_hwnd: HWND,
+    notify_msg: u32,
+) -> Option<std::sync::mpsc::Receiver<Vec<LiveBarLumaSample>>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, OnceLock};
+    use std::time::Instant;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    if requests.is_empty() {
+        return None;
+    }
+    static BAR_LUMA_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    if BAR_LUMA_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    static WORKER_TX: OnceLock<Option<mpsc::Sender<BarLumaJob>>> = OnceLock::new();
+    let worker_opt = WORKER_TX.get_or_init(|| {
+        let (req_tx, req_rx) = mpsc::channel::<BarLumaJob>();
+        std::thread::Builder::new()
+            .name("batten-bar-luma".into())
+            .spawn(move || {
+                while let Ok(job) = req_rx.recv() {
+                    let _guard = InFlightGuard(&BAR_LUMA_IN_FLIGHT);
+                    let started = Instant::now();
+                    let count = job.requests.len();
+                    let mut samples = Vec::with_capacity(count);
+                    for req in job.requests {
+                        if let Some(strip) = sample_live_bar_strip_luma(
+                            req.x_px,
+                            req.y_px,
+                            req.w_px,
+                            req.h_px,
+                            req.tint_luma,
+                            req.tint_a,
+                        ) {
+                            samples.push(LiveBarLumaSample {
+                                mon_handle: req.mon_handle,
+                                tint_luma: req.tint_luma,
+                                tint_a: req.tint_a,
+                                strip,
+                            });
+                        }
+                    }
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    if elapsed_ms >= crate::native::crash_diag::SLOW_OP_LOG_THRESHOLD_MS {
+                        let detail = format!("bars={count}");
+                        crate::native::crash_diag::log_slow_op_event(
+                            "luma_bar_worker",
+                            elapsed_ms,
+                            &detail,
+                        );
+                    }
+                    let _ = job.reply_tx.send(samples);
+                    if job.notify_hwnd_raw != 0 && job.notify_msg != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(job.notify_hwnd_raw as *mut _),
+                                job.notify_msg,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+            })
+            .ok()
+            .map(|_| req_tx)
+    });
+    let Some(worker_tx) = worker_opt.as_ref() else {
+        BAR_LUMA_IN_FLIGHT.store(false, Ordering::Release);
+        return None;
+    };
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    let job = BarLumaJob {
+        requests,
+        notify_hwnd_raw: notify_hwnd.0 as isize,
+        notify_msg,
+        reply_tx,
+    };
+    if worker_tx.send(job).is_err() {
+        BAR_LUMA_IN_FLIGHT.store(false, Ordering::Release);
+        return None;
+    }
+    Some(reply_rx)
+}
+
+/// Samples the average Rec.709 luminance of the live desktop rectangle off the UI thread with a
+/// short timeout so DWM/GDI contention cannot freeze flyout or overflow opening.
+pub fn sample_live_rect_luma(x_px: i32, y_px: i32, w_px: i32, h_px: i32) -> Option<f32> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{mpsc, OnceLock};
+    use std::time::Instant;
+
+    if w_px < 16 || h_px < 16 {
+        return None;
+    }
+    type RectLumaJob = ((i32, i32, i32, i32), mpsc::SyncSender<Option<f32>>);
+    static RECT_LUMA_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    static WORKER_TX: OnceLock<Option<mpsc::Sender<RectLumaJob>>> = OnceLock::new();
+    let worker_opt = WORKER_TX.get_or_init(|| {
+        let (req_tx, req_rx) = mpsc::channel::<RectLumaJob>();
+        std::thread::Builder::new()
+            .name("batten-rect-luma".into())
+            .spawn(move || {
+                while let Ok(((rx, ry, rw, rh), reply_tx)) = req_rx.recv() {
+                    let _guard = InFlightGuard(&RECT_LUMA_IN_FLIGHT);
+                    let started = Instant::now();
+                    let luma = sample_live_rect_luma_sync(rx, ry, rw, rh);
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    if elapsed_ms >= crate::native::crash_diag::SLOW_OP_LOG_THRESHOLD_MS {
+                        let detail = format!("w={rw} h={rh}");
+                        crate::native::crash_diag::log_slow_op_event(
+                            "luma_rect_worker",
+                            elapsed_ms,
+                            &detail,
+                        );
+                    }
+                    let _ = reply_tx.send(luma);
+                }
+            })
+            .ok()
+            .map(|_| req_tx)
+    });
+    let worker_tx = worker_opt.as_ref()?;
+    run_bounded_inflight_request(
+        &RECT_LUMA_IN_FLIGHT,
+        worker_tx,
+        (x_px, y_px, w_px, h_px),
+        LIVE_RECT_LUMA_TIMEOUT,
+        || {},
+    )?
 }
 
 #[derive(Clone, Debug)]

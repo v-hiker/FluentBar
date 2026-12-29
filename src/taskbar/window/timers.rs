@@ -1599,7 +1599,49 @@ impl TaskbarManager {
         self.sync_interact_timer();
     }
 
+    pub(super) fn drain_live_backdrop_luma(&mut self) -> bool {
+        let samples = match self.live_backdrop_luma_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(samples)) => {
+                self.live_backdrop_luma_rx = None;
+                samples
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return false,
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.live_backdrop_luma_rx = None;
+                return false;
+            }
+            None => return false,
+        };
+        if self.remote_compat_active
+            || !matches!(
+                self.cfg.material,
+                BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic
+            )
+        {
+            return false;
+        }
+        let mut any_changed = false;
+        for sample in samples {
+            let Some(bar) = self.bars.iter_mut().find(|b| b.mon.handle == sample.mon_handle) else {
+                continue;
+            };
+            if bar.live_backdrop_luma.as_deref().is_none_or(|previous| {
+                backdrop_strip_changed(previous, &sample.strip, sample.tint_luma, sample.tint_a)
+            }) {
+                // Keep the accepted sample as the baseline so gradual wallpaper changes accumulate.
+                bar.live_backdrop_luma = Some(sample.strip.into());
+                bar.needs_render = true;
+                any_changed = true;
+            }
+        }
+        any_changed
+    }
+
     pub(super) fn refresh_live_backdrop_luma(&mut self, screenshot_active: bool) -> bool {
+        let any_changed = self.drain_live_backdrop_luma();
+        if self.live_backdrop_luma_rx.is_some() {
+            return any_changed;
+        }
         if self.remote_compat_active
             || screenshot_active
             || self.is_animating
@@ -1609,18 +1651,19 @@ impl TaskbarManager {
                 BackdropMaterial::LiquidGlass | BackdropMaterial::Acrylic
             )
         {
-            return false;
+            return any_changed;
         }
         let any_flyout_open = self.open_flyouts.any_open()
             || self.tray_overflow.as_ref().is_some_and(|p| p.visible)
             || self.app_overflow.as_ref().is_some_and(|p| p.visible)
             || self.thumbnails.as_ref().is_some_and(|t| t.visible);
         if any_flyout_open {
-            return false;
+            return any_changed;
         }
         let now = Instant::now();
-        let mut any_changed = false;
-        for bar in &mut self.bars {
+        let mut due_indices = Vec::new();
+        let mut requests = Vec::new();
+        for (idx, bar) in self.bars.iter().enumerate() {
             if !bar_is_effectively_visible(bar)
                 || !bar.first_frame_presented
                 || bar.hovered_slot.is_some()
@@ -1640,8 +1683,6 @@ impl TaskbarManager {
             {
                 continue;
             }
-            bar.last_backdrop_sample_at = Some(now);
-            bar.backdrop_resample_requested = false;
             let Some((sx, sy, sw, sh)) = compute_live_bar_sample_rect(
                 bar.bar_x,
                 bar.bar_y,
@@ -1655,18 +1696,30 @@ impl TaskbarManager {
                 continue;
             };
             let (tint_luma, tint_a) = bar.last_drawn_tint;
-            let Some(new_strip) =
-                crate::render::sample_live_bar_strip_luma(sx, sy, sw, sh, tint_luma, tint_a)
-            else {
-                continue;
-            };
-            if bar.live_backdrop_luma.as_deref().is_none_or(|previous| {
-                backdrop_strip_changed(previous, &new_strip, tint_luma, tint_a)
-            }) {
-                // Keep the accepted sample as the baseline so gradual wallpaper changes accumulate.
-                bar.live_backdrop_luma = Some(new_strip.into());
-                bar.needs_render = true;
-                any_changed = true;
+            due_indices.push(idx);
+            requests.push(crate::render::LiveBarLumaRequest {
+                mon_handle: bar.mon.handle,
+                x_px: sx,
+                y_px: sy,
+                w_px: sw,
+                h_px: sh,
+                tint_luma,
+                tint_a,
+            });
+        }
+        if !requests.is_empty() {
+            if let Some(rx) = crate::render::request_live_bar_strip_luma_batch(
+                requests,
+                self.main_hwnd,
+                WM_APP_BACKDROP_LUMA_READY,
+            ) {
+                self.live_backdrop_luma_rx = Some(rx);
+                for idx in due_indices {
+                    if let Some(bar) = self.bars.get_mut(idx) {
+                        bar.last_backdrop_sample_at = Some(now);
+                        bar.backdrop_resample_requested = false;
+                    }
+                }
             }
         }
         any_changed
@@ -1857,6 +1910,7 @@ impl TaskbarManager {
     }
 
     pub(super) fn slow_tick(&mut self) {
+        let slow_tick_start = Instant::now();
         crate::native::poll_hotkey_resync();
         let urgent_device = self.engine.is_device_lost()
             || self.bars.is_empty()
@@ -1892,6 +1946,7 @@ impl TaskbarManager {
         if !self.bars_active() {
             return;
         }
+        let t_fs = Instant::now();
         let mut need_render = self.sync_fullscreen_visibility();
         if self.sync_remote_compat_state(false) {
             need_render = true;
@@ -1899,6 +1954,7 @@ impl TaskbarManager {
         if self.expire_stale_tray_blinks() {
             need_render = true;
         }
+        let fs_ms = t_fs.elapsed().as_millis() as u64;
         if self.cfg.hide_native_taskbar && !self.is_native_takeover_pending() {
             enforce_native_taskbar_hidden();
             if !screenshot_active {
@@ -1918,6 +1974,7 @@ impl TaskbarManager {
             host_idx,
         );
 
+        let t_plugins = Instant::now();
         if self.cfg.hide_native_taskbar {
             let mut need_self_tray_sync = false;
             if !self.proxy_rebroadcast_after_geom {
@@ -1969,6 +2026,7 @@ impl TaskbarManager {
                 }
             }
         }
+        let plugins_ms = t_plugins.elapsed().as_millis() as u64;
 
         if !vis_state.any_visible {
             if need_render {
@@ -1979,19 +2037,28 @@ impl TaskbarManager {
             return;
         }
 
+        let t_entries = Instant::now();
         self.refresh_native_app_order();
         if !self.app_switch_is_settling() {
             self.refresh_entries();
         }
+        let entries_ms = t_entries.elapsed().as_millis() as u64;
+        let t_tray = Instant::now();
         self.sync_tray_partition();
+        let tray_ms = t_tray.elapsed().as_millis() as u64;
+        let t_luma = Instant::now();
         if self.refresh_live_backdrop_luma(screenshot_active) {
             need_render = true;
         }
+        let luma_ms = t_luma.elapsed().as_millis() as u64;
+        let t_render = Instant::now();
         if need_render {
             self.render_all();
         } else {
             self.render_dirty_bars();
         }
+        let render_ms = t_render.elapsed().as_millis() as u64;
+        let t_zorder = Instant::now();
         let above_anchor_now = self.host_overlay_above_anchor();
         let any_flyout_open = self.open_flyouts.any_open()
             || self.tray_overflow.as_ref().map(|p| p.visible).unwrap_or(false)
@@ -2159,6 +2226,14 @@ impl TaskbarManager {
                     }
                 }
             }
+        }
+        let zorder_ms = t_zorder.elapsed().as_millis() as u64;
+        let total_ms = slow_tick_start.elapsed().as_millis() as u64;
+        if total_ms >= crate::native::crash_diag::SLOW_OP_LOG_THRESHOLD_MS {
+            let breakdown = format!(
+                "fs_ms={fs_ms} plugins_ms={plugins_ms} entries_ms={entries_ms} tray_ms={tray_ms} luma_ms={luma_ms} render_ms={render_ms} zorder_ms={zorder_ms}"
+            );
+            crate::native::crash_diag::log_slow_op_event("slow_tick", total_ms, &breakdown);
         }
     }
 }

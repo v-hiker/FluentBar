@@ -173,6 +173,7 @@ impl TaskbarManager {
             last_im_flash_at: HashMap::new(),
             pending_native_takeover_since: None,
             pending_takeover_for_explorer_restart: false,
+            live_backdrop_luma_rx: None,
             cfg: cfg.clone(),
         });
 
@@ -1560,6 +1561,7 @@ impl TaskbarManager {
         self.cfg = cfg.clone();
         self.dock_auto_w_log.clear();
         let old_bars = std::mem::take(&mut self.bars);
+        self.live_backdrop_luma_rx = None;
         self.bars = std::mem::take(&mut new_bars.0);
 
         let t_render = Instant::now();

@@ -846,6 +846,12 @@ impl TaskbarManager {
             }
             return Some(LRESULT(0));
         }
+        if msg == WM_APP_BACKDROP_LUMA_READY {
+            if self.drain_live_backdrop_luma() && !self.is_animating {
+                self.render_dirty_bars();
+            }
+            return Some(LRESULT(0));
+        }
         if msg == WM_APP_DEFERRED_REBUILD {
             self.run_deferred_rebuild();
             return Some(LRESULT(0));
@@ -1644,6 +1650,7 @@ pub(crate) fn should_forward_overlay_wndproc_message(
         || msg == WM_APP_IME_UPDATED
         || msg == WM_APP_BAR_CB
         || msg == WM_APP_DEFERRED_REBUILD
+        || msg == WM_APP_BACKDROP_LUMA_READY
         || msg == crate::taskbar::WM_APP_ICON_CACHE_READY
         || (msg == shell_hook_msg && shell_hook_msg != 0)
         || (msg == taskbar_created_msg && taskbar_created_msg != 0)

@@ -785,6 +785,7 @@ pub struct TaskbarManager {
     last_im_flash_at: HashMap<isize, Instant>,
     pending_native_takeover_since: Option<Instant>,
     pending_takeover_for_explorer_restart: bool,
+    live_backdrop_luma_rx: Option<std::sync::mpsc::Receiver<Vec<crate::render::LiveBarLumaSample>>>,
     cfg: Config,
 }
 
@@ -869,6 +870,7 @@ struct BarGeom {
 }
 
 pub const WM_APP_DEFERRED_REBUILD: u32 = WM_APP + 53;
+pub(crate) const WM_APP_BACKDROP_LUMA_READY: u32 = WM_APP + 55;
 
 thread_local! {
     static OVERLAY_LOCK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };

@@ -20,6 +20,8 @@ const MAX_CRASH_LOG_BYTES: u64 = 512 * 1024;
 const KEEP_TAIL_BYTES: usize = 256 * 1024;
 const MAX_BACKTRACE_LOG_BYTES: usize = 4096;
 const DCOMP_OK_LOG_COOLDOWN_MS: u64 = 10_000;
+pub const SLOW_OP_LOG_THRESHOLD_MS: u64 = 500;
+const SLOW_OP_LOG_COOLDOWN_MS: u64 = 3_000;
 
 type FnWriteFile = unsafe extern "system" fn(
     HANDLE,
@@ -80,6 +82,7 @@ static LAST_PEEK_TICK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_DCOMP_RECOVER_HR: AtomicI32 = AtomicI32::new(0);
 static LAST_DCOMP_RECOVER_TICK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_DCOMP_LOG_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_STALL_LOG_TICK_MS: AtomicU64 = AtomicU64::new(0);
 
 pub struct OpBreadcrumbGuard {
     prev_in_flight: u32,
@@ -184,6 +187,56 @@ pub fn log_slow_rebuild_event(
         teardown_ms
     );
     append_crash_log_text_to(&crash_log_path(), line.as_str());
+}
+
+pub(crate) fn log_slow_op_event_to(
+    path: &Path,
+    phase: &str,
+    total_ms: u64,
+    breakdown: &str,
+) -> bool {
+    if total_ms < SLOW_OP_LOG_THRESHOLD_MS {
+        return false;
+    }
+    let mut line = StackBuf::<384>::new();
+    write_timestamp_prefix(&mut line);
+    let pid = unsafe { GetCurrentProcessId() };
+    let tid = unsafe { GetCurrentThreadId() };
+    let _ = writeln!(
+        line,
+        "[STALL] ver={} pid={} tid={} phase={} total_ms={} {}",
+        env!("CARGO_PKG_VERSION"),
+        pid,
+        tid,
+        phase,
+        total_ms,
+        breakdown
+    );
+    append_crash_log_text_to(path, line.as_str());
+    true
+}
+
+pub fn log_slow_op_event(phase: &str, total_ms: u64, breakdown: &str) {
+    if total_ms < SLOW_OP_LOG_THRESHOLD_MS {
+        return;
+    }
+    let now_ms = unsafe { GetTickCount64() };
+    let should_log = loop {
+        let prev = LAST_STALL_LOG_TICK_MS.load(Ordering::Acquire);
+        if prev != 0 && now_ms.saturating_sub(prev) < SLOW_OP_LOG_COOLDOWN_MS {
+            break false;
+        }
+        if LAST_STALL_LOG_TICK_MS
+            .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break true;
+        }
+    };
+    if !should_log {
+        return;
+    }
+    let _ = log_slow_op_event_to(&crash_log_path(), phase, total_ms, breakdown);
 }
 
 pub fn crash_log_path() -> PathBuf {
@@ -628,5 +681,30 @@ mod tests {
         assert!(line.contains("[TAKEOVER] ver="));
         assert!(line.contains("pid=1234 tid=56 deferred reason=waiting_xaml_bridge"));
         assert!(line.ends_with('\n'));
+    }
+
+    #[test]
+    fn log_slow_op_event_to_filters_below_threshold_and_formats_stall_line() {
+        let dir = crate::test_support::TempTestDir::new("batten-stall-diag-test");
+        let path = dir.path().join("crash.log");
+
+        assert!(!log_slow_op_event_to(
+            &path,
+            "slow_tick",
+            SLOW_OP_LOG_THRESHOLD_MS - 1,
+            "luma_ms=10"
+        ));
+        assert!(!path.exists());
+
+        assert!(log_slow_op_event_to(
+            &path,
+            "slow_tick",
+            SLOW_OP_LOG_THRESHOLD_MS,
+            "fs_ms=1 luma_ms=499"
+        ));
+        let written = fs::read_to_string(&path).expect("read stall diag log");
+        assert!(written.contains("[STALL] ver="));
+        assert!(written.contains("phase=slow_tick total_ms=500 fs_ms=1 luma_ms=499"));
+        assert!(written.ends_with('\n'));
     }
 }

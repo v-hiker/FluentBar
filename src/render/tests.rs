@@ -339,6 +339,79 @@ use super::*;
     }
 
     #[test]
+    fn bounded_inflight_request_returns_fast_times_out_slow_and_recovers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel::<(u32, mpsc::SyncSender<Option<u32>>)>();
+        let worker_flag = Arc::clone(&in_flight);
+        let handle = std::thread::spawn(move || {
+            while let Ok((val, reply)) = rx.recv() {
+                if val == 2 {
+                    let _ = release_rx.recv();
+                }
+                worker_flag.store(false, Ordering::Release);
+                let _ = reply.send(Some(val));
+            }
+        });
+
+        let fast = run_bounded_inflight_request(
+            &in_flight,
+            &tx,
+            1,
+            Duration::from_millis(200),
+            || panic!("send should succeed"),
+        );
+        assert_eq!(fast, Some(Some(1)));
+        assert!(!in_flight.load(Ordering::Acquire));
+
+        let slow_started = Instant::now();
+        let slow = run_bounded_inflight_request(
+            &in_flight,
+            &tx,
+            2,
+            Duration::from_millis(30),
+            || panic!("send should succeed"),
+        );
+        assert_eq!(slow, None);
+        assert!(slow_started.elapsed() < Duration::from_millis(180));
+        assert!(in_flight.load(Ordering::Acquire));
+
+        let skipped_started = Instant::now();
+        let skipped = run_bounded_inflight_request(
+            &in_flight,
+            &tx,
+            3,
+            Duration::from_millis(200),
+            || panic!("send should not run while in flight"),
+        );
+        assert_eq!(skipped, None);
+        assert!(skipped_started.elapsed() < Duration::from_millis(20));
+
+        let _ = release_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while in_flight.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(!in_flight.load(Ordering::Acquire));
+
+        let recovered = run_bounded_inflight_request(
+            &in_flight,
+            &tx,
+            4,
+            Duration::from_millis(200),
+            || panic!("send should succeed"),
+        );
+        assert_eq!(recovered, Some(Some(4)));
+
+        drop(tx);
+        let _ = handle.join();
+    }
+
+    #[test]
     fn popup_backdrop_coexists_with_dcomp_surface_and_dwm_thumbnail() {
         use windows::core::PCWSTR;
         use windows::Win32::Graphics::Dwm::{DwmRegisterThumbnail, DwmUnregisterThumbnail};
